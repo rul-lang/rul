@@ -1065,6 +1065,9 @@ pub(crate) fn declared_region_mask(regions: &[Option<RegionDeclInfo>; MAX_REGION
 fn compute_max_region_bytes(
     program: &RulProgram,
     regions: &[Option<RegionDeclInfo>; MAX_REGION_SLOTS],
+    has_any_sys_op: bool,
+    needs_path_scratch: bool,
+    needs_vfd_table: bool,
 ) -> u64 {
     let mut total: u64 = 0;
     let mut has_any_region = false;
@@ -1074,9 +1077,10 @@ fn compute_max_region_bytes(
             u64::from(decl.max_len).saturating_mul(decl.elem.region_elem_bytes() as u64);
         total = total.saturating_add(align_up_4096(raw_bytes));
     }
-    let has_any_sys_op = program.has_any_sys_op();
     if has_any_region || has_any_sys_op {
-        let r15_bytes: u64 = if program.needs_path_scratch() {
+        let r15_bytes: u64 = if needs_vfd_table {
+            16384
+        } else if needs_path_scratch {
             8192
         } else {
             4096
@@ -1828,7 +1832,6 @@ fn verify_program_core(
     let br_table_used = vec![false; br_tables.len()];
     let has_func_mode = !func_sigs.is_empty();
     let sandbox_mode = (program.capability_mask & CAP_DIVERGE) == 0;
-    let max_region_bytes = compute_max_region_bytes(program, &regions);
     let next_func_id = advance_next_func_id(0, &imported_funcs);
     let completed_funcs = vec![None; func_sigs.len()];
 
@@ -1867,9 +1870,21 @@ fn verify_program_core(
     };
     let mut max_fusion_group: u8 = 0;
     let mut has_gather = false;
+    let mut has_any_sys_op = false;
+    let mut needs_path_scratch = false;
+    let mut needs_vfd_table = false;
 
     for (idx, frame) in program.nodes.iter().enumerate() {
         let node_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        if frame.opcode.is_sys_op() {
+            has_any_sys_op = true;
+            if frame.opcode.needs_path_scratch() {
+                needs_path_scratch = true;
+            }
+            if frame.opcode.allocates_vfd() {
+                needs_vfd_table = true;
+            }
+        }
 
         if let Some(pending) = state.pending_call_arg {
             if !matches!(
@@ -1995,6 +2010,18 @@ fn verify_program_core(
             ),
         });
     }
+
+    let max_region_bytes = if sandbox_mode {
+        compute_max_region_bytes(
+            program,
+            &state.regions,
+            has_any_sys_op,
+            needs_path_scratch,
+            needs_vfd_table,
+        )
+    } else {
+        0
+    };
 
     if state.has_func_mode {
         let expected_defined = state.func_sigs.len().saturating_sub(imported_func_count);

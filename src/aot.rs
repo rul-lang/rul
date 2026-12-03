@@ -1120,6 +1120,18 @@ const SC_SYS_ARG3_OFF: i32 = 2160;
 const SC_SYS_ARG4_OFF: i32 = 2168;
 const SC_SYS_STRUCT_OFF: i32 = 2200;
 const SC_PATH_SCRATCH_OFF: i32 = 4096;
+const SC_VFD_TABLE_OFF: i32 = 8192;
+const SC_VFD_MAX_FDS: i32 = 1024;
+const SC_VFD_KIND_MASK: u8 = 0x0F;
+const SC_VFD_KIND_FILE: u8 = 1;
+const SC_VFD_KIND_SOCKET: u8 = 2;
+#[expect(
+    dead_code,
+    reason = "reserved for v0-7-net-epoll-2 epoll virtual descriptors"
+)]
+const SC_VFD_KIND_EPOLL: u8 = 3;
+const SC_VFD_CAN_READ: u8 = 0x10;
+const SC_VFD_CAN_WRITE: u8 = 0x20;
 
 const REG_RAX: u8 = 0;
 const REG_RCX: u8 = 1;
@@ -1336,7 +1348,53 @@ struct AotPatchLists {
     rodata_patches: Vec<(usize, u32)>,
 }
 
+#[derive(Clone, Copy)]
+struct ScProgramFlags {
+    func_mode: bool,
+    has_any_sys_op: bool,
+    needs_path_scratch: bool,
+    needs_vfd_table: bool,
+}
+
+impl ScProgramFlags {
+    fn from_program(program: &RulProgram) -> Self {
+        let mut func_mode = false;
+        let mut has_any_sys_op = false;
+        let mut needs_path_scratch = false;
+        let mut needs_vfd_table = false;
+        for node in &program.nodes {
+            if node.opcode == Opcode::Func {
+                func_mode = true;
+            }
+            if node.opcode.is_sys_op() {
+                has_any_sys_op = true;
+                if node.opcode.needs_path_scratch() {
+                    needs_path_scratch = true;
+                }
+                if node.opcode.allocates_vfd() {
+                    needs_vfd_table = true;
+                }
+            }
+        }
+        if !func_mode {
+            func_mode = program
+                .proofs
+                .iter()
+                .any(|proof| proof.rule_kind == ProofRuleKind::FuncSig);
+        }
+        Self {
+            func_mode,
+            has_any_sys_op,
+            needs_path_scratch,
+            needs_vfd_table,
+        }
+    }
+}
+
 struct ScUnitScratch {
+    has_any_sys_op: bool,
+    needs_path_scratch: bool,
+    needs_vfd_table: bool,
     nodes: Vec<ScNodeInfo>,
     call_prefix: Vec<u32>,
     has_any_barrier: bool,
@@ -1353,8 +1411,11 @@ struct ScUnitScratch {
 }
 
 impl ScUnitScratch {
-    fn new() -> Self {
+    fn new(flags: ScProgramFlags) -> Self {
         Self {
+            has_any_sys_op: flags.has_any_sys_op,
+            needs_path_scratch: flags.needs_path_scratch,
+            needs_vfd_table: flags.needs_vfd_table,
             nodes: Vec::new(),
             call_prefix: Vec::new(),
             has_any_barrier: false,
@@ -1542,7 +1603,8 @@ fn compile_structured_to_elf64_bytes(
             "structured control-flow AOT requires scalar-only programs without columnar arenas",
         ));
     }
-    if !program.has_functions() && program.nodes.len() > 65_536 {
+    let flags = ScProgramFlags::from_program(program);
+    if !flags.func_mode && program.nodes.len() > 65_536 {
         return Err(AotError::UnsupportedGraph(
             "structured control-flow AOT exceeds 65,536-node stack frame limit",
         ));
@@ -1561,7 +1623,7 @@ fn compile_structured_to_elf64_bytes(
         code_offset,
         text_end_offset,
         rodata_segment,
-    } = emit_x86_64_scalar_control_flow(program)?;
+    } = emit_x86_64_scalar_control_flow(program, flags)?;
     let total_elf_size = elf.len();
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
     let mut hdr = Vec::with_capacity(code_offset);
@@ -2248,14 +2310,87 @@ fn emit_sc_sys_munmap(code: &mut Vec<u8>) {
     code.extend_from_slice(&[0x0F, 0x05]); // syscall
 }
 
-/// Maps the program-global `r15` metadata/scratch buffer (`4096` bytes, or `8192` bytes when
-/// the 4096-byte NUL-terminated path scratch page `[r15 + 4096..8192)` is required).
-fn emit_sc_map_r15(code: &mut Vec<u8>, needs_path_scratch: bool) {
-    let r15_len: u32 = if needs_path_scratch { 8192 } else { 4096 };
+/// Maps the program-global `r15` metadata/scratch buffer:
+/// - `16384` bytes (`4` pages) when `needs_vfd_table` is `true` (`[r15 + 8192..16384)` 1024-entry VFD table),
+/// - `8192` bytes (`2` pages) when `needs_path_scratch` is `true` (`[r15 + 4096..8192)` path buffer),
+/// - `4096` bytes (`1` page) otherwise.
+fn emit_sc_map_r15(code: &mut Vec<u8>, needs_path_scratch: bool, needs_vfd_table: bool) {
+    let r15_len: u32 = if needs_vfd_table {
+        16384
+    } else if needs_path_scratch {
+        8192
+    } else {
+        4096
+    };
     code.push(0xBE); // mov esi, imm32
     code.extend_from_slice(&r15_len.to_le_bytes());
     emit_sc_sys_mmap_anon(code);
     code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
+}
+
+/// Resolves guest `dirfd` in `REG_RDI` against the program-owned virtual FD table for relative paths
+/// (`byte ptr [rsi] != b'/'`), leaving the host OS `dirfd` in `REG_RDI` and preserving `REG_RSI`,
+/// `REG_R8`, `REG_R14`, and `REG_R15`.
+fn emit_sc_resolve_relative_dirfd(
+    code: &mut Vec<u8>,
+    has_vfd_table: bool,
+    ebadf_patches: &mut Vec<usize>,
+    enotdir_patches: &mut Vec<usize>,
+) -> Result<(), AotError> {
+    // Absolute path ignores dirfd (matching Linux and Tier 0).
+    code.extend_from_slice(&[0x80, 0x3E, b'/', 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // cmp byte [rsi], '/'; je abs_path
+    let abs_path_patch = code.len() - 4;
+    // Relative path with AT_FDCWD (-100) uses process cwd directly.
+    code.extend_from_slice(&[0x48, 0x83, 0xFF, 0x9C, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // cmp rdi, -100; je dirfd_ok
+    let at_fdcwd_patch = code.len() - 4;
+    // Any other negative dirfd -> -EBADF (-9).
+    code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rdi, rdi; js ebadf
+    ebadf_patches.push(code.len() - 4);
+    // 0 <= dirfd <= 2 -> -ENOTDIR (-20).
+    code.extend_from_slice(&[0x48, 0x83, 0xFF, 0x02, 0x0F, 0x86, 0x00, 0x00, 0x00, 0x00]); // cmp rdi, 2; jbe enotdir
+    enotdir_patches.push(code.len() - 4);
+
+    if !has_vfd_table {
+        // No virtual FD >= 3 can ever be open; reject without reading [r15 + 8192).
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp ebadf
+        ebadf_patches.push(code.len() - 4);
+    } else {
+        // dirfd >= 1024 -> -EBADF (-9).
+        code.extend_from_slice(&[0x48, 0x81, 0xFF]);
+        code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae ebadf
+        ebadf_patches.push(code.len() - 4);
+
+        // rcx = &vfd_table[dirfd]
+        emit_lea_r15_disp(code, REG_RCX, SC_VFD_TABLE_OFF);
+        code.extend_from_slice(&[0x48, 0x8D, 0x0C, 0xF9]); // lea rcx, [rcx + rdi*8]
+        code.extend_from_slice(&[0x8B, 0x41, 0x04]); // mov eax, dword ptr [rcx + 4] (tag_flags)
+        code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test eax, eax; jz ebadf
+        ebadf_patches.push(code.len() - 4);
+        // Only FD_KIND_FILE descriptors can serve as relative dirfd; non-file -> -ENOTDIR (-20).
+        code.extend_from_slice(&[
+            0x83,
+            0xE0,
+            SC_VFD_KIND_MASK,
+            0x83,
+            0xF8,
+            SC_VFD_KIND_FILE,
+            0x0F,
+            0x85,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ]); // and eax, 0x0F; cmp eax, 1; jne enotdir
+        enotdir_patches.push(code.len() - 4);
+        // Load os_fd (i32 sign-extended) into rdi.
+        code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx]
+    }
+
+    let ok_pos = code.len();
+    patch_rel32(code, abs_path_patch, ok_pos)?;
+    patch_rel32(code, at_fdcwd_patch, ok_pos)?;
+    Ok(())
 }
 
 /// Emits `lea dst_reg, [r15 + disp32]`.
@@ -2442,6 +2577,8 @@ fn emit_sc_sys_argv(
 }
 
 /// Emits `SysOpenAt(dirfd, path_slot, path_off, path_len, flags, mode)` with result in `REG_RAX`.
+/// Allocates the lowest free virtual FD slot `3..1024` in `[r15 + 8192..16384)` so inherited host
+/// descriptors are completely isolated and virtual FD numbering matches `Tier0FdTable`.
 #[expect(
     clippy::too_many_arguments,
     reason = "complete self-contained SysOpenAt x86_64 emitter"
@@ -2479,6 +2616,8 @@ fn emit_sc_sys_openat(
     let mut enoent_patches: Vec<usize> = Vec::new();
     let mut enametoolong_patches: Vec<usize> = Vec::new();
     let mut enotdir_patches: Vec<usize> = Vec::new();
+    let mut ebadf_patches: Vec<usize> = Vec::new();
+    let mut emfile_patches: Vec<usize> = Vec::new();
 
     // Load flags -> r14; check (flags & !ALLOWED_OPEN_FLAGS) == 0 and (flags & 3) != 3.
     emit_load_reg_r15(code, REG_R14, SC_SYS_ARG3_OFF);
@@ -2517,16 +2656,30 @@ fn emit_sc_sys_openat(
         &mut einval_patches,
     )?;
 
-    // Load dirfd -> rdi; if path is relative and 0 <= dirfd <= 2 -> -ENOTDIR (matching Tier 0).
+    // Scan vfd = 3..1024 for the lowest free slot (`tag_flags == 0`) BEFORE invoking SYS_openat.
+    // Result `vfd` stays in `r8` (preserved across Linux syscalls).
+    code.extend_from_slice(&[0x41, 0xB8, 0x03, 0x00, 0x00, 0x00]); // mov r8d, 3
+    emit_lea_r15_disp(code, REG_RCX, SC_VFD_TABLE_OFF + 3 * 8);
+    let scan_loop = code.len();
+    code.extend_from_slice(&[0x83, 0x79, 0x04, 0x00, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // cmp dword [rcx+4], 0; je found_slot
+    let found_slot_patch = code.len() - 4;
+    code.extend_from_slice(&[0x48, 0x83, 0xC1, 0x08]); // add rcx, 8
+    code.extend_from_slice(&[0x49, 0xFF, 0xC0]); // inc r8
+    code.extend_from_slice(&[0x49, 0x81, 0xF8]); // cmp r8, 1024
+    code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x82, 0x00, 0x00, 0x00, 0x00]); // jb scan_loop
+    let scan_back_patch = code.len() - 4;
+    patch_rel32(code, scan_back_patch, scan_loop)?;
+    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp emfile (-24)
+    emfile_patches.push(code.len() - 4);
+
+    let found_slot_pos = code.len();
+    patch_rel32(code, found_slot_patch, found_slot_pos)?;
+
+    // Resolve guest dirfd through virtual FD table when path is relative.
     emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
     emit_lea_r15_disp(code, REG_RSI, SC_PATH_SCRATCH_OFF);
-    code.extend_from_slice(&[0x80, 0x3E, b'/', 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // cmp byte [rsi], '/'; je abs_path
-    let abs_path_patch = code.len() - 4;
-    code.extend_from_slice(&[0x48, 0x83, 0xFF, 0x02, 0x0F, 0x86, 0x00, 0x00, 0x00, 0x00]); // cmp rdi, 2; jbe enotdir
-    enotdir_patches.push(code.len() - 4);
-
-    let abs_path_pos = code.len();
-    patch_rel32(code, abs_path_patch, abs_path_pos)?;
+    emit_sc_resolve_relative_dirfd(code, true, &mut ebadf_patches, &mut enotdir_patches)?;
 
     // rdx = flags | O_CLOEXEC; r10 = mode & 0o7777
     emit_mov_gpr_gpr(code, REG_RDX, REG_R14);
@@ -2542,16 +2695,54 @@ fn emit_sc_sys_openat(
     code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // cmp rax, -4; je retry
     let eintr_patch = code.len() - 4;
     patch_rel32(code, eintr_patch, retry_pos)?;
-    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
-    let done_patch_ok = code.len() - 4;
 
-    let mut done_patches: Vec<usize> = vec![done_patch_ok];
-    let error_blocks: [(&[usize], i64); 5] = [
+    // On kernel error (rax < 0), return negative -errno without touching vfd_table.
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; js done
+    let mut done_patches: Vec<usize> = vec![code.len() - 4];
+
+    // If parent closed 0/1/2 before exec and kernel returned os_fd < 3, duplicate to >= 3
+    // with F_DUPFD_CLOEXEC (1030) and close the < 3 descriptor.
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x03, 0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // cmp rax, 3; jae os_fd_ge3
+    let os_fd_ge3_patch = code.len() - 4;
+    emit_mov_gpr_gpr(code, REG_R9, REG_RAX);
+    emit_mov_gpr_gpr(code, REG_RDI, REG_R9);
+    code.extend_from_slice(&[0xBE, 0x06, 0x04, 0x00, 0x00]); // mov esi, 1030 (F_DUPFD_CLOEXEC)
+    code.extend_from_slice(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov edx, 3
+    code.extend_from_slice(&[0xB8, 0x48, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 72 (SYS_fcntl); syscall
+    emit_mov_gpr_gpr(code, REG_R10, REG_RAX);
+    emit_mov_gpr_gpr(code, REG_RDI, REG_R9);
+    code.extend_from_slice(&[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 3 (SYS_close); syscall
+    emit_mov_gpr_gpr(code, REG_RAX, REG_R10);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; js done
+    done_patches.push(code.len() - 4);
+
+    let os_fd_ge3_pos = code.len();
+    patch_rel32(code, os_fd_ge3_patch, os_fd_ge3_pos)?;
+
+    // Build tag_flags in edx: FD_KIND_FILE | (FD_CAN_READ if acc in {0,2}) | (FD_CAN_WRITE if acc in {1,2}).
+    code.extend_from_slice(&[0xBA, SC_VFD_KIND_FILE, 0x00, 0x00, 0x00]); // mov edx, FD_KIND_FILE
+    emit_mov_gpr_gpr(code, REG_RCX, REG_R14);
+    code.extend_from_slice(&[0x83, 0xE1, 0x03]); // and ecx, 3
+    code.extend_from_slice(&[0xF6, 0xC1, 0x01, 0x75, 0x03, 0x83, 0xCA, SC_VFD_CAN_READ]); // test cl, 1; jnz +3; or edx, FD_CAN_READ
+    code.extend_from_slice(&[0x85, 0xC9, 0x74, 0x03, 0x83, 0xCA, SC_VFD_CAN_WRITE]); // test ecx, ecx; jz +3; or edx, FD_CAN_WRITE
+
+    // Store [os_fd: eax, tag_flags: edx] at [r15 + 8192 + r8 * 8] and return rax = r8 (vfd).
+    emit_lea_r15_disp(code, REG_RCX, SC_VFD_TABLE_OFF);
+    code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xC1]); // lea rcx, [rcx + r8*8]
+    code.extend_from_slice(&[0x89, 0x01]); // mov dword ptr [rcx], eax
+    code.extend_from_slice(&[0x89, 0x51, 0x04]); // mov dword ptr [rcx + 4], edx
+    emit_mov_gpr_gpr(code, REG_RAX, REG_R8);
+    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
+    done_patches.push(code.len() - 4);
+
+    let error_blocks: [(&[usize], i64); 7] = [
         (&einval_patches, -22),
         (&eperm_patches, -1),
         (&enoent_patches, -2),
         (&enametoolong_patches, -36),
         (&enotdir_patches, -20),
+        (&ebadf_patches, -9),
+        (&emfile_patches, -24),
     ];
     for (plist, errno) in error_blocks {
         if !plist.is_empty() {
@@ -2578,9 +2769,16 @@ fn emit_sc_sys_openat(
 }
 
 /// Emits `SysRead(fd, dst_slot, dst_off, len)` with result in `REG_RAX`.
+/// Resolves `fd >= 3` through the program-owned virtual FD table (`[r15 + 8192..16384)`) with
+/// per-descriptor-kind capability enforcement (`FD_KIND_FILE` -> `CAP_FS_READ`, `FD_KIND_SOCKET` -> `CAP_NET`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete self-contained SysRead x86_64 emitter"
+)]
 fn emit_sc_sys_read(
     code: &mut Vec<u8>,
     cap: u64,
+    has_vfd_table: bool,
     dst_slot: usize,
     fd_home: ScHome,
     dst_off_home: ScHome,
@@ -2602,6 +2800,7 @@ fn emit_sc_sys_read(
 
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut eperm_patches: Vec<usize> = Vec::new();
+    let mut do_syscall_patch: Option<usize> = None;
 
     emit_load_reg_r15(code, REG_R14, SC_SYS_ARG0_OFF); // fd
                                                        // fd < 0 -> -EBADF
@@ -2613,17 +2812,92 @@ fn emit_sc_sys_read(
     code.extend_from_slice(&[0x49, 0x83, 0xFE, 0x02, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // cmp r14, 2; je ebadf
     ebadf_patches.push(code.len() - 4);
 
-    // fd == 0 requires CAP_STDIO; fd >= 3 requires CAP_FS_READ | CAP_NET
+    // Split fd == 0 (stdin) vs fd >= 3 (virtual FD table).
+    code.extend_from_slice(&[0x4D, 0x85, 0xF6, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // test r14, r14; jnz fd_ge3
+    let fd_ge3_patch = code.len() - 4;
     if (cap & CAP_STDIO) == 0 {
-        code.extend_from_slice(&[0x4D, 0x85, 0xF6, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test r14, r14; jz eperm
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp eperm
         eperm_patches.push(code.len() - 4);
-    }
-    if (cap & (CAP_FS_READ | CAP_NET)) == 0 {
-        code.extend_from_slice(&[0x49, 0x83, 0xFE, 0x03, 0x0F, 0x8D, 0x00, 0x00, 0x00, 0x00]); // cmp r14, 3; jge eperm
-        eperm_patches.push(code.len() - 4);
+    } else {
+        code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi (os_fd = 0)
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp do_syscall
+        do_syscall_patch = Some(code.len() - 4);
     }
 
-    emit_mov_gpr_gpr(code, REG_RDI, REG_R14);
+    let fd_ge3_pos = code.len();
+    patch_rel32(code, fd_ge3_patch, fd_ge3_pos)?;
+    if (cap & (CAP_FS_READ | CAP_NET)) == 0 {
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp eperm
+        eperm_patches.push(code.len() - 4);
+    } else if !has_vfd_table {
+        // No virtual FD >= 3 can ever be open; reject without touching host FDs or [r15 + 8192).
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp ebadf
+        ebadf_patches.push(code.len() - 4);
+    } else {
+        // vfd >= 1024 -> -EBADF
+        code.extend_from_slice(&[0x49, 0x81, 0xFE]); // cmp r14, 1024
+        code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae ebadf
+        ebadf_patches.push(code.len() - 4);
+
+        // rcx = &vfd_table[vfd]; eax = tag_flags
+        emit_lea_r15_disp(code, REG_RCX, SC_VFD_TABLE_OFF);
+        code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xF1]); // lea rcx, [rcx + r14*8]
+        code.extend_from_slice(&[0x8B, 0x41, 0x04]); // mov eax, dword ptr [rcx + 4]
+        code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test eax, eax; jz ebadf
+        ebadf_patches.push(code.len() - 4);
+
+        // Per-descriptor-kind capability enforcement BEFORE FD_CAN_READ check.
+        if (cap & CAP_FS_READ) == 0 {
+            code.extend_from_slice(&[
+                0x89,
+                0xC2,
+                0x83,
+                0xE2,
+                SC_VFD_KIND_MASK,
+                0x83,
+                0xFA,
+                SC_VFD_KIND_FILE,
+                0x0F,
+                0x84,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ]); // mov edx, eax; and edx, 0x0F; cmp edx, 1; je eperm
+            eperm_patches.push(code.len() - 4);
+        }
+        if (cap & CAP_NET) == 0 {
+            code.extend_from_slice(&[
+                0x89,
+                0xC2,
+                0x83,
+                0xE2,
+                SC_VFD_KIND_MASK,
+                0x83,
+                0xFA,
+                SC_VFD_KIND_SOCKET,
+                0x0F,
+                0x84,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ]); // mov edx, eax; and edx, 0x0F; cmp edx, 2; je eperm
+            eperm_patches.push(code.len() - 4);
+        }
+
+        // Verify descriptor was opened for reading.
+        code.extend_from_slice(&[0xA8, SC_VFD_CAN_READ, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test al, 0x10; jz ebadf
+        ebadf_patches.push(code.len() - 4);
+        // Load os_fd into rdi.
+        code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx]
+    }
+
+    if let Some(p) = do_syscall_patch {
+        let do_sys_pos = code.len();
+        patch_rel32(code, p, do_sys_pos)?;
+    }
     emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
     emit_alu64_rr(code, 0x03, REG_RSI, REG_R12);
     emit_mov_gpr_gpr(code, REG_RDX, REG_R13);
@@ -2669,9 +2943,16 @@ fn emit_sc_sys_read(
 }
 
 /// Emits `SysWrite(fd, src_slot, src_off, len)` with result in `REG_RAX`.
+/// Resolves `fd >= 3` through the program-owned virtual FD table (`[r15 + 8192..16384)`) with
+/// per-descriptor-kind capability enforcement (`FD_KIND_FILE` -> `CAP_FS_WRITE`, `FD_KIND_SOCKET` -> `CAP_NET`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete self-contained SysWrite x86_64 emitter"
+)]
 fn emit_sc_sys_write(
     code: &mut Vec<u8>,
     cap: u64,
+    has_vfd_table: bool,
     src_slot: usize,
     fd_home: ScHome,
     src_off_home: ScHome,
@@ -2693,23 +2974,99 @@ fn emit_sc_sys_write(
 
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut eperm_patches: Vec<usize> = Vec::new();
+    let mut do_syscall_patch: Option<usize> = None;
 
     emit_load_reg_r15(code, REG_R14, SC_SYS_ARG0_OFF); // fd
                                                        // fd <= 0 -> -EBADF
     code.extend_from_slice(&[0x49, 0x83, 0xFE, 0x00, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // cmp r14, 0; jle ebadf
     ebadf_patches.push(code.len() - 4);
 
-    // fd in {1, 2} requires CAP_STDIO; fd >= 3 requires CAP_FS_WRITE | CAP_NET
+    // Split fd in {1, 2} (stdout/stderr) vs fd >= 3 (virtual FD table).
+    code.extend_from_slice(&[0x49, 0x83, 0xFE, 0x02, 0x0F, 0x8F, 0x00, 0x00, 0x00, 0x00]); // cmp r14, 2; jg fd_ge3
+    let fd_ge3_patch = code.len() - 4;
     if (cap & CAP_STDIO) == 0 {
-        code.extend_from_slice(&[0x49, 0x83, 0xFE, 0x02, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // cmp r14, 2; jle eperm
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp eperm
         eperm_patches.push(code.len() - 4);
-    }
-    if (cap & (CAP_FS_WRITE | CAP_NET)) == 0 {
-        code.extend_from_slice(&[0x49, 0x83, 0xFE, 0x03, 0x0F, 0x8D, 0x00, 0x00, 0x00, 0x00]); // cmp r14, 3; jge eperm
-        eperm_patches.push(code.len() - 4);
+    } else {
+        emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // os_fd = 1 or 2
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp do_syscall
+        do_syscall_patch = Some(code.len() - 4);
     }
 
-    emit_mov_gpr_gpr(code, REG_RDI, REG_R14);
+    let fd_ge3_pos = code.len();
+    patch_rel32(code, fd_ge3_patch, fd_ge3_pos)?;
+    if (cap & (CAP_FS_WRITE | CAP_NET)) == 0 {
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp eperm
+        eperm_patches.push(code.len() - 4);
+    } else if !has_vfd_table {
+        // No virtual FD >= 3 can ever be open; reject without touching host FDs or [r15 + 8192).
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp ebadf
+        ebadf_patches.push(code.len() - 4);
+    } else {
+        // vfd >= 1024 -> -EBADF
+        code.extend_from_slice(&[0x49, 0x81, 0xFE]); // cmp r14, 1024
+        code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae ebadf
+        ebadf_patches.push(code.len() - 4);
+
+        // rcx = &vfd_table[vfd]; eax = tag_flags
+        emit_lea_r15_disp(code, REG_RCX, SC_VFD_TABLE_OFF);
+        code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xF1]); // lea rcx, [rcx + r14*8]
+        code.extend_from_slice(&[0x8B, 0x41, 0x04]); // mov eax, dword ptr [rcx + 4]
+        code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test eax, eax; jz ebadf
+        ebadf_patches.push(code.len() - 4);
+
+        // Per-descriptor-kind capability enforcement BEFORE FD_CAN_WRITE check.
+        if (cap & CAP_FS_WRITE) == 0 {
+            code.extend_from_slice(&[
+                0x89,
+                0xC2,
+                0x83,
+                0xE2,
+                SC_VFD_KIND_MASK,
+                0x83,
+                0xFA,
+                SC_VFD_KIND_FILE,
+                0x0F,
+                0x84,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ]); // mov edx, eax; and edx, 0x0F; cmp edx, 1; je eperm
+            eperm_patches.push(code.len() - 4);
+        }
+        if (cap & CAP_NET) == 0 {
+            code.extend_from_slice(&[
+                0x89,
+                0xC2,
+                0x83,
+                0xE2,
+                SC_VFD_KIND_MASK,
+                0x83,
+                0xFA,
+                SC_VFD_KIND_SOCKET,
+                0x0F,
+                0x84,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ]); // mov edx, eax; and edx, 0x0F; cmp edx, 2; je eperm
+            eperm_patches.push(code.len() - 4);
+        }
+
+        // Verify descriptor was opened for writing.
+        code.extend_from_slice(&[0xA8, SC_VFD_CAN_WRITE, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test al, 0x20; jz ebadf
+        ebadf_patches.push(code.len() - 4);
+        // Load os_fd into rdi.
+        code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx]
+    }
+
+    if let Some(p) = do_syscall_patch {
+        let do_sys_pos = code.len();
+        patch_rel32(code, p, do_sys_pos)?;
+    }
     emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
     emit_alu64_rr(code, 0x03, REG_RSI, REG_R12);
     emit_mov_gpr_gpr(code, REG_RDX, REG_R13);
@@ -2754,33 +3111,65 @@ fn emit_sc_sys_write(
     Ok(())
 }
 
-/// Emits `SysClose(fd)` with result in `REG_RAX` (uses only caller-saved `rdi`/`rax`/`rcx`/`r11`).
+/// Emits `SysClose(fd)` with result in `REG_RAX` (uses only caller-saved `rdi`/`rcx`/`rax`/`r11`).
+/// Only closes program-owned virtual FDs in `[r15 + 8192..16384)`, never inherited host descriptors.
 fn emit_sc_sys_close(
     code: &mut Vec<u8>,
+    has_vfd_table: bool,
     fd_home: ScHome,
     spill_base_slot: u32,
 ) -> Result<(), AotError> {
+    let mut ebadf_patches: Vec<usize> = Vec::new();
+    let mut done_patches: Vec<usize> = Vec::new();
+
     emit_load_home_into_gpr(code, REG_RDI, fd_home, spill_base_slot);
     // fd < 0 -> -EBADF (-9)
     code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rdi, rdi; js ebadf
-    let ebadf_patch = code.len() - 4;
+    ebadf_patches.push(code.len() - 4);
     // fd in {0, 1, 2} -> -EPERM (-1)
     code.extend_from_slice(&[0x48, 0x83, 0xFF, 0x02, 0x0F, 0x86, 0x00, 0x00, 0x00, 0x00]); // cmp rdi, 2; jbe eperm
     let eperm_patch = code.len() - 4;
 
-    code.extend_from_slice(&[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 3 (SYS_close); syscall
-    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
-    let done_patch_1 = code.len() - 4;
+    if !has_vfd_table {
+        // No virtual FD >= 3 can ever be open; return -EBADF without calling SYS_close.
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp ebadf
+        ebadf_patches.push(code.len() - 4);
+    } else {
+        // vfd >= 1024 -> -EBADF (-9)
+        code.extend_from_slice(&[0x48, 0x81, 0xFF]); // cmp rdi, 1024
+        code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae ebadf
+        ebadf_patches.push(code.len() - 4);
+
+        // rcx = &vfd_table[vfd]; verify slot is occupied (tag_flags != 0).
+        emit_lea_r15_disp(code, REG_RCX, SC_VFD_TABLE_OFF);
+        code.extend_from_slice(&[0x48, 0x8D, 0x0C, 0xF9]); // lea rcx, [rcx + rdi*8]
+        code.extend_from_slice(&[0x8B, 0x41, 0x04]); // mov eax, dword ptr [rcx + 4]
+        code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test eax, eax; jz ebadf
+        ebadf_patches.push(code.len() - 4);
+
+        // Load os_fd into rdi and zero the 8-byte VFD entry before closing.
+        code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx]
+        code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x89, 0x01]); // xor eax, eax; mov qword ptr [rcx], rax
+        code.extend_from_slice(&[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 3 (SYS_close); syscall
+                                                                             // Treat -EINTR (-4) as 0 per Linux close(2) semantics.
+        code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // cmp rax, -4; jne done
+        done_patches.push(code.len() - 4);
+        code.extend_from_slice(&[0x31, 0xC0, 0xE9, 0x00, 0x00, 0x00, 0x00]); // xor eax, eax; jmp done
+        done_patches.push(code.len() - 4);
+    }
 
     let ebadf_pos = code.len();
-    patch_rel32(code, ebadf_patch, ebadf_pos)?;
+    for p in ebadf_patches {
+        patch_rel32(code, p, ebadf_pos)?;
+    }
     #[expect(
         clippy::cast_sign_loss,
         reason = "negative Linux errno two's complement"
     )]
     emit_mov_gpr_imm64(code, REG_RAX, (-9_i64) as u64);
     code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
-    let done_patch_2 = code.len() - 4;
+    done_patches.push(code.len() - 4);
 
     let eperm_pos = code.len();
     patch_rel32(code, eperm_patch, eperm_pos)?;
@@ -2791,19 +3180,22 @@ fn emit_sc_sys_close(
     emit_mov_gpr_imm64(code, REG_RAX, (-1_i64) as u64);
 
     let done_pos = code.len();
-    patch_rel32(code, done_patch_1, done_pos)?;
-    patch_rel32(code, done_patch_2, done_pos)?;
+    for p in done_patches {
+        patch_rel32(code, p, done_pos)?;
+    }
     Ok(())
 }
 
 /// Emits `SysStat` (both fd-mode `SYS_fstat` and path-mode `SYS_newfstatat`) writing 8 canonical
 /// `I64` fields into `out_slot[out_off..out_off+8]`, with result in `REG_RAX`.
+/// Resolves `fd` / relative `dirfd` through the program-owned virtual FD table (`[r15 + 8192..16384)`).
 #[expect(
     clippy::too_many_arguments,
     reason = "complete self-contained SysStat x86_64 emitter for both fstat and newfstatat modes"
 )]
 fn emit_sc_sys_stat(
     code: &mut Vec<u8>,
+    has_vfd_table: bool,
     fd_or_dirfd_home: ScHome,
     path_slot_opt: Option<usize>,
     path_off_home: Option<ScHome>,
@@ -2874,13 +3266,12 @@ fn emit_sc_sys_stat(
 
         emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF); // dirfd
         emit_lea_r15_disp(code, REG_RSI, SC_PATH_SCRATCH_OFF); // pathname
-        code.extend_from_slice(&[0x80, 0x3E, b'/', 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // cmp byte [rsi], '/'; je abs
-        let abs_patch = code.len() - 4;
-        code.extend_from_slice(&[0x48, 0x83, 0xFF, 0x02, 0x0F, 0x86, 0x00, 0x00, 0x00, 0x00]); // cmp rdi, 2; jbe enotdir
-        enotdir_patches.push(code.len() - 4);
-
-        let abs_pos = code.len();
-        patch_rel32(code, abs_patch, abs_pos)?;
+        emit_sc_resolve_relative_dirfd(
+            code,
+            has_vfd_table,
+            &mut ebadf_patches,
+            &mut enotdir_patches,
+        )?;
 
         emit_lea_r15_disp(code, REG_RDX, SC_SYS_STRUCT_OFF); // statbuf
         emit_mov_gpr_gpr(code, REG_R10, REG_R14); // flags
@@ -2898,12 +3289,31 @@ fn emit_sc_sys_stat(
         emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF); // fd
         code.extend_from_slice(&[0x48, 0x83, 0xFF, 0x03, 0x0F, 0x8C, 0x00, 0x00, 0x00, 0x00]); // cmp rdi, 3; jl ebadf
         ebadf_patches.push(code.len() - 4);
-        emit_lea_r15_disp(code, REG_RSI, SC_SYS_STRUCT_OFF); // statbuf
-        let retry_pos = code.len();
-        code.extend_from_slice(&[0xB8, 0x05, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 5 (SYS_fstat); syscall
-        code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]);
-        let eintr_patch = code.len() - 4;
-        patch_rel32(code, eintr_patch, retry_pos)?;
+
+        if !has_vfd_table {
+            // No virtual FD >= 3 can ever be open; return -EBADF without calling SYS_fstat.
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp ebadf
+            ebadf_patches.push(code.len() - 4);
+        } else {
+            code.extend_from_slice(&[0x48, 0x81, 0xFF]); // cmp rdi, 1024
+            code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+            code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae ebadf
+            ebadf_patches.push(code.len() - 4);
+
+            emit_lea_r15_disp(code, REG_RCX, SC_VFD_TABLE_OFF);
+            code.extend_from_slice(&[0x48, 0x8D, 0x0C, 0xF9]); // lea rcx, [rcx + rdi*8]
+            code.extend_from_slice(&[0x8B, 0x41, 0x04]); // mov eax, dword ptr [rcx + 4]
+            code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test eax, eax; jz ebadf
+            ebadf_patches.push(code.len() - 4);
+            code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx]
+
+            emit_lea_r15_disp(code, REG_RSI, SC_SYS_STRUCT_OFF); // statbuf
+            let retry_pos = code.len();
+            code.extend_from_slice(&[0xB8, 0x05, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 5 (SYS_fstat); syscall
+            code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]);
+            let eintr_patch = code.len() - 4;
+            patch_rel32(code, eintr_patch, retry_pos)?;
+        }
     }
 
     // If kernel returned negative -errno, jump straight to done (do not modify out_region).
@@ -5250,7 +5660,7 @@ fn sc_emit_unit(
 
     if !func_mode {
         let has_any_region = regions.iter().any(Option::is_some);
-        let map_r15 = has_any_region || program.has_any_sys_op();
+        let map_r15 = has_any_region || scratch.has_any_sys_op;
         if map_r15 {
             // Preserve original `_start` rsp before stack alignment for SysArgc/SysArgv.
             code.extend_from_slice(&[0x49, 0x89, 0xE5]); // mov r13, rsp
@@ -5261,7 +5671,7 @@ fn sc_emit_unit(
         code.extend_from_slice(&[0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00]); // sub rsp, imm32
         top_frame_sub_patch = Some(code.len() - 4);
         if map_r15 {
-            emit_sc_map_r15(code, program.needs_path_scratch());
+            emit_sc_map_r15(code, scratch.needs_path_scratch, scratch.needs_vfd_table);
             emit_store_r15_reg(code, REG_R13, SC_INIT_RSP_OFF);
             if has_any_region {
                 emit_sc_region_startup(code, regions, true)?;
@@ -7256,6 +7666,7 @@ fn sc_emit_unit(
                     emit_sc_sys_read(
                         out,
                         program.capability_mask,
+                        scratch.needs_vfd_table,
                         dst_slot as usize,
                         fd_home,
                         dst_off_home,
@@ -7282,6 +7693,7 @@ fn sc_emit_unit(
                     emit_sc_sys_write(
                         out,
                         program.capability_mask,
+                        scratch.needs_vfd_table,
                         src_slot as usize,
                         fd_home,
                         src_off_home,
@@ -7300,7 +7712,7 @@ fn sc_emit_unit(
                     continue;
                 }
                 Opcode::SysClose => {
-                    emit_sc_sys_close(out, home_a, spill_base_slot)?;
+                    emit_sc_sys_close(out, scratch.needs_vfd_table, home_a, spill_base_slot)?;
                     alloc.expire_at(idx, scratch);
                     if uc > 0 {
                         let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
@@ -7349,6 +7761,7 @@ fn sc_emit_unit(
                         };
                     emit_sc_sys_stat(
                         out,
+                        scratch.needs_vfd_table,
                         fd_or_dirfd_home,
                         path_slot_opt,
                         path_off_home,
@@ -7589,9 +8002,12 @@ fn sc_emit_unit(
     clippy::too_many_lines,
     reason = "single-pass scalar/function ELF64 codegen with PC-relative jump/call tables and PF_R const_data segment"
 )]
-fn emit_x86_64_scalar_control_flow(program: &RulProgram) -> Result<ScalarElfLayout, AotError> {
+fn emit_x86_64_scalar_control_flow(
+    program: &RulProgram,
+    flags: ScProgramFlags,
+) -> Result<ScalarElfLayout, AotError> {
     let node_count = program.nodes.len();
-    let func_mode = program.has_functions();
+    let func_mode = flags.func_mode;
     let has_const_data = !program.const_data.is_empty();
     let code_offset = if has_const_data {
         ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
@@ -7746,11 +8162,11 @@ fn emit_x86_64_scalar_control_flow(program: &RulProgram) -> Result<ScalarElfLayo
         call_table_patches: Vec::new(),
         rodata_patches: Vec::new(),
     };
-    let mut scratch = ScUnitScratch::new();
+    let mut scratch = ScUnitScratch::new(flags);
 
     if func_mode {
-        // 1. Entry stub: map 4096B (or 8192B when path scratch is required) global page in `r15`.
-        emit_sc_map_r15(&mut code, program.needs_path_scratch());
+        // 1. Entry stub: map 4096B / 8192B (path scratch) / 16384B (VFD table) global page range in `r15`.
+        emit_sc_map_r15(&mut code, flags.needs_path_scratch, flags.needs_vfd_table);
         // Preserve original `_start` rsp before switching to the private guarded stack.
         code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
         emit_store_r15_reg(&mut code, REG_RAX, SC_INIT_RSP_OFF);

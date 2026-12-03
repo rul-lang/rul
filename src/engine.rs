@@ -678,8 +678,14 @@ const MAX_TIER0_FDS: usize = 1024;
 /// Number of allocatable user file descriptor slots (`3..1024`).
 const MAX_TIER0_USER_FDS: usize = MAX_TIER0_FDS - 3;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier0FdKind {
+    File,
+}
+
 #[derive(Debug)]
 struct Tier0FdEntry {
+    kind: Tier0FdKind,
     file: std::fs::File,
     path: PathBuf,
     is_dir: bool,
@@ -1017,6 +1023,7 @@ fn eval_sys_op_tier0<'a>(
             let fd = fd_table.insert_at(
                 free_slot,
                 Tier0FdEntry {
+                    kind: Tier0FdKind::File,
                     file,
                     path: stored_path,
                     is_dir,
@@ -1071,6 +1078,12 @@ fn eval_sys_op_tier0<'a>(
             let Some(entry) = fd_table.entries.get_mut(idx).and_then(Option::as_mut) else {
                 return Ok(SysEvalOutcome::Value(-9)); // -EBADF
             };
+            let kind_cap_ok = match entry.kind {
+                Tier0FdKind::File => (program.capability_mask & CAP_FS_READ) != 0,
+            };
+            if !kind_cap_ok {
+                return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+            }
             if !entry.can_read {
                 return Ok(SysEvalOutcome::Value(-9)); // -EBADF
             }
@@ -1140,6 +1153,12 @@ fn eval_sys_op_tier0<'a>(
             let Some(entry) = fd_table.entries.get_mut(idx).and_then(Option::as_mut) else {
                 return Ok(SysEvalOutcome::Value(-9)); // -EBADF
             };
+            let kind_cap_ok = match entry.kind {
+                Tier0FdKind::File => (program.capability_mask & CAP_FS_WRITE) != 0,
+            };
+            if !kind_cap_ok {
+                return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+            }
             if !entry.can_write {
                 return Ok(SysEvalOutcome::Value(-9)); // -EBADF
             }

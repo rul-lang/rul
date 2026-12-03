@@ -463,6 +463,14 @@ impl Opcode {
         matches!(self, Self::SysOpenAt | Self::SysStat)
     }
 
+    /// Returns `true` if this opcode can allocate a virtual file descriptor (`vfd >= 3`),
+    /// requiring the 1024-entry Virtual FD Table (`[r15 + 8192..16384)`).
+    /// Designed to extend cleanly to `SysSocket`/`SysAccept`/`SysEpollCreate` in `v0-7-net-epoll-2`.
+    #[must_use]
+    pub const fn allocates_vfd(self) -> bool {
+        matches!(self, Self::SysOpenAt)
+    }
+
     /// Returns `true` if this opcode operates on a statically declared growable region.
     #[must_use]
     pub const fn is_region_op(self) -> bool {
@@ -1714,6 +1722,14 @@ impl RulProgram {
         self.nodes
             .iter()
             .any(|node| node.opcode.needs_path_scratch())
+    }
+
+    /// Returns `true` if the program contains any opcode that can allocate a virtual file
+    /// descriptor (`vfd >= 3`), requiring the 8192-byte Virtual FD Table (`[r15 + 8192..16384)`,
+    /// total `r15` mapping `16384` bytes).
+    #[must_use]
+    pub fn needs_vfd_table(&self) -> bool {
+        self.nodes.iter().any(|node| node.opcode.allocates_vfd())
     }
 
     /// Returns `true` if any proof entry declares an input or output byte region.
