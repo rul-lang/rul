@@ -429,6 +429,26 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
                     let (p_off, p_len) = frame.decode_in_a_u16_pair();
                     format!("path_off={p_off}, path_len={p_len}, flags={}", frame.in_b)
                 }
+                Some(Opcode::SysSendTo) => {
+                    let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
+                    format!(
+                        "addr_slot={addr_slot}, addr_off={addr_off}, addr_len={}",
+                        frame.in_b
+                    )
+                }
+                Some(Opcode::SysRecvFrom) => {
+                    let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
+                    format!(
+                        "addr_slot={addr_slot}, addr_off={addr_off}, addr_max_len={}",
+                        frame.in_b
+                    )
+                }
+                Some(Opcode::SysEpollCtl) => {
+                    format!("events={}, token={}", frame.in_a, frame.in_b)
+                }
+                Some(Opcode::SysEpollWait) => {
+                    format!("max_events={}, timeout_ms={}", frame.in_a, frame.in_b)
+                }
                 _ => format!("arg2={}, arg3={}", frame.in_a, frame.in_b),
             }
         } else if frame.opcode == Opcode::SysArgc {
@@ -461,6 +481,46 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
             format!("clock_id={}", frame.in_a)
         } else if frame.opcode == Opcode::SysExit {
             format!("code={}", frame.in_a)
+        } else if frame.opcode == Opcode::SysSocket {
+            let (domain, sock_type) = frame.decode_in_a_u16_pair();
+            format!("domain={domain}, type={sock_type}, flags={}", frame.in_b)
+        } else if frame.opcode == Opcode::SysSetsockopt {
+            let (fd, opt_kind) = frame.decode_in_a_u16_pair();
+            format!("fd={fd}, opt_kind={opt_kind}, val={}", frame.in_b)
+        } else if frame.opcode == Opcode::SysBind {
+            let (fd, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off, addr_len) = frame.decode_u16_pair();
+            format!("fd={fd}, addr_slot={addr_slot}, addr_off={addr_off}, addr_len={addr_len}")
+        } else if frame.opcode == Opcode::SysListen {
+            format!("fd={}, backlog={}", frame.in_a, frame.in_b)
+        } else if frame.opcode == Opcode::SysAccept {
+            let (fd, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off, flags) = frame.decode_u16_pair();
+            if addr_slot == u32::from(CALL_ARG_SENTINEL) {
+                format!("fd={fd}, addr=none, flags={flags}")
+            } else {
+                format!("fd={fd}, addr_slot={addr_slot}, addr_off={addr_off}, flags={flags}")
+            }
+        } else if frame.opcode == Opcode::SysConnect {
+            let (fd, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off, addr_len) = frame.decode_u16_pair();
+            format!("fd={fd}, addr_slot={addr_slot}, addr_off={addr_off}, addr_len={addr_len}")
+        } else if frame.opcode == Opcode::SysGetsockname {
+            let (fd, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off, max_len) = frame.decode_u16_pair();
+            format!("fd={fd}, addr_slot={addr_slot}, addr_off={addr_off}, max_len={max_len}")
+        } else if matches!(frame.opcode, Opcode::SysSendTo | Opcode::SysRecvFrom) {
+            let (fd, buf_slot) = frame.decode_in_a_u16_pair();
+            let (buf_off, buf_len) = frame.decode_u16_pair();
+            format!("fd={fd}, buf_slot={buf_slot}, buf_off={buf_off}, buf_len={buf_len}")
+        } else if frame.opcode == Opcode::SysEpollCreate {
+            format!("flags={}", frame.in_a)
+        } else if frame.opcode == Opcode::SysEpollCtl {
+            let (epfd, op) = frame.decode_in_a_u16_pair();
+            format!("epfd={epfd}, op={op}, fd={}", frame.in_b)
+        } else if frame.opcode == Opcode::SysEpollWait {
+            let (epfd, out_slot) = frame.decode_in_a_u16_pair();
+            format!("epfd={epfd}, out_slot={out_slot}, out_off={}", frame.in_b)
         } else if frame.opcode == Opcode::ConstDataLen {
             format!("seg={}", frame.in_a)
         } else if frame.opcode == Opcode::ConstDataLoad {
@@ -900,6 +960,41 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                         frame.schedule.fusion_group, frame.proof_idx
                     );
                 }
+                Some(Opcode::SysSendTo | Opcode::SysRecvFrom) => {
+                    let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
+                    let a_str = if addr_slot == sentinel {
+                        "none".to_owned()
+                    } else {
+                        addr_slot.to_string()
+                    };
+                    let b_ref = if addr_off == sentinel {
+                        "none".to_owned()
+                    } else {
+                        format_node_ref(
+                            current_func_start,
+                            total_nodes,
+                            frame.opcode,
+                            false,
+                            addr_off,
+                        )
+                    };
+                    let c_ref = if frame.in_b == sentinel {
+                        "none".to_owned()
+                    } else {
+                        format_node_ref(
+                            current_func_start,
+                            total_nodes,
+                            frame.opcode,
+                            false,
+                            frame.in_b,
+                        )
+                    };
+                    let _ = writeln!(
+                        out,
+                        "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_str} b={b_ref} c={c_ref}",
+                        frame.schedule.fusion_group, frame.proof_idx
+                    );
+                }
                 _ => {
                     let a_ref = if frame.in_a == sentinel {
                         "none".to_owned()
@@ -932,7 +1027,14 @@ pub fn program_to_rls(program: &RulProgram) -> String {
             }
         } else if matches!(
             frame.opcode,
-            Opcode::SysArgv | Opcode::SysRead | Opcode::SysWrite
+            Opcode::SysArgv
+                | Opcode::SysRead
+                | Opcode::SysWrite
+                | Opcode::SysBind
+                | Opcode::SysConnect
+                | Opcode::SysGetsockname
+                | Opcode::SysSendTo
+                | Opcode::SysRecvFrom
         ) {
             let (n_a, slot) = frame.decode_in_a_u16_pair();
             let (n_c, n_d) = frame.decode_u16_pair();
@@ -942,6 +1044,80 @@ pub fn program_to_rls(program: &RulProgram) -> String {
             let _ = writeln!(
                 out,
                 "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={slot} c={c_ref} d={d_ref}",
+                frame.schedule.fusion_group, frame.proof_idx
+            );
+        } else if matches!(
+            frame.opcode,
+            Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl
+        ) {
+            let (n_a, n_b) = frame.decode_in_a_u16_pair();
+            let a_ref = format_node_ref(current_func_start, total_nodes, frame.opcode, true, n_a);
+            let b_ref = format_node_ref(current_func_start, total_nodes, frame.opcode, false, n_b);
+            let c_ref = format_node_ref(
+                current_func_start,
+                total_nodes,
+                frame.opcode,
+                false,
+                frame.in_b,
+            );
+            let _ = writeln!(
+                out,
+                "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={b_ref} c={c_ref}",
+                frame.schedule.fusion_group, frame.proof_idx
+            );
+        } else if frame.opcode == Opcode::SysAccept {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off, flags_node) = frame.decode_u16_pair();
+            let a_ref =
+                format_node_ref(current_func_start, total_nodes, frame.opcode, true, fd_node);
+            let b_str = if addr_slot == sentinel {
+                "none".to_owned()
+            } else {
+                addr_slot.to_string()
+            };
+            let c_ref = if addr_off == sentinel {
+                "none".to_owned()
+            } else {
+                format_node_ref(
+                    current_func_start,
+                    total_nodes,
+                    frame.opcode,
+                    false,
+                    addr_off,
+                )
+            };
+            let d_ref = format_node_ref(
+                current_func_start,
+                total_nodes,
+                frame.opcode,
+                false,
+                flags_node,
+            );
+            let _ = writeln!(
+                out,
+                "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={b_str} c={c_ref} d={d_ref}",
+                frame.schedule.fusion_group, frame.proof_idx
+            );
+        } else if frame.opcode == Opcode::SysEpollWait {
+            let (epfd_node, out_slot) = frame.decode_in_a_u16_pair();
+            let a_ref = format_node_ref(
+                current_func_start,
+                total_nodes,
+                frame.opcode,
+                true,
+                epfd_node,
+            );
+            let c_ref = format_node_ref(
+                current_func_start,
+                total_nodes,
+                frame.opcode,
+                false,
+                frame.in_b,
+            );
+            let _ = writeln!(
+                out,
+                "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={out_slot} c={c_ref}",
                 frame.schedule.fusion_group, frame.proof_idx
             );
         } else if frame.opcode == Opcode::SysStat {
@@ -1035,6 +1211,7 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                 | Opcode::SysClose
                 | Opcode::SysClockGettime
                 | Opcode::SysExit
+                | Opcode::SysEpollCreate
         ) {
             let a_ref = format_node_ref(
                 current_func_start,
@@ -1798,14 +1975,25 @@ fn parse_node_line<'a>(
                 })?
             };
             NodeFrame::encode_u16_pair(a16, b16)
-        } else if matches!(opcode, Opcode::SysArgv | Opcode::SysRead | Opcode::SysWrite) {
+        } else if matches!(
+            opcode,
+            Opcode::SysArgv
+                | Opcode::SysRead
+                | Opcode::SysWrite
+                | Opcode::SysBind
+                | Opcode::SysConnect
+                | Opcode::SysGetsockname
+                | Opcode::SysSendTo
+                | Opcode::SysRecvFrom
+                | Opcode::SysEpollWait
+        ) {
             let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
                 line: line_no,
-                message: format!("{opcode:?} requires a=, b=, c=, and d="),
+                message: format!("{opcode:?} requires a=, b=, and c="),
             })?;
             let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
                 line: line_no,
-                message: format!("{opcode:?} requires a=, b=, c=, and d="),
+                message: format!("{opcode:?} requires a=, b=, and c="),
             })?;
             let a_idx = resolve_sym_or_u32(line_no, a_str, active_symbols)?;
             let a16 = u16::try_from(a_idx).map_err(|_e| {
@@ -1819,14 +2007,41 @@ fn parse_node_line<'a>(
                 message: format!("expected numeric region slot for b=, got '{b_str}'"),
             })?;
             NodeFrame::encode_u16_pair(a16, slot16)
-        } else if opcode == Opcode::SysStat {
+        } else if matches!(
+            opcode,
+            Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl
+        ) {
             let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
                 line: line_no,
-                message: "SysStat requires a=, b=, c=, and d=".to_owned(),
+                message: format!("{opcode:?} requires a=, b=, and c="),
             })?;
             let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
                 line: line_no,
-                message: "SysStat requires a=, b=, c=, and d=".to_owned(),
+                message: format!("{opcode:?} requires a=, b=, and c="),
+            })?;
+            let a_idx = resolve_sym_or_u32(line_no, a_str, active_symbols)?;
+            let b_idx = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
+            let a16 = u16::try_from(a_idx).map_err(|_e| {
+                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                    symbol: a_str.to_owned(),
+                    node_idx: a_idx,
+                })
+            })?;
+            let b16 = u16::try_from(b_idx).map_err(|_e| {
+                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                    symbol: b_str.to_owned(),
+                    node_idx: b_idx,
+                })
+            })?;
+            NodeFrame::encode_u16_pair(a16, b16)
+        } else if matches!(opcode, Opcode::SysStat | Opcode::SysAccept) {
+            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: format!("{opcode:?} requires a=, b=, c=, and d="),
+            })?;
+            let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: format!("{opcode:?} requires a=, b=, c=, and d="),
             })?;
             let a_idx = resolve_sym_or_u32(line_no, a_str, active_symbols)?;
             let a16 = u16::try_from(a_idx).map_err(|_e| {
@@ -1835,15 +2050,17 @@ fn parse_node_line<'a>(
                     node_idx: a_idx,
                 })
             })?;
-            let path_slot16 = if b_str == "none" {
+            let opt_slot16 = if b_str == "none" {
                 CALL_ARG_SENTINEL
             } else {
                 b_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
                     line: line_no,
-                    message: format!("expected numeric path slot or 'none' for b=, got '{b_str}'"),
+                    message: format!(
+                        "expected numeric region slot or 'none' for b=, got '{b_str}'"
+                    ),
                 })?
             };
-            NodeFrame::encode_u16_pair(a16, path_slot16)
+            NodeFrame::encode_u16_pair(a16, opt_slot16)
         } else if let Some(a_str) = raw_a {
             if matches!(opcode, Opcode::ConstDataLen | Opcode::ConstDataLoad) {
                 if let Some(&seg_id) = seg_symbols.get(a_str) {
@@ -1981,7 +2198,17 @@ fn parse_node_line<'a>(
                     Some(b_str) => resolve_sym_or_u32(line_no, b_str, active_symbols)?,
                 }
             }
-        } else if matches!(opcode, Opcode::SysArgv | Opcode::SysRead | Opcode::SysWrite) {
+        } else if matches!(
+            opcode,
+            Opcode::SysArgv
+                | Opcode::SysRead
+                | Opcode::SysWrite
+                | Opcode::SysBind
+                | Opcode::SysConnect
+                | Opcode::SysGetsockname
+                | Opcode::SysSendTo
+                | Opcode::SysRecvFrom
+        ) {
             let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
                 line: line_no,
                 message: format!("{opcode:?} requires a=, b=, c=, and d="),
@@ -1998,6 +2225,43 @@ fn parse_node_line<'a>(
                     node_idx: c_idx,
                 })
             })?;
+            let d16 = u16::try_from(d_idx).map_err(|_e| {
+                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                    symbol: d_str.to_owned(),
+                    node_idx: d_idx,
+                })
+            })?;
+            NodeFrame::encode_u16_pair(c16, d16)
+        } else if matches!(
+            opcode,
+            Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl | Opcode::SysEpollWait
+        ) {
+            let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: format!("{opcode:?} requires a=, b=, and c="),
+            })?;
+            resolve_sym_or_u32(line_no, c_str, active_symbols)?
+        } else if opcode == Opcode::SysAccept {
+            let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
+            })?;
+            let d_str = raw_d.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
+            })?;
+            let c16 = if c_str == "none" {
+                CALL_ARG_SENTINEL
+            } else {
+                let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
+                u16::try_from(c_idx).map_err(|_e| {
+                    RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                        symbol: c_str.to_owned(),
+                        node_idx: c_idx,
+                    })
+                })?
+            };
+            let d_idx = resolve_sym_or_u32(line_no, d_str, active_symbols)?;
             let d16 = u16::try_from(d_idx).map_err(|_e| {
                 RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
                     symbol: d_str.to_owned(),
@@ -2052,6 +2316,7 @@ fn parse_node_line<'a>(
                     | Opcode::SysClose
                     | Opcode::SysClockGettime
                     | Opcode::SysExit
+                    | Opcode::SysEpollCreate
             ) {
                 b_str.parse::<u32>().map_err(|_e| RlsError::LineParse {
                     line: line_no,
@@ -2356,6 +2621,18 @@ fn format_opcode(op: Opcode) -> &'static str {
         Opcode::SysStat => "SysStat",
         Opcode::SysClockGettime => "SysClockGettime",
         Opcode::SysExit => "SysExit",
+        Opcode::SysSocket => "SysSocket",
+        Opcode::SysSetsockopt => "SysSetsockopt",
+        Opcode::SysBind => "SysBind",
+        Opcode::SysListen => "SysListen",
+        Opcode::SysAccept => "SysAccept",
+        Opcode::SysConnect => "SysConnect",
+        Opcode::SysGetsockname => "SysGetsockname",
+        Opcode::SysSendTo => "SysSendTo",
+        Opcode::SysRecvFrom => "SysRecvFrom",
+        Opcode::SysEpollCreate => "SysEpollCreate",
+        Opcode::SysEpollCtl => "SysEpollCtl",
+        Opcode::SysEpollWait => "SysEpollWait",
     }
 }
 
@@ -2460,6 +2737,18 @@ fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RlsError> {
         "SysStat" => Opcode::SysStat,
         "SysClockGettime" => Opcode::SysClockGettime,
         "SysExit" => Opcode::SysExit,
+        "SysSocket" => Opcode::SysSocket,
+        "SysSetsockopt" => Opcode::SysSetsockopt,
+        "SysBind" => Opcode::SysBind,
+        "SysListen" => Opcode::SysListen,
+        "SysAccept" => Opcode::SysAccept,
+        "SysConnect" => Opcode::SysConnect,
+        "SysGetsockname" => Opcode::SysGetsockname,
+        "SysSendTo" => Opcode::SysSendTo,
+        "SysRecvFrom" => Opcode::SysRecvFrom,
+        "SysEpollCreate" => Opcode::SysEpollCreate,
+        "SysEpollCtl" => Opcode::SysEpollCtl,
+        "SysEpollWait" => Opcode::SysEpollWait,
         _ => {
             return Err(RlsError::LineParse {
                 line: line_no,

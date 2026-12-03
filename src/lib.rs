@@ -39,6 +39,8 @@ mod v06_ownership_tests;
 mod v06_stdlib_tests;
 #[cfg(test)]
 mod v07_fs_clock_args_tests;
+#[cfg(test)]
+mod v07_net_epoll_tests;
 
 #[cfg(test)]
 mod tests {

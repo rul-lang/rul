@@ -1295,11 +1295,34 @@ pub fn link_modules(
                     reason: "function body slice out of bounds",
                 })?;
 
-        for &orig_frame in body_nodes {
+        for (body_idx, &orig_frame) in body_nodes.iter().enumerate() {
             let mut frame = orig_frame;
             match frame.opcode {
                 Opcode::Func => {
                     frame.in_a = final_func_id;
+                }
+                Opcode::CallArg => {
+                    if matches!(
+                        body_nodes.get(body_idx + 1).map(|nf| nf.opcode),
+                        Some(Opcode::SysSendTo | Opcode::SysRecvFrom)
+                    ) {
+                        let (orig_addr_slot, addr_off_node) = frame.decode_in_a_u16_pair();
+                        let new_addr_slot = if orig_addr_slot == u32::from(CALL_ARG_SENTINEL) {
+                            CALL_ARG_SENTINEL
+                        } else {
+                            rmap.get(orig_addr_slot as usize).and_then(|s| *s).ok_or(
+                                LinkError::ResourceLimitExceeded {
+                                    reason: "SysSendTo/SysRecvFrom CallArg addr region slot missing from relocation map",
+                                },
+                            )?
+                        };
+                        let off_u16 = u16::try_from(addr_off_node).map_err(|_e| {
+                            LinkError::ResourceLimitExceeded {
+                                reason: "SysSendTo/SysRecvFrom CallArg addr_off operand exceeds u16::MAX",
+                            }
+                        })?;
+                        frame.in_a = NodeFrame::encode_u16_pair(new_addr_slot, off_u16);
+                    }
                 }
                 Opcode::Call => {
                     let new_fid = fmap.get(frame.in_a as usize).copied().ok_or(
@@ -1368,7 +1391,15 @@ pub fn link_modules(
                     frame.in_a = u32::from(new_src);
                     frame.in_b = u32::from(new_dst);
                 }
-                Opcode::SysArgv | Opcode::SysRead | Opcode::SysWrite => {
+                Opcode::SysArgv
+                | Opcode::SysRead
+                | Opcode::SysWrite
+                | Opcode::SysBind
+                | Opcode::SysConnect
+                | Opcode::SysGetsockname
+                | Opcode::SysSendTo
+                | Opcode::SysRecvFrom
+                | Opcode::SysEpollWait => {
                     let (lo_node, orig_slot) = frame.decode_in_a_u16_pair();
                     let new_slot = rmap.get(orig_slot as usize).and_then(|s| *s).ok_or(
                         LinkError::ResourceLimitExceeded {
@@ -1380,6 +1411,23 @@ pub fn link_modules(
                             reason: "Sys opcode operand exceeds u16::MAX",
                         })?;
                     frame.in_a = NodeFrame::encode_u16_pair(lo_u16, new_slot);
+                }
+                Opcode::SysAccept => {
+                    let (fd_node, orig_addr_slot) = frame.decode_in_a_u16_pair();
+                    let new_addr_slot = if orig_addr_slot == u32::from(CALL_ARG_SENTINEL) {
+                        CALL_ARG_SENTINEL
+                    } else {
+                        rmap.get(orig_addr_slot as usize).and_then(|s| *s).ok_or(
+                            LinkError::ResourceLimitExceeded {
+                                reason: "SysAccept addr region slot missing from relocation map",
+                            },
+                        )?
+                    };
+                    let fd_u16 =
+                        u16::try_from(fd_node).map_err(|_e| LinkError::ResourceLimitExceeded {
+                            reason: "SysAccept fd operand exceeds u16::MAX",
+                        })?;
+                    frame.in_a = NodeFrame::encode_u16_pair(fd_u16, new_addr_slot);
                 }
                 Opcode::SysOpenAt => {
                     let new_slot = rmap.get(frame.in_b as usize).and_then(|s| *s).ok_or(
