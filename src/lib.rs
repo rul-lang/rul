@@ -37,6 +37,8 @@ mod v06_linker_tests;
 mod v06_ownership_tests;
 #[cfg(test)]
 mod v06_stdlib_tests;
+#[cfg(test)]
+mod v07_fs_clock_args_tests;
 
 #[cfg(test)]
 mod tests {

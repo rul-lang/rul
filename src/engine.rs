@@ -7,13 +7,23 @@
 //!   with **Auto-MultiCore Parallelism (`ExecPolicy::MultiCore`)** and **Zone-Map Block Skipping**.
 
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fmt;
-use std::time::Instant;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bytecode::{
     func_frame_units, ElemType, ExecPolicy, FuncSigInfo, NodeFrame, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RulProgram, ScheduleHint, CALL_ARG_SENTINEL, MAX_CALL_DEPTH,
-    MAX_REGION_SLOTS, MAX_STACK_UNITS,
+    ProofRuleKind, RegionRole, RulProgram, ScheduleHint, ALLOWED_OPEN_FLAGS, ALLOWED_STAT_FLAGS,
+    CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, MAX_CALL_DEPTH,
+    MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_AT_FDCWD, SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC,
+    SYS_CLOCK_REALTIME, SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_EXCL,
+    SYS_O_NONBLOCK, SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC, SYS_O_WRONLY,
 };
 use crate::verifier::{verify_program, VerifyDiagnostic};
 
@@ -492,7 +502,8 @@ pub fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {
             | Opcode::Call
             | Opcode::CallArg
             | Opcode::ConstDataLen
-            | Opcode::CallIndirect => {}
+            | Opcode::CallIndirect
+            | Opcode::SysArgc => {}
             Opcode::ArenaSlice
             | Opcode::Abs
             | Opcode::Sqrt
@@ -509,9 +520,31 @@ pub fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {
             | Opcode::AssertContract
             | Opcode::If
             | Opcode::BrIf
-            | Opcode::BrTable => {
+            | Opcode::BrTable
+            | Opcode::SysOpenAt
+            | Opcode::SysClose
+            | Opcode::SysClockGettime
+            | Opcode::SysExit => {
                 if let Some(a) = live.get_mut(frame.in_a as usize) {
                     *a = true;
+                }
+            }
+            Opcode::SysArgv | Opcode::SysRead | Opcode::SysWrite => {
+                let (a_node, _slot) = frame.decode_in_a_u16_pair();
+                let (c_node, d_node) = frame.decode_u16_pair();
+                for n_idx in [a_node, c_node, d_node] {
+                    if let Some(slot) = live.get_mut(n_idx as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            Opcode::SysStat => {
+                let (fd_node, _path_slot) = frame.decode_in_a_u16_pair();
+                let (_out_slot, out_off) = frame.decode_u16_pair();
+                for n_idx in [fd_node, out_off] {
+                    if let Some(slot) = live.get_mut(n_idx as usize) {
+                        *slot = true;
+                    }
                 }
             }
             Opcode::ArenaMutate
@@ -599,6 +632,747 @@ pub fn execute_tier0_interpreter(
     inputs: &[&[f64]],
 ) -> Result<ExecutionReport, ExecError> {
     execute_tier0_interpreter_with_input(program, inputs, &[])
+}
+
+/// Host I/O environment supplied to [`execute_tier0_with_io`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Tier0IoEnv<'a> {
+    /// User process arguments (excluding `argv[0]`), exposed via `SysArgc` and `SysArgv`.
+    pub args: &'a [Vec<u8>],
+    /// Buffered standard input stream (`fd 0`), exposed via `SysRead(0, ...)` (or `RegionRole::Input`).
+    pub stdin: &'a [u8],
+    /// Optional working directory for resolving relative paths under `AT_FDCWD`.
+    pub cwd: Option<&'a Path>,
+}
+
+/// Execution result returned by [`execute_tier0_with_io`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tier0IoReport {
+    /// Normal completion report, or `None` when terminated early via `SysExit(code)`.
+    pub report: Option<ExecutionReport>,
+    /// Captured standard output (`fd 1`) bytes written via `SysWrite(1, ...)`.
+    pub stdout: Vec<u8>,
+    /// Captured standard error (`fd 2`) bytes written via `SysWrite(2, ...)`.
+    pub stderr: Vec<u8>,
+    /// Process exit code (`0` on normal return, or clamped `0..=63` on `SysExit`).
+    pub exit_code: i32,
+}
+
+/// Clamps a `SysExit` code to `0..=63` so user exit codes never collide with ISA trap codes `70..=76`.
+#[must_use]
+pub(crate) const fn clamp_sys_exit_code(code: i64) -> i32 {
+    if code <= 0 {
+        0
+    } else if code > 63 {
+        63
+    } else {
+        #[expect(clippy::cast_possible_truncation, reason = "clamped to 1..=63")]
+        {
+            code as i32
+        }
+    }
+}
+
+/// Maximum number of open file descriptors (`0..1024`) in `Tier0FdTable`.
+const MAX_TIER0_FDS: usize = 1024;
+/// Number of allocatable user file descriptor slots (`3..1024`).
+const MAX_TIER0_USER_FDS: usize = MAX_TIER0_FDS - 3;
+
+#[derive(Debug)]
+struct Tier0FdEntry {
+    file: std::fs::File,
+    path: PathBuf,
+    is_dir: bool,
+    can_read: bool,
+    can_write: bool,
+}
+
+#[derive(Debug)]
+struct Tier0FdTable<'a> {
+    args: &'a [Vec<u8>],
+    stdin: &'a [u8],
+    stdin_cursor: usize,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    cwd: Option<&'a Path>,
+    entries: Vec<Option<Tier0FdEntry>>,
+}
+
+impl<'a> Tier0FdTable<'a> {
+    fn new(io_env: &Tier0IoEnv<'a>, stdin_consumed_by_input_region: bool) -> Self {
+        Self {
+            args: io_env.args,
+            stdin: io_env.stdin,
+            stdin_cursor: if stdin_consumed_by_input_region {
+                io_env.stdin.len()
+            } else {
+                0
+            },
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            cwd: io_env.cwd,
+            entries: Vec::new(),
+        }
+    }
+
+    fn first_free_slot(&self) -> Option<usize> {
+        if let Some(pos) = self.entries.iter().position(Option::is_none) {
+            Some(pos)
+        } else if self.entries.len() < MAX_TIER0_USER_FDS {
+            Some(self.entries.len())
+        } else {
+            None
+        }
+    }
+
+    fn insert_at(&mut self, slot: usize, entry: Tier0FdEntry) -> i64 {
+        if slot == self.entries.len() {
+            self.entries.push(Some(entry));
+        } else if let Some(s) = self.entries.get_mut(slot) {
+            *s = Some(entry);
+        }
+        i64::try_from(slot + 3).unwrap_or(-24)
+    }
+
+    fn resolve_path(&self, dirfd: i64, path_bytes: &[u8]) -> Result<PathBuf, i64> {
+        let os_path = OsStr::from_bytes(path_bytes);
+        if path_bytes.first() == Some(&b'/') {
+            return Ok(PathBuf::from(os_path));
+        }
+        if dirfd == SYS_AT_FDCWD {
+            if let Some(cwd) = self.cwd {
+                Ok(cwd.join(os_path))
+            } else {
+                Ok(PathBuf::from(os_path))
+            }
+        } else if dirfd < 0 {
+            Err(-9) // -EBADF
+        } else if dirfd < 3 {
+            Err(-20) // -ENOTDIR
+        } else {
+            let Ok(idx) = usize::try_from(dirfd - 3) else {
+                return Err(-9);
+            };
+            let Some(entry) = self.entries.get(idx).and_then(Option::as_ref) else {
+                return Err(-9);
+            };
+            if !entry.is_dir {
+                return Err(-20);
+            }
+            Ok(entry.path.join(os_path))
+        }
+    }
+
+    fn close_fd(&mut self, fd: i64) -> i64 {
+        if fd < 0 {
+            return -9; // -EBADF
+        }
+        if fd <= 2 {
+            return -1; // -EPERM (protect standard streams from reuse)
+        }
+        let Ok(idx) = usize::try_from(fd - 3) else {
+            return -9;
+        };
+        let Some(slot) = self.entries.get_mut(idx) else {
+            return -9;
+        };
+        if slot.take().is_some() {
+            0
+        } else {
+            -9
+        }
+    }
+}
+
+fn io_err_to_neg_errno(err: &std::io::Error) -> i64 {
+    -i64::from(err.raw_os_error().unwrap_or(5))
+}
+
+fn check_region_slice_bounds(
+    node_idx: u32,
+    slot: u32,
+    off: i64,
+    len: i64,
+    region_len: usize,
+) -> Result<(usize, usize), ExecError> {
+    let oob = |index: i64| ExecError::RegionBoundsOutOfRange {
+        node_idx,
+        slot,
+        index,
+        len: region_len,
+    };
+    let Ok(off_u) = usize::try_from(off) else {
+        return Err(oob(off));
+    };
+    let Ok(len_u) = usize::try_from(len) else {
+        return Err(oob(len));
+    };
+    let Some(end_u) = off_u.checked_add(len_u) else {
+        return Err(oob(i64::MAX));
+    };
+    if end_u > region_len {
+        return Err(oob(i64::try_from(end_u).unwrap_or(i64::MAX)));
+    }
+    Ok((off_u, end_u))
+}
+
+fn validate_path_bytes(path_bytes: &[u8]) -> Result<(), i64> {
+    if path_bytes.is_empty() {
+        return Err(-2); // -ENOENT
+    }
+    if path_bytes.len() >= SYS_MAX_PATH_BYTES {
+        return Err(-36); // -ENAMETOOLONG
+    }
+    if path_bytes.contains(&0) {
+        return Err(-22); // -EINVAL
+    }
+    Ok(())
+}
+
+fn write_stat_fields(meta: &std::fs::Metadata, out_slice: &mut [i64]) {
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "Linux stat u64 fields bit-cast canonically into I64"
+    )]
+    let fields: [i64; 8] = [
+        meta.size() as i64,
+        i64::from(meta.mode()),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ino() as i64,
+        meta.dev() as i64,
+        meta.nlink() as i64,
+        (i64::from(meta.uid()) << 32) | i64::from(meta.gid()),
+    ];
+    if let Some(dst) = out_slice.get_mut(..8) {
+        dst.copy_from_slice(&fields);
+    }
+}
+
+enum SysEvalOutcome {
+    Value(i64),
+    Exit(i32),
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "unified Tier 0 reference semantics for v0.7 OS syscall opcodes"
+)]
+fn eval_sys_op_tier0<'a>(
+    program: &RulProgram,
+    frame: &NodeFrame,
+    node_idx: u32,
+    values: &[EvalValue<'a>],
+    regions: &mut [Option<Tier0Region>; MAX_REGION_SLOTS],
+    pending_call_args: &mut Option<(u32, u32)>,
+    fd_table: &mut Tier0FdTable<'_>,
+) -> Result<SysEvalOutcome, ExecError> {
+    let get_i64 = |idx_u32: u32| -> Result<i64, ExecError> {
+        let v = values
+            .get(idx_u32 as usize)
+            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+        let EvalValue::ScalarI64(n) = *v else {
+            return Err(ExecError::InvalidOperandState(node_idx));
+        };
+        Ok(n)
+    };
+
+    match frame.opcode {
+        Opcode::SysArgc => {
+            let argc = i64::try_from(fd_table.args.len()).unwrap_or(i64::MAX);
+            Ok(SysEvalOutcome::Value(argc))
+        }
+        Opcode::SysArgv => {
+            let (arg_idx_node, dst_slot) = frame.decode_in_a_u16_pair();
+            let (dst_off_node, max_len_node) = frame.decode_u16_pair();
+            let arg_idx = get_i64(arg_idx_node)?;
+            let dst_off = get_i64(dst_off_node)?;
+            let max_len = get_i64(max_len_node)?;
+            let region = regions
+                .get_mut(dst_slot as usize)
+                .and_then(Option::as_mut)
+                .ok_or(ExecError::RegionAllocationFailed { slot: dst_slot })?;
+            let RegionStorage::U8(buf) = &mut region.storage else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            let (start, end) =
+                check_region_slice_bounds(node_idx, dst_slot, dst_off, max_len, buf.len())?;
+            let Ok(idx_u) = usize::try_from(arg_idx) else {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            };
+            let Some(arg_bytes) = fd_table.args.get(idx_u) else {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            };
+            let cap_len = end - start;
+            if arg_bytes.len() > cap_len {
+                return Ok(SysEvalOutcome::Value(-34)); // -ERANGE (zero bytes written)
+            }
+            if let Some(dst) = buf.get_mut(start..start + arg_bytes.len()) {
+                dst.copy_from_slice(arg_bytes);
+            }
+            Ok(SysEvalOutcome::Value(
+                i64::try_from(arg_bytes.len()).unwrap_or(i64::MAX),
+            ))
+        }
+        Opcode::SysOpenAt => {
+            let Some((raw_a, raw_b)) = pending_call_args.take() else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            let path_off_node = raw_a & 0xFFFF;
+            let path_len_node = raw_a >> 16;
+            let flags_node = raw_b & 0xFFFF;
+            let mode_node = raw_b >> 16;
+
+            let dirfd = get_i64(frame.in_a)?;
+            let path_slot = frame.in_b;
+            let path_off = get_i64(path_off_node)?;
+            let path_len = get_i64(path_len_node)?;
+            let flags = get_i64(flags_node)?;
+            let mode = get_i64(mode_node)?;
+
+            let path_bytes: Vec<u8> = {
+                let region = regions
+                    .get(path_slot as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: path_slot })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (start, end) =
+                    check_region_slice_bounds(node_idx, path_slot, path_off, path_len, buf.len())?;
+                buf.get(start..end)
+                    .ok_or(ExecError::RegionBoundsOutOfRange {
+                        node_idx,
+                        slot: path_slot,
+                        index: path_off,
+                        len: buf.len(),
+                    })?
+                    .to_vec()
+            };
+
+            let acc = flags & 3;
+            if (flags & !ALLOWED_OPEN_FLAGS) != 0 || acc == 3 {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            let needs_read = acc == SYS_O_RDONLY || acc == SYS_O_RDWR;
+            let needs_write = acc == SYS_O_WRONLY
+                || acc == SYS_O_RDWR
+                || (flags & (SYS_O_CREAT | SYS_O_TRUNC | SYS_O_APPEND)) != 0;
+            if needs_read && (program.capability_mask & CAP_FS_READ) == 0 {
+                return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+            }
+            if needs_write && (program.capability_mask & CAP_FS_WRITE) == 0 {
+                return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+            }
+            if let Err(errno) = validate_path_bytes(&path_bytes) {
+                return Ok(SysEvalOutcome::Value(errno));
+            }
+            let Some(free_slot) = fd_table.first_free_slot() else {
+                return Ok(SysEvalOutcome::Value(-24)); // -EMFILE
+            };
+            let full_path = match fd_table.resolve_path(dirfd, &path_bytes) {
+                Ok(p) => p,
+                Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+            };
+
+            let mut opts = OpenOptions::new();
+            match acc {
+                SYS_O_RDONLY => {
+                    opts.read(true);
+                }
+                SYS_O_WRONLY => {
+                    opts.write(true);
+                }
+                SYS_O_RDWR => {
+                    opts.read(true).write(true);
+                }
+                _ => return Ok(SysEvalOutcome::Value(-22)),
+            }
+            let extra_flags = flags
+                & (SYS_O_CREAT
+                    | SYS_O_EXCL
+                    | SYS_O_TRUNC
+                    | SYS_O_APPEND
+                    | SYS_O_NONBLOCK
+                    | SYS_O_DIRECTORY);
+            let extra_i32 = extra_flags as i32;
+            opts.custom_flags(extra_i32);
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "mode masked to 0o7777 permission bits"
+            )]
+            let mode_u32 = (mode & 0o7777) as u32;
+            opts.mode(mode_u32);
+
+            let file = match opts.open(&full_path) {
+                Ok(f) => f,
+                Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+            };
+            let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
+            let stored_path = if full_path.is_absolute() {
+                full_path
+            } else {
+                std::env::current_dir().map_or(full_path.clone(), |d| d.join(&full_path))
+            };
+            let fd = fd_table.insert_at(
+                free_slot,
+                Tier0FdEntry {
+                    file,
+                    path: stored_path,
+                    is_dir,
+                    can_read: acc == SYS_O_RDONLY || acc == SYS_O_RDWR,
+                    can_write: acc == SYS_O_WRONLY || acc == SYS_O_RDWR,
+                },
+            );
+            Ok(SysEvalOutcome::Value(fd))
+        }
+        Opcode::SysRead => {
+            let (fd_node, dst_slot) = frame.decode_in_a_u16_pair();
+            let (dst_off_node, len_node) = frame.decode_u16_pair();
+            let fd = get_i64(fd_node)?;
+            let dst_off = get_i64(dst_off_node)?;
+            let len = get_i64(len_node)?;
+
+            let region = regions
+                .get_mut(dst_slot as usize)
+                .and_then(Option::as_mut)
+                .ok_or(ExecError::RegionAllocationFailed { slot: dst_slot })?;
+            let RegionStorage::U8(buf) = &mut region.storage else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            let (start, end) =
+                check_region_slice_bounds(node_idx, dst_slot, dst_off, len, buf.len())?;
+
+            if fd < 0 || fd == 1 || fd == 2 {
+                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+            }
+            if fd == 0 {
+                if (program.capability_mask & CAP_STDIO) == 0 {
+                    return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+                }
+                let avail = fd_table.stdin.get(fd_table.stdin_cursor..).unwrap_or(&[]);
+                let to_copy = avail.len().min(end - start);
+                if let (Some(dst), Some(src)) =
+                    (buf.get_mut(start..start + to_copy), avail.get(..to_copy))
+                {
+                    dst.copy_from_slice(src);
+                }
+                fd_table.stdin_cursor = fd_table.stdin_cursor.saturating_add(to_copy);
+                return Ok(SysEvalOutcome::Value(
+                    i64::try_from(to_copy).unwrap_or(i64::MAX),
+                ));
+            }
+            if (program.capability_mask & (CAP_FS_READ | CAP_NET)) == 0 {
+                return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+            }
+            let Ok(idx) = usize::try_from(fd - 3) else {
+                return Ok(SysEvalOutcome::Value(-9));
+            };
+            let Some(entry) = fd_table.entries.get_mut(idx).and_then(Option::as_mut) else {
+                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+            };
+            if !entry.can_read {
+                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+            }
+            if entry.is_dir {
+                return Ok(SysEvalOutcome::Value(-21)); // -EISDIR
+            }
+            let Some(dst) = buf.get_mut(start..end) else {
+                return Err(ExecError::RegionBoundsOutOfRange {
+                    node_idx,
+                    slot: dst_slot,
+                    index: dst_off,
+                    len: buf.len(),
+                });
+            };
+            match entry.file.read(dst) {
+                Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
+                Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+            }
+        }
+        Opcode::SysWrite => {
+            let (fd_node, src_slot) = frame.decode_in_a_u16_pair();
+            let (src_off_node, len_node) = frame.decode_u16_pair();
+            let fd = get_i64(fd_node)?;
+            let src_off = get_i64(src_off_node)?;
+            let len = get_i64(len_node)?;
+
+            let region = regions
+                .get(src_slot as usize)
+                .and_then(Option::as_ref)
+                .ok_or(ExecError::RegionAllocationFailed { slot: src_slot })?;
+            let RegionStorage::U8(buf) = &region.storage else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            let (start, end) =
+                check_region_slice_bounds(node_idx, src_slot, src_off, len, buf.len())?;
+            let src = buf
+                .get(start..end)
+                .ok_or(ExecError::RegionBoundsOutOfRange {
+                    node_idx,
+                    slot: src_slot,
+                    index: src_off,
+                    len: buf.len(),
+                })?;
+
+            if fd <= 0 {
+                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+            }
+            if fd == 1 || fd == 2 {
+                if (program.capability_mask & CAP_STDIO) == 0 {
+                    return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+                }
+                if fd == 1 {
+                    fd_table.stdout.extend_from_slice(src);
+                } else {
+                    fd_table.stderr.extend_from_slice(src);
+                }
+                return Ok(SysEvalOutcome::Value(
+                    i64::try_from(src.len()).unwrap_or(i64::MAX),
+                ));
+            }
+            if (program.capability_mask & (CAP_FS_WRITE | CAP_NET)) == 0 {
+                return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+            }
+            let Ok(idx) = usize::try_from(fd - 3) else {
+                return Ok(SysEvalOutcome::Value(-9));
+            };
+            let Some(entry) = fd_table.entries.get_mut(idx).and_then(Option::as_mut) else {
+                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+            };
+            if !entry.can_write {
+                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+            }
+            match entry.file.write(src) {
+                Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
+                Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+            }
+        }
+        Opcode::SysClose => {
+            let fd = get_i64(frame.in_a)?;
+            Ok(SysEvalOutcome::Value(fd_table.close_fd(fd)))
+        }
+        Opcode::SysStat => {
+            let (fd_or_dirfd_node, path_slot_raw) = frame.decode_in_a_u16_pair();
+            let (out_slot, out_off_node) = frame.decode_u16_pair();
+            let fd_or_dirfd = get_i64(fd_or_dirfd_node)?;
+            let out_off = get_i64(out_off_node)?;
+            let is_fd_mode = path_slot_raw == u32::from(CALL_ARG_SENTINEL);
+            let call_arg = pending_call_args.take();
+
+            let (path_bytes_opt, flags) = if is_fd_mode {
+                let fl = if let Some((_raw_a, raw_b)) = call_arg {
+                    if raw_b == u32::from(CALL_ARG_SENTINEL) {
+                        0
+                    } else {
+                        get_i64(raw_b)?
+                    }
+                } else {
+                    0
+                };
+                (None, fl)
+            } else {
+                let Some((raw_a, raw_b)) = call_arg else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let path_off = get_i64(raw_a & 0xFFFF)?;
+                let path_len = get_i64(raw_a >> 16)?;
+                let fl = get_i64(raw_b)?;
+                let region = regions
+                    .get(path_slot_raw as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed {
+                        slot: path_slot_raw,
+                    })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (start, end) = check_region_slice_bounds(
+                    node_idx,
+                    path_slot_raw,
+                    path_off,
+                    path_len,
+                    buf.len(),
+                )?;
+                let pb = buf
+                    .get(start..end)
+                    .ok_or(ExecError::RegionBoundsOutOfRange {
+                        node_idx,
+                        slot: path_slot_raw,
+                        index: path_off,
+                        len: buf.len(),
+                    })?
+                    .to_vec();
+                (Some(pb), fl)
+            };
+
+            // Validate output region bounds BEFORE any host syscall.
+            let out_start = {
+                let out_reg = regions
+                    .get(out_slot as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: out_slot })?;
+                let RegionStorage::I64(out_vec) = &out_reg.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (s, _e) =
+                    check_region_slice_bounds(node_idx, out_slot, out_off, 8, out_vec.len())?;
+                s
+            };
+
+            let meta_res = if let Some(path_bytes) = path_bytes_opt {
+                if (flags & !ALLOWED_STAT_FLAGS) != 0 {
+                    return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+                }
+                if let Err(errno) = validate_path_bytes(&path_bytes) {
+                    return Ok(SysEvalOutcome::Value(errno));
+                }
+                let full_path = match fd_table.resolve_path(fd_or_dirfd, &path_bytes) {
+                    Ok(p) => p,
+                    Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+                };
+                if (flags & SYS_AT_SYMLINK_NOFOLLOW) != 0 {
+                    std::fs::symlink_metadata(&full_path)
+                } else {
+                    std::fs::metadata(&full_path)
+                }
+            } else {
+                if flags != 0 {
+                    return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+                }
+                if fd_or_dirfd < 3 {
+                    return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+                }
+                let Ok(idx) = usize::try_from(fd_or_dirfd - 3) else {
+                    return Ok(SysEvalOutcome::Value(-9));
+                };
+                let Some(entry) = fd_table.entries.get(idx).and_then(Option::as_ref) else {
+                    return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+                };
+                entry.file.metadata()
+            };
+
+            let meta = match meta_res {
+                Ok(m) => m,
+                Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+            };
+            let out_reg = regions
+                .get_mut(out_slot as usize)
+                .and_then(Option::as_mut)
+                .ok_or(ExecError::RegionAllocationFailed { slot: out_slot })?;
+            let RegionStorage::I64(out_vec) = &mut out_reg.storage else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            if let Some(dst) = out_vec.get_mut(out_start..out_start + 8) {
+                write_stat_fields(&meta, dst);
+            }
+            Ok(SysEvalOutcome::Value(0))
+        }
+        Opcode::SysClockGettime => {
+            static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+            let clock_id = get_i64(frame.in_a)?;
+            let ns = match clock_id {
+                SYS_CLOCK_REALTIME => match SystemTime::now().duration_since(UNIX_EPOCH) {
+                    Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+                    Err(_) => -22,
+                },
+                SYS_CLOCK_MONOTONIC => {
+                    let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
+                    i64::try_from(origin.elapsed().as_nanos()).unwrap_or(i64::MAX)
+                }
+                _ => -22, // -EINVAL
+            };
+            Ok(SysEvalOutcome::Value(ns))
+        }
+        Opcode::SysExit => {
+            let code = get_i64(frame.in_a)?;
+            Ok(SysEvalOutcome::Exit(clamp_sys_exit_code(code)))
+        }
+        _ => Err(ExecError::InvalidOperandState(node_idx)),
+    }
+}
+
+/// **Tier 0 — Reference Interpreter with Full Process I/O Environment (`args`, `stdin`, `stdout`, `stderr`, `cwd`, `SysExit`)**.
+///
+/// Executes any verified `.rl` program including v0.7 `Sys*` opcodes using 100% safe Rust `std`
+/// with a deterministic virtual FD table (`fd 0 = stdin`, `fd 1 = stdout`, `fd 2 = stderr`,
+/// `fd 3..1024 = lowest-free-slot files`).
+///
+/// # Errors
+/// Returns [`ExecError`] if static verification or execution fails (including fail-closed
+/// [`ExecError::RegionBoundsOutOfRange`] on out-of-bounds region slices).
+pub fn execute_tier0_with_io(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+    io_env: &Tier0IoEnv<'_>,
+) -> Result<Tier0IoReport, ExecError> {
+    let t_verify = Instant::now();
+    verify_program(program).map_err(ExecError::VerificationFailed)?;
+    let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+    let elements_processed = validate_inputs(program, inputs)?;
+    let has_input_region = program.input_region_max_len().is_some();
+    let input_region_bytes: &[u8] = if has_input_region { io_env.stdin } else { &[] };
+    let mut fd_table = Tier0FdTable::new(io_env, has_input_region);
+
+    let t_exec = Instant::now();
+    if program.uses_structured_control_or_locals() {
+        let (values, intermediate_bytes, output_bytes, early_exit) =
+            eval_structured_tier0_with_io(program, inputs, input_region_bytes, &mut fd_table)?;
+        let exec_ns = u64::try_from(t_exec.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Some(exit_code) = early_exit {
+            return Ok(Tier0IoReport {
+                report: None,
+                stdout: fd_table.stdout,
+                stderr: fd_table.stderr,
+                exit_code,
+            });
+        }
+        let out_eval = values
+            .get(program.output_node as usize)
+            .cloned()
+            .ok_or(ExecError::InvalidOperandState(program.output_node))?;
+        let output = out_eval.into_runtime_value(program.output_node)?;
+        Ok(Tier0IoReport {
+            report: Some(ExecutionReport {
+                output,
+                output_bytes,
+                telemetry: build_telemetry(
+                    verify_ns,
+                    exec_ns,
+                    elements_processed,
+                    intermediate_bytes,
+                ),
+            }),
+            stdout: fd_table.stdout,
+            stderr: fd_table.stderr,
+            exit_code: 0,
+        })
+    } else {
+        let mut vals: Vec<EvalValue<'_>> = Vec::with_capacity(program.nodes.len());
+        let mut inter_bytes = 0usize;
+        for (idx, frame) in program.nodes.iter().enumerate() {
+            let node_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+            let val = eval_node_tier0(program, frame, node_idx, inputs, &vals, &mut inter_bytes)?;
+            vals.push(val);
+        }
+        let exec_ns = u64::try_from(t_exec.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let out_eval = vals
+            .get(program.output_node as usize)
+            .cloned()
+            .ok_or(ExecError::InvalidOperandState(program.output_node))?;
+        let output = out_eval.into_runtime_value(program.output_node)?;
+        Ok(Tier0IoReport {
+            report: Some(ExecutionReport {
+                output,
+                output_bytes: None,
+                telemetry: build_telemetry(verify_ns, exec_ns, elements_processed, inter_bytes),
+            }),
+            stdout: fd_table.stdout,
+            stderr: fd_table.stderr,
+            exit_code: 0,
+        })
+    }
 }
 
 /// **Tier 0 — Reference Interpreter with Caller-Supplied Byte Input Region**.
@@ -1086,7 +1860,7 @@ struct Tier0Activation<'a> {
     values: Vec<EvalValue<'a>>,
     locals: [EvalValue<'a>; 64],
     loop_fuel: Vec<u32>,
-    pending_call_args: Option<(EvalValue<'a>, Option<EvalValue<'a>>)>,
+    pending_call_args: Option<(u32, u32)>,
 }
 
 enum FuncStepAction<'a> {
@@ -1098,7 +1872,10 @@ enum FuncStepAction<'a> {
         ret_dest_rel: Option<usize>,
     },
     ReturnVal(EvalValue<'a>),
+    EarlyExit(i32),
 }
+
+type StructuredTier0WithIoOutput<'a> = (Vec<EvalValue<'a>>, usize, Option<Vec<u8>>, Option<i32>);
 
 #[expect(
     clippy::too_many_lines,
@@ -1108,7 +1885,8 @@ fn eval_functions_tier0<'a>(
     program: &RulProgram,
     inputs: &[&'a [f64]],
     input_bytes: &[u8],
-) -> Result<StructuredTier0Output<'a>, ExecError> {
+    fd_table: &mut Tier0FdTable<'_>,
+) -> Result<StructuredTier0WithIoOutput<'a>, ExecError> {
     let (mut regions, output_region_slot) = init_tier0_regions(program, input_bytes)?;
     let Tier0ConstTables {
         const_segs,
@@ -1661,10 +2439,18 @@ fn eval_functions_tier0<'a>(
                             .cloned()
                             .ok_or(ExecError::InvalidOperandState(node_idx))?;
                     }
-                    if let Some((a2, a3_opt)) = act.pending_call_args.take() {
-                        args[2] = a2;
-                        if let Some(a3) = a3_opt {
-                            args[3] = a3;
+                    if let Some((raw_a, raw_b)) = act.pending_call_args.take() {
+                        args[2] = act
+                            .values
+                            .get(raw_a as usize)
+                            .cloned()
+                            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                        if raw_b != sentinel {
+                            args[3] = act
+                                .values
+                                .get(raw_b as usize)
+                                .cloned()
+                                .ok_or(ExecError::InvalidOperandState(node_idx))?;
                         }
                     }
                     act.pc += 1;
@@ -1688,22 +2474,7 @@ fn eval_functions_tier0<'a>(
                     FuncStepAction::ReturnVal(ret_val)
                 }
                 Opcode::CallArg => {
-                    let arg2 = act
-                        .values
-                        .get(frame.in_a as usize)
-                        .cloned()
-                        .ok_or(ExecError::InvalidOperandState(node_idx))?;
-                    let arg3 = if frame.in_b == u32::from(CALL_ARG_SENTINEL) {
-                        None
-                    } else {
-                        Some(
-                            act.values
-                                .get(frame.in_b as usize)
-                                .cloned()
-                                .ok_or(ExecError::InvalidOperandState(node_idx))?,
-                        )
-                    };
-                    act.pending_call_args = Some((arg2, arg3));
+                    act.pending_call_args = Some((frame.in_a, frame.in_b));
                     act.pc += 1;
                     FuncStepAction::Continue
                 }
@@ -1735,10 +2506,18 @@ fn eval_functions_tier0<'a>(
                             .cloned()
                             .ok_or(ExecError::InvalidOperandState(node_idx))?;
                     }
-                    if let Some((a2, a3_opt)) = act.pending_call_args.take() {
-                        args[2] = a2;
-                        if let Some(a3) = a3_opt {
-                            args[3] = a3;
+                    if let Some((raw_a, raw_b)) = act.pending_call_args.take() {
+                        args[2] = act
+                            .values
+                            .get(raw_a as usize)
+                            .cloned()
+                            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                        if raw_b != sentinel {
+                            args[3] = act
+                                .values
+                                .get(raw_b as usize)
+                                .cloned()
+                                .ok_or(ExecError::InvalidOperandState(node_idx))?;
                         }
                     }
                     act.pc += 1;
@@ -1951,6 +2730,36 @@ fn eval_functions_tier0<'a>(
                     act.pc += 1;
                     FuncStepAction::Continue
                 }
+                Opcode::SysArgc
+                | Opcode::SysArgv
+                | Opcode::SysOpenAt
+                | Opcode::SysRead
+                | Opcode::SysWrite
+                | Opcode::SysClose
+                | Opcode::SysStat
+                | Opcode::SysClockGettime
+                | Opcode::SysExit => {
+                    match eval_sys_op_tier0(
+                        program,
+                        frame,
+                        node_idx,
+                        &act.values,
+                        &mut regions,
+                        &mut act.pending_call_args,
+                        fd_table,
+                    )? {
+                        SysEvalOutcome::Value(v) => {
+                            let slot = act
+                                .values
+                                .get_mut(rel_pc)
+                                .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                            *slot = EvalValue::ScalarI64(v);
+                            act.pc += 1;
+                            FuncStepAction::Continue
+                        }
+                        SysEvalOutcome::Exit(code) => FuncStepAction::EarlyExit(code),
+                    }
+                }
                 Opcode::Func => return Err(ExecError::InvalidOperandState(node_idx)),
                 _ => {
                     let val = eval_node_tier0(
@@ -2011,6 +2820,10 @@ fn eval_functions_tier0<'a>(
                     break;
                 }
             }
+            FuncStepAction::EarlyExit(code) => {
+                let out_values: Vec<EvalValue<'a>> = vec![EvalValue::Unused; n];
+                return Ok((out_values, intermediate_bytes, None, Some(code)));
+            }
         }
     }
 
@@ -2022,7 +2835,7 @@ fn eval_functions_tier0<'a>(
         *slot = val;
     }
     let output_bytes = take_output_region_bytes(&mut regions, output_region_slot);
-    Ok((out_values, intermediate_bytes, output_bytes))
+    Ok((out_values, intermediate_bytes, output_bytes, None))
 }
 
 fn step_func_branch_target(
@@ -2067,17 +2880,30 @@ fn step_func_branch_target(
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-function structured control-flow and declared-region reference interpreter"
-)]
 fn eval_structured_tier0<'a>(
     program: &RulProgram,
     inputs: &[&'a [f64]],
     input_bytes: &[u8],
 ) -> Result<StructuredTier0Output<'a>, ExecError> {
+    let io_env = Tier0IoEnv::default();
+    let mut fd_table = Tier0FdTable::new(&io_env, false);
+    let (vals, inter, out_bytes, _early_exit) =
+        eval_structured_tier0_with_io(program, inputs, input_bytes, &mut fd_table)?;
+    Ok((vals, inter, out_bytes))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-function structured control-flow and declared-region reference interpreter"
+)]
+fn eval_structured_tier0_with_io<'a>(
+    program: &RulProgram,
+    inputs: &[&'a [f64]],
+    input_bytes: &[u8],
+    fd_table: &mut Tier0FdTable<'_>,
+) -> Result<StructuredTier0WithIoOutput<'a>, ExecError> {
     if program.has_functions() {
-        return eval_functions_tier0(program, inputs, input_bytes);
+        return eval_functions_tier0(program, inputs, input_bytes, fd_table);
     }
     let (mut regions, output_region_slot) = init_tier0_regions(program, input_bytes)?;
     let Tier0ConstTables {
@@ -2184,6 +3010,7 @@ fn eval_structured_tier0<'a>(
     let mut locals: [EvalValue<'a>; 64] = std::array::from_fn(|_i| EvalValue::Unused);
     let mut arena_state: Vec<Cow<'a, [f64]>> = inputs.iter().map(|&s| Cow::Borrowed(s)).collect();
     let mut loop_fuel: Vec<u32> = vec![0; n];
+    let mut pending_call_args: Option<(u32, u32)> = None;
     let mut intermediate_bytes = 0usize;
     let mut pc = 0usize;
 
@@ -2575,6 +3402,40 @@ fn eval_structured_tier0<'a>(
                 move_tier0_region_storage(&mut regions, frame.in_a, frame.in_b)?;
                 pc += 1;
             }
+            Opcode::CallArg => {
+                pending_call_args = Some((frame.in_a, frame.in_b));
+                pc += 1;
+            }
+            Opcode::SysArgc
+            | Opcode::SysArgv
+            | Opcode::SysOpenAt
+            | Opcode::SysRead
+            | Opcode::SysWrite
+            | Opcode::SysClose
+            | Opcode::SysStat
+            | Opcode::SysClockGettime
+            | Opcode::SysExit => {
+                match eval_sys_op_tier0(
+                    program,
+                    frame,
+                    node_idx,
+                    &values,
+                    &mut regions,
+                    &mut pending_call_args,
+                    fd_table,
+                )? {
+                    SysEvalOutcome::Value(v) => {
+                        let slot = values
+                            .get_mut(pc)
+                            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                        *slot = EvalValue::ScalarI64(v);
+                        pc += 1;
+                    }
+                    SysEvalOutcome::Exit(code) => {
+                        return Ok((values, intermediate_bytes, None, Some(code)));
+                    }
+                }
+            }
             _ => {
                 let val = eval_node_tier0(
                     program,
@@ -2595,7 +3456,7 @@ fn eval_structured_tier0<'a>(
 
     let output_bytes = take_output_region_bytes(&mut regions, output_region_slot);
 
-    Ok((values, intermediate_bytes, output_bytes))
+    Ok((values, intermediate_bytes, output_bytes, None))
 }
 
 fn step_branch_target(
@@ -3036,7 +3897,16 @@ fn eval_node_tier0<'a>(
         | Opcode::ConstDataLen
         | Opcode::ConstDataLoad
         | Opcode::BrTable
-        | Opcode::CallIndirect => Err(ExecError::UnsupportedInColumnarTier),
+        | Opcode::CallIndirect
+        | Opcode::SysArgc
+        | Opcode::SysArgv
+        | Opcode::SysOpenAt
+        | Opcode::SysRead
+        | Opcode::SysWrite
+        | Opcode::SysClose
+        | Opcode::SysStat
+        | Opcode::SysClockGettime
+        | Opcode::SysExit => Err(ExecError::UnsupportedInColumnarTier),
     }
 }
 
@@ -3701,7 +4571,16 @@ fn build_l1_tile_plan(program: &RulProgram, live: &[bool]) -> Option<L1TilePlan>
             | Opcode::ConstDataLen
             | Opcode::ConstDataLoad
             | Opcode::BrTable
-            | Opcode::CallIndirect => return None,
+            | Opcode::CallIndirect
+            | Opcode::SysArgc
+            | Opcode::SysArgv
+            | Opcode::SysOpenAt
+            | Opcode::SysRead
+            | Opcode::SysWrite
+            | Opcode::SysClose
+            | Opcode::SysStat
+            | Opcode::SysClockGettime
+            | Opcode::SysExit => return None,
         };
         if let Some(slot) = phases.get_mut(idx) {
             *slot = phase;
