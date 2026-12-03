@@ -7,23 +7,32 @@
 //!   with **Auto-MultiCore Parallelism (`ExecPolicy::MultiCore`)** and **Zone-Map Block Skipping**.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{
+    Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket,
+};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bytecode::{
     func_frame_units, ElemType, ExecPolicy, FuncSigInfo, NodeFrame, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RulProgram, ScheduleHint, ALLOWED_OPEN_FLAGS, ALLOWED_STAT_FLAGS,
+    ProofRuleKind, RegionRole, RulProgram, ScheduleHint, ALLOWED_EPOLL_CREATE_FLAGS,
+    ALLOWED_EPOLL_EVENTS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
     CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, MAX_CALL_DEPTH,
-    MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_AT_FDCWD, SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC,
-    SYS_CLOCK_REALTIME, SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_EXCL,
-    SYS_O_NONBLOCK, SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC, SYS_O_WRONLY,
+    MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_AF_INET, SYS_AF_INET6, SYS_AT_FDCWD,
+    SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME, SYS_EPOLLERR, SYS_EPOLLHUP,
+    SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS,
+    SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_NONBLOCK,
+    SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC, SYS_O_WRONLY, SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN,
+    SYS_SOCKOPT_REUSEADDR, SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK,
+    SYS_SOCK_STREAM,
 };
 use crate::verifier::{verify_program, VerifyDiagnostic};
 
@@ -524,15 +533,61 @@ pub fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {
             | Opcode::SysOpenAt
             | Opcode::SysClose
             | Opcode::SysClockGettime
-            | Opcode::SysExit => {
+            | Opcode::SysExit
+            | Opcode::SysEpollCreate => {
                 if let Some(a) = live.get_mut(frame.in_a as usize) {
                     *a = true;
                 }
             }
-            Opcode::SysArgv | Opcode::SysRead | Opcode::SysWrite => {
+            Opcode::SysArgv
+            | Opcode::SysRead
+            | Opcode::SysWrite
+            | Opcode::SysBind
+            | Opcode::SysConnect
+            | Opcode::SysGetsockname
+            | Opcode::SysSendTo
+            | Opcode::SysRecvFrom => {
                 let (a_node, _slot) = frame.decode_in_a_u16_pair();
                 let (c_node, d_node) = frame.decode_u16_pair();
                 for n_idx in [a_node, c_node, d_node] {
+                    if let Some(slot) = live.get_mut(n_idx as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl => {
+                let (a_node, b_node) = frame.decode_in_a_u16_pair();
+                for n_idx in [a_node, b_node, frame.in_b] {
+                    if let Some(slot) = live.get_mut(n_idx as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            Opcode::SysAccept => {
+                let sentinel = u32::from(CALL_ARG_SENTINEL);
+                let (fd_node, _addr_slot) = frame.decode_in_a_u16_pair();
+                let (addr_off, flags_node) = frame.decode_u16_pair();
+                for n_idx in [fd_node, flags_node] {
+                    if let Some(slot) = live.get_mut(n_idx as usize) {
+                        *slot = true;
+                    }
+                }
+                if addr_off != sentinel {
+                    if let Some(slot) = live.get_mut(addr_off as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            Opcode::SysEpollWait => {
+                let (epfd_node, _out_slot) = frame.decode_in_a_u16_pair();
+                for n_idx in [epfd_node, frame.in_b] {
+                    if let Some(slot) = live.get_mut(n_idx as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            Opcode::SysListen => {
+                for n_idx in [frame.in_a, frame.in_b] {
                     if let Some(slot) = live.get_mut(n_idx as usize) {
                         *slot = true;
                     }
@@ -678,19 +733,79 @@ const MAX_TIER0_FDS: usize = 1024;
 /// Number of allocatable user file descriptor slots (`3..1024`).
 const MAX_TIER0_USER_FDS: usize = MAX_TIER0_FDS - 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tier0FdKind {
-    File,
+#[derive(Debug)]
+enum Tier0Socket {
+    Unbound {
+        domain: i64,
+        is_dgram: bool,
+        nonblocking: bool,
+        reuseaddr: bool,
+        nodelay: bool,
+    },
+    TcpListener {
+        listener: TcpListener,
+        local_addr: SocketAddr,
+        domain: i64,
+        nonblocking: bool,
+        nodelay: bool,
+        listening: bool,
+        pending_accepted: VecDeque<(TcpStream, SocketAddr)>,
+    },
+    TcpStream {
+        stream: TcpStream,
+        domain: i64,
+        nonblocking: bool,
+    },
+    Udp {
+        socket: UdpSocket,
+        local_addr: SocketAddr,
+        domain: i64,
+        nonblocking: bool,
+        connected: bool,
+    },
+}
+
+impl Tier0Socket {
+    const fn domain(&self) -> i64 {
+        match self {
+            Self::Unbound { domain, .. }
+            | Self::TcpListener { domain, .. }
+            | Self::TcpStream { domain, .. }
+            | Self::Udp { domain, .. } => *domain,
+        }
+    }
+
+    const fn expected_addr_len(&self) -> usize {
+        if self.domain() == SYS_AF_INET6 {
+            SYS_SOCKADDR_IN6_LEN
+        } else {
+            SYS_SOCKADDR_IN_LEN
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Tier0Epoll {
+    /// Registered target virtual FDs -> `(interested_events, user_token)`.
+    watches: BTreeMap<i64, (u32, i64)>,
+}
+
+#[derive(Debug)]
+enum Tier0FdResource {
+    File {
+        file: std::fs::File,
+        path: PathBuf,
+        is_dir: bool,
+        can_read: bool,
+        can_write: bool,
+    },
+    Socket(Tier0Socket),
+    Epoll(Tier0Epoll),
 }
 
 #[derive(Debug)]
 struct Tier0FdEntry {
-    kind: Tier0FdKind,
-    file: std::fs::File,
-    path: PathBuf,
-    is_dir: bool,
-    can_read: bool,
-    can_write: bool,
+    resource: Tier0FdResource,
 }
 
 #[derive(Debug)]
@@ -762,11 +877,58 @@ impl<'a> Tier0FdTable<'a> {
             let Some(entry) = self.entries.get(idx).and_then(Option::as_ref) else {
                 return Err(-9);
             };
-            if !entry.is_dir {
+            let Tier0FdResource::File { path, is_dir, .. } = &entry.resource else {
+                return Err(-20);
+            };
+            if !*is_dir {
                 return Err(-20);
             }
-            Ok(entry.path.join(os_path))
+            Ok(path.join(os_path))
         }
+    }
+
+    fn resolve_socket_mut(&mut self, fd: i64) -> Result<&mut Tier0Socket, i64> {
+        if fd < 0 {
+            return Err(-9); // -EBADF
+        }
+        if fd <= 2 {
+            return Err(-88); // -ENOTSOCK
+        }
+        let Ok(idx) = usize::try_from(fd - 3) else {
+            return Err(-9);
+        };
+        let Some(entry) = self.entries.get_mut(idx).and_then(Option::as_mut) else {
+            return Err(-9); // -EBADF
+        };
+        match &mut entry.resource {
+            Tier0FdResource::Socket(sock) => Ok(sock),
+            Tier0FdResource::File { .. } | Tier0FdResource::Epoll(_) => Err(-88), // -ENOTSOCK
+        }
+    }
+
+    fn has_non_listening_tcp_bound_at(&self, target: SocketAddr) -> bool {
+        self.entries.iter().flatten().any(|entry| {
+            let Tier0FdResource::Socket(Tier0Socket::TcpListener {
+                local_addr,
+                listening,
+                ..
+            }) = &entry.resource
+            else {
+                return false;
+            };
+            if *listening || local_addr.port() != target.port() {
+                return false;
+            }
+            match (*local_addr, target) {
+                (SocketAddr::V4(l), SocketAddr::V4(t)) => {
+                    l.ip() == t.ip() || l.ip().is_unspecified()
+                }
+                (SocketAddr::V6(l), SocketAddr::V6(t)) => {
+                    l.ip() == t.ip() || l.ip().is_unspecified()
+                }
+                _ => false,
+            }
+        })
     }
 
     fn close_fd(&mut self, fd: i64) -> i64 {
@@ -783,9 +945,220 @@ impl<'a> Tier0FdTable<'a> {
             return -9;
         };
         if slot.take().is_some() {
+            // Match Linux epoll semantics: closing the last reference removes fd from all epoll sets.
+            for entry in self.entries.iter_mut().flatten() {
+                if let Tier0FdResource::Epoll(ep) = &mut entry.resource {
+                    ep.watches.remove(&fd);
+                }
+            }
             0
         } else {
             -9
+        }
+    }
+}
+
+fn decode_sockaddr_for_domain(domain: i64, bytes: &[u8]) -> Result<SocketAddr, i64> {
+    if domain == SYS_AF_INET {
+        if bytes.len() != SYS_SOCKADDR_IN_LEN {
+            return Err(-22); // -EINVAL
+        }
+        let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) =
+            (bytes.first(), bytes.get(1), bytes.get(2), bytes.get(3))
+        else {
+            return Err(-22);
+        };
+        let (Some(&b4), Some(&b5), Some(&b6), Some(&b7)) =
+            (bytes.get(4), bytes.get(5), bytes.get(6), bytes.get(7))
+        else {
+            return Err(-22);
+        };
+        let family = u16::from_le_bytes([b0, b1]);
+        if i64::from(family) != SYS_AF_INET {
+            return Err(-22);
+        }
+        let port = u16::from_be_bytes([b2, b3]);
+        Ok(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(b4, b5, b6, b7),
+            port,
+        )))
+    } else if domain == SYS_AF_INET6 {
+        if bytes.len() != SYS_SOCKADDR_IN6_LEN {
+            return Err(-22); // -EINVAL
+        }
+        let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) =
+            (bytes.first(), bytes.get(1), bytes.get(2), bytes.get(3))
+        else {
+            return Err(-22);
+        };
+        let family = u16::from_le_bytes([b0, b1]);
+        if i64::from(family) != SYS_AF_INET6 {
+            return Err(-22);
+        }
+        let port = u16::from_be_bytes([b2, b3]);
+        let flow_bytes: [u8; 4] = bytes
+            .get(4..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(-22_i64)?;
+        let addr_bytes: [u8; 16] = bytes
+            .get(8..24)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(-22_i64)?;
+        let scope_bytes: [u8; 4] = bytes
+            .get(24..28)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(-22_i64)?;
+        Ok(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::from(addr_bytes),
+            port,
+            u32::from_be_bytes(flow_bytes),
+            u32::from_le_bytes(scope_bytes),
+        )))
+    } else {
+        Err(-97) // -EAFNOSUPPORT
+    }
+}
+
+fn encode_sockaddr(addr: SocketAddr, dst: &mut [u8], zero_pad_28: bool) -> usize {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let mut raw = [0u8; SYS_SOCKADDR_IN6_LEN];
+            if let Some(s) = raw.get_mut(0..2) {
+                s.copy_from_slice(&2u16.to_le_bytes());
+            }
+            if let Some(s) = raw.get_mut(2..4) {
+                s.copy_from_slice(&v4.port().to_be_bytes());
+            }
+            if let Some(s) = raw.get_mut(4..8) {
+                s.copy_from_slice(&v4.ip().octets());
+            }
+            let write_len = if zero_pad_28 {
+                SYS_SOCKADDR_IN6_LEN
+            } else {
+                SYS_SOCKADDR_IN_LEN
+            };
+            if let (Some(d), Some(src)) = (dst.get_mut(..write_len), raw.get(..write_len)) {
+                d.copy_from_slice(src);
+            }
+            SYS_SOCKADDR_IN_LEN
+        }
+        SocketAddr::V6(v6) => {
+            let mut raw = [0u8; SYS_SOCKADDR_IN6_LEN];
+            if let Some(s) = raw.get_mut(0..2) {
+                s.copy_from_slice(&10u16.to_le_bytes());
+            }
+            if let Some(s) = raw.get_mut(2..4) {
+                s.copy_from_slice(&v6.port().to_be_bytes());
+            }
+            if let Some(s) = raw.get_mut(4..8) {
+                s.copy_from_slice(&v6.flowinfo().to_be_bytes());
+            }
+            if let Some(s) = raw.get_mut(8..24) {
+                s.copy_from_slice(&v6.ip().octets());
+            }
+            if let Some(s) = raw.get_mut(24..28) {
+                s.copy_from_slice(&v6.scope_id().to_le_bytes());
+            }
+            if let Some(d) = dst.get_mut(..SYS_SOCKADDR_IN6_LEN) {
+                d.copy_from_slice(&raw);
+            }
+            SYS_SOCKADDR_IN6_LEN
+        }
+    }
+}
+
+fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 {
+    let want_in = (interested & 1) != 0;
+    match sock {
+        // Linux `tcp_poll` asserts EPOLLHUP (16) for TCP sockets in TCP_CLOSE
+        // (fresh, bound-not-listening, or after failed connect), while `datagram_poll` returns 0.
+        Tier0Socket::Unbound {
+            is_dgram: false, ..
+        } => 16,
+        Tier0Socket::Unbound { is_dgram: true, .. } => 0,
+        Tier0Socket::TcpListener {
+            listener,
+            listening,
+            nonblocking,
+            pending_accepted,
+            ..
+        } => {
+            if !*listening {
+                return 16; // EPOLLHUP (TCP_CLOSE: bound but not listening)
+            }
+            if !want_in {
+                return 0;
+            }
+            if !pending_accepted.is_empty() {
+                return 1; // EPOLLIN
+            }
+            if !*nonblocking {
+                let _ = listener.set_nonblocking(true);
+            }
+            let res = listener.accept();
+            if !*nonblocking {
+                let _ = listener.set_nonblocking(false);
+            }
+            match res {
+                Ok((stream, peer)) => {
+                    pending_accepted.push_back((stream, peer));
+                    1 // EPOLLIN
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => 0,
+                Err(_) => 8, // EPOLLERR
+            }
+        }
+        Tier0Socket::TcpStream {
+            stream,
+            nonblocking,
+            ..
+        } => {
+            if !*nonblocking {
+                let _ = stream.set_nonblocking(true);
+            }
+            let mut byte = [0u8; 1];
+            let res = stream.peek(&mut byte);
+            if !*nonblocking {
+                let _ = stream.set_nonblocking(false);
+            }
+            match res {
+                Ok(_) => {
+                    // Both available data (`Ok(n > 0)`) and peer TCP FIN (`Ok(0)` in TCP_CLOSE_WAIT)
+                    // assert EPOLLIN (1) on Linux `tcp_poll`.
+                    if want_in {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => 0,
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                    (if want_in { 1 } else { 0 }) | 8 | 16
+                }
+                Err(_) => 8, // EPOLLERR
+            }
+        }
+        Tier0Socket::Udp {
+            socket,
+            nonblocking,
+            ..
+        } => {
+            if !want_in {
+                return 0;
+            }
+            if !*nonblocking {
+                let _ = socket.set_nonblocking(true);
+            }
+            let mut byte = [0u8; 1];
+            let res = socket.peek_from(&mut byte);
+            if !*nonblocking {
+                let _ = socket.set_nonblocking(false);
+            }
+            match res {
+                Ok(_) => 1, // EPOLLIN
+                Err(e) if e.kind() == ErrorKind::WouldBlock => 0,
+                Err(_) => 8, // EPOLLERR
+            }
         }
     }
 }
@@ -1023,12 +1396,13 @@ fn eval_sys_op_tier0<'a>(
             let fd = fd_table.insert_at(
                 free_slot,
                 Tier0FdEntry {
-                    kind: Tier0FdKind::File,
-                    file,
-                    path: stored_path,
-                    is_dir,
-                    can_read: acc == SYS_O_RDONLY || acc == SYS_O_RDWR,
-                    can_write: acc == SYS_O_WRONLY || acc == SYS_O_RDWR,
+                    resource: Tier0FdResource::File {
+                        file,
+                        path: stored_path,
+                        is_dir,
+                        can_read: acc == SYS_O_RDONLY || acc == SYS_O_RDWR,
+                        can_write: acc == SYS_O_WRONLY || acc == SYS_O_RDWR,
+                    },
                 },
             );
             Ok(SysEvalOutcome::Value(fd))
@@ -1078,18 +1452,6 @@ fn eval_sys_op_tier0<'a>(
             let Some(entry) = fd_table.entries.get_mut(idx).and_then(Option::as_mut) else {
                 return Ok(SysEvalOutcome::Value(-9)); // -EBADF
             };
-            let kind_cap_ok = match entry.kind {
-                Tier0FdKind::File => (program.capability_mask & CAP_FS_READ) != 0,
-            };
-            if !kind_cap_ok {
-                return Ok(SysEvalOutcome::Value(-1)); // -EPERM
-            }
-            if !entry.can_read {
-                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
-            }
-            if entry.is_dir {
-                return Ok(SysEvalOutcome::Value(-21)); // -EISDIR
-            }
             let Some(dst) = buf.get_mut(start..end) else {
                 return Err(ExecError::RegionBoundsOutOfRange {
                     node_idx,
@@ -1098,9 +1460,60 @@ fn eval_sys_op_tier0<'a>(
                     len: buf.len(),
                 });
             };
-            match entry.file.read(dst) {
-                Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
-                Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+            match &mut entry.resource {
+                Tier0FdResource::File {
+                    file,
+                    is_dir,
+                    can_read,
+                    ..
+                } => {
+                    if (program.capability_mask & CAP_FS_READ) == 0 {
+                        return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+                    }
+                    if !*can_read {
+                        return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+                    }
+                    if *is_dir {
+                        return Ok(SysEvalOutcome::Value(-21)); // -EISDIR
+                    }
+                    match file.read(dst) {
+                        Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
+                        Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    }
+                }
+                Tier0FdResource::Socket(sock) => {
+                    if (program.capability_mask & CAP_NET) == 0 {
+                        return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+                    }
+                    match sock {
+                        Tier0Socket::TcpStream { stream, .. } => match stream.read(dst) {
+                            Ok(n) => {
+                                Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)))
+                            }
+                            Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                        },
+                        Tier0Socket::Udp { socket, .. } => match socket.recv(dst) {
+                            Ok(n) => {
+                                Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)))
+                            }
+                            Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                        },
+                        Tier0Socket::Unbound {
+                            is_dgram: true,
+                            nonblocking: true,
+                            ..
+                        } => Ok(SysEvalOutcome::Value(-11)), // -EAGAIN
+                        Tier0Socket::Unbound { .. } | Tier0Socket::TcpListener { .. } => {
+                            Ok(SysEvalOutcome::Value(-107)) // -ENOTCONN
+                        }
+                    }
+                }
+                Tier0FdResource::Epoll(_) => {
+                    if (program.capability_mask & CAP_NET) == 0 {
+                        return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+                    }
+                    Ok(SysEvalOutcome::Value(-22)) // -EINVAL
+                }
             }
         }
         Opcode::SysWrite => {
@@ -1153,18 +1566,59 @@ fn eval_sys_op_tier0<'a>(
             let Some(entry) = fd_table.entries.get_mut(idx).and_then(Option::as_mut) else {
                 return Ok(SysEvalOutcome::Value(-9)); // -EBADF
             };
-            let kind_cap_ok = match entry.kind {
-                Tier0FdKind::File => (program.capability_mask & CAP_FS_WRITE) != 0,
-            };
-            if !kind_cap_ok {
-                return Ok(SysEvalOutcome::Value(-1)); // -EPERM
-            }
-            if !entry.can_write {
-                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
-            }
-            match entry.file.write(src) {
-                Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
-                Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+            match &mut entry.resource {
+                Tier0FdResource::File {
+                    file, can_write, ..
+                } => {
+                    if (program.capability_mask & CAP_FS_WRITE) == 0 {
+                        return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+                    }
+                    if !*can_write {
+                        return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+                    }
+                    match file.write(src) {
+                        Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
+                        Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    }
+                }
+                Tier0FdResource::Socket(sock) => {
+                    if (program.capability_mask & CAP_NET) == 0 {
+                        return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+                    }
+                    match sock {
+                        Tier0Socket::TcpStream { stream, .. } => match stream.write(src) {
+                            Ok(n) => {
+                                Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)))
+                            }
+                            Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                        },
+                        Tier0Socket::Udp {
+                            socket,
+                            connected: true,
+                            ..
+                        } => match socket.send(src) {
+                            Ok(n) => {
+                                Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)))
+                            }
+                            Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                        },
+                        Tier0Socket::Udp {
+                            connected: false, ..
+                        }
+                        | Tier0Socket::Unbound { is_dgram: true, .. } => {
+                            Ok(SysEvalOutcome::Value(-89)) // -EDESTADDRREQ
+                        }
+                        Tier0Socket::Unbound { .. } | Tier0Socket::TcpListener { .. } => {
+                            Ok(SysEvalOutcome::Value(-32)) // -EPIPE
+                        }
+                    }
+                }
+                Tier0FdResource::Epoll(_) => {
+                    if (program.capability_mask & CAP_NET) == 0 {
+                        return Ok(SysEvalOutcome::Value(-1)); // -EPERM
+                    }
+                    Ok(SysEvalOutcome::Value(-22)) // -EINVAL
+                }
             }
         }
         Opcode::SysClose => {
@@ -1268,7 +1722,10 @@ fn eval_sys_op_tier0<'a>(
                 let Some(entry) = fd_table.entries.get(idx).and_then(Option::as_ref) else {
                     return Ok(SysEvalOutcome::Value(-9)); // -EBADF
                 };
-                entry.file.metadata()
+                let Tier0FdResource::File { file, .. } = &entry.resource else {
+                    return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+                };
+                file.metadata()
             };
 
             let meta = match meta_res {
@@ -1306,6 +1763,1013 @@ fn eval_sys_op_tier0<'a>(
         Opcode::SysExit => {
             let code = get_i64(frame.in_a)?;
             Ok(SysEvalOutcome::Exit(clamp_sys_exit_code(code)))
+        }
+        Opcode::SysSocket => {
+            let (domain_node, type_node) = frame.decode_in_a_u16_pair();
+            let domain = get_i64(domain_node)?;
+            let sock_type = get_i64(type_node)?;
+            let flags = get_i64(frame.in_b)?;
+
+            if domain != SYS_AF_INET && domain != SYS_AF_INET6 {
+                return Ok(SysEvalOutcome::Value(-97)); // -EAFNOSUPPORT
+            }
+            if (flags & !ALLOWED_SOCK_FLAGS) != 0 {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            let base_type = sock_type & !ALLOWED_SOCK_FLAGS;
+            if base_type != SYS_SOCK_STREAM && base_type != SYS_SOCK_DGRAM {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            let Some(free_slot) = fd_table.first_free_slot() else {
+                return Ok(SysEvalOutcome::Value(-24)); // -EMFILE
+            };
+            let effective_flags = (sock_type & ALLOWED_SOCK_FLAGS) | flags;
+            let nonblocking = (effective_flags & SYS_SOCK_NONBLOCK) != 0;
+            let vfd = fd_table.insert_at(
+                free_slot,
+                Tier0FdEntry {
+                    resource: Tier0FdResource::Socket(Tier0Socket::Unbound {
+                        domain,
+                        is_dgram: base_type == SYS_SOCK_DGRAM,
+                        nonblocking,
+                        reuseaddr: false,
+                        nodelay: false,
+                    }),
+                },
+            );
+            Ok(SysEvalOutcome::Value(vfd))
+        }
+        Opcode::SysSetsockopt => {
+            let (fd_node, opt_kind_node) = frame.decode_in_a_u16_pair();
+            let fd = get_i64(fd_node)?;
+            let opt_kind = get_i64(opt_kind_node)?;
+            let val = get_i64(frame.in_b)?;
+
+            let sock = match fd_table.resolve_socket_mut(fd) {
+                Ok(s) => s,
+                Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+            };
+            let enable = val != 0;
+            match opt_kind {
+                SYS_SOCKOPT_REUSEADDR => {
+                    if let Tier0Socket::Unbound { reuseaddr, .. } = sock {
+                        *reuseaddr = enable;
+                    }
+                    Ok(SysEvalOutcome::Value(0))
+                }
+                SYS_SOCKOPT_TCP_NODELAY => match sock {
+                    Tier0Socket::Unbound { is_dgram: true, .. } | Tier0Socket::Udp { .. } => {
+                        Ok(SysEvalOutcome::Value(-95)) // -EOPNOTSUPP
+                    }
+                    Tier0Socket::Unbound { nodelay, .. }
+                    | Tier0Socket::TcpListener { nodelay, .. } => {
+                        *nodelay = enable;
+                        Ok(SysEvalOutcome::Value(0))
+                    }
+                    Tier0Socket::TcpStream { stream, .. } => match stream.set_nodelay(enable) {
+                        Ok(()) => Ok(SysEvalOutcome::Value(0)),
+                        Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    },
+                },
+                _ => Ok(SysEvalOutcome::Value(-92)), // -ENOPROTOOPT
+            }
+        }
+        Opcode::SysBind => {
+            let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off_node, addr_len_node) = frame.decode_u16_pair();
+            let fd = get_i64(fd_node)?;
+            let addr_off = get_i64(addr_off_node)?;
+            let addr_len = get_i64(addr_len_node)?;
+
+            let addr_bytes: Vec<u8> = {
+                let region = regions
+                    .get(addr_slot as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: addr_slot })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (start, end) =
+                    check_region_slice_bounds(node_idx, addr_slot, addr_off, addr_len, buf.len())?;
+                buf.get(start..end)
+                    .ok_or(ExecError::RegionBoundsOutOfRange {
+                        node_idx,
+                        slot: addr_slot,
+                        index: addr_off,
+                        len: buf.len(),
+                    })?
+                    .to_vec()
+            };
+
+            let sock = match fd_table.resolve_socket_mut(fd) {
+                Ok(s) => s,
+                Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+            };
+            let target_addr = match decode_sockaddr_for_domain(sock.domain(), &addr_bytes) {
+                Ok(a) => a,
+                Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+            };
+            let Tier0Socket::Unbound {
+                domain,
+                is_dgram,
+                nonblocking,
+                nodelay,
+                ..
+            } = *sock
+            else {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL (already bound)
+            };
+
+            if is_dgram {
+                let udp = match UdpSocket::bind(target_addr) {
+                    Ok(u) => u,
+                    Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                };
+                if let Err(e) = udp.set_nonblocking(nonblocking) {
+                    return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                }
+                let local_addr = match udp.local_addr() {
+                    Ok(a) => a,
+                    Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                };
+                *sock = Tier0Socket::Udp {
+                    socket: udp,
+                    local_addr,
+                    domain,
+                    nonblocking,
+                    connected: false,
+                };
+            } else {
+                let listener = match TcpListener::bind(target_addr) {
+                    Ok(l) => l,
+                    Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                };
+                if let Err(e) = listener.set_nonblocking(nonblocking) {
+                    return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                }
+                let local_addr = match listener.local_addr() {
+                    Ok(a) => a,
+                    Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                };
+                *sock = Tier0Socket::TcpListener {
+                    listener,
+                    local_addr,
+                    domain,
+                    nonblocking,
+                    nodelay,
+                    listening: false,
+                    pending_accepted: VecDeque::new(),
+                };
+            }
+            Ok(SysEvalOutcome::Value(0))
+        }
+        Opcode::SysListen => {
+            let fd = get_i64(frame.in_a)?;
+            let _backlog = get_i64(frame.in_b)?;
+            let sock = match fd_table.resolve_socket_mut(fd) {
+                Ok(s) => s,
+                Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+            };
+            match sock {
+                Tier0Socket::TcpListener { listening, .. } => {
+                    *listening = true;
+                    Ok(SysEvalOutcome::Value(0))
+                }
+                Tier0Socket::Unbound {
+                    domain,
+                    is_dgram: false,
+                    nonblocking,
+                    nodelay,
+                    ..
+                } => {
+                    let any_addr = if *domain == SYS_AF_INET6 {
+                        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+                    } else {
+                        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                    };
+                    let listener = match TcpListener::bind(any_addr) {
+                        Ok(l) => l,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    };
+                    if let Err(e) = listener.set_nonblocking(*nonblocking) {
+                        return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                    }
+                    let local_addr = match listener.local_addr() {
+                        Ok(a) => a,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    };
+                    *sock = Tier0Socket::TcpListener {
+                        listener,
+                        local_addr,
+                        domain: *domain,
+                        nonblocking: *nonblocking,
+                        nodelay: *nodelay,
+                        listening: true,
+                        pending_accepted: VecDeque::new(),
+                    };
+                    Ok(SysEvalOutcome::Value(0))
+                }
+                Tier0Socket::Unbound { is_dgram: true, .. } | Tier0Socket::Udp { .. } => {
+                    Ok(SysEvalOutcome::Value(-95)) // -EOPNOTSUPP
+                }
+                Tier0Socket::TcpStream { .. } => Ok(SysEvalOutcome::Value(-22)), // -EINVAL
+            }
+        }
+        Opcode::SysAccept => {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let (fd_node, addr_slot_raw) = frame.decode_in_a_u16_pair();
+            let (addr_off_node, flags_node) = frame.decode_u16_pair();
+            let fd = get_i64(fd_node)?;
+            let flags = get_i64(flags_node)?;
+
+            let addr_dest = if addr_slot_raw == sentinel {
+                None
+            } else {
+                let addr_off = get_i64(addr_off_node)?;
+                let region = regions
+                    .get(addr_slot_raw as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed {
+                        slot: addr_slot_raw,
+                    })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (start, _end) = check_region_slice_bounds(
+                    node_idx,
+                    addr_slot_raw,
+                    addr_off,
+                    i64::try_from(SYS_SOCKADDR_IN6_LEN).unwrap_or(28),
+                    buf.len(),
+                )?;
+                Some((addr_slot_raw, start))
+            };
+
+            if (flags & !ALLOWED_SOCK_FLAGS) != 0 {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            let (accepted_stream, peer_addr, domain, inherited_nodelay) = {
+                let sock = match fd_table.resolve_socket_mut(fd) {
+                    Ok(s) => s,
+                    Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+                };
+                match sock {
+                    Tier0Socket::TcpListener {
+                        listening: true, ..
+                    } => {}
+                    Tier0Socket::Unbound { is_dgram: true, .. } | Tier0Socket::Udp { .. } => {
+                        return Ok(SysEvalOutcome::Value(-95)); // -EOPNOTSUPP
+                    }
+                    Tier0Socket::TcpListener {
+                        listening: false, ..
+                    }
+                    | Tier0Socket::Unbound { .. }
+                    | Tier0Socket::TcpStream { .. } => {
+                        return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+                    }
+                }
+                if fd_table.first_free_slot().is_none() {
+                    return Ok(SysEvalOutcome::Value(-24)); // -EMFILE
+                }
+                let sock = match fd_table.resolve_socket_mut(fd) {
+                    Ok(s) => s,
+                    Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+                };
+                match sock {
+                    Tier0Socket::TcpListener {
+                        listener,
+                        domain,
+                        nodelay,
+                        pending_accepted,
+                        ..
+                    } => {
+                        if let Some((st, pa)) = pending_accepted.pop_front() {
+                            (st, pa, *domain, *nodelay)
+                        } else {
+                            match listener.accept() {
+                                Ok((st, pa)) => (st, pa, *domain, *nodelay),
+                                Err(e) => {
+                                    return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                                }
+                            }
+                        }
+                    }
+                    _ => return Ok(SysEvalOutcome::Value(-22)),
+                }
+            };
+
+            let child_nonblocking = (flags & SYS_SOCK_NONBLOCK) != 0;
+            if let Err(e) = accepted_stream.set_nonblocking(child_nonblocking) {
+                return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+            }
+            if inherited_nodelay {
+                let _ = accepted_stream.set_nodelay(true);
+            }
+            if let Some((slot, start)) = addr_dest {
+                let region = regions
+                    .get_mut(slot as usize)
+                    .and_then(Option::as_mut)
+                    .ok_or(ExecError::RegionAllocationFailed { slot })?;
+                let RegionStorage::U8(buf) = &mut region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                if let Some(dst) = buf.get_mut(start..start + SYS_SOCKADDR_IN6_LEN) {
+                    let _ = encode_sockaddr(peer_addr, dst, true);
+                }
+            }
+            let Some(free_slot) = fd_table.first_free_slot() else {
+                return Ok(SysEvalOutcome::Value(-24)); // -EMFILE
+            };
+            let vfd = fd_table.insert_at(
+                free_slot,
+                Tier0FdEntry {
+                    resource: Tier0FdResource::Socket(Tier0Socket::TcpStream {
+                        stream: accepted_stream,
+                        domain,
+                        nonblocking: child_nonblocking,
+                    }),
+                },
+            );
+            Ok(SysEvalOutcome::Value(vfd))
+        }
+        Opcode::SysConnect => {
+            let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off_node, addr_len_node) = frame.decode_u16_pair();
+            let fd = get_i64(fd_node)?;
+            let addr_off = get_i64(addr_off_node)?;
+            let addr_len = get_i64(addr_len_node)?;
+
+            let addr_bytes: Vec<u8> = {
+                let region = regions
+                    .get(addr_slot as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: addr_slot })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (start, end) =
+                    check_region_slice_bounds(node_idx, addr_slot, addr_off, addr_len, buf.len())?;
+                buf.get(start..end)
+                    .ok_or(ExecError::RegionBoundsOutOfRange {
+                        node_idx,
+                        slot: addr_slot,
+                        index: addr_off,
+                        len: buf.len(),
+                    })?
+                    .to_vec()
+            };
+
+            let (domain, is_tcp_connect) = {
+                let sock = match fd_table.resolve_socket_mut(fd) {
+                    Ok(s) => s,
+                    Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+                };
+                let is_tcp = matches!(
+                    sock,
+                    Tier0Socket::Unbound {
+                        is_dgram: false,
+                        ..
+                    }
+                );
+                (sock.domain(), is_tcp)
+            };
+            let target_addr = match decode_sockaddr_for_domain(domain, &addr_bytes) {
+                Ok(a) => a,
+                Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+            };
+            if is_tcp_connect && fd_table.has_non_listening_tcp_bound_at(target_addr) {
+                return Ok(SysEvalOutcome::Value(-111)); // -ECONNREFUSED
+            }
+
+            let sock = match fd_table.resolve_socket_mut(fd) {
+                Ok(s) => s,
+                Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+            };
+            match sock {
+                Tier0Socket::Unbound {
+                    domain,
+                    is_dgram: false,
+                    nonblocking,
+                    nodelay,
+                    ..
+                } => {
+                    let stream = match TcpStream::connect(target_addr) {
+                        Ok(s) => s,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    };
+                    if let Err(e) = stream.set_nonblocking(*nonblocking) {
+                        return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                    }
+                    if *nodelay {
+                        let _ = stream.set_nodelay(true);
+                    }
+                    *sock = Tier0Socket::TcpStream {
+                        stream,
+                        domain: *domain,
+                        nonblocking: *nonblocking,
+                    };
+                    Ok(SysEvalOutcome::Value(0))
+                }
+                Tier0Socket::Unbound {
+                    domain,
+                    is_dgram: true,
+                    nonblocking,
+                    ..
+                } => {
+                    let any_addr = if *domain == SYS_AF_INET6 {
+                        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+                    } else {
+                        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                    };
+                    let udp = match UdpSocket::bind(any_addr) {
+                        Ok(u) => u,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    };
+                    if let Err(e) = udp.connect(target_addr) {
+                        return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                    }
+                    if let Err(e) = udp.set_nonblocking(*nonblocking) {
+                        return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                    }
+                    let local_addr = match udp.local_addr() {
+                        Ok(a) => a,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    };
+                    *sock = Tier0Socket::Udp {
+                        socket: udp,
+                        local_addr,
+                        domain: *domain,
+                        nonblocking: *nonblocking,
+                        connected: true,
+                    };
+                    Ok(SysEvalOutcome::Value(0))
+                }
+                Tier0Socket::Udp {
+                    socket, connected, ..
+                } => match socket.connect(target_addr) {
+                    Ok(()) => {
+                        *connected = true;
+                        Ok(SysEvalOutcome::Value(0))
+                    }
+                    Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                },
+                Tier0Socket::TcpStream { .. } => Ok(SysEvalOutcome::Value(-106)), // -EISCONN
+                Tier0Socket::TcpListener { .. } => Ok(SysEvalOutcome::Value(-22)), // -EINVAL
+            }
+        }
+        Opcode::SysGetsockname => {
+            let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off_node, max_len_node) = frame.decode_u16_pair();
+            let fd = get_i64(fd_node)?;
+            let addr_off = get_i64(addr_off_node)?;
+            let max_len = get_i64(max_len_node)?;
+
+            let (start, end) = {
+                let region = regions
+                    .get(addr_slot as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: addr_slot })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                check_region_slice_bounds(node_idx, addr_slot, addr_off, max_len, buf.len())?
+            };
+
+            let (local_addr, expected_len) = {
+                let sock = match fd_table.resolve_socket_mut(fd) {
+                    Ok(s) => s,
+                    Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+                };
+                let exp = sock.expected_addr_len();
+                if end - start < exp {
+                    return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+                }
+                let addr = match sock {
+                    Tier0Socket::Unbound { domain, .. } => {
+                        if *domain == SYS_AF_INET6 {
+                            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+                        } else {
+                            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                        }
+                    }
+                    Tier0Socket::TcpListener { local_addr, .. }
+                    | Tier0Socket::Udp { local_addr, .. } => *local_addr,
+                    Tier0Socket::TcpStream { stream, .. } => match stream.local_addr() {
+                        Ok(a) => a,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    },
+                };
+                (addr, exp)
+            };
+
+            let region = regions
+                .get_mut(addr_slot as usize)
+                .and_then(Option::as_mut)
+                .ok_or(ExecError::RegionAllocationFailed { slot: addr_slot })?;
+            let RegionStorage::U8(buf) = &mut region.storage else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            if let Some(dst) = buf.get_mut(start..start + expected_len) {
+                let _ = encode_sockaddr(local_addr, dst, false);
+            }
+            Ok(SysEvalOutcome::Value(
+                i64::try_from(expected_len).unwrap_or(16),
+            ))
+        }
+        Opcode::SysSendTo => {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let Some((raw_a, raw_b)) = pending_call_args.take() else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            let addr_slot_raw = raw_a & 0xFFFF;
+            let addr_off_node = raw_a >> 16;
+            let addr_len_node = raw_b;
+
+            let (fd_node, buf_slot) = frame.decode_in_a_u16_pair();
+            let (buf_off_node, buf_len_node) = frame.decode_u16_pair();
+            let fd = get_i64(fd_node)?;
+            let buf_off = get_i64(buf_off_node)?;
+            let buf_len = get_i64(buf_len_node)?;
+
+            let payload: Vec<u8> = {
+                let region = regions
+                    .get(buf_slot as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: buf_slot })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (start, end) =
+                    check_region_slice_bounds(node_idx, buf_slot, buf_off, buf_len, buf.len())?;
+                buf.get(start..end)
+                    .ok_or(ExecError::RegionBoundsOutOfRange {
+                        node_idx,
+                        slot: buf_slot,
+                        index: buf_off,
+                        len: buf.len(),
+                    })?
+                    .to_vec()
+            };
+
+            let addr_bytes_opt: Option<Vec<u8>> = if addr_slot_raw == sentinel {
+                None
+            } else {
+                let addr_off = get_i64(addr_off_node)?;
+                let addr_len = get_i64(addr_len_node)?;
+                let region = regions
+                    .get(addr_slot_raw as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed {
+                        slot: addr_slot_raw,
+                    })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (start, end) = check_region_slice_bounds(
+                    node_idx,
+                    addr_slot_raw,
+                    addr_off,
+                    addr_len,
+                    buf.len(),
+                )?;
+                Some(
+                    buf.get(start..end)
+                        .ok_or(ExecError::RegionBoundsOutOfRange {
+                            node_idx,
+                            slot: addr_slot_raw,
+                            index: addr_off,
+                            len: buf.len(),
+                        })?
+                        .to_vec(),
+                )
+            };
+
+            let sock = match fd_table.resolve_socket_mut(fd) {
+                Ok(s) => s,
+                Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+            };
+            let target_opt = if let Some(ref ab) = addr_bytes_opt {
+                match decode_sockaddr_for_domain(sock.domain(), ab) {
+                    Ok(a) => Some(a),
+                    Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+                }
+            } else {
+                None
+            };
+
+            match (sock, target_opt) {
+                (sock_ref @ Tier0Socket::Unbound { is_dgram: true, .. }, Some(target)) => {
+                    let (domain, nonblocking) = match *sock_ref {
+                        Tier0Socket::Unbound {
+                            domain,
+                            nonblocking,
+                            ..
+                        } => (domain, nonblocking),
+                        _ => (SYS_AF_INET, false),
+                    };
+                    let any_addr = if domain == SYS_AF_INET6 {
+                        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
+                    } else {
+                        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                    };
+                    let udp = match UdpSocket::bind(any_addr) {
+                        Ok(u) => u,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    };
+                    if let Err(e) = udp.set_nonblocking(nonblocking) {
+                        return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                    }
+                    let local_addr = match udp.local_addr() {
+                        Ok(a) => a,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    };
+                    let res = udp.send_to(&payload, target);
+                    *sock_ref = Tier0Socket::Udp {
+                        socket: udp,
+                        local_addr,
+                        domain,
+                        nonblocking,
+                        connected: false,
+                    };
+                    match res {
+                        Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
+                        Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    }
+                }
+                (Tier0Socket::Udp { socket, .. }, Some(target)) => {
+                    match socket.send_to(&payload, target) {
+                        Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
+                        Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    }
+                }
+                (
+                    Tier0Socket::Udp {
+                        socket,
+                        connected: true,
+                        ..
+                    },
+                    None,
+                ) => match socket.send(&payload) {
+                    Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
+                    Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                },
+                (
+                    Tier0Socket::Udp {
+                        connected: false, ..
+                    }
+                    | Tier0Socket::Unbound { is_dgram: true, .. },
+                    None,
+                ) => Ok(SysEvalOutcome::Value(-89)), // -EDESTADDRREQ
+                (Tier0Socket::TcpStream { stream, .. }, _) => match stream.write(&payload) {
+                    Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
+                    Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                },
+                (Tier0Socket::Unbound { .. } | Tier0Socket::TcpListener { .. }, _) => {
+                    Ok(SysEvalOutcome::Value(-107)) // -ENOTCONN
+                }
+            }
+        }
+        Opcode::SysRecvFrom => {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let Some((raw_a, raw_b)) = pending_call_args.take() else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            let addr_slot_raw = raw_a & 0xFFFF;
+            let addr_off_node = raw_a >> 16;
+            let addr_max_len_node = raw_b;
+
+            let (fd_node, buf_slot) = frame.decode_in_a_u16_pair();
+            let (buf_off_node, buf_len_node) = frame.decode_u16_pair();
+            let fd = get_i64(fd_node)?;
+            let buf_off = get_i64(buf_off_node)?;
+            let buf_len = get_i64(buf_len_node)?;
+
+            let (buf_start, buf_end) = {
+                let region = regions
+                    .get(buf_slot as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: buf_slot })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                check_region_slice_bounds(node_idx, buf_slot, buf_off, buf_len, buf.len())?
+            };
+
+            let addr_dest = if addr_slot_raw == sentinel {
+                None
+            } else {
+                let addr_off = get_i64(addr_off_node)?;
+                let addr_max_len = get_i64(addr_max_len_node)?;
+                let region = regions
+                    .get(addr_slot_raw as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed {
+                        slot: addr_slot_raw,
+                    })?;
+                let RegionStorage::U8(buf) = &region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (a_start, a_end) = check_region_slice_bounds(
+                    node_idx,
+                    addr_slot_raw,
+                    addr_off,
+                    addr_max_len,
+                    buf.len(),
+                )?;
+                Some((addr_slot_raw, a_start, a_end - a_start))
+            };
+
+            let mut recv_buf = vec![0u8; buf_end - buf_start];
+            let (n_read, peer_opt, expected_addr_len) = {
+                let sock = match fd_table.resolve_socket_mut(fd) {
+                    Ok(s) => s,
+                    Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+                };
+                let exp_len = sock.expected_addr_len();
+                if let Some((_, _, cap)) = addr_dest {
+                    if cap < exp_len {
+                        return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+                    }
+                }
+                match sock {
+                    Tier0Socket::Udp { socket, .. } => match socket.recv_from(&mut recv_buf) {
+                        Ok((n, peer)) => (n, Some(peer), exp_len),
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    },
+                    Tier0Socket::TcpStream { stream, .. } => match stream.read(&mut recv_buf) {
+                        Ok(n) => (n, stream.peer_addr().ok(), exp_len),
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    },
+                    Tier0Socket::Unbound {
+                        is_dgram: true,
+                        nonblocking: true,
+                        ..
+                    } => return Ok(SysEvalOutcome::Value(-11)), // -EAGAIN
+                    Tier0Socket::Unbound { .. } | Tier0Socket::TcpListener { .. } => {
+                        return Ok(SysEvalOutcome::Value(-107)); // -ENOTCONN
+                    }
+                }
+            };
+
+            {
+                let region = regions
+                    .get_mut(buf_slot as usize)
+                    .and_then(Option::as_mut)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: buf_slot })?;
+                let RegionStorage::U8(buf) = &mut region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                if let (Some(dst), Some(src)) = (
+                    buf.get_mut(buf_start..buf_start + n_read),
+                    recv_buf.get(..n_read),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+            if let (Some((a_slot, a_start, _)), Some(peer)) = (addr_dest, peer_opt) {
+                let region = regions
+                    .get_mut(a_slot as usize)
+                    .and_then(Option::as_mut)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: a_slot })?;
+                let RegionStorage::U8(buf) = &mut region.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                if let Some(dst) = buf.get_mut(a_start..a_start + expected_addr_len) {
+                    let _ = encode_sockaddr(peer, dst, false);
+                }
+            }
+            Ok(SysEvalOutcome::Value(
+                i64::try_from(n_read).unwrap_or(i64::MAX),
+            ))
+        }
+        Opcode::SysEpollCreate => {
+            let flags = get_i64(frame.in_a)?;
+            if (flags & !ALLOWED_EPOLL_CREATE_FLAGS) != 0 {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            let Some(free_slot) = fd_table.first_free_slot() else {
+                return Ok(SysEvalOutcome::Value(-24)); // -EMFILE
+            };
+            let vfd = fd_table.insert_at(
+                free_slot,
+                Tier0FdEntry {
+                    resource: Tier0FdResource::Epoll(Tier0Epoll::default()),
+                },
+            );
+            Ok(SysEvalOutcome::Value(vfd))
+        }
+        Opcode::SysEpollCtl => {
+            let Some((events_node, token_node)) = pending_call_args.take() else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            let (epfd_node, op_node) = frame.decode_in_a_u16_pair();
+            let epfd = get_i64(epfd_node)?;
+            let op = get_i64(op_node)?;
+            let fd = get_i64(frame.in_b)?;
+            let events = get_i64(events_node)?;
+            let token = get_i64(token_node)?;
+
+            // Validate epfd
+            if epfd < 0 {
+                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+            }
+            if epfd <= 2 {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            let Ok(ep_idx) = usize::try_from(epfd - 3) else {
+                return Ok(SysEvalOutcome::Value(-9));
+            };
+            match fd_table.entries.get(ep_idx).and_then(Option::as_ref) {
+                None => return Ok(SysEvalOutcome::Value(-9)), // -EBADF
+                Some(entry) if !matches!(entry.resource, Tier0FdResource::Epoll(_)) => {
+                    return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+                }
+                Some(_) => {}
+            }
+
+            // Validate target fd
+            if fd < 0 {
+                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+            }
+            if fd <= 2 || fd == epfd {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            let Ok(fd_idx) = usize::try_from(fd - 3) else {
+                return Ok(SysEvalOutcome::Value(-9));
+            };
+            match fd_table.entries.get(fd_idx).and_then(Option::as_ref) {
+                None => return Ok(SysEvalOutcome::Value(-9)), // -EBADF
+                Some(entry) if !matches!(entry.resource, Tier0FdResource::Socket(_)) => {
+                    return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+                }
+                Some(_) => {}
+            }
+
+            if op != SYS_EPOLL_CTL_ADD && op != SYS_EPOLL_CTL_DEL && op != SYS_EPOLL_CTL_MOD {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            if op != SYS_EPOLL_CTL_DEL && (events & !ALLOWED_EPOLL_EVENTS) != 0 {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+
+            let Some(ep_entry) = fd_table.entries.get_mut(ep_idx).and_then(Option::as_mut) else {
+                return Ok(SysEvalOutcome::Value(-9));
+            };
+            let Tier0FdResource::Epoll(ep) = &mut ep_entry.resource else {
+                return Ok(SysEvalOutcome::Value(-22));
+            };
+            #[expect(
+                clippy::cast_sign_loss,
+                clippy::cast_possible_truncation,
+                reason = "events masked to ALLOWED_EPOLL_EVENTS (0x19)"
+            )]
+            let events_u32 = events as u32;
+            let ret = match op {
+                SYS_EPOLL_CTL_ADD => {
+                    if let std::collections::btree_map::Entry::Vacant(e) = ep.watches.entry(fd) {
+                        e.insert((events_u32, token));
+                        0
+                    } else {
+                        -17 // -EEXIST
+                    }
+                }
+                SYS_EPOLL_CTL_DEL => {
+                    if ep.watches.remove(&fd).is_some() {
+                        0
+                    } else {
+                        -2 // -ENOENT
+                    }
+                }
+                SYS_EPOLL_CTL_MOD => {
+                    if let Some(slot) = ep.watches.get_mut(&fd) {
+                        *slot = (events_u32, token);
+                        0
+                    } else {
+                        -2 // -ENOENT
+                    }
+                }
+                _ => -22,
+            };
+            Ok(SysEvalOutcome::Value(ret))
+        }
+        Opcode::SysEpollWait => {
+            let Some((max_events_node, timeout_ms_node)) = pending_call_args.take() else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            let (epfd_node, out_slot) = frame.decode_in_a_u16_pair();
+            let epfd = get_i64(epfd_node)?;
+            let out_off = get_i64(frame.in_b)?;
+            let max_events = get_i64(max_events_node)?;
+            let timeout_ms = get_i64(timeout_ms_node)?;
+
+            if !(1..=SYS_EPOLL_MAX_EVENTS).contains(&max_events) {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            let out_start = {
+                let out_reg = regions
+                    .get(out_slot as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: out_slot })?;
+                let RegionStorage::I64(out_vec) = &out_reg.storage else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let (s, _e) = check_region_slice_bounds(
+                    node_idx,
+                    out_slot,
+                    out_off,
+                    max_events.saturating_mul(2),
+                    out_vec.len(),
+                )?;
+                s
+            };
+
+            if epfd < 0 {
+                return Ok(SysEvalOutcome::Value(-9)); // -EBADF
+            }
+            if epfd <= 2 {
+                return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+            }
+            let Ok(ep_idx) = usize::try_from(epfd - 3) else {
+                return Ok(SysEvalOutcome::Value(-9));
+            };
+            let watches: Vec<(i64, u32, i64)> =
+                match fd_table.entries.get(ep_idx).and_then(Option::as_ref) {
+                    None => return Ok(SysEvalOutcome::Value(-9)), // -EBADF
+                    Some(entry) => {
+                        let Tier0FdResource::Epoll(ep) = &entry.resource else {
+                            return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
+                        };
+                        ep.watches
+                            .iter()
+                            .map(|(&wfd, &(ev, tok))| (wfd, ev, tok))
+                            .collect()
+                    }
+                };
+
+            let batch_cap = usize::try_from(max_events.min(64)).unwrap_or(64);
+            let deadline = if timeout_ms > 0 {
+                #[expect(clippy::cast_sign_loss, reason = "timeout_ms > 0 checked above")]
+                let ms = timeout_ms as u64;
+                Instant::now().checked_add(Duration::from_millis(ms))
+            } else {
+                None
+            };
+
+            let mut ready: Vec<(i64, i64)> = Vec::new();
+            loop {
+                ready.clear();
+                for &(wfd, interested, token) in &watches {
+                    if ready.len() >= batch_cap {
+                        break;
+                    }
+                    let Ok(w_idx) = usize::try_from(wfd - 3) else {
+                        continue;
+                    };
+                    if let Some(entry) = fd_table.entries.get_mut(w_idx).and_then(Option::as_mut) {
+                        if let Tier0FdResource::Socket(sock) = &mut entry.resource {
+                            let ev = probe_tier0_socket_readiness(sock, interested);
+                            let masked = ev
+                                & (interested
+                                    | u32::try_from(SYS_EPOLLERR | SYS_EPOLLHUP).unwrap_or(24));
+                            if masked != 0 {
+                                ready.push((i64::from(masked), token));
+                            }
+                        }
+                    }
+                }
+                if !ready.is_empty() || timeout_ms == 0 {
+                    break;
+                }
+                if let Some(dl) = deadline {
+                    let now = Instant::now();
+                    if now >= dl {
+                        break;
+                    }
+                    let rem = dl.saturating_duration_since(now);
+                    std::thread::sleep(rem.min(Duration::from_millis(1)));
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+
+            let out_reg = regions
+                .get_mut(out_slot as usize)
+                .and_then(Option::as_mut)
+                .ok_or(ExecError::RegionAllocationFailed { slot: out_slot })?;
+            let RegionStorage::I64(out_vec) = &mut out_reg.storage else {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            };
+            for (i, &(ev, tok)) in ready.iter().enumerate() {
+                if let Some(slot_ev) = out_vec.get_mut(out_start + i * 2) {
+                    *slot_ev = ev;
+                }
+                if let Some(slot_tok) = out_vec.get_mut(out_start + i * 2 + 1) {
+                    *slot_tok = tok;
+                }
+            }
+            Ok(SysEvalOutcome::Value(
+                i64::try_from(ready.len()).unwrap_or(i64::MAX),
+            ))
         }
         _ => Err(ExecError::InvalidOperandState(node_idx)),
     }
@@ -2757,7 +4221,19 @@ fn eval_functions_tier0<'a>(
                 | Opcode::SysClose
                 | Opcode::SysStat
                 | Opcode::SysClockGettime
-                | Opcode::SysExit => {
+                | Opcode::SysExit
+                | Opcode::SysSocket
+                | Opcode::SysSetsockopt
+                | Opcode::SysBind
+                | Opcode::SysListen
+                | Opcode::SysAccept
+                | Opcode::SysConnect
+                | Opcode::SysGetsockname
+                | Opcode::SysSendTo
+                | Opcode::SysRecvFrom
+                | Opcode::SysEpollCreate
+                | Opcode::SysEpollCtl
+                | Opcode::SysEpollWait => {
                     match eval_sys_op_tier0(
                         program,
                         frame,
@@ -3433,7 +4909,19 @@ fn eval_structured_tier0_with_io<'a>(
             | Opcode::SysClose
             | Opcode::SysStat
             | Opcode::SysClockGettime
-            | Opcode::SysExit => {
+            | Opcode::SysExit
+            | Opcode::SysSocket
+            | Opcode::SysSetsockopt
+            | Opcode::SysBind
+            | Opcode::SysListen
+            | Opcode::SysAccept
+            | Opcode::SysConnect
+            | Opcode::SysGetsockname
+            | Opcode::SysSendTo
+            | Opcode::SysRecvFrom
+            | Opcode::SysEpollCreate
+            | Opcode::SysEpollCtl
+            | Opcode::SysEpollWait => {
                 match eval_sys_op_tier0(
                     program,
                     frame,
@@ -3925,7 +5413,19 @@ fn eval_node_tier0<'a>(
         | Opcode::SysClose
         | Opcode::SysStat
         | Opcode::SysClockGettime
-        | Opcode::SysExit => Err(ExecError::UnsupportedInColumnarTier),
+        | Opcode::SysExit
+        | Opcode::SysSocket
+        | Opcode::SysSetsockopt
+        | Opcode::SysBind
+        | Opcode::SysListen
+        | Opcode::SysAccept
+        | Opcode::SysConnect
+        | Opcode::SysGetsockname
+        | Opcode::SysSendTo
+        | Opcode::SysRecvFrom
+        | Opcode::SysEpollCreate
+        | Opcode::SysEpollCtl
+        | Opcode::SysEpollWait => Err(ExecError::UnsupportedInColumnarTier),
     }
 }
 
@@ -4599,7 +6099,19 @@ fn build_l1_tile_plan(program: &RulProgram, live: &[bool]) -> Option<L1TilePlan>
             | Opcode::SysClose
             | Opcode::SysStat
             | Opcode::SysClockGettime
-            | Opcode::SysExit => return None,
+            | Opcode::SysExit
+            | Opcode::SysSocket
+            | Opcode::SysSetsockopt
+            | Opcode::SysBind
+            | Opcode::SysListen
+            | Opcode::SysAccept
+            | Opcode::SysConnect
+            | Opcode::SysGetsockname
+            | Opcode::SysSendTo
+            | Opcode::SysRecvFrom
+            | Opcode::SysEpollCreate
+            | Opcode::SysEpollCtl
+            | Opcode::SysEpollWait => return None,
         };
         if let Some(slot) = phases.get_mut(idx) {
             *slot = phase;

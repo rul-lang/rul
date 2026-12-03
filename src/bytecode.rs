@@ -137,6 +137,49 @@ pub const SYS_CLOCK_MONOTONIC: i64 = 1;
 /// Maximum byte buffer size (including NUL terminator) for OS paths in `SysOpenAt` and `SysStat`.
 pub const SYS_MAX_PATH_BYTES: usize = 4096;
 
+/// Linux `AF_INET` (`2`) IPv4 address family for `SysSocket` and `sockaddr_in`.
+pub const SYS_AF_INET: i64 = 2;
+/// Linux `AF_INET6` (`10`) IPv6 address family for `SysSocket` and `sockaddr_in6`.
+pub const SYS_AF_INET6: i64 = 10;
+/// Linux `SOCK_STREAM` (`1`) TCP socket type for `SysSocket`.
+pub const SYS_SOCK_STREAM: i64 = 1;
+/// Linux `SOCK_DGRAM` (`2`) UDP socket type for `SysSocket`.
+pub const SYS_SOCK_DGRAM: i64 = 2;
+/// Linux `SOCK_NONBLOCK` (`0x800`) flag for `SysSocket` and `SysAccept`.
+pub const SYS_SOCK_NONBLOCK: i64 = 0x800;
+/// Linux `SOCK_CLOEXEC` (`0x80000`) flag for `SysSocket` and `SysAccept` (always OR-ed automatically).
+pub const SYS_SOCK_CLOEXEC: i64 = 0x80000;
+/// Bitmask of all socket creation/accept flags permitted by `SysSocket` and `SysAccept`.
+pub const ALLOWED_SOCK_FLAGS: i64 = SYS_SOCK_NONBLOCK | SYS_SOCK_CLOEXEC;
+/// Portable `SysSetsockopt` option kind: `SO_REUSEADDR` (`1`).
+pub const SYS_SOCKOPT_REUSEADDR: i64 = 1;
+/// Portable `SysSetsockopt` option kind: `TCP_NODELAY` (`2`).
+pub const SYS_SOCKOPT_TCP_NODELAY: i64 = 2;
+/// Canonical byte length of Linux `struct sockaddr_in` (`AF_INET`).
+pub const SYS_SOCKADDR_IN_LEN: usize = 16;
+/// Canonical byte length of Linux `struct sockaddr_in6` (`AF_INET6`).
+pub const SYS_SOCKADDR_IN6_LEN: usize = 28;
+/// Linux `EPOLL_CLOEXEC` (`0x80000`) flag for `SysEpollCreate` (always OR-ed automatically).
+pub const SYS_EPOLL_CLOEXEC: i64 = 0x80000;
+/// Bitmask of all flags permitted by `SysEpollCreate`.
+pub const ALLOWED_EPOLL_CREATE_FLAGS: i64 = SYS_EPOLL_CLOEXEC;
+/// Linux `EPOLL_CTL_ADD` (`1`) operation for `SysEpollCtl`.
+pub const SYS_EPOLL_CTL_ADD: i64 = 1;
+/// Linux `EPOLL_CTL_DEL` (`2`) operation for `SysEpollCtl`.
+pub const SYS_EPOLL_CTL_DEL: i64 = 2;
+/// Linux `EPOLL_CTL_MOD` (`3`) operation for `SysEpollCtl`.
+pub const SYS_EPOLL_CTL_MOD: i64 = 3;
+/// Linux `EPOLLIN` (`1`) readiness bit for `SysEpollCtl` / `SysEpollWait`.
+pub const SYS_EPOLLIN: i64 = 1;
+/// Linux `EPOLLERR` (`8`) readiness bit for `SysEpollCtl` / `SysEpollWait`.
+pub const SYS_EPOLLERR: i64 = 8;
+/// Linux `EPOLLHUP` (`16`) readiness bit for `SysEpollCtl` / `SysEpollWait`.
+pub const SYS_EPOLLHUP: i64 = 16;
+/// Bitmask of all readiness event bits permitted by `SysEpollCtl`.
+pub const ALLOWED_EPOLL_EVENTS: i64 = SYS_EPOLLIN | SYS_EPOLLERR | SYS_EPOLLHUP;
+/// Maximum `max_events` permitted in a single `SysEpollWait` call (`1..=1024`).
+pub const SYS_EPOLL_MAX_EVENTS: i64 = 1024;
+
 /// Core opcodes of the Rul binary instruction set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -295,6 +338,30 @@ pub enum Opcode {
     SysClockGettime = 0x77,
     /// Terminate the process immediately with exit code clamped to `0..=63` (`in_a = code_node`, `in_b = 0`; void terminator; requires [`CAP_STDIO`]).
     SysExit = 0x78,
+    /// Create a TCP (`SOCK_STREAM`) or UDP (`SOCK_DGRAM`) IPv4/IPv6 socket (`in_a = (domain_node, type_node)`, `in_b = flags_node`; yields `I64`; requires [`CAP_NET`]).
+    SysSocket = 0x79,
+    /// Configure a portable socket option (`1 = SO_REUSEADDR`, `2 = TCP_NODELAY`) (`in_a = (fd_node, opt_kind_node)`, `in_b = val_node`; yields `I64`; requires [`CAP_NET`]).
+    SysSetsockopt = 0x7A,
+    /// Bind a socket to a POSIX `sockaddr_in` (16B) or `sockaddr_in6` (28B) in a `U8` region (`in_a = (fd_node, addr_slot)`, `in_b = (addr_off_node, addr_len_node)`; yields `I64`; requires [`CAP_NET`]).
+    SysBind = 0x7B,
+    /// Mark a bound TCP socket as passive listening (`in_a = fd_node`, `in_b = backlog_node`; yields `I64`; requires [`CAP_NET`]).
+    SysListen = 0x7C,
+    /// Accept a pending TCP connection (`in_a = (fd_node, addr_slot_or_0xFFFF)`, `in_b = (addr_off_node_or_0xFFFF, flags_node)`; yields `I64`; requires [`CAP_NET`]).
+    SysAccept = 0x7D,
+    /// Connect a socket to a remote `sockaddr_in` (16B) or `sockaddr_in6` (28B) (`in_a = (fd_node, addr_slot)`, `in_b = (addr_off_node, addr_len_node)`; yields `I64`; requires [`CAP_NET`]).
+    SysConnect = 0x7E,
+    /// Query a socket's local address into an `Owned` `U8` region (`in_a = (fd_node, addr_slot)`, `in_b = (addr_off_node, max_len_node)`; yields address length `16`/`28` or `-errno`; requires [`CAP_NET`]).
+    SysGetsockname = 0x7F,
+    /// Send bytes on a socket with optional destination `sockaddr` (`in_a = (fd_node, buf_slot)`, `in_b = (buf_off_node, buf_len_node)`; preceded by `CallArg(in_a = (addr_slot_or_0xFFFF, addr_off_node), in_b = addr_len_node)`; yields `I64`; requires [`CAP_NET`]).
+    SysSendTo = 0x80,
+    /// Receive bytes from a socket with optional peer `sockaddr` (`in_a = (fd_node, buf_slot)`, `in_b = (buf_off_node, buf_len_node)`; preceded by `CallArg(in_a = (addr_slot_or_0xFFFF, addr_off_node), in_b = addr_max_len_node)`; yields `I64`; requires [`CAP_NET`]).
+    SysRecvFrom = 0x81,
+    /// Create an `epoll` readiness-multiplexing instance (`in_a = flags_node`, `in_b = 0`; yields `I64`; requires [`CAP_NET`]).
+    SysEpollCreate = 0x82,
+    /// Add, modify, or delete a socket FD watch on an `epoll` instance (`in_a = (epfd_node, op_node)`, `in_b = fd_node`; preceded by `CallArg(in_a = events_node, in_b = token_node)`; yields `I64`; requires [`CAP_NET`]).
+    SysEpollCtl = 0x83,
+    /// Wait for ready socket events and unpack canonical `[events_mask, user_token]` `I64` pairs into an `Owned` `I64` region (`in_a = (epfd_node, out_slot)`, `in_b = out_off_node`; preceded by `CallArg(in_a = max_events_node, in_b = timeout_ms_node)`; yields `I64`; requires [`CAP_NET`]).
+    SysEpollWait = 0x84,
 }
 
 impl Opcode {
@@ -381,6 +448,18 @@ impl Opcode {
             0x76 => Ok(Self::SysStat),
             0x77 => Ok(Self::SysClockGettime),
             0x78 => Ok(Self::SysExit),
+            0x79 => Ok(Self::SysSocket),
+            0x7A => Ok(Self::SysSetsockopt),
+            0x7B => Ok(Self::SysBind),
+            0x7C => Ok(Self::SysListen),
+            0x7D => Ok(Self::SysAccept),
+            0x7E => Ok(Self::SysConnect),
+            0x7F => Ok(Self::SysGetsockname),
+            0x80 => Ok(Self::SysSendTo),
+            0x81 => Ok(Self::SysRecvFrom),
+            0x82 => Ok(Self::SysEpollCreate),
+            0x83 => Ok(Self::SysEpollCtl),
+            0x84 => Ok(Self::SysEpollWait),
             other => Err(RulFormatError::UnknownOpcode(other)),
         }
     }
@@ -437,10 +516,22 @@ impl Opcode {
                 | Self::SysStat
                 | Self::SysClockGettime
                 | Self::SysExit
+                | Self::SysSocket
+                | Self::SysSetsockopt
+                | Self::SysBind
+                | Self::SysListen
+                | Self::SysAccept
+                | Self::SysConnect
+                | Self::SysGetsockname
+                | Self::SysSendTo
+                | Self::SysRecvFrom
+                | Self::SysEpollCreate
+                | Self::SysEpollCtl
+                | Self::SysEpollWait
         )
     }
 
-    /// Returns `true` if this opcode belongs to the v0.7 OS syscall / process interface (`0x70..=0x78`).
+    /// Returns `true` if this opcode belongs to the v0.7 OS syscall / process / network interface (`0x70..=0x84`).
     #[must_use]
     pub const fn is_sys_op(self) -> bool {
         matches!(
@@ -454,6 +545,18 @@ impl Opcode {
                 | Self::SysStat
                 | Self::SysClockGettime
                 | Self::SysExit
+                | Self::SysSocket
+                | Self::SysSetsockopt
+                | Self::SysBind
+                | Self::SysListen
+                | Self::SysAccept
+                | Self::SysConnect
+                | Self::SysGetsockname
+                | Self::SysSendTo
+                | Self::SysRecvFrom
+                | Self::SysEpollCreate
+                | Self::SysEpollCtl
+                | Self::SysEpollWait
         )
     }
 
@@ -465,10 +568,12 @@ impl Opcode {
 
     /// Returns `true` if this opcode can allocate a virtual file descriptor (`vfd >= 3`),
     /// requiring the 1024-entry Virtual FD Table (`[r15 + 8192..16384)`).
-    /// Designed to extend cleanly to `SysSocket`/`SysAccept`/`SysEpollCreate` in `v0-7-net-epoll-2`.
     #[must_use]
     pub const fn allocates_vfd(self) -> bool {
-        matches!(self, Self::SysOpenAt)
+        matches!(
+            self,
+            Self::SysOpenAt | Self::SysSocket | Self::SysAccept | Self::SysEpollCreate
+        )
     }
 
     /// Returns `true` if this opcode operates on a statically declared growable region.
