@@ -80,6 +80,62 @@ pub const CAP_STORAGE_DMA: u64 = 0x02;
 pub const CAP_GPU_DISPATCH: u64 = 0x04;
 /// Capability bit: Unrestricted unbounded loops allowed without a static `LoopBound` proof.
 pub const CAP_DIVERGE: u64 = 0x08;
+/// Capability bit: Read-only filesystem access (`SysOpenAt` read modes, `SysRead` on file FDs, `SysStat`, `SysClose`).
+pub const CAP_FS_READ: u64 = 0x10;
+/// Capability bit: Mutating filesystem access (`SysOpenAt` write/create/trunc/append modes, `SysWrite` on file FDs, `SysClose`).
+pub const CAP_FS_WRITE: u64 = 0x20;
+/// Capability bit: OS POSIX/BSD network sockets and `epoll` (distinct from hardware `CAP_NET_RING = 0x01`).
+pub const CAP_NET: u64 = 0x40;
+/// Capability bit: OS clock access (`SysClockGettime`).
+pub const CAP_CLOCK: u64 = 0x80;
+/// Capability bit: Standard streams (`fd 0` read, `fd 1/2` write), process arguments (`SysArgc`/`SysArgv`), and clean exit (`SysExit`).
+pub const CAP_STDIO: u64 = 0x100;
+/// Combined bitmask of all OS I/O & host-environment capability bits (`CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_STDIO`).
+pub const CAP_OS_IO_MASK: u64 = CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_STDIO;
+
+/// Linux `AT_FDCWD` sentinel (`-100`) for `SysOpenAt` and `SysStat`.
+pub const SYS_AT_FDCWD: i64 = -100;
+/// Linux `O_RDONLY` (`0`) access mode for `SysOpenAt`.
+pub const SYS_O_RDONLY: i64 = 0;
+/// Linux `O_WRONLY` (`1`) access mode for `SysOpenAt`.
+pub const SYS_O_WRONLY: i64 = 1;
+/// Linux `O_RDWR` (`2`) access mode for `SysOpenAt`.
+pub const SYS_O_RDWR: i64 = 2;
+/// Linux `O_CREAT` (`64`) flag for `SysOpenAt`.
+pub const SYS_O_CREAT: i64 = 64;
+/// Linux `O_EXCL` (`128`) flag for `SysOpenAt`.
+pub const SYS_O_EXCL: i64 = 128;
+/// Linux `O_TRUNC` (`512`) flag for `SysOpenAt`.
+pub const SYS_O_TRUNC: i64 = 512;
+/// Linux `O_APPEND` (`1024`) flag for `SysOpenAt`.
+pub const SYS_O_APPEND: i64 = 1024;
+/// Linux `O_NONBLOCK` (`2048`) flag for `SysOpenAt`.
+pub const SYS_O_NONBLOCK: i64 = 2048;
+/// Linux `O_DIRECTORY` (`65536`) flag for `SysOpenAt`.
+pub const SYS_O_DIRECTORY: i64 = 65536;
+/// Linux `O_CLOEXEC` (`524288`) flag for `SysOpenAt` (always OR-ed automatically).
+pub const SYS_O_CLOEXEC: i64 = 524_288;
+/// Bitmask of all Linux `openat` flags permitted by `SysOpenAt`.
+pub const ALLOWED_OPEN_FLAGS: i64 = SYS_O_RDONLY
+    | SYS_O_WRONLY
+    | SYS_O_RDWR
+    | SYS_O_CREAT
+    | SYS_O_EXCL
+    | SYS_O_TRUNC
+    | SYS_O_APPEND
+    | SYS_O_NONBLOCK
+    | SYS_O_DIRECTORY
+    | SYS_O_CLOEXEC;
+/// Linux `AT_SYMLINK_NOFOLLOW` (`0x100`) flag for path-mode `SysStat`.
+pub const SYS_AT_SYMLINK_NOFOLLOW: i64 = 0x100;
+/// Bitmask of all `newfstatat` flags permitted by `SysStat`.
+pub const ALLOWED_STAT_FLAGS: i64 = SYS_AT_SYMLINK_NOFOLLOW;
+/// Linux `CLOCK_REALTIME` (`0`) clock ID for `SysClockGettime`.
+pub const SYS_CLOCK_REALTIME: i64 = 0;
+/// Linux `CLOCK_MONOTONIC` (`1`) clock ID for `SysClockGettime`.
+pub const SYS_CLOCK_MONOTONIC: i64 = 1;
+/// Maximum byte buffer size (including NUL terminator) for OS paths in `SysOpenAt` and `SysStat`.
+pub const SYS_MAX_PATH_BYTES: usize = 4096;
 
 /// Core opcodes of the Rul binary instruction set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +277,24 @@ pub enum Opcode {
     RegionMove = 0x68,
     /// Unmap and drop a declared region (`in_a = slot`, `in_b = 0`; `Owned -> Moved`; requires `Plain` role and `min_len == 0`; void).
     RegionDrop = 0x69,
+    /// Query user argument count (`argc - 1 >= 0`, excluding `argv[0]`; `in_a = 0`, `in_b = 0`; yields `I64`; requires [`CAP_STDIO`]).
+    SysArgc = 0x70,
+    /// Copy user argument `idx` into a `U8` region slice (`in_a = (arg_idx_node, dst_slot)`, `in_b = (dst_off_node, max_len_node)`; yields `I64`; requires [`CAP_STDIO`]).
+    SysArgv = 0x71,
+    /// Open a file/directory relative to `dirfd` (`in_a = dirfd_node`, `in_b = path_slot`; preceded by `CallArg(in_a = (path_off_node, path_len_node), in_b = (flags_node, mode_node))`; yields `I64`).
+    SysOpenAt = 0x72,
+    /// Read bytes from an FD into a `U8` region slice (`in_a = (fd_node, dst_slot)`, `in_b = (dst_off_node, len_node)`; yields `I64`).
+    SysRead = 0x73,
+    /// Write bytes from a `U8` region slice to an FD (`in_a = (fd_node, src_slot)`, `in_b = (src_off_node, len_node)`; yields `I64`).
+    SysWrite = 0x74,
+    /// Close an open file descriptor `>= 3` (`in_a = fd_node`, `in_b = 0`; yields `I64`).
+    SysClose = 0x75,
+    /// Stat a file by FD (`path_slot == 0xFFFF`) or path (`dirfd`, `path_slot`) writing 8 canonical `I64` fields into `out_slot[out_off..out_off+8]` (`in_a = (fd_or_dirfd_node, path_slot_or_0xFFFF)`, `in_b = (out_slot, out_off_node)`; preceded by `CallArg(in_a = (path_off_node, path_len_node), in_b = flags_node)`; yields `I64`).
+    SysStat = 0x76,
+    /// Query OS clock in nanoseconds (`in_a = clock_id_node`, `in_b = 0`; `0 = CLOCK_REALTIME`, `1 = CLOCK_MONOTONIC`; yields `I64`; requires [`CAP_CLOCK`]).
+    SysClockGettime = 0x77,
+    /// Terminate the process immediately with exit code clamped to `0..=63` (`in_a = code_node`, `in_b = 0`; void terminator; requires [`CAP_STDIO`]).
+    SysExit = 0x78,
 }
 
 impl Opcode {
@@ -298,6 +372,15 @@ impl Opcode {
             0x67 => Ok(Self::RegionEndLease),
             0x68 => Ok(Self::RegionMove),
             0x69 => Ok(Self::RegionDrop),
+            0x70 => Ok(Self::SysArgc),
+            0x71 => Ok(Self::SysArgv),
+            0x72 => Ok(Self::SysOpenAt),
+            0x73 => Ok(Self::SysRead),
+            0x74 => Ok(Self::SysWrite),
+            0x75 => Ok(Self::SysClose),
+            0x76 => Ok(Self::SysStat),
+            0x77 => Ok(Self::SysClockGettime),
+            0x78 => Ok(Self::SysExit),
             other => Err(RulFormatError::UnknownOpcode(other)),
         }
     }
@@ -345,7 +428,47 @@ impl Opcode {
                 | Self::RegionEndLease
                 | Self::RegionMove
                 | Self::RegionDrop
+                | Self::SysArgc
+                | Self::SysArgv
+                | Self::SysOpenAt
+                | Self::SysRead
+                | Self::SysWrite
+                | Self::SysClose
+                | Self::SysStat
+                | Self::SysClockGettime
+                | Self::SysExit
         )
+    }
+
+    /// Returns `true` if this opcode belongs to the v0.7 OS syscall / process interface (`0x70..=0x78`).
+    #[must_use]
+    pub const fn is_sys_op(self) -> bool {
+        matches!(
+            self,
+            Self::SysArgc
+                | Self::SysArgv
+                | Self::SysOpenAt
+                | Self::SysRead
+                | Self::SysWrite
+                | Self::SysClose
+                | Self::SysStat
+                | Self::SysClockGettime
+                | Self::SysExit
+        )
+    }
+
+    /// Returns `true` if this opcode requires the second 4096-byte NUL-terminated path scratch page (`[r15 + 4096..8192)`).
+    #[must_use]
+    pub const fn needs_path_scratch(self) -> bool {
+        matches!(self, Self::SysOpenAt | Self::SysStat)
+    }
+
+    /// Returns `true` if this opcode can allocate a virtual file descriptor (`vfd >= 3`),
+    /// requiring the 1024-entry Virtual FD Table (`[r15 + 8192..16384)`).
+    /// Designed to extend cleanly to `SysSocket`/`SysAccept`/`SysEpollCreate` in `v0-7-net-epoll-2`.
+    #[must_use]
+    pub const fn allocates_vfd(self) -> bool {
+        matches!(self, Self::SysOpenAt)
     }
 
     /// Returns `true` if this opcode operates on a statically declared growable region.
@@ -1585,6 +1708,28 @@ impl RulProgram {
                 .proofs
                 .iter()
                 .any(|proof| proof.rule_kind == ProofRuleKind::FuncSig)
+    }
+
+    /// Returns `true` if the program contains any v0.7 OS syscall opcode (`SysArgc..=SysExit`).
+    #[must_use]
+    pub fn has_any_sys_op(&self) -> bool {
+        self.nodes.iter().any(|node| node.opcode.is_sys_op())
+    }
+
+    /// Returns `true` if the program contains any opcode requiring the 4096-byte path scratch page (`[r15 + 4096..8192)`).
+    #[must_use]
+    pub fn needs_path_scratch(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.opcode.needs_path_scratch())
+    }
+
+    /// Returns `true` if the program contains any opcode that can allocate a virtual file
+    /// descriptor (`vfd >= 3`), requiring the 8192-byte Virtual FD Table (`[r15 + 8192..16384)`,
+    /// total `r15` mapping `16384` bytes).
+    #[must_use]
+    pub fn needs_vfd_table(&self) -> bool {
+        self.nodes.iter().any(|node| node.opcode.allocates_vfd())
     }
 
     /// Returns `true` if any proof entry declares an input or output byte region.

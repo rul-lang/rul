@@ -14,9 +14,10 @@ use std::fmt;
 use crate::bytecode::{
     func_frame_units, ElemType, FuncSigInfo, LinkDirection, LinkMetadata, LinkSymbolKind,
     NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError,
-    RulProgram, SimdWidth, TokenMode, TypeLane, CALL_ARG_SENTINEL, CAP_DIVERGE, CAP_NET_RING,
-    MAX_CONST_DATA_BYTES, MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS,
-    MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
+    RulProgram, SimdWidth, TokenMode, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE,
+    CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, MAX_CONST_DATA_BYTES,
+    MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
+    MAX_TABLE_ENTRIES,
 };
 
 /// Shape and static length inferred in $O(1)$ per node during the single-pass scan.
@@ -360,10 +361,28 @@ struct ActiveFunc {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PendingCallArg {
-    node_idx: u32,
-    arg2_elem: ElemType,
-    arg3_elem: Option<ElemType>,
+enum PendingCallArg {
+    Call {
+        node_idx: u32,
+        arg2_elem: ElemType,
+        arg3_elem: Option<ElemType>,
+    },
+    SysOpenAt {
+        node_idx: u32,
+    },
+    SysStat {
+        node_idx: u32,
+    },
+}
+
+impl PendingCallArg {
+    const fn node_idx(self) -> u32 {
+        match self {
+            Self::Call { node_idx, .. }
+            | Self::SysOpenAt { node_idx }
+            | Self::SysStat { node_idx } => node_idx,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1046,6 +1065,9 @@ pub(crate) fn declared_region_mask(regions: &[Option<RegionDeclInfo>; MAX_REGION
 fn compute_max_region_bytes(
     program: &RulProgram,
     regions: &[Option<RegionDeclInfo>; MAX_REGION_SLOTS],
+    has_any_sys_op: bool,
+    needs_path_scratch: bool,
+    needs_vfd_table: bool,
 ) -> u64 {
     let mut total: u64 = 0;
     let mut has_any_region = false;
@@ -1055,8 +1077,15 @@ fn compute_max_region_bytes(
             u64::from(decl.max_len).saturating_mul(decl.elem.region_elem_bytes() as u64);
         total = total.saturating_add(align_up_4096(raw_bytes));
     }
-    if has_any_region {
-        total = total.saturating_add(4096);
+    if has_any_region || has_any_sys_op {
+        let r15_bytes: u64 = if needs_vfd_table {
+            16384
+        } else if needs_path_scratch {
+            8192
+        } else {
+            4096
+        };
+        total = total.saturating_add(r15_bytes);
     }
     for arena in &program.arenas {
         let arena_bytes = u64::from(arena.element_count)
@@ -1803,7 +1832,6 @@ fn verify_program_core(
     let br_table_used = vec![false; br_tables.len()];
     let has_func_mode = !func_sigs.is_empty();
     let sandbox_mode = (program.capability_mask & CAP_DIVERGE) == 0;
-    let max_region_bytes = compute_max_region_bytes(program, &regions);
     let next_func_id = advance_next_func_id(0, &imported_funcs);
     let completed_funcs = vec![None; func_sigs.len()];
 
@@ -1842,16 +1870,31 @@ fn verify_program_core(
     };
     let mut max_fusion_group: u8 = 0;
     let mut has_gather = false;
+    let mut has_any_sys_op = false;
+    let mut needs_path_scratch = false;
+    let mut needs_vfd_table = false;
 
     for (idx, frame) in program.nodes.iter().enumerate() {
         let node_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        if frame.opcode.is_sys_op() {
+            has_any_sys_op = true;
+            if frame.opcode.needs_path_scratch() {
+                needs_path_scratch = true;
+            }
+            if frame.opcode.allocates_vfd() {
+                needs_vfd_table = true;
+            }
+        }
 
         if let Some(pending) = state.pending_call_arg {
-            if !matches!(frame.opcode, Opcode::Call | Opcode::CallIndirect) {
+            if !matches!(
+                frame.opcode,
+                Opcode::Call | Opcode::CallIndirect | Opcode::SysOpenAt | Opcode::SysStat
+            ) {
                 return Err(VerifyDiagnostic {
-                    node_idx: pending.node_idx,
+                    node_idx: pending.node_idx(),
                     kind: VerifyErrorKind::InvalidControlFlow(
-                        "CallArg must immediately precede Call or CallIndirect",
+                        "CallArg must immediately precede Call, CallIndirect, SysOpenAt, or SysStat",
                     ),
                 });
             }
@@ -1954,7 +1997,7 @@ fn verify_program_core(
 
     if let Some(pending) = state.pending_call_arg {
         return Err(VerifyDiagnostic {
-            node_idx: pending.node_idx,
+            node_idx: pending.node_idx(),
             kind: VerifyErrorKind::InvalidControlFlow("dangling CallArg at end of program"),
         });
     }
@@ -1967,6 +2010,18 @@ fn verify_program_core(
             ),
         });
     }
+
+    let max_region_bytes = if sandbox_mode {
+        compute_max_region_bytes(
+            program,
+            &state.regions,
+            has_any_sys_op,
+            needs_path_scratch,
+            needs_vfd_table,
+        )
+    } else {
+        0
+    };
 
     if state.has_func_mode {
         let expected_defined = state.func_sigs.len().saturating_sub(imported_func_count);
@@ -5298,62 +5353,163 @@ fn verify_node_semantics(
                     kind: VerifyErrorKind::InvalidControlFlow("CallArg requires proof_idx == 0"),
                 });
             }
-            if state.current_func.is_none() {
-                return Err(VerifyDiagnostic {
-                    node_idx,
-                    kind: VerifyErrorKind::InvalidControlFlow(
-                        "CallArg is only valid inside a Func",
-                    ),
-                });
-            }
+            let next_frame = program.nodes.get((node_idx as usize).saturating_add(1));
             let sentinel = u32::from(CALL_ARG_SENTINEL);
-            if frame.in_a == 0 || frame.in_a >= sentinel {
-                return Err(VerifyDiagnostic {
+            match next_frame.map(|nf| nf.opcode) {
+                Some(Opcode::SysOpenAt) => {
+                    let (path_off_node, path_len_node) = frame.decode_in_a_u16_pair();
+                    let (flags_node, mode_node) = frame.decode_u16_pair();
+                    for op_node in [path_off_node, path_len_node, flags_node, mode_node] {
+                        let m = get_prior_meta(node_idx, op_node, metas, state)?;
+                        if m.elem != ElemType::I64 {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::ElementTypeMismatch {
+                                    expected: ElemType::I64,
+                                    actual: m.elem,
+                                },
+                            });
+                        }
+                        if m.shape != ValueShape::Scalar {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::ShapeMismatch {
+                                    left: ValueShape::Scalar,
+                                    right: m.shape,
+                                },
+                            });
+                        }
+                    }
+                    state.pending_call_arg = Some(PendingCallArg::SysOpenAt { node_idx });
+                    Ok(NodeMeta::VOID)
+                }
+                Some(Opcode::SysStat) => {
+                    let (path_off_node, path_len_node) = frame.decode_in_a_u16_pair();
+                    let flags_node = frame.in_b;
+                    let is_fd_mode = next_frame
+                        .is_some_and(|nf| nf.decode_in_a_u16_pair().1 == sentinel);
+                    if is_fd_mode {
+                        for op_node in [path_off_node, path_len_node, flags_node] {
+                            if op_node != sentinel {
+                                let m = get_prior_meta(node_idx, op_node, metas, state)?;
+                                if m.elem != ElemType::I64 {
+                                    return Err(VerifyDiagnostic {
+                                        node_idx,
+                                        kind: VerifyErrorKind::ElementTypeMismatch {
+                                            expected: ElemType::I64,
+                                            actual: m.elem,
+                                        },
+                                    });
+                                }
+                                if m.shape != ValueShape::Scalar {
+                                    return Err(VerifyDiagnostic {
+                                        node_idx,
+                                        kind: VerifyErrorKind::ShapeMismatch {
+                                            left: ValueShape::Scalar,
+                                            right: m.shape,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        for op_node in [path_off_node, path_len_node, flags_node] {
+                            if op_node == sentinel {
+                                return Err(VerifyDiagnostic {
+                                    node_idx,
+                                    kind: VerifyErrorKind::InvalidControlFlow(
+                                        "path-mode SysStat CallArg requires path_off, path_len, and flags operands",
+                                    ),
+                                });
+                            }
+                            let m = get_prior_meta(node_idx, op_node, metas, state)?;
+                            if m.elem != ElemType::I64 {
+                                return Err(VerifyDiagnostic {
+                                    node_idx,
+                                    kind: VerifyErrorKind::ElementTypeMismatch {
+                                        expected: ElemType::I64,
+                                        actual: m.elem,
+                                    },
+                                });
+                            }
+                            if m.shape != ValueShape::Scalar {
+                                return Err(VerifyDiagnostic {
+                                    node_idx,
+                                    kind: VerifyErrorKind::ShapeMismatch {
+                                        left: ValueShape::Scalar,
+                                        right: m.shape,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    state.pending_call_arg = Some(PendingCallArg::SysStat { node_idx });
+                    Ok(NodeMeta::VOID)
+                }
+                Some(Opcode::Call | Opcode::CallIndirect) => {
+                    if state.current_func.is_none() {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidControlFlow(
+                                "CallArg is only valid inside a Func",
+                            ),
+                        });
+                    }
+                    if frame.in_a == 0 || frame.in_a >= sentinel {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidControlFlow(
+                                "CallArg requires a valid relative operand in in_a (arg2)",
+                            ),
+                        });
+                    }
+                    let arg2_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
+                    if arg2_meta.shape != ValueShape::Scalar {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ShapeMismatch {
+                                left: ValueShape::Scalar,
+                                right: arg2_meta.shape,
+                            },
+                        });
+                    }
+                    let arg3_elem = if frame.in_b == sentinel {
+                        None
+                    } else {
+                        if frame.in_b == 0 || frame.in_b > sentinel {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::InvalidControlFlow(
+                                    "CallArg in_b (arg3) must be a valid relative operand or 0xFFFF sentinel",
+                                ),
+                            });
+                        }
+                        let arg3_meta = get_prior_meta(node_idx, frame.in_b, metas, state)?;
+                        if arg3_meta.shape != ValueShape::Scalar {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::ShapeMismatch {
+                                    left: ValueShape::Scalar,
+                                    right: arg3_meta.shape,
+                                },
+                            });
+                        }
+                        Some(arg3_meta.elem)
+                    };
+                    state.pending_call_arg = Some(PendingCallArg::Call {
+                        node_idx,
+                        arg2_elem: arg2_meta.elem,
+                        arg3_elem,
+                    });
+                    Ok(NodeMeta::VOID)
+                }
+                _ => Err(VerifyDiagnostic {
                     node_idx,
                     kind: VerifyErrorKind::InvalidControlFlow(
-                        "CallArg requires a valid relative operand in in_a (arg2)",
+                        "CallArg must immediately precede Call, CallIndirect, SysOpenAt, or SysStat",
                     ),
-                });
+                }),
             }
-            let arg2_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
-            if arg2_meta.shape != ValueShape::Scalar {
-                return Err(VerifyDiagnostic {
-                    node_idx,
-                    kind: VerifyErrorKind::ShapeMismatch {
-                        left: ValueShape::Scalar,
-                        right: arg2_meta.shape,
-                    },
-                });
-            }
-            let arg3_elem = if frame.in_b == sentinel {
-                None
-            } else {
-                if frame.in_b == 0 || frame.in_b > sentinel {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::InvalidControlFlow(
-                            "CallArg in_b (arg3) must be a valid relative operand or 0xFFFF sentinel",
-                        ),
-                    });
-                }
-                let arg3_meta = get_prior_meta(node_idx, frame.in_b, metas, state)?;
-                if arg3_meta.shape != ValueShape::Scalar {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::ShapeMismatch {
-                            left: ValueShape::Scalar,
-                            right: arg3_meta.shape,
-                        },
-                    });
-                }
-                Some(arg3_meta.elem)
-            };
-            state.pending_call_arg = Some(PendingCallArg {
-                node_idx,
-                arg2_elem: arg2_meta.elem,
-                arg3_elem,
-            });
-            Ok(NodeMeta::VOID)
         }
         Opcode::Call => {
             require_pure_token(node_idx, frame)?;
@@ -5434,6 +5590,19 @@ fn verify_node_semantics(
                 arg_elems[1] = Some(meta1.elem);
             }
             if let Some(p) = pending {
+                let PendingCallArg::Call {
+                    arg2_elem,
+                    arg3_elem,
+                    ..
+                } = p
+                else {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "incompatible CallArg preceding Call",
+                        ),
+                    });
+                };
                 if arg_elems[0].is_none() || arg_elems[1].is_none() {
                     return Err(VerifyDiagnostic {
                         node_idx,
@@ -5442,8 +5611,8 @@ fn verify_node_semantics(
                         ),
                     });
                 }
-                arg_elems[2] = Some(p.arg2_elem);
-                arg_elems[3] = p.arg3_elem;
+                arg_elems[2] = Some(arg2_elem);
+                arg_elems[3] = arg3_elem;
             }
 
             let provided_arity = arg_elems.iter().take_while(|e| e.is_some()).count();
@@ -5940,6 +6109,19 @@ fn verify_node_semantics(
                 arg_elems[1] = Some(meta1.elem);
             }
             if let Some(p) = pending {
+                let PendingCallArg::Call {
+                    arg2_elem,
+                    arg3_elem,
+                    ..
+                } = p
+                else {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "incompatible CallArg preceding CallIndirect",
+                        ),
+                    });
+                };
                 if arg_elems[0].is_none() || arg_elems[1].is_none() {
                     return Err(VerifyDiagnostic {
                         node_idx,
@@ -5948,8 +6130,8 @@ fn verify_node_semantics(
                         ),
                     });
                 }
-                arg_elems[2] = Some(p.arg2_elem);
-                arg_elems[3] = p.arg3_elem;
+                arg_elems[2] = Some(arg2_elem);
+                arg_elems[3] = arg3_elem;
             }
 
             let provided_arity = arg_elems.iter().take_while(|e| e.is_some()).count();
@@ -6077,6 +6259,627 @@ fn verify_node_semantics(
             } else {
                 Ok(NodeMeta::VOID)
             }
+        }
+        Opcode::SysArgc => {
+            if (program.capability_mask & CAP_STDIO) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_STDIO,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.in_a != 0 || frame.in_b != 0 || frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "SysArgc requires in_a == 0, in_b == 0, and proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::SysArgv => {
+            if (program.capability_mask & CAP_STDIO) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_STDIO,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow("SysArgv requires proof_idx == 0"),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let (arg_idx_node, dst_slot) = frame.decode_in_a_u16_pair();
+            let (dst_off_node, max_len_node) = frame.decode_u16_pair();
+            for op_node in [arg_idx_node, dst_off_node, max_len_node] {
+                let m = get_prior_meta(node_idx, op_node, metas, state)?;
+                if m.elem != ElemType::I64 {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ElementTypeMismatch {
+                            expected: ElemType::I64,
+                            actual: m.elem,
+                        },
+                    });
+                }
+                if m.shape != ValueShape::Scalar {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ShapeMismatch {
+                            left: ValueShape::Scalar,
+                            right: m.shape,
+                        },
+                    });
+                }
+            }
+            let decl = lookup_region_decl(node_idx, dst_slot, &state.regions)?;
+            if decl.elem != ElemType::U8 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::U8,
+                        actual: decl.elem,
+                    },
+                });
+            }
+            check_region_in_footprint(node_idx, decl.slot, state)?;
+            check_region_mutate(node_idx, decl.slot, state)?;
+            state.has_unproven_region_access = true;
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::SysOpenAt => {
+            if (program.capability_mask & (CAP_FS_READ | CAP_FS_WRITE)) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_FS_READ | CAP_FS_WRITE,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow("SysOpenAt requires proof_idx == 0"),
+                });
+            }
+            let Some(PendingCallArg::SysOpenAt { .. }) = state.pending_call_arg.take() else {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "SysOpenAt requires an immediately preceding CallArg",
+                    ),
+                });
+            };
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let dirfd_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
+            if dirfd_meta.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: dirfd_meta.elem,
+                    },
+                });
+            }
+            if dirfd_meta.shape != ValueShape::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: dirfd_meta.shape,
+                    },
+                });
+            }
+            let path_decl = lookup_region_decl(node_idx, frame.in_b, &state.regions)?;
+            if path_decl.elem != ElemType::U8 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::U8,
+                        actual: path_decl.elem,
+                    },
+                });
+            }
+            check_region_in_footprint(node_idx, path_decl.slot, state)?;
+            check_region_read(node_idx, path_decl.slot, state)?;
+            state.has_unproven_region_access = true;
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::SysRead => {
+            let required = CAP_STDIO | CAP_FS_READ | CAP_NET;
+            if (program.capability_mask & required) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow("SysRead requires proof_idx == 0"),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let (fd_node, dst_slot) = frame.decode_in_a_u16_pair();
+            let (dst_off_node, len_node) = frame.decode_u16_pair();
+            for op_node in [fd_node, dst_off_node, len_node] {
+                let m = get_prior_meta(node_idx, op_node, metas, state)?;
+                if m.elem != ElemType::I64 {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ElementTypeMismatch {
+                            expected: ElemType::I64,
+                            actual: m.elem,
+                        },
+                    });
+                }
+                if m.shape != ValueShape::Scalar {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ShapeMismatch {
+                            left: ValueShape::Scalar,
+                            right: m.shape,
+                        },
+                    });
+                }
+            }
+            let decl = lookup_region_decl(node_idx, dst_slot, &state.regions)?;
+            if decl.elem != ElemType::U8 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::U8,
+                        actual: decl.elem,
+                    },
+                });
+            }
+            check_region_in_footprint(node_idx, decl.slot, state)?;
+            check_region_mutate(node_idx, decl.slot, state)?;
+            state.has_unproven_region_access = true;
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::SysWrite => {
+            let required = CAP_STDIO | CAP_FS_WRITE | CAP_NET;
+            if (program.capability_mask & required) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow("SysWrite requires proof_idx == 0"),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let (fd_node, src_slot) = frame.decode_in_a_u16_pair();
+            let (src_off_node, len_node) = frame.decode_u16_pair();
+            for op_node in [fd_node, src_off_node, len_node] {
+                let m = get_prior_meta(node_idx, op_node, metas, state)?;
+                if m.elem != ElemType::I64 {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ElementTypeMismatch {
+                            expected: ElemType::I64,
+                            actual: m.elem,
+                        },
+                    });
+                }
+                if m.shape != ValueShape::Scalar {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ShapeMismatch {
+                            left: ValueShape::Scalar,
+                            right: m.shape,
+                        },
+                    });
+                }
+            }
+            let decl = lookup_region_decl(node_idx, src_slot, &state.regions)?;
+            if decl.elem != ElemType::U8 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::U8,
+                        actual: decl.elem,
+                    },
+                });
+            }
+            check_region_in_footprint(node_idx, decl.slot, state)?;
+            check_region_read(node_idx, decl.slot, state)?;
+            state.has_unproven_region_access = true;
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::SysClose => {
+            let required = CAP_FS_READ | CAP_FS_WRITE | CAP_NET;
+            if (program.capability_mask & required) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.in_b != 0 || frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "SysClose requires in_b == 0 and proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let fd_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
+            if fd_meta.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: fd_meta.elem,
+                    },
+                });
+            }
+            if fd_meta.shape != ValueShape::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: fd_meta.shape,
+                    },
+                });
+            }
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::SysStat => {
+            if (program.capability_mask & CAP_FS_READ) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_FS_READ,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow("SysStat requires proof_idx == 0"),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let (fd_or_dirfd_node, path_slot_raw) = frame.decode_in_a_u16_pair();
+            let (out_slot, out_off_node) = frame.decode_u16_pair();
+            let is_fd_mode = path_slot_raw == u32::from(CALL_ARG_SENTINEL);
+            let pending = state.pending_call_arg.take();
+            if is_fd_mode {
+                if let Some(p) = pending {
+                    if !matches!(p, PendingCallArg::SysStat { .. }) {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidControlFlow(
+                                "incompatible CallArg preceding SysStat",
+                            ),
+                        });
+                    }
+                }
+            } else if !matches!(pending, Some(PendingCallArg::SysStat { .. })) {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "path-mode SysStat requires an immediately preceding CallArg",
+                    ),
+                });
+            }
+            for op_node in [fd_or_dirfd_node, out_off_node] {
+                let m = get_prior_meta(node_idx, op_node, metas, state)?;
+                if m.elem != ElemType::I64 {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ElementTypeMismatch {
+                            expected: ElemType::I64,
+                            actual: m.elem,
+                        },
+                    });
+                }
+                if m.shape != ValueShape::Scalar {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ShapeMismatch {
+                            left: ValueShape::Scalar,
+                            right: m.shape,
+                        },
+                    });
+                }
+            }
+            if !is_fd_mode {
+                let path_decl = lookup_region_decl(node_idx, path_slot_raw, &state.regions)?;
+                if path_decl.elem != ElemType::U8 {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ElementTypeMismatch {
+                            expected: ElemType::U8,
+                            actual: path_decl.elem,
+                        },
+                    });
+                }
+                check_region_in_footprint(node_idx, path_decl.slot, state)?;
+                check_region_read(node_idx, path_decl.slot, state)?;
+            }
+            let out_decl = lookup_region_decl(node_idx, out_slot, &state.regions)?;
+            if out_decl.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: out_decl.elem,
+                    },
+                });
+            }
+            check_region_in_footprint(node_idx, out_decl.slot, state)?;
+            check_region_mutate(node_idx, out_decl.slot, state)?;
+            state.has_unproven_region_access = true;
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::SysClockGettime => {
+            if (program.capability_mask & CAP_CLOCK) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_CLOCK,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.in_b != 0 || frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "SysClockGettime requires in_b == 0 and proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let clk_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
+            if clk_meta.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: clk_meta.elem,
+                    },
+                });
+            }
+            if clk_meta.shape != ValueShape::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: clk_meta.shape,
+                    },
+                });
+            }
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::SysExit => {
+            if (program.capability_mask & CAP_STDIO) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_STDIO,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.in_b != 0 || frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "SysExit requires in_b == 0 and proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let code_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
+            if code_meta.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: code_meta.elem,
+                    },
+                });
+            }
+            if code_meta.shape != ValueShape::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: code_meta.shape,
+                    },
+                });
+            }
+            state.reachable = false;
+            Ok(NodeMeta::VOID)
         }
     }
 }

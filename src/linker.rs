@@ -17,8 +17,8 @@ use std::ops::Range;
 
 use crate::bytecode::{
     FuncSigInfo, LinkDirection, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind,
-    RegionRole, RegionState, RulFormatError, RulProgram, CAP_DIVERGE, MAX_CONST_DATA_BYTES,
-    MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
+    RegionRole, RegionState, RulFormatError, RulProgram, CALL_ARG_SENTINEL, CAP_DIVERGE,
+    MAX_CONST_DATA_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
 };
 use crate::verifier::{
     declared_region_mask, func_sig_matches, scan_func_region_contracts, scan_func_sigs,
@@ -1367,6 +1367,57 @@ pub fn link_modules(
                     )?;
                     frame.in_a = u32::from(new_src);
                     frame.in_b = u32::from(new_dst);
+                }
+                Opcode::SysArgv | Opcode::SysRead | Opcode::SysWrite => {
+                    let (lo_node, orig_slot) = frame.decode_in_a_u16_pair();
+                    let new_slot = rmap.get(orig_slot as usize).and_then(|s| *s).ok_or(
+                        LinkError::ResourceLimitExceeded {
+                            reason: "Sys opcode region slot missing from relocation map",
+                        },
+                    )?;
+                    let lo_u16 =
+                        u16::try_from(lo_node).map_err(|_e| LinkError::ResourceLimitExceeded {
+                            reason: "Sys opcode operand exceeds u16::MAX",
+                        })?;
+                    frame.in_a = NodeFrame::encode_u16_pair(lo_u16, new_slot);
+                }
+                Opcode::SysOpenAt => {
+                    let new_slot = rmap.get(frame.in_b as usize).and_then(|s| *s).ok_or(
+                        LinkError::ResourceLimitExceeded {
+                            reason: "SysOpenAt path region slot missing from relocation map",
+                        },
+                    )?;
+                    frame.in_b = u32::from(new_slot);
+                }
+                Opcode::SysStat => {
+                    let (fd_node, orig_path_slot) = frame.decode_in_a_u16_pair();
+                    let new_path_slot = if orig_path_slot == u32::from(CALL_ARG_SENTINEL) {
+                        CALL_ARG_SENTINEL
+                    } else {
+                        rmap.get(orig_path_slot as usize).and_then(|s| *s).ok_or(
+                            LinkError::ResourceLimitExceeded {
+                                reason: "SysStat path region slot missing from relocation map",
+                            },
+                        )?
+                    };
+                    let fd_u16 =
+                        u16::try_from(fd_node).map_err(|_e| LinkError::ResourceLimitExceeded {
+                            reason: "SysStat fd operand exceeds u16::MAX",
+                        })?;
+                    frame.in_a = NodeFrame::encode_u16_pair(fd_u16, new_path_slot);
+
+                    let (orig_out_slot, out_off_node) = frame.decode_u16_pair();
+                    let new_out_slot = rmap.get(orig_out_slot as usize).and_then(|s| *s).ok_or(
+                        LinkError::ResourceLimitExceeded {
+                            reason: "SysStat output region slot missing from relocation map",
+                        },
+                    )?;
+                    let off_u16 = u16::try_from(out_off_node).map_err(|_e| {
+                        LinkError::ResourceLimitExceeded {
+                            reason: "SysStat out_off operand exceeds u16::MAX",
+                        }
+                    })?;
+                    frame.in_b = NodeFrame::encode_u16_pair(new_out_slot, off_u16);
                 }
                 _ => {}
             }

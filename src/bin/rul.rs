@@ -19,20 +19,26 @@
 #![deny(clippy::unimplemented)]
 #![deny(clippy::indexing_slicing)]
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use rul::aot::{
-    compile_rl_to_executable, run_compiled_executable, run_compiled_scalar_executable,
-    run_compiled_structured_executable, write_arena_data_file,
+    compile_rl_to_executable, run_compiled_executable, run_compiled_executable_with_io,
+    run_compiled_scalar_executable, run_compiled_structured_executable, write_arena_data_file,
 };
-use rul::bytecode::{ElemType, RulProgram};
+use rul::bytecode::{
+    ElemType, RulProgram, CAP_CLOCK, CAP_DIVERGE, CAP_FS_READ, CAP_FS_WRITE, CAP_GPU_DISPATCH,
+    CAP_NET, CAP_NET_RING, CAP_NONE, CAP_OS_IO_MASK, CAP_STDIO, CAP_STORAGE_DMA,
+};
 use rul::engine::{
     autotune_schedule, execute_tier0_interpreter, execute_tier0_interpreter_with_input,
-    execute_tier2_fused, format_trace_table, trace_program, RuntimeValue,
+    execute_tier0_with_io, execute_tier2_fused, format_trace_table, trace_program, RuntimeValue,
+    Tier0IoEnv,
 };
 use rul::linker::{link_modules, LinkOptions};
 use rul::mcp::escape_json_string;
@@ -74,7 +80,8 @@ COMMANDS:
     link <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
                           Verify and link modular .rl/.rls files into a single verified .rl executable
     build [file]        Pack .rls -> build/*.rl and compile standalone x86_64 AVX2 ELF64 binary
-    run [file]          Verify, execute (Tier 2 SIMD + ELF64 AOT), and print HardwareTelemetry
+    run [--tier0 | --diff-ro] [file] [-- <args...>]
+                        Verify and execute (.rl/.rls); defaults to dual Tier 0 == AOT for pure compute or single native AOT for OS I/O
     autotune [file]     Autotune hardware ScheduleHint (AutoL1Tile, SimdStream, MultiCore)
     trace [file]        Execute in white-box trace mode (inspect per-node min/max/sum/NaN/samples)
     inspect <file>      Disassemble a .rl or .rls file into a 128-bit NodeFrame table
@@ -231,7 +238,12 @@ fn format_static_cost_inline(static_cost: Option<StaticCostSummary>) -> String {
     }
 }
 
-fn format_check_json_ok(entry: &Path, summary: &VerifiedSummary, verify_ns: u128) -> String {
+fn format_check_json_ok(
+    entry: &Path,
+    capability_mask: u64,
+    summary: &VerifiedSummary,
+    verify_ns: u128,
+) -> String {
     let file_esc = escape_json_string(&entry.display().to_string());
     let shape_esc = escape_json_string(&format!("{:?}", summary.output_shape));
     let elem_esc = escape_json_string(&format!("{:?}", summary.output_elem));
@@ -247,7 +259,7 @@ fn format_check_json_ok(entry: &Path, summary: &VerifiedSummary, verify_ns: u128
         None => "null".to_owned(),
     };
     format!(
-        "{{\"status\":\"ok\",\"file\":\"{file_esc}\",\"node_count\":{},\"fusion_groups\":{},\"output_shape\":\"{shape_esc}\",\"output_elem\":\"{elem_esc}\",\"zero_runtime_bounds_checks\":{},\"verify_ns\":{verify_ns},\"static_cost\":{cost_json}}}",
+        "{{\"status\":\"ok\",\"file\":\"{file_esc}\",\"capability_mask\":\"{capability_mask:#x}\",\"node_count\":{},\"fusion_groups\":{},\"output_shape\":\"{shape_esc}\",\"output_elem\":\"{elem_esc}\",\"zero_runtime_bounds_checks\":{},\"verify_ns\":{verify_ns},\"static_cost\":{cost_json}}}",
         summary.node_count,
         summary.fusion_groups,
         summary.zero_runtime_bounds_checks
@@ -325,7 +337,10 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     };
     let elapsed_ns = t0.elapsed().as_nanos();
     if json_mode {
-        println!("{}", format_check_json_ok(&entry, &summary, elapsed_ns));
+        println!(
+            "{}",
+            format_check_json_ok(&entry, prog.capability_mask, &summary, elapsed_ns)
+        );
     } else {
         let cost_inline = format_static_cost_inline(summary.static_cost);
         println!(
@@ -341,15 +356,45 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn parse_cap_flag(raw: &str) -> Result<u64, String> {
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        if hex.is_empty() {
-            return Err(format!("invalid --cap hex value `{raw}`"));
+    let mut mask = 0u64;
+    for part in raw.split('|') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return Err(format!("invalid --cap value `{raw}`"));
         }
-        u64::from_str_radix(hex, 16).map_err(|_e| format!("invalid --cap hex value `{raw}`"))
-    } else {
-        raw.parse::<u64>()
-            .map_err(|_e| format!("invalid --cap value `{raw}` (expected hex like 0x0 or 0x8)"))
+        let bit = match tok {
+            "none" | "NONE" | "CAP_NONE" => CAP_NONE,
+            "net_ring" | "NET_RING" | "CAP_NET_RING" => CAP_NET_RING,
+            "storage_dma" | "STORAGE_DMA" | "CAP_STORAGE_DMA" => CAP_STORAGE_DMA,
+            "gpu_dispatch" | "GPU_DISPATCH" | "CAP_GPU_DISPATCH" => CAP_GPU_DISPATCH,
+            "diverge" | "DIVERGE" | "CAP_DIVERGE" => CAP_DIVERGE,
+            "fs_read" | "FS_READ" | "CAP_FS_READ" => CAP_FS_READ,
+            "fs_write" | "FS_WRITE" | "CAP_FS_WRITE" => CAP_FS_WRITE,
+            "net" | "NET" | "CAP_NET" => CAP_NET,
+            "clock" | "CLOCK" | "CAP_CLOCK" => CAP_CLOCK,
+            "stdio" | "STDIO" | "CAP_STDIO" => CAP_STDIO,
+            other => {
+                if let Some(hex) = other
+                    .strip_prefix("0x")
+                    .or_else(|| other.strip_prefix("0X"))
+                {
+                    if hex.is_empty() {
+                        return Err(format!("invalid --cap hex value `{raw}`"));
+                    }
+                    u64::from_str_radix(hex, 16)
+                        .map_err(|_e| format!("invalid --cap hex value `{raw}`"))?
+                } else {
+                    other.parse::<u64>().map_err(|_e| {
+                        format!(
+                            "invalid --cap value `{raw}` (expected hex like 0x118 or symbolic mask like STDIO|FS_READ|DIVERGE)"
+                        )
+                    })?
+                }
+            }
+        };
+        mask |= bit;
     }
+    Ok(mask)
 }
 
 fn cmd_link(args: &[String]) -> Result<(), String> {
@@ -458,7 +503,7 @@ fn cmd_build(arg: Option<&str>) -> Result<(PathBuf, PathBuf, RulProgram, Verifie
 
 fn build_program(
     arg: Option<&str>,
-    status_to_stderr_if_output_region: bool,
+    status_to_stderr: bool,
 ) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
     let entry = resolve_entry_path(arg)?;
     let t0 = Instant::now();
@@ -481,7 +526,7 @@ fn build_program(
     let aot_rep = compile_rl_to_executable(&prog, &exe_out).map_err(|e| e.to_string())?;
     let total_us = t0.elapsed().as_secs_f64() * 1e6;
 
-    if status_to_stderr_if_output_region && prog.has_output_region() {
+    if status_to_stderr {
         eprintln!(
             "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B ELF64, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
             entry.display(),
@@ -626,8 +671,304 @@ fn read_bounded_input_bytes(reader: impl Read, max_len: u32) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
-fn cmd_run(arg: Option<&str>) -> Result<(), String> {
-    let (_rl_path, exe_path, prog, summary) = build_program(arg, true)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Default,
+    Tier0,
+    DiffRo,
+}
+
+struct ParsedRunArgs<'a> {
+    mode: RunMode,
+    file_arg: Option<&'a str>,
+    has_user_args: bool,
+    user_args: Vec<Vec<u8>>,
+}
+
+fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs<'_>, String> {
+    let mut mode = RunMode::Default;
+    let mut file_arg: Option<&str> = None;
+    let mut has_user_args = false;
+    let mut user_args: Vec<Vec<u8>> = Vec::new();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(tok) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        if tok == "--" {
+            has_user_args = true;
+            for raw in args.get(i + 1..).unwrap_or(&[]) {
+                user_args.push(raw.as_bytes().to_vec());
+            }
+            break;
+        }
+        match tok {
+            "--tier0" => {
+                if mode == RunMode::DiffRo {
+                    return Err("cannot combine `--tier0` and `--diff-ro` for `rul run`".to_owned());
+                }
+                mode = RunMode::Tier0;
+            }
+            "--diff-ro" => {
+                if mode == RunMode::Tier0 {
+                    return Err("cannot combine `--tier0` and `--diff-ro` for `rul run`".to_owned());
+                }
+                mode = RunMode::DiffRo;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag `{other}` for `rul run`"));
+            }
+            path_str => {
+                if file_arg.is_none() {
+                    file_arg = Some(path_str);
+                } else {
+                    return Err(format!(
+                        "unexpected extra argument `{path_str}` for `rul run` (use `--` before program arguments)"
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(ParsedRunArgs {
+        mode,
+        file_arg,
+        has_user_args,
+        user_args,
+    })
+}
+
+fn runtime_value_to_bits(val: &RuntimeValue) -> u64 {
+    match val.as_typed_scalar() {
+        Some(ts) => ts.bits,
+        None => match val {
+            RuntimeValue::ColumnF64(c) => c.iter().copied().sum::<f64>().to_bits(),
+            RuntimeValue::ColumnMask(m) => (m.iter().filter(|&&b| b).count() as f64).to_bits(),
+            RuntimeValue::Scalar(v) => v.to_bits(),
+            RuntimeValue::TypedScalar(ts) => ts.bits,
+        },
+    }
+}
+
+fn exit_code_from_i32(code: i32) -> ExitCode {
+    let clamped = code.clamp(0, 255);
+    #[expect(clippy::cast_sign_loss, reason = "clamped to 0..=255")]
+    let byte = clamped as u8;
+    ExitCode::from(byte)
+}
+
+fn read_stdin_for_program(prog: &RulProgram) -> Result<Vec<u8>, String> {
+    if (prog.capability_mask & CAP_STDIO) != 0 {
+        let mut buf = Vec::new();
+        io::stdin()
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        Ok(buf)
+    } else if let Some(max_len) = prog.input_region_max_len() {
+        read_bounded_input_bytes(io::stdin(), max_len)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn spawn_native_streaming(exe_path: &Path, user_args: &[Vec<u8>]) -> Result<ExitCode, String> {
+    let mut attempt = 0u32;
+    let status = loop {
+        let mut cmd = Command::new(exe_path);
+        for arg in user_args {
+            cmd.arg(OsStr::from_bytes(arg));
+        }
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        match cmd.status() {
+            Ok(st) => break st,
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 64 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            Err(e) => {
+                return Err(format!("failed to execute {}: {e}", exe_path.display()));
+            }
+        }
+    };
+    match status.code() {
+        Some(code) => Ok(exit_code_from_i32(code)),
+        None => Err(format!(
+            "native executable {} terminated by signal",
+            exe_path.display()
+        )),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles default pure dual-verify, single-run native OS I/O, --tier0, and --diff-ro modes"
+)]
+fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
+    let parsed = parse_run_args(args)?;
+    let entry = resolve_entry_path(parsed.file_arg)?;
+    let prog = load_program(&entry)?;
+    let summary = verify_program(&prog).map_err(|e| e.to_string())?;
+    let has_os_io = (prog.capability_mask & CAP_OS_IO_MASK) != 0;
+
+    // `--diff-ro` rejects programs declaring mutating or non-deterministic OS capabilities.
+    if parsed.mode == RunMode::DiffRo {
+        let forbidden = prog.capability_mask & (CAP_FS_WRITE | CAP_NET | CAP_CLOCK);
+        if forbidden != 0 {
+            return Err(format!(
+                "`rul run --diff-ro` forbids programs declaring CAP_FS_WRITE, CAP_NET, or CAP_CLOCK (found forbidden bits {forbidden:#x} in capability_mask {:#x})",
+                prog.capability_mask
+            ));
+        }
+        let (_rl_path, exe_path, prog, summary) = build_program(parsed.file_arg, true)?;
+        let (cols, _is_synthetic) = load_or_synthesize_arenas(&prog)?;
+        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        let stdin_bytes = read_stdin_for_program(&prog)?;
+        let io_env = Tier0IoEnv {
+            args: &parsed.user_args,
+            stdin: &stdin_bytes,
+            cwd: None,
+        };
+        let t0 = execute_tier0_with_io(&prog, &refs, &io_env).map_err(|e| e.to_string())?;
+        let t_aot = Instant::now();
+        let aot = run_compiled_executable_with_io(&exe_path, &parsed.user_args, &stdin_bytes, None)
+            .map_err(|e| e.to_string())?;
+        let aot_us = t_aot.elapsed().as_secs_f64() * 1e6;
+
+        if t0.exit_code != aot.exit_code {
+            return Err(format!(
+                "[RUL RUN ERROR] --diff-ro exit code mismatch: Tier0={} != Native ELF64={}",
+                t0.exit_code, aot.exit_code
+            ));
+        }
+        if t0.stderr != aot.stderr {
+            return Err(format!(
+                "[RUL RUN ERROR] --diff-ro stderr mismatch: Tier0 len={} != Native ELF64 len={}",
+                t0.stderr.len(),
+                aot.stderr.len()
+            ));
+        }
+        if let Some(rep) = t0.report {
+            if prog.has_output_region() {
+                let mut expected_stdout = t0.stdout;
+                expected_stdout.extend_from_slice(rep.output_bytes.as_deref().unwrap_or(&[]));
+                if expected_stdout != aot.stdout {
+                    return Err(format!(
+                        "[RUL RUN ERROR] --diff-ro stdout mismatch (OutputRegion): Tier0 len={} != Native ELF64 len={}",
+                        expected_stdout.len(),
+                        aot.stdout.len()
+                    ));
+                }
+                io::stdout()
+                    .write_all(&aot.stdout)
+                    .map_err(|e| format!("failed to write stdout: {e}"))?;
+                io::stderr()
+                    .write_all(&aot.stderr)
+                    .map_err(|e| format!("failed to write stderr: {e}"))?;
+                return Ok(exit_code_from_i32(aot.exit_code));
+            }
+            if aot.stdout.len() < 8 {
+                return Err(format!(
+                    "[RUL RUN ERROR] --diff-ro expected at least 8 trailing scalar bytes on AOT stdout, got {}",
+                    aot.stdout.len()
+                ));
+            }
+            let split_at = aot.stdout.len() - 8;
+            let (aot_stream_stdout, aot_scalar_slice) = aot.stdout.split_at(split_at);
+            if t0.stdout.as_slice() != aot_stream_stdout {
+                return Err(format!(
+                    "[RUL RUN ERROR] --diff-ro stdout mismatch: Tier0 len={} != Native ELF64 len={}",
+                    t0.stdout.len(),
+                    aot_stream_stdout.len()
+                ));
+            }
+            let aot_bits = u64::from_le_bytes(aot_scalar_slice.try_into().map_err(|_e| {
+                "[RUL RUN ERROR] failed to decode 8-byte scalar return".to_owned()
+            })?);
+            let tier0_bits = runtime_value_to_bits(&rep.output);
+            if !scalar_outputs_equivalent(summary.output_elem, tier0_bits, aot_bits) {
+                return Err(format!(
+                    "[RUL RUN ERROR] --diff-ro scalar mismatch ({:?}): Tier0=0x{tier0_bits:016x} != Native ELF64=0x{aot_bits:016x}",
+                    summary.output_elem
+                ));
+            }
+            if has_os_io || parsed.has_user_args {
+                io::stdout()
+                    .write_all(aot_stream_stdout)
+                    .map_err(|e| format!("failed to write stdout: {e}"))?;
+                io::stderr()
+                    .write_all(&aot.stderr)
+                    .map_err(|e| format!("failed to write stderr: {e}"))?;
+            } else {
+                print_scalar_run_ok(summary.output_elem, tier0_bits, aot_us);
+            }
+            return Ok(exit_code_from_i32(aot.exit_code));
+        }
+        // Early exit via SysExit(code): assert exact byte-identical stdout, stderr, and exit_code.
+        if t0.stdout != aot.stdout {
+            return Err(format!(
+                "[RUL RUN ERROR] --diff-ro stdout mismatch: Tier0 len={} != Native ELF64 len={}",
+                t0.stdout.len(),
+                aot.stdout.len()
+            ));
+        }
+        io::stdout()
+            .write_all(&aot.stdout)
+            .map_err(|e| format!("failed to write stdout: {e}"))?;
+        io::stderr()
+            .write_all(&aot.stderr)
+            .map_err(|e| format!("failed to write stderr: {e}"))?;
+        return Ok(exit_code_from_i32(aot.exit_code));
+    }
+
+    // `--tier0`: execute once in Tier 0 reference interpreter (no duplicate side-effects).
+    if parsed.mode == RunMode::Tier0 {
+        let (cols, _is_synthetic) = load_or_synthesize_arenas(&prog)?;
+        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        let stdin_bytes = read_stdin_for_program(&prog)?;
+        let io_env = Tier0IoEnv {
+            args: &parsed.user_args,
+            stdin: &stdin_bytes,
+            cwd: None,
+        };
+        let t0 = execute_tier0_with_io(&prog, &refs, &io_env).map_err(|e| e.to_string())?;
+        io::stdout()
+            .write_all(&t0.stdout)
+            .map_err(|e| format!("failed to write stdout: {e}"))?;
+        io::stderr()
+            .write_all(&t0.stderr)
+            .map_err(|e| format!("failed to write stderr: {e}"))?;
+        if let Some(rep) = t0.report {
+            if prog.has_output_region() {
+                io::stdout()
+                    .write_all(rep.output_bytes.as_deref().unwrap_or(&[]))
+                    .map_err(|e| format!("failed to write output region to stdout: {e}"))?;
+            } else if !has_os_io && !parsed.has_user_args {
+                let bits = runtime_value_to_bits(&rep.output);
+                print_scalar_run_ok(
+                    summary.output_elem,
+                    bits,
+                    rep.telemetry.exec_ns as f64 / 1000.0,
+                );
+            }
+        }
+        return Ok(exit_code_from_i32(t0.exit_code));
+    }
+
+    // Default mode with OS I/O capabilities or explicit `-- <args...>`:
+    // build and execute the native ELF64 binary ONCE with streaming stdio & exit-code propagation.
+    if has_os_io || parsed.has_user_args {
+        let (_rl_path, exe_path, _prog, _summary) = build_program(parsed.file_arg, true)?;
+        return spawn_native_streaming(&exe_path, &parsed.user_args);
+    }
+
+    // Pure compute default mode (`(cap & CAP_OS_IO_MASK) == 0` and no `-- <args...>`):
+    // preserve v0.6 automatic dual Tier 0 == ELF64 AOT (and Tier 2 for columnar) execution.
+    let (_rl_path, exe_path, prog, summary) =
+        build_program(parsed.file_arg, prog.has_output_region())?;
     let (cols, is_synthetic) = load_or_synthesize_arenas(&prog)?;
     let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
 
@@ -654,7 +995,7 @@ fn cmd_run(arg: Option<&str>) -> Result<(), String> {
             io::stdout()
                 .write_all(&aot_bytes)
                 .map_err(|e| format!("failed to write output region to stdout: {e}"))?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         let aot_bytes = if prog.has_io_regions() {
             run_compiled_structured_executable(&exe_path, &stdin_bytes)
@@ -672,50 +1013,15 @@ fn cmd_run(arg: Option<&str>) -> Result<(), String> {
                 aot_bytes.len()
             )
         })?);
-        let tier0_bits = match tier0.output.as_typed_scalar() {
-            Some(ts) => ts.bits,
-            None => match tier0.output {
-                RuntimeValue::ColumnF64(ref c) => c.iter().copied().sum::<f64>().to_bits(),
-                RuntimeValue::ColumnMask(ref m) => {
-                    (m.iter().filter(|&&b| b).count() as f64).to_bits()
-                }
-                RuntimeValue::Scalar(v) => v.to_bits(),
-                RuntimeValue::TypedScalar(ts) => ts.bits,
-            },
-        };
+        let tier0_bits = runtime_value_to_bits(&tier0.output);
         if !scalar_outputs_equivalent(summary.output_elem, tier0_bits, aot_bits) {
             return Err(format!(
                 "[RUL RUN ERROR] differential equivalence failed ({:?}): Tier0 Oracle=0x{tier0_bits:016x}, Native ELF64=0x{aot_bits:016x}",
                 summary.output_elem,
             ));
         }
-        match summary.output_elem {
-            ElemType::I64 => {
-                let out_i64 = i64::from_ne_bytes(tier0_bits.to_ne_bytes());
-                println!(
-                    "[RUL RUN OK] Output_i64={out_i64} (bits=0x{tier0_bits:016x}, Native ELF64 in {aot_us:.1} us)"
-                );
-            }
-            ElemType::U8 => {
-                let out_u8 = (tier0_bits & 0xFF) as u8;
-                println!(
-                    "[RUL RUN OK] Output_u8={out_u8} (bits=0x{tier0_bits:016x}, Native ELF64 in {aot_us:.1} us)"
-                );
-            }
-            ElemType::BoolMask => {
-                let out_bool = tier0_bits != 0;
-                println!(
-                    "[RUL RUN OK] Output_bool={out_bool} (bits=0x{tier0_bits:016x}, Native ELF64 in {aot_us:.1} us)"
-                );
-            }
-            ElemType::F64 => {
-                let tier0_scalar = f64::from_bits(tier0_bits);
-                println!(
-                    "[RUL RUN OK] Output={tier0_scalar:.6} (bits=0x{tier0_bits:016x}, Native ELF64 in {aot_us:.1} us)"
-                );
-            }
-        }
-        return Ok(());
+        print_scalar_run_ok(summary.output_elem, tier0_bits, aot_us);
+        return Ok(ExitCode::SUCCESS);
     }
 
     let arena_file = prepare_aot_arena_file(&cols, Path::new("data"), is_synthetic)?;
@@ -757,7 +1063,36 @@ fn cmd_run(arg: Option<&str>) -> Result<(), String> {
         tier2.telemetry.intermediate_bytes_allocated,
         tier2.telemetry.reward_score
     );
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_scalar_run_ok(output_elem: ElemType, bits: u64, exec_us: f64) {
+    match output_elem {
+        ElemType::I64 => {
+            let out_i64 = i64::from_ne_bytes(bits.to_ne_bytes());
+            println!(
+                "[RUL RUN OK] Output_i64={out_i64} (bits=0x{bits:016x}, Native ELF64 in {exec_us:.1} us)"
+            );
+        }
+        ElemType::U8 => {
+            let out_u8 = (bits & 0xFF) as u8;
+            println!(
+                "[RUL RUN OK] Output_u8={out_u8} (bits=0x{bits:016x}, Native ELF64 in {exec_us:.1} us)"
+            );
+        }
+        ElemType::BoolMask => {
+            let out_bool = bits != 0;
+            println!(
+                "[RUL RUN OK] Output_bool={out_bool} (bits=0x{bits:016x}, Native ELF64 in {exec_us:.1} us)"
+            );
+        }
+        ElemType::F64 => {
+            let scalar = f64::from_bits(bits);
+            println!(
+                "[RUL RUN OK] Output={scalar:.6} (bits=0x{bits:016x}, Native ELF64 in {exec_us:.1} us)"
+            );
+        }
+    }
 }
 
 fn cmd_autotune(arg: Option<&str>) -> Result<(), String> {
@@ -816,7 +1151,7 @@ fn main() -> ExitCode {
         "build" | "compile" => {
             cmd_build(args.get(2).map(String::as_str)).map(|_| ExitCode::SUCCESS)
         }
-        "run" => cmd_run(args.get(2).map(String::as_str)).map(|()| ExitCode::SUCCESS),
+        "run" => cmd_run(args.get(2..).unwrap_or(&[])),
         "autotune" => cmd_autotune(args.get(2).map(String::as_str)).map(|()| ExitCode::SUCCESS),
         "trace" => cmd_trace(args.get(2).map(String::as_str)).map(|()| ExitCode::SUCCESS),
         "inspect" => resolve_entry_path(args.get(2).map(String::as_str))
