@@ -12,10 +12,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::bytecode::{
-    columnar_func_frame_units, func_frame_units, ElemType, FuncSigInfo, LinkDirection,
-    LinkMetadata, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole,
-    RegionState, RulFormatError, RulProgram, SimdWidth, TokenMode, TypeLane, CALL_ARG_SENTINEL,
-    CAP_CLOCK, CAP_DIVERGE, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO,
+    columnar_func_frame_units, func_frame_units, shared_chan_arena_bytes, ChanDeclInfo, ChanKind,
+    ElemType, FuncSigInfo, LinkDirection, LinkMetadata, LinkSymbolKind, NodeFrame, Opcode,
+    ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError, RulProgram, SimdWidth,
+    TokenMode, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FS_READ, CAP_FS_WRITE,
+    CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS,
     MAX_CONST_DATA_BYTES, MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS,
     MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
 };
@@ -306,6 +307,15 @@ pub enum VerifyErrorKind {
         /// Reason the link metadata was rejected.
         reason: &'static str,
     },
+    /// Invalid [`ProofRuleKind::ChanDecl`] entry in the proof table.
+    InvalidChanDecl {
+        /// Declared channel slot (`0..64`).
+        slot: u16,
+        /// Reason the channel declaration was rejected.
+        reason: &'static str,
+    },
+    /// Channel opcode referenced an undeclared or out-of-range channel slot.
+    UnknownChannel(u32),
 }
 
 impl fmt::Display for VerifyDiagnostic {
@@ -862,6 +872,7 @@ struct VerifierState {
     node_visible: Vec<bool>,
     control_stack: Vec<ControlFrame>,
     regions: [Option<RegionDeclInfo>; MAX_REGION_SLOTS],
+    chans: [Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     region_owned: u64,
     region_leased: u64,
     has_unproven_region_access: bool,
@@ -1075,6 +1086,103 @@ pub(crate) fn scan_region_decls(
     Ok(regions)
 }
 
+pub(crate) fn scan_chan_decls(
+    program: &RulProgram,
+) -> Result<[Option<ChanDeclInfo>; MAX_CHAN_SLOTS], VerifyDiagnostic> {
+    let mut chans: [Option<ChanDeclInfo>; MAX_CHAN_SLOTS] = [None; MAX_CHAN_SLOTS];
+
+    for proof in &program.proofs {
+        if proof.rule_kind != ProofRuleKind::ChanDecl {
+            continue;
+        }
+        let slot = proof.target_arena;
+        let Some(slot_entry) = chans.get_mut(usize::from(slot)) else {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidChanDecl {
+                    slot,
+                    reason: "channel slot must be in 0..64",
+                },
+            });
+        };
+        if slot_entry.is_some() {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidChanDecl {
+                    slot,
+                    reason: "duplicate ChanDecl for channel slot",
+                },
+            });
+        }
+        let Some(info) = proof.decode_chan_decl() else {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidChanDecl {
+                    slot,
+                    reason: "malformed ChanDecl witness (invalid kind or element type)",
+                },
+            });
+        };
+        if info.capacity == 0 || info.capacity > MAX_CHAN_CAPACITY {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidChanDecl {
+                    slot,
+                    reason: "channel capacity must be in 1..=65536",
+                },
+            });
+        }
+        match info.kind {
+            ChanKind::Scalar => {
+                if info.elem != ElemType::I64 {
+                    return Err(VerifyDiagnostic {
+                        node_idx: 0,
+                        kind: VerifyErrorKind::InvalidChanDecl {
+                            slot,
+                            reason: "scalar channel must have element type I64",
+                        },
+                    });
+                }
+                if info.region_max_len != 0 {
+                    return Err(VerifyDiagnostic {
+                        node_idx: 0,
+                        kind: VerifyErrorKind::InvalidChanDecl {
+                            slot,
+                            reason: "scalar channel must have bound_hi (max_len) == 0",
+                        },
+                    });
+                }
+            }
+            ChanKind::Region => {
+                if info.region_max_len == 0 {
+                    return Err(VerifyDiagnostic {
+                        node_idx: 0,
+                        kind: VerifyErrorKind::InvalidChanDecl {
+                            slot,
+                            reason: "region channel must have max_len >= 1",
+                        },
+                    });
+                }
+                let max_bytes = u64::from(info.region_max_len)
+                    .checked_mul(info.elem.region_elem_bytes() as u64);
+                if max_bytes.is_none_or(|b| b > MAX_REGION_BYTES as u64) {
+                    return Err(VerifyDiagnostic {
+                        node_idx: 0,
+                        kind: VerifyErrorKind::InvalidChanDecl {
+                            slot,
+                            reason:
+                                "region channel max_len * elem_bytes exceeds MAX_REGION_BYTES (256 MiB)",
+                        },
+                    });
+                }
+            }
+        }
+        *slot_entry = Some(info);
+    }
+
+    Ok(chans)
+}
+
 const fn align_up_4096(bytes: u64) -> u64 {
     bytes.div_ceil(4096).saturating_mul(4096)
 }
@@ -1108,7 +1216,9 @@ pub(crate) fn declared_region_mask(regions: &[Option<RegionDeclInfo>; MAX_REGION
 fn compute_max_region_bytes(
     program: &RulProgram,
     regions: &[Option<RegionDeclInfo>; MAX_REGION_SLOTS],
+    chans: &[Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     has_any_sys_op: bool,
+    has_any_chan_op: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
 ) -> u64 {
@@ -1120,7 +1230,8 @@ fn compute_max_region_bytes(
             u64::from(decl.max_len).saturating_mul(decl.elem.region_elem_bytes() as u64);
         total = total.saturating_add(align_up_4096(raw_bytes));
     }
-    if has_any_region || has_any_sys_op {
+    let shared_chan_bytes = shared_chan_arena_bytes(chans);
+    if has_any_region || has_any_sys_op || has_any_chan_op || shared_chan_bytes > 0 {
         let r15_bytes: u64 = if needs_vfd_table {
             16384
         } else if needs_path_scratch {
@@ -1130,6 +1241,7 @@ fn compute_max_region_bytes(
         };
         total = total.saturating_add(r15_bytes);
     }
+    total = total.saturating_add(shared_chan_bytes);
     for arena in &program.arenas {
         let arena_bytes = u64::from(arena.element_count)
             .saturating_mul(arena.type_lane.elem.region_elem_bytes() as u64);
@@ -1307,6 +1419,7 @@ fn scan_link_meta(
     program: &RulProgram,
     mode: VerifyMode,
     regions: &[Option<RegionDeclInfo>; MAX_REGION_SLOTS],
+    chans: &[Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     func_sigs: &[FuncSigInfo],
 ) -> Result<ScannedLinkMeta, VerifyDiagnostic> {
     let meta = LinkMetadata::from_bytes(&program.link_meta).map_err(|err| {
@@ -1325,8 +1438,10 @@ fn scan_link_meta(
     let mut imported_funcs: Vec<bool> = vec![false; func_sigs.len()];
     let mut imported_func_count: usize = 0;
     let mut imported_regions_mask: u64 = 0;
+    let mut imported_chans_mask: u64 = 0;
     let mut exported_funcs: Vec<u16> = Vec::new();
     let mut exported_regions: Vec<u16> = Vec::new();
+    let mut exported_chans: Vec<u16> = Vec::new();
     let mut first_import: Option<(LinkSymbolKind, u16, String)> = None;
 
     for entry in &meta.entries {
@@ -1366,6 +1481,21 @@ fn scan_link_meta(
                             });
                         }
                         exported_regions.push(entry.local_id);
+                    }
+                    LinkSymbolKind::Chan => {
+                        if chans
+                            .get(usize::from(entry.local_id))
+                            .and_then(|c| *c)
+                            .is_none()
+                        {
+                            return Err(VerifyDiagnostic {
+                                node_idx: 0,
+                                kind: VerifyErrorKind::InvalidLinkMetadata {
+                                    reason: "export chan references non-existent channel slot",
+                                },
+                            });
+                        }
+                        exported_chans.push(entry.local_id);
                     }
                 }
             }
@@ -1426,6 +1556,30 @@ fn scan_link_meta(
                         }
                         imported_regions_mask |= bit;
                     }
+                    LinkSymbolKind::Chan => {
+                        if chans
+                            .get(usize::from(entry.local_id))
+                            .and_then(|c| *c)
+                            .is_none()
+                        {
+                            return Err(VerifyDiagnostic {
+                                node_idx: 0,
+                                kind: VerifyErrorKind::InvalidLinkMetadata {
+                                    reason: "import chan references non-existent channel slot",
+                                },
+                            });
+                        }
+                        let bit = 1u64 << entry.local_id;
+                        if (imported_chans_mask & bit) != 0 {
+                            return Err(VerifyDiagnostic {
+                                node_idx: 0,
+                                kind: VerifyErrorKind::InvalidLinkMetadata {
+                                    reason: "duplicate import chan targeting the same slot",
+                                },
+                            });
+                        }
+                        imported_chans_mask |= bit;
+                    }
                 }
             }
         }
@@ -1461,6 +1615,16 @@ fn scan_link_meta(
                 node_idx: 0,
                 kind: VerifyErrorKind::InvalidLinkMetadata {
                     reason: "cannot export an imported region slot",
+                },
+            });
+        }
+    }
+    for slot in exported_chans {
+        if (imported_chans_mask & (1u64 << slot)) != 0 {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidLinkMetadata {
+                    reason: "cannot export an imported channel slot",
                 },
             });
         }
@@ -1858,13 +2022,14 @@ fn verify_program_core(
     // One linear pre-scan of the proof table and Section 5b link metadata to index declared regions,
     // function signatures, module imports/exports, region contracts, and constant-data tables.
     let regions = scan_region_decls(program)?;
+    let chans = scan_chan_decls(program)?;
     let declared_mask = declared_region_mask(&regions);
     let func_sigs = scan_func_sigs(program)?;
     let ScannedLinkMeta {
         has_imports,
         imported_funcs,
         imported_func_count,
-    } = scan_link_meta(program, mode, &regions, &func_sigs)?;
+    } = scan_link_meta(program, mode, &regions, &chans, &func_sigs)?;
     let func_contracts =
         scan_func_region_contracts(program, &regions, declared_mask, &func_sigs, mode)?;
     let ScannedConstTables {
@@ -1888,6 +2053,7 @@ fn verify_program_core(
         node_visible: Vec::with_capacity(node_count),
         control_stack: Vec::new(),
         regions,
+        chans,
         region_owned: if has_func_mode { 0 } else { declared_mask },
         region_leased: 0,
         has_unproven_region_access: false,
@@ -1914,6 +2080,7 @@ fn verify_program_core(
     let mut max_fusion_group: u8 = 0;
     let mut has_gather = false;
     let mut has_any_sys_op = false;
+    let mut has_any_chan_op = false;
     let mut needs_path_scratch = false;
     let mut needs_vfd_table = false;
 
@@ -1927,6 +2094,9 @@ fn verify_program_core(
             if frame.opcode.allocates_vfd() {
                 needs_vfd_table = true;
             }
+        }
+        if frame.opcode.is_chan_op() {
+            has_any_chan_op = true;
         }
 
         if let Some(pending) = state.pending_call_arg {
@@ -2064,7 +2234,9 @@ fn verify_program_core(
         compute_max_region_bytes(
             program,
             &state.regions,
+            &state.chans,
             has_any_sys_op,
+            has_any_chan_op,
             needs_path_scratch,
             needs_vfd_table,
         )
@@ -2946,7 +3118,8 @@ fn check_active_func_frame(
             | Opcode::ArenaMutate
             | Opcode::Gather
             | Opcode::RingEnqueue
-    ) || opcode.is_sys_op();
+    ) || opcode.is_sys_op()
+        || opcode.is_chan_op();
     if is_forbidden_in_columnar_kernel {
         if active.is_columnar_kernel {
             return Err(VerifyDiagnostic {
@@ -8086,6 +8259,356 @@ fn verify_node_semantics(
             check_region_in_footprint(node_idx, out_decl.slot, state)?;
             check_region_mutate(node_idx, out_decl.slot, state)?;
             state.has_unproven_region_access = true;
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::ChanSend | Opcode::ChanTrySend => {
+            let is_blocking = frame.opcode == Opcode::ChanSend;
+            let required_cap = if is_blocking {
+                CAP_TASK | CAP_DIVERGE
+            } else {
+                CAP_TASK
+            };
+            if (program.capability_mask & required_cap) != required_cap {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: required_cap,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "ChanSend/ChanTrySend requires proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let chan = usize::try_from(frame.in_a)
+                .ok()
+                .and_then(|s| state.chans.get(s))
+                .and_then(|c| *c)
+                .ok_or(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::UnknownChannel(frame.in_a),
+                })?;
+            match chan.kind {
+                ChanKind::Scalar => {
+                    let val_meta = get_prior_meta(node_idx, frame.in_b, metas, state)?;
+                    if val_meta.elem != ElemType::I64 {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ElementTypeMismatch {
+                                expected: ElemType::I64,
+                                actual: val_meta.elem,
+                            },
+                        });
+                    }
+                    if val_meta.shape != ValueShape::Scalar {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ShapeMismatch {
+                                left: ValueShape::Scalar,
+                                right: val_meta.shape,
+                            },
+                        });
+                    }
+                }
+                ChanKind::Region => {
+                    let src_decl = lookup_region_decl(node_idx, frame.in_b, &state.regions)?;
+                    check_region_in_footprint(node_idx, src_decl.slot, state)?;
+                    if src_decl.role != RegionRole::Plain {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidRegionDecl {
+                                slot: src_decl.slot,
+                                reason: "ChanSend/ChanTrySend requires Plain role on source region",
+                            },
+                        });
+                    }
+                    if src_decl.min_len != 0 {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidRegionDecl {
+                                slot: src_decl.slot,
+                                reason: "ChanSend/ChanTrySend requires source region min_len == 0",
+                            },
+                        });
+                    }
+                    if src_decl.elem != chan.elem {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ElementTypeMismatch {
+                                expected: chan.elem,
+                                actual: src_decl.elem,
+                            },
+                        });
+                    }
+                    if src_decl.max_len > chan.region_max_len {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidRegionDecl {
+                                slot: src_decl.slot,
+                                reason:
+                                    "ChanSend/ChanTrySend source region max_len exceeds channel max_len",
+                            },
+                        });
+                    }
+                    if state.reachable {
+                        let src_bit = 1u64 << src_decl.slot;
+                        if (state.region_leased & src_bit) != 0 {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::MutationUnderLiveLease {
+                                    slot: src_decl.slot,
+                                },
+                            });
+                        }
+                        if (state.region_owned & src_bit) == 0 {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::UseOfMovedRegion {
+                                    slot: src_decl.slot,
+                                },
+                            });
+                        }
+                        if is_blocking {
+                            state.region_owned &= !src_bit;
+                        }
+                    }
+                }
+            }
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::ChanRecv | Opcode::ChanTryRecv => {
+            let is_blocking = frame.opcode == Opcode::ChanRecv;
+            let required_cap = if is_blocking {
+                CAP_TASK | CAP_DIVERGE
+            } else {
+                CAP_TASK
+            };
+            if (program.capability_mask & required_cap) != required_cap {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: required_cap,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "ChanRecv/ChanTryRecv requires proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let chan = usize::try_from(frame.in_a)
+                .ok()
+                .and_then(|s| state.chans.get(s))
+                .and_then(|c| *c)
+                .ok_or(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::UnknownChannel(frame.in_a),
+                })?;
+            match chan.kind {
+                ChanKind::Scalar => {
+                    if frame.in_b != 0 {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidControlFlow(
+                                "scalar ChanRecv/ChanTryRecv requires in_b == 0",
+                            ),
+                        });
+                    }
+                }
+                ChanKind::Region => {
+                    let dst_decl = lookup_region_decl(node_idx, frame.in_b, &state.regions)?;
+                    check_region_in_footprint(node_idx, dst_decl.slot, state)?;
+                    if dst_decl.role != RegionRole::Plain {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidRegionDecl {
+                                slot: dst_decl.slot,
+                                reason:
+                                    "ChanRecv/ChanTryRecv requires Plain role on destination region",
+                            },
+                        });
+                    }
+                    if dst_decl.min_len != 0 {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidRegionDecl {
+                                slot: dst_decl.slot,
+                                reason:
+                                    "ChanRecv/ChanTryRecv requires destination region min_len == 0",
+                            },
+                        });
+                    }
+                    if dst_decl.elem != chan.elem {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ElementTypeMismatch {
+                                expected: chan.elem,
+                                actual: dst_decl.elem,
+                            },
+                        });
+                    }
+                    if chan.region_max_len > dst_decl.max_len {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidRegionDecl {
+                                slot: dst_decl.slot,
+                                reason:
+                                    "ChanRecv/ChanTryRecv channel max_len exceeds destination region max_len",
+                            },
+                        });
+                    }
+                    if state.reachable {
+                        let dst_bit = 1u64 << dst_decl.slot;
+                        if (state.region_owned & dst_bit) != 0
+                            || (state.region_leased & dst_bit) != 0
+                        {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::RegionTypestateMismatch {
+                                    expected_owned: state.region_owned & !dst_bit,
+                                    expected_leased: state.region_leased & !dst_bit,
+                                    actual_owned: state.region_owned,
+                                    actual_leased: state.region_leased,
+                                },
+                            });
+                        }
+                        state.region_owned |= dst_bit;
+                    }
+                }
+            }
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::ChanRecvVal => {
+            if (program.capability_mask & CAP_TASK) != CAP_TASK {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_TASK,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.in_a != 0 || frame.in_b != 0 || frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "ChanRecvVal requires in_a == 0, in_b == 0, and proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::ChanClose => {
+            if (program.capability_mask & CAP_TASK) != CAP_TASK {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_TASK,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.in_b != 0 || frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "ChanClose requires in_b == 0 and proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let _chan = usize::try_from(frame.in_a)
+                .ok()
+                .and_then(|s| state.chans.get(s))
+                .and_then(|c| *c)
+                .ok_or(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::UnknownChannel(frame.in_a),
+                })?;
             Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
         }
     }

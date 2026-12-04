@@ -16,14 +16,15 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::bytecode::{
-    FuncSigInfo, LinkDirection, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind,
-    RegionRole, RegionState, RulFormatError, RulProgram, CALL_ARG_SENTINEL, CAP_DIVERGE,
-    MAX_CONST_DATA_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
+    ChanDeclInfo, ChanKind, FuncSigInfo, LinkDirection, LinkSymbolKind, NodeFrame, Opcode,
+    ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError, RulProgram,
+    CALL_ARG_SENTINEL, CAP_DIVERGE, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES, MAX_REGION_SLOTS,
+    MAX_SECTION_ITEMS,
 };
 use crate::verifier::{
-    declared_region_mask, func_sig_matches, scan_func_region_contracts, scan_func_sigs,
-    scan_region_decls, verify_module, verify_program, FuncRegionContract, RegionDeclInfo,
-    VerifiedSummary, VerifyDiagnostic, VerifyMode,
+    declared_region_mask, func_sig_matches, scan_chan_decls, scan_func_region_contracts,
+    scan_func_sigs, scan_region_decls, verify_module, verify_program, FuncRegionContract,
+    RegionDeclInfo, VerifiedSummary, VerifyDiagnostic, VerifyMode,
 };
 
 /// Maximum number of deduplicated node-referenced sidecar proofs addressable by 1-based `u8` `proof_idx`.
@@ -158,11 +159,27 @@ pub enum LinkError {
         /// Zero-based index of the exporting module.
         exporter_module: usize,
     },
+    /// Imported channel `(capacity, kind, elem, region_max_len)` disagrees with the exported channel.
+    ChanDeclMismatch {
+        /// Conflicting channel symbol name.
+        name: String,
+        /// Zero-based index of the importing module.
+        importer_module: usize,
+        /// Zero-based index of the exporting module.
+        exporter_module: usize,
+    },
     /// Combined unique regions across linked modules exceed `MAX_REGION_SLOTS` (64).
     TooManyRegions {
         /// Total unique region slots needed.
         needed: usize,
         /// Maximum supported region slots (`64`).
+        max: usize,
+    },
+    /// Combined unique channels across linked modules exceed `MAX_CHAN_SLOTS` (64).
+    TooManyChannels {
+        /// Total unique channel slots needed.
+        needed: usize,
+        /// Maximum supported channel slots (`64`).
         max: usize,
     },
     /// Linked modules declare multiple distinct `Input` or `Output` I/O regions.
@@ -270,8 +287,19 @@ impl fmt::Display for LinkError {
                 f,
                 "RegionDecl mismatch for '{name}' between importer module #{importer_module} and exporter module #{exporter_module}"
             ),
+            Self::ChanDeclMismatch {
+                name,
+                importer_module,
+                exporter_module,
+            } => write!(
+                f,
+                "ChanDecl mismatch for '{name}' between importer module #{importer_module} and exporter module #{exporter_module}"
+            ),
             Self::TooManyRegions { needed, max } => {
                 write!(f, "too many regions after linking: needed {needed}, max {max}")
+            }
+            Self::TooManyChannels { needed, max } => {
+                write!(f, "too many channels after linking: needed {needed}, max {max}")
             }
             Self::ConflictingIoRegion { role } => {
                 write!(f, "conflicting multiple {role:?} regions across linked modules")
@@ -306,12 +334,15 @@ struct RawCallTable {
 
 struct ParsedModule {
     regions: [Option<RegionDeclInfo>; MAX_REGION_SLOTS],
+    chans: [Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     func_sigs: Vec<FuncSigInfo>,
     func_contracts: Vec<FuncRegionContract>,
     imported_funcs: Vec<Option<String>>,
     exported_funcs: Vec<(String, u16)>,
     imported_regions: [Option<String>; MAX_REGION_SLOTS],
     exported_regions: Vec<(String, u16)>,
+    imported_chans: [Option<String>; MAX_CHAN_SLOTS],
+    exported_chans: Vec<(String, u16)>,
     func_bodies: Vec<Option<Range<usize>>>,
     call_tables: Vec<RawCallTable>,
     seg_count: usize,
@@ -348,6 +379,10 @@ fn parse_and_verify_module(
         module_index,
         diagnostic,
     })?;
+    let chans = scan_chan_decls(prog).map_err(|diagnostic| LinkError::ModuleVerifyFailed {
+        module_index,
+        diagnostic,
+    })?;
     let declared_mask = declared_region_mask(&regions);
     let func_sigs = scan_func_sigs(prog).map_err(|diagnostic| LinkError::ModuleVerifyFailed {
         module_index,
@@ -372,6 +407,8 @@ fn parse_and_verify_module(
     let mut exported_funcs: Vec<(String, u16)> = Vec::new();
     let mut imported_regions: [Option<String>; MAX_REGION_SLOTS] = std::array::from_fn(|_| None);
     let mut exported_regions: Vec<(String, u16)> = Vec::new();
+    let mut imported_chans: [Option<String>; MAX_CHAN_SLOTS] = std::array::from_fn(|_| None);
+    let mut exported_chans: Vec<(String, u16)> = Vec::new();
 
     for entry in link_meta.entries {
         match (entry.direction, entry.kind) {
@@ -390,6 +427,14 @@ fn parse_and_verify_module(
             }
             (LinkDirection::Export, LinkSymbolKind::Region) => {
                 exported_regions.push((entry.name, entry.local_id));
+            }
+            (LinkDirection::Import, LinkSymbolKind::Chan) => {
+                if let Some(slot) = imported_chans.get_mut(usize::from(entry.local_id)) {
+                    *slot = Some(entry.name);
+                }
+            }
+            (LinkDirection::Export, LinkSymbolKind::Chan) => {
+                exported_chans.push((entry.name, entry.local_id));
             }
         }
     }
@@ -456,12 +501,15 @@ fn parse_and_verify_module(
 
     Ok(ParsedModule {
         regions,
+        chans,
         func_sigs,
         func_contracts,
         imported_funcs,
         exported_funcs,
         imported_regions,
         exported_regions,
+        imported_chans,
+        exported_chans,
         func_bodies,
         call_tables,
         seg_count,
@@ -662,7 +710,8 @@ fn relocate_node_proof(
         | ProofRuleKind::FuncRegionEffect
         | ProofRuleKind::ConstDataSeg
         | ProofRuleKind::BrTableSpec
-        | ProofRuleKind::CallTable => {
+        | ProofRuleKind::CallTable
+        | ProofRuleKind::ChanDecl => {
             return Err(LinkError::ResourceLimitExceeded {
                 reason: "node proof_idx referenced a non-node proof rule kind",
             });
@@ -698,6 +747,7 @@ pub fn link_modules(
     // Stage 2: Build global export registry (rejecting duplicate exports).
     let mut func_exports: HashMap<String, (usize, u16)> = HashMap::new();
     let mut region_exports: HashMap<String, (usize, u16)> = HashMap::new();
+    let mut chan_exports: HashMap<String, (usize, u16)> = HashMap::new();
     for (mod_idx, pm) in parsed.iter().enumerate() {
         for (name, local_id) in &pm.exported_funcs {
             if let Some(&(first_module, _)) = func_exports.get(name) {
@@ -720,6 +770,17 @@ pub fn link_modules(
                 });
             }
             region_exports.insert(name.clone(), (mod_idx, *local_slot));
+        }
+        for (name, local_slot) in &pm.exported_chans {
+            if let Some(&(first_module, _)) = chan_exports.get(name) {
+                return Err(LinkError::DuplicateExport {
+                    kind: LinkSymbolKind::Chan,
+                    name: name.clone(),
+                    first_module,
+                    second_module: mod_idx,
+                });
+            }
+            chan_exports.insert(name.clone(), (mod_idx, *local_slot));
         }
     }
 
@@ -912,6 +973,101 @@ pub fn link_modules(
             }
             if let Some(rmap) = region_maps.get_mut(mod_idx) {
                 if let Some(entry) = rmap.get_mut(slot) {
+                    *entry = Some(global_slot);
+                }
+            }
+        }
+    }
+
+    // Stage 4b: Allocate global channel slots for non-imported channels and resolve imported channels.
+    let mut chan_maps: Vec<[Option<u16>; MAX_CHAN_SLOTS]> =
+        vec![[None; MAX_CHAN_SLOTS]; modules.len()];
+    let mut global_chans: Vec<ChanDeclInfo> = Vec::new();
+
+    for (mod_idx, pm) in parsed.iter().enumerate() {
+        for slot in 0..MAX_CHAN_SLOTS {
+            let Some(decl) = pm.chans.get(slot).and_then(|c| *c) else {
+                continue;
+            };
+            if pm
+                .imported_chans
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some()
+            {
+                continue;
+            }
+            if global_chans.len() >= MAX_CHAN_SLOTS {
+                return Err(LinkError::TooManyChannels {
+                    needed: global_chans.len() + 1,
+                    max: MAX_CHAN_SLOTS,
+                });
+            }
+            let global_slot =
+                u16::try_from(global_chans.len()).map_err(|_e| LinkError::TooManyChannels {
+                    needed: global_chans.len() + 1,
+                    max: MAX_CHAN_SLOTS,
+                })?;
+            global_chans.push(ChanDeclInfo {
+                slot: global_slot,
+                capacity: decl.capacity,
+                kind: decl.kind,
+                elem: decl.elem,
+                region_max_len: decl.region_max_len,
+            });
+            if let Some(cmap) = chan_maps.get_mut(mod_idx) {
+                if let Some(entry) = cmap.get_mut(slot) {
+                    *entry = Some(global_slot);
+                }
+            }
+        }
+    }
+
+    for (mod_idx, pm) in parsed.iter().enumerate() {
+        for slot in 0..MAX_CHAN_SLOTS {
+            let Some(imp_name) = pm.imported_chans.get(slot).and_then(Option::as_ref) else {
+                continue;
+            };
+            let local_decl =
+                pm.chans
+                    .get(slot)
+                    .and_then(|c| *c)
+                    .ok_or(LinkError::ResourceLimitExceeded {
+                        reason: "imported channel slot missing ChanDecl",
+                    })?;
+            let &(exp_mod, exp_slot) =
+                chan_exports
+                    .get(imp_name)
+                    .ok_or_else(|| LinkError::UnresolvedSymbol {
+                        module_index: mod_idx,
+                        kind: LinkSymbolKind::Chan,
+                        name: imp_name.clone(),
+                    })?;
+            let global_slot = chan_maps
+                .get(exp_mod)
+                .and_then(|cmap| cmap.get(usize::from(exp_slot)))
+                .and_then(|s| *s)
+                .ok_or(LinkError::ResourceLimitExceeded {
+                    reason: "exported channel missing global slot allocation",
+                })?;
+            let exp_decl = global_chans.get(usize::from(global_slot)).copied().ok_or(
+                LinkError::ResourceLimitExceeded {
+                    reason: "global channel slot out of range",
+                },
+            )?;
+            if local_decl.capacity != exp_decl.capacity
+                || local_decl.kind != exp_decl.kind
+                || local_decl.elem != exp_decl.elem
+                || local_decl.region_max_len != exp_decl.region_max_len
+            {
+                return Err(LinkError::ChanDeclMismatch {
+                    name: imp_name.clone(),
+                    importer_module: mod_idx,
+                    exporter_module: exp_mod,
+                });
+            }
+            if let Some(cmap) = chan_maps.get_mut(mod_idx) {
+                if let Some(entry) = cmap.get_mut(slot) {
                     *entry = Some(global_slot);
                 }
             }
@@ -1256,8 +1412,14 @@ pub fn link_modules(
         let prog = modules.get(m).ok_or(LinkError::ResourceLimitExceeded {
             reason: "module index out of range",
         })?;
+        let pm = parsed.get(m).ok_or(LinkError::ResourceLimitExceeded {
+            reason: "parsed module missing",
+        })?;
         let rmap = region_maps.get(m).ok_or(LinkError::ResourceLimitExceeded {
             reason: "region map missing",
+        })?;
+        let cmap = chan_maps.get(m).ok_or(LinkError::ResourceLimitExceeded {
+            reason: "channel map missing",
         })?;
         let fmap = func_maps.get(m).ok_or(LinkError::ResourceLimitExceeded {
             reason: "func map missing",
@@ -1481,6 +1643,35 @@ pub fn link_modules(
                     })?;
                     frame.in_b = NodeFrame::encode_u16_pair(new_out_slot, off_u16);
                 }
+                Opcode::ChanSend | Opcode::ChanTrySend | Opcode::ChanRecv | Opcode::ChanTryRecv => {
+                    let orig_chan = frame.in_a as usize;
+                    let new_chan = cmap.get(orig_chan).and_then(|s| *s).ok_or(
+                        LinkError::ResourceLimitExceeded {
+                            reason: "Chan opcode slot missing from channel relocation map",
+                        },
+                    )?;
+                    frame.in_a = u32::from(new_chan);
+                    if let Some(cdecl) = pm.chans.get(orig_chan).and_then(|c| *c) {
+                        if cdecl.kind == ChanKind::Region {
+                            let new_rslot = rmap
+                                .get(frame.in_b as usize)
+                                .and_then(|s| *s)
+                                .ok_or(LinkError::ResourceLimitExceeded {
+                                reason:
+                                    "Region channel opcode region slot missing from relocation map",
+                            })?;
+                            frame.in_b = u32::from(new_rslot);
+                        }
+                    }
+                }
+                Opcode::ChanClose => {
+                    let new_chan = cmap.get(frame.in_a as usize).and_then(|s| *s).ok_or(
+                        LinkError::ResourceLimitExceeded {
+                            reason: "ChanClose slot missing from channel relocation map",
+                        },
+                    )?;
+                    frame.in_a = u32::from(new_chan);
+                }
                 _ => {}
             }
 
@@ -1530,6 +1721,7 @@ pub fn link_modules(
     let mut linked_proofs: Vec<ProofEntry> = Vec::with_capacity(
         node_proofs.len()
             + global_regions.len()
+            + global_chans.len()
             + ordered.len() * 2
             + linked_const_table_proofs.len(),
     );
@@ -1542,6 +1734,16 @@ pub fn link_modules(
             decl.max_len,
             decl.elem,
             decl.role,
+        ));
+    }
+
+    for decl in &global_chans {
+        linked_proofs.push(ProofEntry::chan_decl(
+            decl.slot,
+            decl.capacity,
+            decl.kind,
+            decl.elem,
+            decl.region_max_len,
         ));
     }
 

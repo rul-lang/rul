@@ -18,17 +18,17 @@ use std::net::{
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bytecode::{
-    columnar_func_frame_units, func_frame_units, ElemType, ExecPolicy, FuncSigInfo, NodeFrame,
-    Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, ScheduleHint,
+    columnar_func_frame_units, func_frame_units, ChanKind, ElemType, ExecPolicy, FuncSigInfo,
+    NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, ScheduleHint,
     ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
     ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
-    MAX_CALL_DEPTH, MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_AF_INET, SYS_AF_INET6, SYS_AT_FDCWD,
-    SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME, SYS_EPOLLERR, SYS_EPOLLHUP,
-    SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS,
+    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_AF_INET, SYS_AF_INET6,
+    SYS_AT_FDCWD, SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME, SYS_EPOLLERR,
+    SYS_EPOLLHUP, SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS,
     SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_NONBLOCK,
     SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC, SYS_O_WRONLY, SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN,
     SYS_SOCKOPT_REUSEADDR, SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK,
@@ -512,7 +512,13 @@ pub fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {
             | Opcode::CallArg
             | Opcode::ConstDataLen
             | Opcode::CallIndirect
-            | Opcode::SysArgc => {}
+            | Opcode::SysArgc
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose => {}
             Opcode::ArenaSlice
             | Opcode::Abs
             | Opcode::Sqrt
@@ -2933,6 +2939,15 @@ enum RegionStorage {
 }
 
 impl RegionStorage {
+    const fn empty(elem: ElemType) -> Self {
+        match elem {
+            ElemType::U8 => Self::U8(Vec::new()),
+            ElemType::I64 => Self::I64(Vec::new()),
+            ElemType::F64 => Self::F64(Vec::new()),
+            ElemType::BoolMask => Self::BoolMask(Vec::new()),
+        }
+    }
+
     fn alloc_zeroed(elem: ElemType, len: usize, slot: u32) -> Result<Self, ExecError> {
         match elem {
             ElemType::U8 => {
@@ -3086,6 +3101,195 @@ struct Tier0Region {
     min_len: usize,
     max_len: usize,
     storage: RegionStorage,
+}
+
+enum Tier0ChanMsg {
+    Scalar(i64),
+    Region(RegionStorage),
+}
+
+struct Tier0ChanInner {
+    capacity: usize,
+    kind: ChanKind,
+    elem: ElemType,
+    closed: bool,
+    queue: VecDeque<Tier0ChanMsg>,
+}
+
+struct Tier0Chan {
+    inner: Mutex<Tier0ChanInner>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+/// Process-shared Tier 0 concurrency runtime backing bounded MPMC channels (`0..64`).
+pub(crate) struct Tier0SharedRuntime {
+    channels: [Option<Tier0Chan>; MAX_CHAN_SLOTS],
+}
+
+impl Tier0SharedRuntime {
+    pub(crate) fn from_program(program: &RulProgram) -> Self {
+        let mut channels: [Option<Tier0Chan>; MAX_CHAN_SLOTS] = std::array::from_fn(|_| None);
+        for proof in &program.proofs {
+            if let Some(info) = proof.decode_chan_decl() {
+                if let Some(slot) = channels.get_mut(usize::from(info.slot)) {
+                    let cap = info.capacity as usize;
+                    *slot = Some(Tier0Chan {
+                        inner: Mutex::new(Tier0ChanInner {
+                            capacity: cap,
+                            kind: info.kind,
+                            elem: info.elem,
+                            closed: false,
+                            queue: VecDeque::with_capacity(cap.min(256)),
+                        }),
+                        not_empty: Condvar::new(),
+                        not_full: Condvar::new(),
+                    });
+                }
+            }
+        }
+        Self { channels }
+    }
+}
+
+fn eval_chan_op_tier0<'a>(
+    frame: &NodeFrame,
+    node_idx: u32,
+    values: &[EvalValue<'a>],
+    regions: &mut [Option<Tier0Region>; MAX_REGION_SLOTS],
+    shared: &Tier0SharedRuntime,
+    last_chan_val: &mut i64,
+) -> Result<i64, ExecError> {
+    match frame.opcode {
+        Opcode::ChanRecvVal => Ok(*last_chan_val),
+        Opcode::ChanClose => {
+            let chan = shared
+                .channels
+                .get(frame.in_a as usize)
+                .and_then(Option::as_ref)
+                .ok_or(ExecError::InvalidOperandState(node_idx))?;
+            let mut guard = chan
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            chan.not_empty.notify_all();
+            chan.not_full.notify_all();
+            Ok(0)
+        }
+        Opcode::ChanSend | Opcode::ChanTrySend => {
+            let is_blocking = frame.opcode == Opcode::ChanSend;
+            let chan = shared
+                .channels
+                .get(frame.in_a as usize)
+                .and_then(Option::as_ref)
+                .ok_or(ExecError::InvalidOperandState(node_idx))?;
+            let mut guard = chan
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_blocking {
+                while !guard.closed && guard.queue.len() >= guard.capacity {
+                    guard = chan
+                        .not_full
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            if guard.closed {
+                let kind = guard.kind;
+                drop(guard);
+                if is_blocking && kind == ChanKind::Region {
+                    let src_reg = regions
+                        .get_mut(frame.in_b as usize)
+                        .and_then(Option::as_mut)
+                        .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_b })?;
+                    src_reg.storage.free_storage();
+                }
+                return Ok(-32);
+            }
+            if guard.queue.len() >= guard.capacity {
+                return Ok(-11);
+            }
+            let msg = match guard.kind {
+                ChanKind::Scalar => {
+                    let val = match values.get(frame.in_b as usize) {
+                        Some(EvalValue::ScalarI64(v)) => *v,
+                        _ => return Err(ExecError::InvalidOperandState(node_idx)),
+                    };
+                    Tier0ChanMsg::Scalar(val)
+                }
+                ChanKind::Region => {
+                    let elem = guard.elem;
+                    let src_reg = regions
+                        .get_mut(frame.in_b as usize)
+                        .and_then(Option::as_mut)
+                        .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_b })?;
+                    let moved = std::mem::replace(&mut src_reg.storage, RegionStorage::empty(elem));
+                    Tier0ChanMsg::Region(moved)
+                }
+            };
+            guard.queue.push_back(msg);
+            chan.not_empty.notify_one();
+            Ok(0)
+        }
+        Opcode::ChanRecv | Opcode::ChanTryRecv => {
+            let is_blocking = frame.opcode == Opcode::ChanRecv;
+            let chan = shared
+                .channels
+                .get(frame.in_a as usize)
+                .and_then(Option::as_ref)
+                .ok_or(ExecError::InvalidOperandState(node_idx))?;
+            let mut guard = chan
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_blocking {
+                while guard.queue.is_empty() && !guard.closed {
+                    guard = chan
+                        .not_empty
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+            if let Some(msg) = guard.queue.pop_front() {
+                chan.not_full.notify_one();
+                drop(guard);
+                match msg {
+                    Tier0ChanMsg::Scalar(v) => {
+                        *last_chan_val = v;
+                    }
+                    Tier0ChanMsg::Region(storage) => {
+                        let dst_reg = regions
+                            .get_mut(frame.in_b as usize)
+                            .and_then(Option::as_mut)
+                            .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_b })?;
+                        dst_reg.storage = storage;
+                    }
+                }
+                Ok(1)
+            } else {
+                let status = if guard.closed { 0 } else { -11 };
+                let kind = guard.kind;
+                let elem = guard.elem;
+                drop(guard);
+                match kind {
+                    ChanKind::Scalar => {
+                        *last_chan_val = 0;
+                    }
+                    ChanKind::Region => {
+                        let dst_reg = regions
+                            .get_mut(frame.in_b as usize)
+                            .and_then(Option::as_mut)
+                            .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_b })?;
+                        dst_reg.storage = RegionStorage::empty(elem);
+                    }
+                }
+                Ok(status)
+            }
+        }
+        _ => Err(ExecError::InvalidOperandState(node_idx)),
+    }
 }
 
 fn move_tier0_region_storage(
@@ -3422,6 +3626,8 @@ fn eval_functions_tier0<'a>(
     fd_table: &mut Tier0FdTable<'_>,
 ) -> Result<StructuredTier0WithIoOutput<'a>, ExecError> {
     let (mut regions, output_region_slot) = init_tier0_regions(program, input_bytes)?;
+    let shared_runtime = Arc::new(Tier0SharedRuntime::from_program(program));
+    let mut last_chan_val: i64 = 0;
     let Tier0ConstTables {
         const_segs,
         br_tables,
@@ -4492,6 +4698,28 @@ fn eval_functions_tier0<'a>(
                         SysEvalOutcome::Exit(code) => FuncStepAction::EarlyExit(code),
                     }
                 }
+                Opcode::ChanSend
+                | Opcode::ChanTrySend
+                | Opcode::ChanRecv
+                | Opcode::ChanTryRecv
+                | Opcode::ChanRecvVal
+                | Opcode::ChanClose => {
+                    let v = eval_chan_op_tier0(
+                        frame,
+                        node_idx,
+                        &act.values,
+                        &mut regions,
+                        &shared_runtime,
+                        &mut last_chan_val,
+                    )?;
+                    let slot = act
+                        .values
+                        .get_mut(rel_pc)
+                        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                    *slot = EvalValue::ScalarI64(v);
+                    act.pc += 1;
+                    FuncStepAction::Continue
+                }
                 Opcode::Func => return Err(ExecError::InvalidOperandState(node_idx)),
                 _ => {
                     let val = eval_node_tier0(
@@ -4726,6 +4954,8 @@ fn eval_structured_tier0_with_io<'a>(
         return eval_functions_tier0(program, inputs, input_bytes, fd_table);
     }
     let (mut regions, output_region_slot) = init_tier0_regions(program, input_bytes)?;
+    let shared_runtime = Arc::new(Tier0SharedRuntime::from_program(program));
+    let mut last_chan_val: i64 = 0;
     let Tier0ConstTables {
         const_segs,
         br_tables,
@@ -5282,6 +5512,26 @@ fn eval_structured_tier0_with_io<'a>(
                     }
                 }
             }
+            Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose => {
+                let v = eval_chan_op_tier0(
+                    frame,
+                    node_idx,
+                    &values,
+                    &mut regions,
+                    &shared_runtime,
+                    &mut last_chan_val,
+                )?;
+                let slot = values
+                    .get_mut(pc)
+                    .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                *slot = EvalValue::ScalarI64(v);
+                pc += 1;
+            }
             _ => {
                 let val = eval_node_tier0(
                     program,
@@ -5799,7 +6049,13 @@ fn eval_node_tier0<'a>(
         | Opcode::SysRecvFrom
         | Opcode::SysEpollCreate
         | Opcode::SysEpollCtl
-        | Opcode::SysEpollWait => Err(ExecError::UnsupportedInColumnarTier),
+        | Opcode::SysEpollWait
+        | Opcode::ChanSend
+        | Opcode::ChanTrySend
+        | Opcode::ChanRecv
+        | Opcode::ChanTryRecv
+        | Opcode::ChanRecvVal
+        | Opcode::ChanClose => Err(ExecError::UnsupportedInColumnarTier),
     }
 }
 
@@ -6511,7 +6767,13 @@ fn build_l1_tile_plan(program: &RulProgram, live: &[bool]) -> Option<L1TilePlan>
             | Opcode::SysRecvFrom
             | Opcode::SysEpollCreate
             | Opcode::SysEpollCtl
-            | Opcode::SysEpollWait => return None,
+            | Opcode::SysEpollWait
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose => return None,
         };
         if let Some(slot) = phases.get_mut(idx) {
             *slot = phase;
