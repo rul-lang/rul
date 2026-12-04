@@ -1,0 +1,2631 @@
+# Rul v0.7 Exit Program 3: Standalone Native `grep` (-F Fixed-Substring) CLI
+# Linked with stdlib/io.rls under CapabilityMask = 0x118 (CAP_STDIO | CAP_FS_READ | CAP_DIVERGE).
+# Single-pass 4x-unrolled chunk scanner with 64 KiB buffered stdout and growable >64 KiB line carry.
+cap STDIO|FS_READ|DIVERGE
+import region io.buf 0
+import region io.out 1
+import region io.path 2
+import func io::write_all_buf 0
+import func io::write_all_out 1
+import func io::finish_errno_stderr 2
+export func grep::main 8
+data seg 0 "grep: missing pattern\ngrep: "
+proof 2 rule=region_index_in_bounds target=0 lo=0 hi=65536 witness=0
+proof 3 rule=region_decl target=0 lo=65536 hi=65536 witness=u8:plain
+proof 4 rule=region_decl target=1 lo=65536 hi=65536 witness=u8:plain
+proof 5 rule=region_decl target=2 lo=65536 hi=65536 witness=u8:plain
+proof 6 rule=region_decl target=3 lo=65536 hi=65536 witness=u8:plain
+proof 7 rule=region_decl target=4 lo=0 hi=67108864 witness=u8:plain
+proof 8 rule=region_decl target=5 lo=8 hi=8 witness=i64:plain
+proof 9 rule=region_index_in_bounds target=5 lo=0 hi=8 witness=0
+proof 10 rule=func_sig target=0 lo=3 hi=i64,i64,i64 witness=i64
+proof 11 rule=func_sig target=1 lo=3 hi=i64,i64,i64 witness=i64
+proof 12 rule=func_sig target=2 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 13 rule=func_sig target=3 lo=0 hi=none witness=i64
+proof 14 rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof 15 rule=func_sig target=5 lo=3 hi=i64,i64,i64 witness=i64
+proof 16 rule=func_sig target=6 lo=1 hi=i64 witness=i64
+proof 17 rule=func_sig target=7 lo=3 hi=i64,i64,i64 witness=i64
+proof 18 rule=func_sig target=8 lo=0 hi=none witness=i64
+proof 19 rule=func_region_effect func=0 slot=0 pre=leased post=leased
+proof 20 rule=func_region_effect func=1 slot=1 pre=owned post=owned
+proof 21 rule=func_region_effect func=2 slot=1 pre=owned post=owned
+proof 22 rule=func_region_effect func=2 slot=2 pre=owned post=owned
+proof 23 rule=func_region_effect func=3 slot=1 pre=owned post=owned
+proof 24 rule=func_region_effect func=3 slot=5 pre=owned post=owned
+proof 25 rule=func_region_effect func=4 slot=1 pre=owned post=owned
+proof 26 rule=func_region_effect func=4 slot=2 pre=owned post=owned
+proof 27 rule=func_region_effect func=4 slot=5 pre=owned post=owned
+proof 28 rule=func_region_effect func=5 slot=0 pre=owned post=owned
+proof 29 rule=func_region_effect func=5 slot=1 pre=owned post=owned
+proof 30 rule=func_region_effect func=5 slot=2 pre=owned post=owned
+proof 31 rule=func_region_effect func=5 slot=5 pre=owned post=owned
+proof 32 rule=func_region_effect func=6 slot=4 pre=owned post=owned
+proof 33 rule=func_region_effect func=7 slot=1 pre=owned post=owned
+proof 34 rule=func_region_effect func=7 slot=2 pre=owned post=owned
+proof 35 rule=func_region_effect func=7 slot=3 pre=owned post=owned
+proof 36 rule=func_region_effect func=7 slot=4 pre=owned post=owned
+proof 37 rule=func_region_effect func=7 slot=5 pre=owned post=owned
+proof 38 rule=func_region_effect func=8 slot=0 pre=owned post=owned
+proof 39 rule=func_region_effect func=8 slot=1 pre=owned post=owned
+proof 40 rule=func_region_effect func=8 slot=2 pre=owned post=owned
+proof 41 rule=func_region_effect func=8 slot=3 pre=owned post=owned
+proof 42 rule=func_region_effect func=8 slot=4 pre=owned post=owned
+proof 43 rule=func_region_effect func=8 slot=5 pre=owned post=owned
+# grep::flush_out() -> i64
+node $fn_3 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $ci_3_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_3_1 = RegionLoad i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_3_0
+node $ci_3_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_3_3 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_3_1 b=$ci_3_2
+node $if_3_4 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_3_3 b=0
+node $ci_3_5 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_3_6 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rst_3_7 = RegionStore i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_3_5 c=$ci_3_6
+node $ci_3_8 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_3_9 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ca_3_10 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$rld_3_1 b=none
+node $call_3_11 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_3_8 c=$ci_3_9
+node $ret_3_12 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$call_3_11 b=0
+node $end_3_13 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_3_14 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $end_3_15 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_3_14 b=1
+# grep::emit_prefix(plen) -> i64
+node $fn_4 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $ci_4_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $rld_4_1 = RegionLoad i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_4_0
+node $ci_4_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_4_3 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_4_1 b=$ci_4_2
+node $if_4_4 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_4_3 b=0
+node $ci_4_5 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ret_4_6 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_4_5 b=0
+node $end_4_7 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_4_8 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_4_9 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_4_10 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_4_8 b=$ci_4_9
+node $ci_4_11 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_4_12 = RegionLoad i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_4_11
+node $op_4_13 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$rld_4_12 b=$op_4_10
+node $ci_4_14 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $op_4_15 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_4_13 b=$ci_4_14
+node $if_4_16 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_4_15 b=0
+node $call_4_17 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=none c=none
+node $end_4_18 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_4_19 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_4_20 = RegionLoad i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_4_19
+node $ls_4_21 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$rld_4_20
+node $ci_4_22 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_4_23 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_4_22
+node $blk_4_24 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_4_25 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_4_26 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $lg_4_27 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_4_28 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_4_26 b=$lg_4_27
+node $un_4_29 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_4_28 b=0
+node $bri_4_30 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_4_29 b=1
+node $rld_4_31 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$lg_4_26
+node $lg_4_32 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $rst_4_33 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_4_32 c=$rld_4_31
+node $ci_4_34 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_4_35 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_4_32 b=$ci_4_34
+node $ls_4_36 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$op_4_35
+node $ci_4_37 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_4_38 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_4_26 b=$ci_4_37
+node $ls_4_39 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$op_4_38
+node $br_4_40 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_4_41 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_4_42 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_4_43 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_4_44 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=58
+node $un_4_45 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_4_44 b=0
+node $rst_4_46 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_4_43 c=$un_4_45
+node $ci_4_47 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_4_48 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_4_49 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_4_43 b=$ci_4_48
+node $rst_4_50 = RegionStore i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_4_47 c=$op_4_49
+node $ci_4_51 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $end_4_52 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_4_51 b=1
+# grep::emit_buf_slice(start, length, plen) -> i64
+node $fn_5 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $lg_5_0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $call_5_1 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$lg_5_0 c=none
+node $ci_5_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_5_3 = RegionLoad i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_5_2
+node $lg_5_4 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_5_5 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$rld_5_3 b=$lg_5_4
+node $ci_5_6 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $op_5_7 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_5_5 b=$ci_5_6
+node $if_5_8 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_5_7 b=0
+node $call_5_9 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=none c=none
+node $lg_5_10 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_5_11 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=32768
+node $op_5_12 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_10 b=$ci_5_11
+node $if_5_13 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_5_12 b=0
+node $rls_5_14 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_5_15 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $lg_5_16 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_5_17 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ca_5_18 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_17 b=none
+node $call_5_19 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_5_15 c=$lg_5_16
+node $rels_5_20 = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_5_21 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ret_5_22 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_5_21 b=0
+node $end_5_23 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_5_24 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_5_25 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_5_26 = RegionLoad i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_5_25
+node $ls_5_27 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$rld_5_26
+node $ci_5_28 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_5_29 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$ci_5_28
+node $blk_5_30 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_5_31 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_5_32 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $lg_5_33 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_5_34 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_32 b=$lg_5_33
+node $un_5_35 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_5_34 b=0
+node $bri_5_36 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_5_35 b=1
+node $lg_5_37 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_5_38 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_37 b=$lg_5_32
+node $ci_5_39 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_5_40 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_5_38 b=$ci_5_39
+node $rld_5_41 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_5_40
+node $lg_5_42 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $rst_5_43 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_5_42 c=$rld_5_41
+node $ci_5_44 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_5_45 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_42 b=$ci_5_44
+node $ls_5_46 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$op_5_45
+node $ci_5_47 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_5_48 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_32 b=$ci_5_47
+node $ls_5_49 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$op_5_48
+node $br_5_50 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_5_51 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_5_52 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_5_53 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $lg_5_54 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $rst_5_55 = RegionStore i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_5_53 c=$lg_5_54
+node $ci_5_56 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $end_5_57 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_5_56 b=1
+# grep::ensure_line_cap(need) -> i64
+node $fn_6 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $rlen_6_0 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $lg_6_1 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_6_2 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_6_1 b=$rlen_6_0
+node $if_6_3 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_6_2 b=0
+node $lg_6_4 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_6_5 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_6_4 b=$rlen_6_0
+node $ls_6_6 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$op_6_5
+node $lg_6_7 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_6_8 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_6_7 b=$rlen_6_0
+node $if_6_9 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_6_8 b=0
+node $ls_6_10 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$rlen_6_0
+node $end_6_11 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_6_12 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_6_13 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $op_6_14 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_6_12 b=$ci_6_13
+node $if_6_15 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_6_14 b=0
+node $ci_6_16 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $ls_6_17 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_6_16
+node $end_6_18 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_6_19 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=67108864
+node $op_6_20 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_6_19 b=$rlen_6_0
+node $lg_6_21 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_6_22 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_6_21 b=$op_6_20
+node $if_6_23 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_6_22 b=0
+node $ls_6_24 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$op_6_20
+node $end_6_25 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_6_26 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $rgrow_6_27 = RegionGrow i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$lg_6_26
+node $end_6_28 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_6_29 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $end_6_30 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_6_29 b=1
+# grep::check_and_emit_line_buf(raw_len, has_nl, plen) -> i64
+node $fn_7 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $lg_7_0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_7_1 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_7_2 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_0 b=$lg_7_1
+node $ls_7_3 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$op_7_2
+node $ci_7_4 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $rld_7_5 = RegionLoad i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_7_4
+node $ls_7_6 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$rld_7_5
+node $ci_7_7 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_7_8 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$ci_7_7
+node $ci_7_9 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_7_10 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_7_5 b=$ci_7_9
+node $if_7_11 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_10 b=0
+node $lg_7_12 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_7_13 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_7_14 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_12 b=$ci_7_13
+node $if_7_15 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_14 b=0
+node $ci_7_16 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_7_17 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$ci_7_16
+node $end_7_18 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $el_7_19 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_7_20 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $rld_7_21 = RegionLoad i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_7_20
+node $ci_7_22 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_7_23 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_7_21 b=$ci_7_22
+node $lg_7_24 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $op_7_25 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_7_5 b=$lg_7_24
+node $un_7_26 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_25 b=0
+node $op_7_27 = MaskAnd maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_23 b=$un_7_26
+node $if_7_28 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_27 b=0
+node $lg_7_29 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $op_7_30 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_29 b=$rld_7_5
+node $ci_7_31 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_7_32 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_30 b=$ci_7_31
+node $ls_7_33 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$op_7_32
+node $ci_7_34 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_7_35 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$rld_7_5 b=$ci_7_34
+node $ls_7_36 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$op_7_35
+node $ci_7_37 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_7_38 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_7_37
+node $ls_7_39 = LocalSet u8x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$rld_7_38
+node $rld_7_40 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$op_7_35
+node $ls_7_41 = LocalSet u8x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$rld_7_40
+node $ci_7_42 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_7_43 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$ci_7_42
+node $blk_7_44 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_7_45 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_7_46 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_7_47 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $op_7_48 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_46 b=$lg_7_47
+node $un_7_49 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_48 b=0
+node $bri_7_50 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_7_49 b=1
+node $rld_7_51 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$lg_7_46
+node $lg_7_52 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_7_53 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_7_51 b=$lg_7_52
+node $if_7_54 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_53 b=0
+node $lg_7_55 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $op_7_56 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_46 b=$lg_7_55
+node $rld_7_57 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$op_7_56
+node $lg_7_58 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $op_7_59 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_7_57 b=$lg_7_58
+node $if_7_60 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_59 b=0
+node $ci_7_61 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_7_62 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$ci_7_61
+node $ci_7_63 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_7_64 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$ci_7_63
+node $blk_7_65 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_7_66 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_7_67 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $lg_7_68 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $op_7_69 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_67 b=$lg_7_68
+node $un_7_70 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_69 b=0
+node $bri_7_71 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_7_70 b=1
+node $op_7_72 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_46 b=$lg_7_67
+node $rld_7_73 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$op_7_72
+node $rld_7_74 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_7_67
+node $op_7_75 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_7_73 b=$rld_7_74
+node $un_7_76 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_75 b=0
+node $if_7_77 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_7_76 b=0
+node $ci_7_78 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_7_79 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$ci_7_78
+node $br_7_80 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_7_81 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_7_82 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_7_83 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_67 b=$ci_7_82
+node $ls_7_84 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_7_83
+node $br_7_85 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_86 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_87 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_7_88 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $ci_7_89 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_7_90 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_88 b=$ci_7_89
+node $if_7_91 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_90 b=0
+node $ci_7_92 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_7_93 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$ci_7_92
+node $br_7_94 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $end_7_95 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_96 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_97 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_7_98 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_7_99 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_46 b=$ci_7_98
+node $ls_7_100 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$op_7_99
+node $br_7_101 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_102 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_103 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_104 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_105 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_7_106 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ci_7_107 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_7_108 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_106 b=$ci_7_107
+node $if_7_109 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_108 b=0
+node $lg_7_110 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $call_7_111 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$lg_7_110 c=none
+node $ci_7_112 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_7_113 = RegionLoad i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_7_112
+node $lg_7_114 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_7_115 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$rld_7_113 b=$lg_7_114
+node $ci_7_116 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $op_7_117 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_115 b=$ci_7_116
+node $un_7_118 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_117 b=0
+node $if_7_119 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_7_118 b=0
+node $ls_7_120 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$rld_7_113
+node $ci_7_121 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_7_122 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=$ci_7_121
+node $blk_7_123 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_7_124 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_7_125 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $lg_7_126 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_7_127 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_125 b=$lg_7_126
+node $un_7_128 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_127 b=0
+node $bri_7_129 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_7_128 b=1
+node $rld_7_130 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$lg_7_125
+node $lg_7_131 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $rst_7_132 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_7_131 c=$rld_7_130
+node $ci_7_133 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_7_134 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_131 b=$ci_7_133
+node $ls_7_135 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$op_7_134
+node $ci_7_136 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_7_137 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_125 b=$ci_7_136
+node $ls_7_138 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=$op_7_137
+node $br_7_139 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_140 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_141 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_7_142 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $lg_7_143 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $rst_7_144 = RegionStore i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_7_142 c=$lg_7_143
+node $el_7_145 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $call_7_146 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=none c=none
+node $ci_7_147 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_7_148 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=$ci_7_147
+node $ci_7_149 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_7_150 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=$ci_7_149
+node $ci_7_151 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_7_152 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_7_151
+node $blk_7_153 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_7_154 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_7_155 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_7_156 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_7_157 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_155 b=$lg_7_156
+node $un_7_158 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_157 b=0
+node $bri_7_159 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_7_158 b=1
+node $lg_7_160 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_7_161 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_160 b=$lg_7_155
+node $op_7_162 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_156 b=$lg_7_155
+node $lg_7_163 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=0
+node $write_7_164 = SysWrite i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_163 b=4 c=$op_7_161 d=$op_7_162
+node $ci_7_165 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-4
+node $op_7_166 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$write_7_164 b=$ci_7_165
+node $if_7_167 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_166 b=0
+node $br_7_168 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_7_169 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_7_170 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_7_171 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$write_7_164 b=$ci_7_170
+node $if_7_172 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_171 b=0
+node $br_7_173 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_7_174 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_7_175 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_7_176 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$write_7_164 b=$ci_7_175
+node $if_7_177 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_7_176 b=0
+node $br_7_178 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_7_179 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_7_180 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_155 b=$write_7_164
+node $ls_7_181 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_7_180
+node $br_7_182 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_183 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_184 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_185 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_186 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_7_187 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $end_7_188 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_187 b=1
+# grep::main() -> i64
+node $fn_8 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $argc_8_0 = SysArgc i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ls_8_1 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$argc_8_0
+node $lg_8_2 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_4 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2 b=$ci_8_3
+node $if_8_5 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_4 b=0
+node $ci_8_6 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_7 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$ci_8_6
+node $ci_8_8 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $cld_8_9 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_8
+node $lg_8_10 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_11 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_10 c=$cld_8_9
+node $ci_8_12 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_13 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_10 b=$ci_8_12
+node $ls_8_14 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_13
+node $ci_8_15 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $cld_8_16 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_15
+node $lg_8_17 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_18 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_17 c=$cld_8_16
+node $ci_8_19 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_20 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_17 b=$ci_8_19
+node $ls_8_21 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_20
+node $ci_8_22 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $cld_8_23 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_22
+node $lg_8_24 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_25 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_24 c=$cld_8_23
+node $ci_8_26 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_27 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_24 b=$ci_8_26
+node $ls_8_28 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_27
+node $ci_8_29 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $cld_8_30 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_29
+node $lg_8_31 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_32 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_31 c=$cld_8_30
+node $ci_8_33 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_34 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_31 b=$ci_8_33
+node $ls_8_35 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_34
+node $ci_8_36 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=4
+node $cld_8_37 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_36
+node $lg_8_38 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_39 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_38 c=$cld_8_37
+node $ci_8_40 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_41 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_38 b=$ci_8_40
+node $ls_8_42 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_41
+node $ci_8_43 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=5
+node $cld_8_44 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_43
+node $lg_8_45 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_46 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_45 c=$cld_8_44
+node $ci_8_47 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_48 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_45 b=$ci_8_47
+node $ls_8_49 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_48
+node $ci_8_50 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=6
+node $cld_8_51 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_50
+node $lg_8_52 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_53 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_52 c=$cld_8_51
+node $ci_8_54 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_55 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_52 b=$ci_8_54
+node $ls_8_56 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_55
+node $ci_8_57 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=7
+node $cld_8_58 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_57
+node $lg_8_59 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_60 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_59 c=$cld_8_58
+node $ci_8_61 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_62 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_59 b=$ci_8_61
+node $ls_8_63 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_62
+node $ci_8_64 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=8
+node $cld_8_65 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_64
+node $lg_8_66 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_67 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_66 c=$cld_8_65
+node $ci_8_68 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_69 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_66 b=$ci_8_68
+node $ls_8_70 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_69
+node $ci_8_71 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=9
+node $cld_8_72 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_71
+node $lg_8_73 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_74 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_73 c=$cld_8_72
+node $ci_8_75 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_76 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_73 b=$ci_8_75
+node $ls_8_77 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_76
+node $ci_8_78 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $cld_8_79 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_78
+node $lg_8_80 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_81 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_80 c=$cld_8_79
+node $ci_8_82 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_83 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_80 b=$ci_8_82
+node $ls_8_84 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_83
+node $ci_8_85 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=11
+node $cld_8_86 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_85
+node $lg_8_87 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_88 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_87 c=$cld_8_86
+node $ci_8_89 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_90 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_87 b=$ci_8_89
+node $ls_8_91 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_90
+node $ci_8_92 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=12
+node $cld_8_93 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_92
+node $lg_8_94 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_95 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_94 c=$cld_8_93
+node $ci_8_96 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_97 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_94 b=$ci_8_96
+node $ls_8_98 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_97
+node $ci_8_99 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=13
+node $cld_8_100 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_99
+node $lg_8_101 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_102 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_101 c=$cld_8_100
+node $ci_8_103 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_104 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_101 b=$ci_8_103
+node $ls_8_105 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_104
+node $ci_8_106 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=14
+node $cld_8_107 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_106
+node $lg_8_108 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_109 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_108 c=$cld_8_107
+node $ci_8_110 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_111 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_108 b=$ci_8_110
+node $ls_8_112 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_111
+node $ci_8_113 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=15
+node $cld_8_114 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_113
+node $lg_8_115 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_116 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_115 c=$cld_8_114
+node $ci_8_117 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_118 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_115 b=$ci_8_117
+node $ls_8_119 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_118
+node $ci_8_120 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=16
+node $cld_8_121 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_120
+node $lg_8_122 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_123 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_122 c=$cld_8_121
+node $ci_8_124 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_125 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_122 b=$ci_8_124
+node $ls_8_126 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_125
+node $ci_8_127 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=17
+node $cld_8_128 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_127
+node $lg_8_129 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_130 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_129 c=$cld_8_128
+node $ci_8_131 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_132 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_129 b=$ci_8_131
+node $ls_8_133 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_132
+node $ci_8_134 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=18
+node $cld_8_135 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_134
+node $lg_8_136 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_137 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_136 c=$cld_8_135
+node $ci_8_138 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_139 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_136 b=$ci_8_138
+node $ls_8_140 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_139
+node $ci_8_141 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=19
+node $cld_8_142 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_141
+node $lg_8_143 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_144 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_143 c=$cld_8_142
+node $ci_8_145 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_146 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_143 b=$ci_8_145
+node $ls_8_147 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_146
+node $ci_8_148 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=20
+node $cld_8_149 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_148
+node $lg_8_150 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_151 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_150 c=$cld_8_149
+node $ci_8_152 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_153 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_150 b=$ci_8_152
+node $ls_8_154 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_153
+node $ci_8_155 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=21
+node $cld_8_156 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_155
+node $lg_8_157 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_158 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_157 c=$cld_8_156
+node $ci_8_159 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_160 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_157 b=$ci_8_159
+node $ls_8_161 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_160
+node $ci_8_162 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $ci_8_163 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_164 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=22
+node $ca_8_165 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_164 b=none
+node $call_8_166 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_8_162 c=$ci_8_163
+node $ci_8_167 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $exit_8_168 = SysExit i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_167 b=0
+node $end_8_169 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_170 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_171 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_172 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $argv_8_173 = SysArgv i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_170 b=3 c=$ci_8_171 d=$ci_8_172
+node $ci_8_174 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_175 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$argv_8_173 b=$ci_8_174
+node $if_8_176 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_175 b=0
+node $ci_8_177 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $exit_8_178 = SysExit i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_177 b=0
+node $end_8_179 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ls_8_180 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$argv_8_173
+node $ci_8_181 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_182 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rst_8_183 = RegionStore i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_8_181 c=$ci_8_182
+node $ci_8_184 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $rst_8_185 = RegionStore i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_8_184 c=$argv_8_173
+node $ci_8_186 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_187 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=22 b=$ci_8_186
+node $ci_8_188 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_189 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_188
+node $blk_8_190 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_191 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_192 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $op_8_193 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_192 b=$argv_8_173
+node $un_8_194 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_193 b=0
+node $bri_8_195 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_194 b=1
+node $rld_8_196 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_192
+node $ci_8_197 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_198 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_197 b=0
+node $op_8_199 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_196 b=$un_8_198
+node $if_8_200 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_199 b=0
+node $ci_8_201 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_202 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=22 b=$ci_8_201
+node $br_8_203 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_204 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_205 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_206 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_192 b=$ci_8_205
+node $ls_8_207 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_206
+node $br_8_208 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_209 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_210 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_211 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $lg_8_212 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=22 b=0
+node $rst_8_213 = RegionStore i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_8_211 c=$lg_8_212
+node $ci_8_214 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_215 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=23 b=$ci_8_214
+node $lg_8_216 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_217 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $op_8_218 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_216 b=$ci_8_217
+node $if_8_219 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_218 b=0
+node $ci_8_220 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_221 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=23 b=$ci_8_220
+node $end_8_222 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_223 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $lg_8_224 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=23 b=0
+node $rst_8_225 = RegionStore i64x1 fg=0 pol=l1 proof=9 tok=pure a=5 b=$ci_8_223 c=$lg_8_224
+node $ci_8_226 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_227 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=$ci_8_226
+node $ci_8_228 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $un_8_229 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_228 b=0
+node $ls_8_230 = LocalSet u8x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=$un_8_229
+node $ci_8_231 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $un_8_232 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_231 b=0
+node $ls_8_233 = LocalSet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=$un_8_232
+node $ci_8_234 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_235 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$argv_8_173 b=$ci_8_234
+node $if_8_236 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_235 b=0
+node $ci_8_237 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_238 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$argv_8_173 b=$ci_8_237
+node $ls_8_239 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=$op_8_238
+node $ci_8_240 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_8_241 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_8_240
+node $ls_8_242 = LocalSet u8x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=$rld_8_241
+node $rld_8_243 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$op_8_238
+node $ls_8_244 = LocalSet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=$rld_8_243
+node $end_8_245 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_246 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_247 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_246
+node $ci_8_248 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_249 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_8_248
+node $lg_8_250 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_251 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_252 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_250 b=$ci_8_251
+node $if_8_253 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_252 b=0
+node $ci_8_254 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_255 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$ci_8_254
+node $ci_8_256 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_257 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$ci_8_256
+node $ci_8_258 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_259 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$ci_8_258
+node $blk_8_260 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_261 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_262 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $ci_8_263 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_264 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $read_8_265 = SysRead i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_262 b=0 c=$ci_8_263 d=$ci_8_264
+node $ci_8_266 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-4
+node $op_8_267 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$read_8_265 b=$ci_8_266
+node $if_8_268 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_267 b=0
+node $br_8_269 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_8_270 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_271 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_272 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$read_8_265 b=$ci_8_271
+node $if_8_273 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_272 b=0
+node $br_8_274 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_275 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_276 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_277 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$read_8_265 b=$ci_8_276
+node $if_8_278 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_277 b=0
+node $call_8_279 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=none c=none
+node $ci_8_280 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_281 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$ci_8_280
+node $ci_8_282 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=22
+node $cld_8_283 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_282
+node $lg_8_284 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_285 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_284 c=$cld_8_283
+node $ci_8_286 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_287 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_284 b=$ci_8_286
+node $ls_8_288 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_287
+node $ci_8_289 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=23
+node $cld_8_290 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_289
+node $lg_8_291 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_292 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_291 c=$cld_8_290
+node $ci_8_293 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_294 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_291 b=$ci_8_293
+node $ls_8_295 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_294
+node $ci_8_296 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=24
+node $cld_8_297 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_296
+node $lg_8_298 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_299 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_298 c=$cld_8_297
+node $ci_8_300 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_301 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_298 b=$ci_8_300
+node $ls_8_302 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_301
+node $ci_8_303 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=25
+node $cld_8_304 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_303
+node $lg_8_305 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_306 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_305 c=$cld_8_304
+node $ci_8_307 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_308 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_305 b=$ci_8_307
+node $ls_8_309 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_308
+node $ci_8_310 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=26
+node $cld_8_311 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_310
+node $lg_8_312 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_313 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_312 c=$cld_8_311
+node $ci_8_314 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_315 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_312 b=$ci_8_314
+node $ls_8_316 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_315
+node $ci_8_317 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=27
+node $cld_8_318 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_317
+node $lg_8_319 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_320 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_319 c=$cld_8_318
+node $ci_8_321 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_322 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_319 b=$ci_8_321
+node $ls_8_323 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_322
+node $ci_8_324 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_325 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=45
+node $un_8_326 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_325 b=0
+node $rst_8_327 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_324 c=$un_8_326
+node $ci_8_328 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=6
+node $ci_8_329 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_330 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ca_8_331 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_330 b=$read_8_265
+node $call_8_332 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_328 c=$ci_8_329
+node $ci_8_333 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_334 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_8_333
+node $ci_8_335 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_336 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$ci_8_335
+node $br_8_337 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_338 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ls_8_339 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$read_8_265
+node $ci_8_340 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_341 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$ci_8_340
+node $lg_8_342 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $ci_8_343 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_344 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_342 b=$ci_8_343
+node $if_8_345 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_344 b=0
+node $ci_8_346 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_347 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$ci_8_346
+node $blk_8_348 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_349 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_350 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $lg_8_351 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_352 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_350 b=$lg_8_351
+node $un_8_353 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_352 b=0
+node $bri_8_354 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_353 b=1
+node $ci_8_355 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_356 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_350 b=$ci_8_355
+node $rld_8_357 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_356
+node $ci_8_358 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_359 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_358 b=0
+node $op_8_360 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_357 b=$un_8_359
+node $bri_8_361 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_360 b=1
+node $ci_8_362 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_363 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_350 b=$ci_8_362
+node $ls_8_364 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_363
+node $br_8_365 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_366 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_367 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_368 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $lg_8_369 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_370 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_368 b=$lg_8_369
+node $if_8_371 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_370 b=0
+node $ci_8_372 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_373 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_368 b=$ci_8_372
+node $lg_8_374 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $op_8_375 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_374 b=$op_8_373
+node $call_8_376 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$op_8_375 c=none
+node $ci_8_377 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_378 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_377
+node $blk_8_379 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_380 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_381 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $op_8_382 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_381 b=$op_8_373
+node $un_8_383 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_382 b=0
+node $bri_8_384 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_383 b=1
+node $ci_8_385 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_386 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_381 b=$ci_8_385
+node $rld_8_387 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_386
+node $lg_8_388 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $op_8_389 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_388 b=$lg_8_381
+node $rst_8_390 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$op_8_389 c=$rld_8_387
+node $ci_8_391 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_392 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_381 b=$ci_8_391
+node $ls_8_393 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_392
+node $br_8_394 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_395 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_396 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_397 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $lg_8_398 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_399 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_398 b=none
+node $call_8_400 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$op_8_375 c=$ci_8_397
+node $ci_8_401 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_402 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$call_8_400 b=$ci_8_401
+node $if_8_403 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_402 b=0
+node $ci_8_404 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_405 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_404
+node $end_8_406 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_407 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_408 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$ci_8_407
+node $ls_8_409 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$op_8_373
+node $el_8_410 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_411 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $lg_8_412 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_413 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_411 b=$lg_8_412
+node $call_8_414 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$op_8_413 c=none
+node $ci_8_415 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_416 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_415
+node $blk_8_417 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_418 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_419 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_420 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_421 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_419 b=$lg_8_420
+node $un_8_422 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_421 b=0
+node $bri_8_423 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_422 b=1
+node $ci_8_424 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_425 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_419 b=$ci_8_424
+node $rld_8_426 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_425
+node $lg_8_427 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $op_8_428 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_427 b=$lg_8_419
+node $rst_8_429 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$op_8_428 c=$rld_8_426
+node $ci_8_430 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_431 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_419 b=$ci_8_430
+node $ls_8_432 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_431
+node $br_8_433 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_434 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_435 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ls_8_436 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$op_8_413
+node $lg_8_437 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $ls_8_438 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$lg_8_437
+node $end_8_439 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_440 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_441 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $lg_8_442 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_443 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_441 b=$lg_8_442
+node $if_8_444 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_443 b=0
+node $lg_8_445 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $ci_8_446 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_447 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_445 b=$ci_8_446
+node $ls_8_448 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$op_8_447
+node $blk_8_449 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_450 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_451 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_452 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $op_8_453 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_451 b=$lg_8_452
+node $bri_8_454 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_453 b=1
+node $ci_8_455 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_456 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_451 b=$ci_8_455
+node $rld_8_457 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_456
+node $ci_8_458 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_459 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_458 b=0
+node $op_8_460 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_457 b=$un_8_459
+node $bri_8_461 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_460 b=1
+node $ci_8_462 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_463 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_451 b=$ci_8_462
+node $ls_8_464 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$op_8_463
+node $br_8_465 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_466 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_467 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_468 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_469 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $op_8_470 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_468 b=$lg_8_469
+node $un_8_471 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_470 b=0
+node $if_8_472 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_471 b=0
+node $lg_8_473 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $ci_8_474 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_475 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_473 b=$ci_8_474
+node $ls_8_476 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$op_8_475
+node $el_8_477 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_478 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $ls_8_479 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$lg_8_478
+node $end_8_480 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_481 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_482 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $op_8_483 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_481 b=$lg_8_482
+node $if_8_484 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_483 b=0
+node $lg_8_485 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_8_486 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_487 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_485 b=$ci_8_486
+node $if_8_488 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_487 b=0
+node $ci_8_489 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_490 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_489
+node $lg_8_491 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=23 b=0
+node $ci_8_492 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_493 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_491 b=$ci_8_492
+node $if_8_494 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_493 b=0
+node $lg_8_495 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $lg_8_496 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_497 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $op_8_498 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_496 b=$lg_8_497
+node $lg_8_499 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_500 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_499 b=none
+node $call_8_501 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_495 c=$op_8_498
+node $el_8_502 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_503 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $ls_8_504 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$lg_8_503
+node $blk_8_505 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_506 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_507 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_508 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $op_8_509 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_507 b=$lg_8_508
+node $un_8_510 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_509 b=0
+node $bri_8_511 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_510 b=1
+node $ls_8_512 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$lg_8_507
+node $blk_8_513 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_514 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_515 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_516 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_517 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_515 b=$ci_8_516
+node $rld_8_518 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_517
+node $ci_8_519 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_520 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_519 b=0
+node $op_8_521 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_518 b=$un_8_520
+node $bri_8_522 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_521 b=1
+node $ci_8_523 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_524 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_515 b=$ci_8_523
+node $ls_8_525 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_524
+node $br_8_526 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_527 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_528 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_529 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_530 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_531 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_529 b=$ci_8_530
+node $op_8_532 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_531 b=$lg_8_507
+node $lg_8_533 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_534 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_533 b=none
+node $call_8_535 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_507 c=$op_8_532
+node $ls_8_536 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_531
+node $br_8_537 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_538 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_539 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_540 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $el_8_541 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_542 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=22 b=0
+node $ci_8_543 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_544 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_542 b=$ci_8_543
+node $if_8_545 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_544 b=0
+node $lg_8_546 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_547 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_548 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_546 b=$lg_8_547
+node $ls_8_549 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$op_8_548
+node $lg_8_550 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $ls_8_551 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$lg_8_550
+node $lg_8_552 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $ls_8_553 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$lg_8_552
+node $ci_8_554 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $op_8_555 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_548 b=$ci_8_554
+node $ls_8_556 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=24 b=$op_8_555
+node $blk_8_557 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_558 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_559 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $lg_8_560 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=24 b=0
+node $op_8_561 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_559 b=$lg_8_560
+node $un_8_562 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_561 b=0
+node $bri_8_563 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_562 b=1
+node $lg_8_564 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=0
+node $ci_8_565 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_566 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_559 b=$ci_8_565
+node $rld_8_567 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_566
+node $op_8_568 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_567 b=$lg_8_564
+node $if_8_569 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_568 b=0
+node $lg_8_570 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_571 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_559 b=$lg_8_570
+node $ci_8_572 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_573 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_571 b=$ci_8_572
+node $rld_8_574 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_573
+node $lg_8_575 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_576 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_574 b=$lg_8_575
+node $if_8_577 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_576 b=0
+node $ci_8_578 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_579 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_578
+node $ci_8_580 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_581 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_580
+node $blk_8_582 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_583 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_584 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_585 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_586 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_584 b=$lg_8_585
+node $un_8_587 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_586 b=0
+node $bri_8_588 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_587 b=1
+node $op_8_589 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_559 b=$lg_8_584
+node $ci_8_590 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_591 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_589 b=$ci_8_590
+node $rld_8_592 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_591
+node $rld_8_593 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_584
+node $op_8_594 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_592 b=$rld_8_593
+node $un_8_595 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_594 b=0
+node $if_8_596 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_595 b=0
+node $ci_8_597 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_598 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_597
+node $br_8_599 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_600 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_601 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_602 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_584 b=$ci_8_601
+node $ls_8_603 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_602
+node $br_8_604 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_605 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_606 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_607 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_608 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_609 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_607 b=$ci_8_608
+node $if_8_610 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_609 b=0
+node $ls_8_611 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$lg_8_559
+node $blk_8_612 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_613 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_614 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_615 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_616 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_614 b=$lg_8_615
+node $un_8_617 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_616 b=0
+node $bri_8_618 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_617 b=1
+node $ci_8_619 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_620 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_614 b=$ci_8_619
+node $ci_8_621 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_622 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_620 b=$ci_8_621
+node $rld_8_623 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_622
+node $ci_8_624 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_625 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_624 b=0
+node $op_8_626 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_623 b=$un_8_625
+node $bri_8_627 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_626 b=1
+node $ls_8_628 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_620
+node $br_8_629 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_630 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_631 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_632 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_633 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_559 b=$lg_8_632
+node $ls_8_634 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_633
+node $blk_8_635 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_636 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_637 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_638 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_639 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_637 b=$ci_8_638
+node $rld_8_640 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_639
+node $ci_8_641 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_642 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_641 b=0
+node $op_8_643 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_640 b=$un_8_642
+node $bri_8_644 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_643 b=1
+node $ci_8_645 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_646 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_637 b=$ci_8_645
+node $ls_8_647 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_646
+node $br_8_648 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_649 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_650 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_651 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_652 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_653 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_651 b=$ci_8_652
+node $ci_8_654 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_655 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_654
+node $lg_8_656 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_657 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_658 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_653 b=$lg_8_657
+node $lg_8_659 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_660 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_659 b=none
+node $call_8_661 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_656 c=$op_8_658
+node $ls_8_662 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_653
+node $ls_8_663 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_653
+node $br_8_664 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_665 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_666 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_667 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_668 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_669 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_559 b=$ci_8_668
+node $ci_8_670 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_671 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_669 b=$ci_8_670
+node $rld_8_672 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_671
+node $op_8_673 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_672 b=$lg_8_564
+node $if_8_674 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_673 b=0
+node $lg_8_675 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_676 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_669 b=$lg_8_675
+node $ci_8_677 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_678 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_676 b=$ci_8_677
+node $rld_8_679 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_678
+node $lg_8_680 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_681 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_679 b=$lg_8_680
+node $if_8_682 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_681 b=0
+node $ci_8_683 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_684 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_683
+node $ci_8_685 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_686 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_685
+node $blk_8_687 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_688 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_689 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_690 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_691 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_689 b=$lg_8_690
+node $un_8_692 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_691 b=0
+node $bri_8_693 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_692 b=1
+node $op_8_694 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_669 b=$lg_8_689
+node $ci_8_695 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_696 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_694 b=$ci_8_695
+node $rld_8_697 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_696
+node $rld_8_698 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_689
+node $op_8_699 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_697 b=$rld_8_698
+node $un_8_700 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_699 b=0
+node $if_8_701 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_700 b=0
+node $ci_8_702 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_703 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_702
+node $br_8_704 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_705 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_706 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_707 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_689 b=$ci_8_706
+node $ls_8_708 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_707
+node $br_8_709 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_710 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_711 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_712 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_713 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_714 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_712 b=$ci_8_713
+node $if_8_715 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_714 b=0
+node $ls_8_716 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_669
+node $blk_8_717 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_718 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_719 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_720 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_721 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_719 b=$lg_8_720
+node $un_8_722 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_721 b=0
+node $bri_8_723 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_722 b=1
+node $ci_8_724 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_725 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_719 b=$ci_8_724
+node $ci_8_726 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_727 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_725 b=$ci_8_726
+node $rld_8_728 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_727
+node $ci_8_729 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_730 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_729 b=0
+node $op_8_731 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_728 b=$un_8_730
+node $bri_8_732 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_731 b=1
+node $ls_8_733 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_725
+node $br_8_734 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_735 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_736 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_737 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_738 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_669 b=$lg_8_737
+node $ls_8_739 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_738
+node $blk_8_740 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_741 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_742 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_743 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_744 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_742 b=$ci_8_743
+node $rld_8_745 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_744
+node $ci_8_746 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_747 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_746 b=0
+node $op_8_748 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_745 b=$un_8_747
+node $bri_8_749 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_748 b=1
+node $ci_8_750 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_751 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_742 b=$ci_8_750
+node $ls_8_752 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_751
+node $br_8_753 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_754 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_755 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_756 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_757 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_758 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_756 b=$ci_8_757
+node $ci_8_759 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_760 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_759
+node $lg_8_761 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_762 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_763 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_758 b=$lg_8_762
+node $lg_8_764 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_765 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_764 b=none
+node $call_8_766 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_761 c=$op_8_763
+node $ls_8_767 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_758
+node $ls_8_768 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_758
+node $br_8_769 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_770 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_771 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_772 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_773 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $op_8_774 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_559 b=$ci_8_773
+node $ci_8_775 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_776 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_774 b=$ci_8_775
+node $rld_8_777 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_776
+node $op_8_778 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_777 b=$lg_8_564
+node $if_8_779 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_778 b=0
+node $lg_8_780 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_781 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_774 b=$lg_8_780
+node $ci_8_782 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_783 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_781 b=$ci_8_782
+node $rld_8_784 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_783
+node $lg_8_785 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_786 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_784 b=$lg_8_785
+node $if_8_787 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_786 b=0
+node $ci_8_788 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_789 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_788
+node $ci_8_790 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_791 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_790
+node $blk_8_792 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_793 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_794 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_795 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_796 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_794 b=$lg_8_795
+node $un_8_797 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_796 b=0
+node $bri_8_798 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_797 b=1
+node $op_8_799 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_774 b=$lg_8_794
+node $ci_8_800 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_801 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_799 b=$ci_8_800
+node $rld_8_802 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_801
+node $rld_8_803 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_794
+node $op_8_804 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_802 b=$rld_8_803
+node $un_8_805 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_804 b=0
+node $if_8_806 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_805 b=0
+node $ci_8_807 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_808 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_807
+node $br_8_809 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_810 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_811 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_812 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_794 b=$ci_8_811
+node $ls_8_813 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_812
+node $br_8_814 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_815 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_816 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_817 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_818 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_819 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_817 b=$ci_8_818
+node $if_8_820 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_819 b=0
+node $ls_8_821 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_774
+node $blk_8_822 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_823 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_824 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_825 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_826 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_824 b=$lg_8_825
+node $un_8_827 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_826 b=0
+node $bri_8_828 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_827 b=1
+node $ci_8_829 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_830 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_824 b=$ci_8_829
+node $ci_8_831 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_832 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_830 b=$ci_8_831
+node $rld_8_833 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_832
+node $ci_8_834 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_835 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_834 b=0
+node $op_8_836 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_833 b=$un_8_835
+node $bri_8_837 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_836 b=1
+node $ls_8_838 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_830
+node $br_8_839 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_840 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_841 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_842 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_843 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_774 b=$lg_8_842
+node $ls_8_844 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_843
+node $blk_8_845 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_846 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_847 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_848 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_849 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_847 b=$ci_8_848
+node $rld_8_850 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_849
+node $ci_8_851 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_852 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_851 b=0
+node $op_8_853 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_850 b=$un_8_852
+node $bri_8_854 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_853 b=1
+node $ci_8_855 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_856 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_847 b=$ci_8_855
+node $ls_8_857 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_856
+node $br_8_858 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_859 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_860 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_861 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_862 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_863 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_861 b=$ci_8_862
+node $ci_8_864 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_865 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_864
+node $lg_8_866 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_867 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_868 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_863 b=$lg_8_867
+node $lg_8_869 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_870 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_869 b=none
+node $call_8_871 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_866 c=$op_8_868
+node $ls_8_872 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_863
+node $ls_8_873 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_863
+node $br_8_874 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_875 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_876 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_877 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_878 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $op_8_879 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_559 b=$ci_8_878
+node $ci_8_880 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_881 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_879 b=$ci_8_880
+node $rld_8_882 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_881
+node $op_8_883 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_882 b=$lg_8_564
+node $if_8_884 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_883 b=0
+node $lg_8_885 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_886 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_879 b=$lg_8_885
+node $ci_8_887 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_888 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_886 b=$ci_8_887
+node $rld_8_889 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_888
+node $lg_8_890 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_891 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_889 b=$lg_8_890
+node $if_8_892 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_891 b=0
+node $ci_8_893 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_894 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_893
+node $ci_8_895 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_896 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_895
+node $blk_8_897 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_898 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_899 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_900 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_901 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_899 b=$lg_8_900
+node $un_8_902 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_901 b=0
+node $bri_8_903 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_902 b=1
+node $op_8_904 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_879 b=$lg_8_899
+node $ci_8_905 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_906 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_904 b=$ci_8_905
+node $rld_8_907 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_906
+node $rld_8_908 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_899
+node $op_8_909 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_907 b=$rld_8_908
+node $un_8_910 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_909 b=0
+node $if_8_911 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_910 b=0
+node $ci_8_912 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_913 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_912
+node $br_8_914 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_915 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_916 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_917 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_899 b=$ci_8_916
+node $ls_8_918 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_917
+node $br_8_919 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_920 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_921 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_922 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_923 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_924 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_922 b=$ci_8_923
+node $if_8_925 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_924 b=0
+node $ls_8_926 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_879
+node $blk_8_927 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_928 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_929 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_930 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_931 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_929 b=$lg_8_930
+node $un_8_932 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_931 b=0
+node $bri_8_933 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_932 b=1
+node $ci_8_934 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_935 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_929 b=$ci_8_934
+node $ci_8_936 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_937 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_935 b=$ci_8_936
+node $rld_8_938 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_937
+node $ci_8_939 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_940 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_939 b=0
+node $op_8_941 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_938 b=$un_8_940
+node $bri_8_942 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_941 b=1
+node $ls_8_943 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_935
+node $br_8_944 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_945 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_946 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_947 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_948 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_879 b=$lg_8_947
+node $ls_8_949 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_948
+node $blk_8_950 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_951 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_952 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_953 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_954 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_952 b=$ci_8_953
+node $rld_8_955 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_954
+node $ci_8_956 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_957 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_956 b=0
+node $op_8_958 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_955 b=$un_8_957
+node $bri_8_959 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_958 b=1
+node $ci_8_960 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_961 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_952 b=$ci_8_960
+node $ls_8_962 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_961
+node $br_8_963 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_964 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_965 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_966 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_967 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_968 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_966 b=$ci_8_967
+node $ci_8_969 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_970 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_969
+node $lg_8_971 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_972 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_973 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_968 b=$lg_8_972
+node $lg_8_974 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_975 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_974 b=none
+node $call_8_976 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_971 c=$op_8_973
+node $ls_8_977 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_968
+node $ls_8_978 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_968
+node $br_8_979 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_980 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_981 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_982 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_983 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=4
+node $op_8_984 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_559 b=$ci_8_983
+node $ls_8_985 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_984
+node $br_8_986 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_987 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_988 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $blk_8_989 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_990 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_991 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $lg_8_992 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $op_8_993 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_991 b=$lg_8_992
+node $un_8_994 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_993 b=0
+node $bri_8_995 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_994 b=1
+node $ci_8_996 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_997 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_991 b=$ci_8_996
+node $rld_8_998 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_997
+node $lg_8_999 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=0
+node $op_8_1000 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_998 b=$lg_8_999
+node $if_8_1001 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1000 b=0
+node $lg_8_1002 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1003 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_991 b=$lg_8_1002
+node $ci_8_1004 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1005 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1003 b=$ci_8_1004
+node $rld_8_1006 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1005
+node $lg_8_1007 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_1008 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1006 b=$lg_8_1007
+node $if_8_1009 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1008 b=0
+node $ci_8_1010 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1011 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_1010
+node $ci_8_1012 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1013 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1012
+node $blk_8_1014 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1015 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1016 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_1017 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1018 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1016 b=$lg_8_1017
+node $un_8_1019 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1018 b=0
+node $bri_8_1020 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1019 b=1
+node $op_8_1021 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_991 b=$lg_8_1016
+node $ci_8_1022 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1023 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1021 b=$ci_8_1022
+node $rld_8_1024 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1023
+node $rld_8_1025 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_1016
+node $op_8_1026 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1024 b=$rld_8_1025
+node $un_8_1027 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1026 b=0
+node $if_8_1028 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1027 b=0
+node $ci_8_1029 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1030 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1029
+node $br_8_1031 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_1032 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1033 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1034 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1016 b=$ci_8_1033
+node $ls_8_1035 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_1034
+node $br_8_1036 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1037 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1038 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1039 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_1040 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1041 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1039 b=$ci_8_1040
+node $if_8_1042 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1041 b=0
+node $ls_8_1043 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$lg_8_991
+node $blk_8_1044 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1045 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1046 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1047 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_1048 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1046 b=$lg_8_1047
+node $un_8_1049 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1048 b=0
+node $bri_8_1050 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1049 b=1
+node $ci_8_1051 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1052 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1046 b=$ci_8_1051
+node $ci_8_1053 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1054 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1052 b=$ci_8_1053
+node $rld_8_1055 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1054
+node $ci_8_1056 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1057 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1056 b=0
+node $op_8_1058 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1055 b=$un_8_1057
+node $bri_8_1059 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1058 b=1
+node $ls_8_1060 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_1052
+node $br_8_1061 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1062 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1063 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1064 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_1065 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_991 b=$lg_8_1064
+node $ls_8_1066 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1065
+node $blk_8_1067 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1068 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1069 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1070 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1071 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1069 b=$ci_8_1070
+node $rld_8_1072 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1071
+node $ci_8_1073 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1074 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1073 b=0
+node $op_8_1075 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1072 b=$un_8_1074
+node $bri_8_1076 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1075 b=1
+node $ci_8_1077 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1078 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1069 b=$ci_8_1077
+node $ls_8_1079 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1078
+node $br_8_1080 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1081 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1082 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1083 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1084 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1085 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1083 b=$ci_8_1084
+node $ci_8_1086 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1087 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1086
+node $lg_8_1088 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1089 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_1090 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1085 b=$lg_8_1089
+node $lg_8_1091 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1092 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1091 b=none
+node $call_8_1093 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_1088 c=$op_8_1090
+node $ls_8_1094 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_1085
+node $ls_8_1095 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_1085
+node $br_8_1096 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_1097 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1098 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1099 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1100 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1101 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_991 b=$ci_8_1100
+node $ls_8_1102 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_1101
+node $br_8_1103 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1104 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1105 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1106 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1107 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1108 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1109 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $lg_8_1110 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $op_8_1111 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1109 b=$lg_8_1110
+node $ci_8_1112 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1113 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1111 b=$ci_8_1112
+node $if_8_1114 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1113 b=0
+node $call_8_1115 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$op_8_1111 c=none
+node $ci_8_1116 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1117 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_1116
+node $blk_8_1118 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1119 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1120 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $op_8_1121 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1120 b=$op_8_1111
+node $un_8_1122 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1121 b=0
+node $bri_8_1123 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1122 b=1
+node $lg_8_1124 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $op_8_1125 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1124 b=$lg_8_1120
+node $ci_8_1126 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1127 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1125 b=$ci_8_1126
+node $rld_8_1128 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1127
+node $rst_8_1129 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$lg_8_1120 c=$rld_8_1128
+node $ci_8_1130 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1131 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1120 b=$ci_8_1130
+node $ls_8_1132 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_1131
+node $br_8_1133 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1134 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1135 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ls_8_1136 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$op_8_1111
+node $end_8_1137 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1138 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $br_8_1139 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1140 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1141 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1142 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $ci_8_1143 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1144 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1142 b=$ci_8_1143
+node $if_8_1145 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1144 b=0
+node $lg_8_1146 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $ci_8_1147 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $lg_8_1148 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1149 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1148 b=none
+node $call_8_1150 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$lg_8_1146 c=$ci_8_1147
+node $ci_8_1151 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1152 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$call_8_1150 b=$ci_8_1151
+node $if_8_1153 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1152 b=0
+node $ci_8_1154 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1155 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1154
+node $end_8_1156 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1157 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $el_8_1158 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1159 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1160 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$ci_8_1159
+node $blk_8_1161 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1162 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1163 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $lg_8_1164 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_8_1165 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1163 b=$lg_8_1164
+node $un_8_1166 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1165 b=0
+node $bri_8_1167 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1166 b=1
+node $ci_8_1168 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_1169 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=4096
+node $argv_8_1170 = SysArgv i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1163 b=2 c=$ci_8_1168 d=$ci_8_1169
+node $ls_8_1171 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$argv_8_1170
+node $ci_8_1172 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1173 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$argv_8_1170 b=$ci_8_1172
+node $if_8_1174 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1173 b=0
+node $call_8_1175 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=none c=none
+node $ci_8_1176 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1177 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$ci_8_1176
+node $ci_8_1178 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=22
+node $cld_8_1179 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1178
+node $lg_8_1180 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1181 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1180 c=$cld_8_1179
+node $ci_8_1182 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1183 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1180 b=$ci_8_1182
+node $ls_8_1184 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1183
+node $ci_8_1185 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=23
+node $cld_8_1186 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1185
+node $lg_8_1187 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1188 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1187 c=$cld_8_1186
+node $ci_8_1189 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1190 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1187 b=$ci_8_1189
+node $ls_8_1191 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1190
+node $ci_8_1192 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=24
+node $cld_8_1193 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1192
+node $lg_8_1194 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1195 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1194 c=$cld_8_1193
+node $ci_8_1196 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1197 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1194 b=$ci_8_1196
+node $ls_8_1198 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1197
+node $ci_8_1199 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=25
+node $cld_8_1200 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1199
+node $lg_8_1201 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1202 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1201 c=$cld_8_1200
+node $ci_8_1203 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1204 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1201 b=$ci_8_1203
+node $ls_8_1205 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1204
+node $ci_8_1206 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=26
+node $cld_8_1207 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1206
+node $lg_8_1208 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1209 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1208 c=$cld_8_1207
+node $ci_8_1210 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1211 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1208 b=$ci_8_1210
+node $ls_8_1212 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1211
+node $ci_8_1213 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=27
+node $cld_8_1214 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1213
+node $lg_8_1215 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1216 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1215 c=$cld_8_1214
+node $ci_8_1217 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1218 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1215 b=$ci_8_1217
+node $ls_8_1219 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1218
+node $ci_8_1220 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=6
+node $ci_8_1221 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_1222 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ca_8_1223 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1222 b=$argv_8_1170
+node $call_8_1224 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1220 c=$ci_8_1221
+node $ci_8_1225 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1226 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_8_1225
+node $el_8_1227 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1228 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-100
+node $ci_8_1229 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_1230 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_1231 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ca_open_8_1232 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1229 b=$argv_8_1170 c=$ci_8_1230 d=$ci_8_1231
+node $open_8_1233 = SysOpenAt i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1228 b=2
+node $ls_8_1234 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$open_8_1233
+node $ci_8_1235 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1236 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$open_8_1233 b=$ci_8_1235
+node $if_8_1237 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1236 b=0
+node $call_8_1238 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=none c=none
+node $ci_8_1239 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1240 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$ci_8_1239
+node $ci_8_1241 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=22
+node $cld_8_1242 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1241
+node $lg_8_1243 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1244 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1243 c=$cld_8_1242
+node $ci_8_1245 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1246 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1243 b=$ci_8_1245
+node $ls_8_1247 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1246
+node $ci_8_1248 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=23
+node $cld_8_1249 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1248
+node $lg_8_1250 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1251 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1250 c=$cld_8_1249
+node $ci_8_1252 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1253 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1250 b=$ci_8_1252
+node $ls_8_1254 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1253
+node $ci_8_1255 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=24
+node $cld_8_1256 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1255
+node $lg_8_1257 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1258 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1257 c=$cld_8_1256
+node $ci_8_1259 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1260 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1257 b=$ci_8_1259
+node $ls_8_1261 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1260
+node $ci_8_1262 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=25
+node $cld_8_1263 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1262
+node $lg_8_1264 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1265 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1264 c=$cld_8_1263
+node $ci_8_1266 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1267 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1264 b=$ci_8_1266
+node $ls_8_1268 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1267
+node $ci_8_1269 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=26
+node $cld_8_1270 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1269
+node $lg_8_1271 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1272 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1271 c=$cld_8_1270
+node $ci_8_1273 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1274 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1271 b=$ci_8_1273
+node $ls_8_1275 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1274
+node $ci_8_1276 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=27
+node $cld_8_1277 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1276
+node $lg_8_1278 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1279 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1278 c=$cld_8_1277
+node $ci_8_1280 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1281 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1278 b=$ci_8_1280
+node $ls_8_1282 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1281
+node $ci_8_1283 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=6
+node $ci_8_1284 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $lg_8_1285 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1286 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1285 b=$open_8_1233
+node $call_8_1287 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1283 c=$ci_8_1284
+node $ci_8_1288 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1289 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_8_1288
+node $el_8_1290 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1291 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1292 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$ci_8_1291
+node $blk_8_1293 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1294 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1295 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $ci_8_1296 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_1297 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $read_8_1298 = SysRead i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1295 b=0 c=$ci_8_1296 d=$ci_8_1297
+node $ci_8_1299 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-4
+node $op_8_1300 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$read_8_1298 b=$ci_8_1299
+node $if_8_1301 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1300 b=0
+node $br_8_1302 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_8_1303 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1304 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1305 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$read_8_1298 b=$ci_8_1304
+node $if_8_1306 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1305 b=0
+node $br_8_1307 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_1308 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1309 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1310 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$read_8_1298 b=$ci_8_1309
+node $if_8_1311 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1310 b=0
+node $call_8_1312 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=none c=none
+node $ci_8_1313 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1314 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$ci_8_1313
+node $ci_8_1315 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=22
+node $cld_8_1316 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1315
+node $lg_8_1317 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1318 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1317 c=$cld_8_1316
+node $ci_8_1319 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1320 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1317 b=$ci_8_1319
+node $ls_8_1321 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1320
+node $ci_8_1322 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=23
+node $cld_8_1323 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1322
+node $lg_8_1324 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1325 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1324 c=$cld_8_1323
+node $ci_8_1326 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1327 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1324 b=$ci_8_1326
+node $ls_8_1328 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1327
+node $ci_8_1329 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=24
+node $cld_8_1330 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1329
+node $lg_8_1331 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1332 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1331 c=$cld_8_1330
+node $ci_8_1333 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1334 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1331 b=$ci_8_1333
+node $ls_8_1335 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1334
+node $ci_8_1336 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=25
+node $cld_8_1337 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1336
+node $lg_8_1338 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1339 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1338 c=$cld_8_1337
+node $ci_8_1340 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1341 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1338 b=$ci_8_1340
+node $ls_8_1342 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1341
+node $ci_8_1343 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=26
+node $cld_8_1344 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1343
+node $lg_8_1345 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1346 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1345 c=$cld_8_1344
+node $ci_8_1347 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1348 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1345 b=$ci_8_1347
+node $ls_8_1349 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1348
+node $ci_8_1350 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=27
+node $cld_8_1351 = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_1350
+node $lg_8_1352 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $rst_8_1353 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_8_1352 c=$cld_8_1351
+node $ci_8_1354 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1355 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1352 b=$ci_8_1354
+node $ls_8_1356 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$op_8_1355
+node $ci_8_1357 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=6
+node $ci_8_1358 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $lg_8_1359 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1360 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1359 b=$read_8_1298
+node $call_8_1361 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1357 c=$ci_8_1358
+node $ci_8_1362 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1363 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_8_1362
+node $ci_8_1364 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1365 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$ci_8_1364
+node $br_8_1366 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_1367 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ls_8_1368 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$read_8_1298
+node $ci_8_1369 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1370 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$ci_8_1369
+node $lg_8_1371 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $ci_8_1372 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1373 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1371 b=$ci_8_1372
+node $if_8_1374 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1373 b=0
+node $ci_8_1375 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1376 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$ci_8_1375
+node $blk_8_1377 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1378 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1379 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $lg_8_1380 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_1381 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1379 b=$lg_8_1380
+node $un_8_1382 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1381 b=0
+node $bri_8_1383 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1382 b=1
+node $ci_8_1384 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1385 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1379 b=$ci_8_1384
+node $rld_8_1386 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1385
+node $ci_8_1387 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1388 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1387 b=0
+node $op_8_1389 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1386 b=$un_8_1388
+node $bri_8_1390 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1389 b=1
+node $ci_8_1391 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1392 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1379 b=$ci_8_1391
+node $ls_8_1393 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1392
+node $br_8_1394 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1395 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1396 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1397 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $lg_8_1398 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_1399 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1397 b=$lg_8_1398
+node $if_8_1400 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1399 b=0
+node $ci_8_1401 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1402 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1397 b=$ci_8_1401
+node $lg_8_1403 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $op_8_1404 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1403 b=$op_8_1402
+node $call_8_1405 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$op_8_1404 c=none
+node $ci_8_1406 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1407 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_1406
+node $blk_8_1408 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1409 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1410 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $op_8_1411 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1410 b=$op_8_1402
+node $un_8_1412 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1411 b=0
+node $bri_8_1413 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1412 b=1
+node $ci_8_1414 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1415 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1410 b=$ci_8_1414
+node $rld_8_1416 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1415
+node $lg_8_1417 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $op_8_1418 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1417 b=$lg_8_1410
+node $rst_8_1419 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$op_8_1418 c=$rld_8_1416
+node $ci_8_1420 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1421 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1410 b=$ci_8_1420
+node $ls_8_1422 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_1421
+node $br_8_1423 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1424 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1425 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1426 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $lg_8_1427 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1428 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1427 b=none
+node $call_8_1429 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$op_8_1404 c=$ci_8_1426
+node $ci_8_1430 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1431 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$call_8_1429 b=$ci_8_1430
+node $if_8_1432 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1431 b=0
+node $ci_8_1433 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1434 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1433
+node $end_8_1435 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1436 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1437 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$ci_8_1436
+node $ls_8_1438 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$op_8_1402
+node $el_8_1439 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1440 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $lg_8_1441 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_1442 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1440 b=$lg_8_1441
+node $call_8_1443 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$op_8_1442 c=none
+node $ci_8_1444 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1445 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_1444
+node $blk_8_1446 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1447 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1448 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_1449 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_1450 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1448 b=$lg_8_1449
+node $un_8_1451 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1450 b=0
+node $bri_8_1452 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1451 b=1
+node $ci_8_1453 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1454 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1448 b=$ci_8_1453
+node $rld_8_1455 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1454
+node $lg_8_1456 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $op_8_1457 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1456 b=$lg_8_1448
+node $rst_8_1458 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$op_8_1457 c=$rld_8_1455
+node $ci_8_1459 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1460 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1448 b=$ci_8_1459
+node $ls_8_1461 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_1460
+node $br_8_1462 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1463 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1464 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ls_8_1465 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$op_8_1442
+node $lg_8_1466 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $ls_8_1467 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$lg_8_1466
+node $end_8_1468 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1469 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1470 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $lg_8_1471 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $op_8_1472 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1470 b=$lg_8_1471
+node $if_8_1473 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1472 b=0
+node $lg_8_1474 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $ci_8_1475 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1476 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1474 b=$ci_8_1475
+node $ls_8_1477 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$op_8_1476
+node $blk_8_1478 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1479 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1480 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_1481 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $op_8_1482 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1480 b=$lg_8_1481
+node $bri_8_1483 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1482 b=1
+node $ci_8_1484 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1485 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1480 b=$ci_8_1484
+node $rld_8_1486 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1485
+node $ci_8_1487 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1488 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1487 b=0
+node $op_8_1489 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1486 b=$un_8_1488
+node $bri_8_1490 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1489 b=1
+node $ci_8_1491 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1492 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1480 b=$ci_8_1491
+node $ls_8_1493 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$op_8_1492
+node $br_8_1494 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1495 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1496 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1497 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_1498 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $op_8_1499 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1497 b=$lg_8_1498
+node $un_8_1500 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1499 b=0
+node $if_8_1501 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1500 b=0
+node $lg_8_1502 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $ci_8_1503 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1504 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1502 b=$ci_8_1503
+node $ls_8_1505 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$op_8_1504
+node $el_8_1506 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1507 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $ls_8_1508 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$lg_8_1507
+node $end_8_1509 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1510 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_1511 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $op_8_1512 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1510 b=$lg_8_1511
+node $if_8_1513 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1512 b=0
+node $lg_8_1514 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_8_1515 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1516 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1514 b=$ci_8_1515
+node $if_8_1517 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1516 b=0
+node $ci_8_1518 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1519 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1518
+node $lg_8_1520 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=23 b=0
+node $ci_8_1521 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1522 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1520 b=$ci_8_1521
+node $if_8_1523 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1522 b=0
+node $lg_8_1524 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $lg_8_1525 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_1526 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $op_8_1527 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1525 b=$lg_8_1526
+node $lg_8_1528 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1529 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1528 b=none
+node $call_8_1530 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_1524 c=$op_8_1527
+node $el_8_1531 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1532 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $ls_8_1533 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$lg_8_1532
+node $blk_8_1534 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1535 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1536 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1537 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $op_8_1538 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1536 b=$lg_8_1537
+node $un_8_1539 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1538 b=0
+node $bri_8_1540 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1539 b=1
+node $ls_8_1541 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$lg_8_1536
+node $blk_8_1542 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1543 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1544 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1545 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1546 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1544 b=$ci_8_1545
+node $rld_8_1547 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1546
+node $ci_8_1548 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1549 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1548 b=0
+node $op_8_1550 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1547 b=$un_8_1549
+node $bri_8_1551 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1550 b=1
+node $ci_8_1552 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1553 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1544 b=$ci_8_1552
+node $ls_8_1554 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1553
+node $br_8_1555 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1556 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1557 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1558 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1559 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1560 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1558 b=$ci_8_1559
+node $op_8_1561 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1560 b=$lg_8_1536
+node $lg_8_1562 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1563 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1562 b=none
+node $call_8_1564 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_1536 c=$op_8_1561
+node $ls_8_1565 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_1560
+node $br_8_1566 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1567 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1568 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1569 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $el_8_1570 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1571 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=22 b=0
+node $ci_8_1572 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_1573 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1571 b=$ci_8_1572
+node $if_8_1574 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1573 b=0
+node $lg_8_1575 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_8_1576 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_1577 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1575 b=$lg_8_1576
+node $ls_8_1578 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$op_8_1577
+node $lg_8_1579 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $ls_8_1580 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$lg_8_1579
+node $lg_8_1581 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $ls_8_1582 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$lg_8_1581
+node $ci_8_1583 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $op_8_1584 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1577 b=$ci_8_1583
+node $ls_8_1585 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=24 b=$op_8_1584
+node $blk_8_1586 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1587 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1588 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $lg_8_1589 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=24 b=0
+node $op_8_1590 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1588 b=$lg_8_1589
+node $un_8_1591 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1590 b=0
+node $bri_8_1592 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1591 b=1
+node $lg_8_1593 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=0
+node $ci_8_1594 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1595 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1588 b=$ci_8_1594
+node $rld_8_1596 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1595
+node $op_8_1597 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1596 b=$lg_8_1593
+node $if_8_1598 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1597 b=0
+node $lg_8_1599 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1600 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1588 b=$lg_8_1599
+node $ci_8_1601 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1602 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1600 b=$ci_8_1601
+node $rld_8_1603 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1602
+node $lg_8_1604 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_1605 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1603 b=$lg_8_1604
+node $if_8_1606 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1605 b=0
+node $ci_8_1607 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1608 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_1607
+node $ci_8_1609 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1610 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1609
+node $blk_8_1611 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1612 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1613 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_1614 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1615 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1613 b=$lg_8_1614
+node $un_8_1616 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1615 b=0
+node $bri_8_1617 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1616 b=1
+node $op_8_1618 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1588 b=$lg_8_1613
+node $ci_8_1619 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1620 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1618 b=$ci_8_1619
+node $rld_8_1621 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1620
+node $rld_8_1622 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_1613
+node $op_8_1623 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1621 b=$rld_8_1622
+node $un_8_1624 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1623 b=0
+node $if_8_1625 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1624 b=0
+node $ci_8_1626 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1627 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1626
+node $br_8_1628 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_1629 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1630 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1631 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1613 b=$ci_8_1630
+node $ls_8_1632 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_1631
+node $br_8_1633 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1634 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1635 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1636 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_1637 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1638 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1636 b=$ci_8_1637
+node $if_8_1639 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1638 b=0
+node $ls_8_1640 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$lg_8_1588
+node $blk_8_1641 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1642 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1643 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1644 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_1645 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1643 b=$lg_8_1644
+node $un_8_1646 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1645 b=0
+node $bri_8_1647 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1646 b=1
+node $ci_8_1648 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1649 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1643 b=$ci_8_1648
+node $ci_8_1650 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1651 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1649 b=$ci_8_1650
+node $rld_8_1652 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1651
+node $ci_8_1653 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1654 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1653 b=0
+node $op_8_1655 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1652 b=$un_8_1654
+node $bri_8_1656 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1655 b=1
+node $ls_8_1657 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_1649
+node $br_8_1658 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1659 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1660 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1661 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_1662 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1588 b=$lg_8_1661
+node $ls_8_1663 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1662
+node $blk_8_1664 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1665 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1666 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1667 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1668 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1666 b=$ci_8_1667
+node $rld_8_1669 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1668
+node $ci_8_1670 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1671 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1670 b=0
+node $op_8_1672 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1669 b=$un_8_1671
+node $bri_8_1673 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1672 b=1
+node $ci_8_1674 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1675 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1666 b=$ci_8_1674
+node $ls_8_1676 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1675
+node $br_8_1677 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1678 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1679 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1680 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1681 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1682 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1680 b=$ci_8_1681
+node $ci_8_1683 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1684 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1683
+node $lg_8_1685 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1686 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_1687 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1682 b=$lg_8_1686
+node $lg_8_1688 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1689 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1688 b=none
+node $call_8_1690 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_1685 c=$op_8_1687
+node $ls_8_1691 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_1682
+node $ls_8_1692 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_1682
+node $br_8_1693 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_1694 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1695 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1696 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1697 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1698 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1588 b=$ci_8_1697
+node $ci_8_1699 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1700 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1698 b=$ci_8_1699
+node $rld_8_1701 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1700
+node $op_8_1702 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1701 b=$lg_8_1593
+node $if_8_1703 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1702 b=0
+node $lg_8_1704 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1705 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1698 b=$lg_8_1704
+node $ci_8_1706 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1707 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1705 b=$ci_8_1706
+node $rld_8_1708 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1707
+node $lg_8_1709 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_1710 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1708 b=$lg_8_1709
+node $if_8_1711 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1710 b=0
+node $ci_8_1712 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1713 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_1712
+node $ci_8_1714 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1715 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1714
+node $blk_8_1716 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1717 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1718 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_1719 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1720 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1718 b=$lg_8_1719
+node $un_8_1721 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1720 b=0
+node $bri_8_1722 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1721 b=1
+node $op_8_1723 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1698 b=$lg_8_1718
+node $ci_8_1724 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1725 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1723 b=$ci_8_1724
+node $rld_8_1726 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1725
+node $rld_8_1727 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_1718
+node $op_8_1728 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1726 b=$rld_8_1727
+node $un_8_1729 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1728 b=0
+node $if_8_1730 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1729 b=0
+node $ci_8_1731 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1732 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1731
+node $br_8_1733 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_1734 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1735 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1736 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1718 b=$ci_8_1735
+node $ls_8_1737 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_1736
+node $br_8_1738 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1739 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1740 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1741 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_1742 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1743 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1741 b=$ci_8_1742
+node $if_8_1744 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1743 b=0
+node $ls_8_1745 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_1698
+node $blk_8_1746 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1747 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1748 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1749 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_1750 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1748 b=$lg_8_1749
+node $un_8_1751 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1750 b=0
+node $bri_8_1752 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1751 b=1
+node $ci_8_1753 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1754 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1748 b=$ci_8_1753
+node $ci_8_1755 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1756 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1754 b=$ci_8_1755
+node $rld_8_1757 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1756
+node $ci_8_1758 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1759 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1758 b=0
+node $op_8_1760 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1757 b=$un_8_1759
+node $bri_8_1761 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1760 b=1
+node $ls_8_1762 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_1754
+node $br_8_1763 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1764 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1765 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1766 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_1767 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1698 b=$lg_8_1766
+node $ls_8_1768 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1767
+node $blk_8_1769 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1770 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1771 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1772 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1773 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1771 b=$ci_8_1772
+node $rld_8_1774 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1773
+node $ci_8_1775 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1776 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1775 b=0
+node $op_8_1777 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1774 b=$un_8_1776
+node $bri_8_1778 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1777 b=1
+node $ci_8_1779 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1780 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1771 b=$ci_8_1779
+node $ls_8_1781 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1780
+node $br_8_1782 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1783 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1784 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1785 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1786 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1787 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1785 b=$ci_8_1786
+node $ci_8_1788 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1789 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1788
+node $lg_8_1790 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1791 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_1792 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1787 b=$lg_8_1791
+node $lg_8_1793 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1794 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1793 b=none
+node $call_8_1795 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_1790 c=$op_8_1792
+node $ls_8_1796 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_1787
+node $ls_8_1797 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_1787
+node $br_8_1798 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_1799 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1800 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1801 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1802 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $op_8_1803 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1588 b=$ci_8_1802
+node $ci_8_1804 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1805 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1803 b=$ci_8_1804
+node $rld_8_1806 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1805
+node $op_8_1807 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1806 b=$lg_8_1593
+node $if_8_1808 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1807 b=0
+node $lg_8_1809 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1810 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1803 b=$lg_8_1809
+node $ci_8_1811 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1812 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1810 b=$ci_8_1811
+node $rld_8_1813 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1812
+node $lg_8_1814 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_1815 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1813 b=$lg_8_1814
+node $if_8_1816 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1815 b=0
+node $ci_8_1817 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1818 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_1817
+node $ci_8_1819 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1820 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1819
+node $blk_8_1821 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1822 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1823 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_1824 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1825 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1823 b=$lg_8_1824
+node $un_8_1826 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1825 b=0
+node $bri_8_1827 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1826 b=1
+node $op_8_1828 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1803 b=$lg_8_1823
+node $ci_8_1829 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1830 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1828 b=$ci_8_1829
+node $rld_8_1831 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1830
+node $rld_8_1832 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_1823
+node $op_8_1833 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1831 b=$rld_8_1832
+node $un_8_1834 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1833 b=0
+node $if_8_1835 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1834 b=0
+node $ci_8_1836 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1837 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1836
+node $br_8_1838 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_1839 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1840 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1841 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1823 b=$ci_8_1840
+node $ls_8_1842 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_1841
+node $br_8_1843 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1844 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1845 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1846 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_1847 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1848 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1846 b=$ci_8_1847
+node $if_8_1849 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1848 b=0
+node $ls_8_1850 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_1803
+node $blk_8_1851 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1852 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1853 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1854 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_1855 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1853 b=$lg_8_1854
+node $un_8_1856 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1855 b=0
+node $bri_8_1857 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1856 b=1
+node $ci_8_1858 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1859 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1853 b=$ci_8_1858
+node $ci_8_1860 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1861 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1859 b=$ci_8_1860
+node $rld_8_1862 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1861
+node $ci_8_1863 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1864 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1863 b=0
+node $op_8_1865 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1862 b=$un_8_1864
+node $bri_8_1866 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1865 b=1
+node $ls_8_1867 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_1859
+node $br_8_1868 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1869 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1870 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1871 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_1872 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1803 b=$lg_8_1871
+node $ls_8_1873 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1872
+node $blk_8_1874 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1875 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1876 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1877 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1878 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1876 b=$ci_8_1877
+node $rld_8_1879 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1878
+node $ci_8_1880 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1881 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1880 b=0
+node $op_8_1882 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1879 b=$un_8_1881
+node $bri_8_1883 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1882 b=1
+node $ci_8_1884 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1885 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1876 b=$ci_8_1884
+node $ls_8_1886 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1885
+node $br_8_1887 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1888 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1889 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1890 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1891 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1892 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1890 b=$ci_8_1891
+node $ci_8_1893 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1894 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1893
+node $lg_8_1895 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1896 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_1897 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1892 b=$lg_8_1896
+node $lg_8_1898 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_1899 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1898 b=none
+node $call_8_1900 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_1895 c=$op_8_1897
+node $ls_8_1901 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_1892
+node $ls_8_1902 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_1892
+node $br_8_1903 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_1904 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1905 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1906 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1907 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $op_8_1908 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1588 b=$ci_8_1907
+node $ci_8_1909 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1910 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1908 b=$ci_8_1909
+node $rld_8_1911 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1910
+node $op_8_1912 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1911 b=$lg_8_1593
+node $if_8_1913 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1912 b=0
+node $lg_8_1914 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1915 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1908 b=$lg_8_1914
+node $ci_8_1916 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1917 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1915 b=$ci_8_1916
+node $rld_8_1918 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1917
+node $lg_8_1919 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_1920 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1918 b=$lg_8_1919
+node $if_8_1921 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1920 b=0
+node $ci_8_1922 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1923 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_1922
+node $ci_8_1924 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1925 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1924
+node $blk_8_1926 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1927 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1928 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_1929 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_1930 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1928 b=$lg_8_1929
+node $un_8_1931 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1930 b=0
+node $bri_8_1932 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1931 b=1
+node $op_8_1933 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1908 b=$lg_8_1928
+node $ci_8_1934 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1935 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1933 b=$ci_8_1934
+node $rld_8_1936 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1935
+node $rld_8_1937 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_1928
+node $op_8_1938 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1936 b=$rld_8_1937
+node $un_8_1939 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1938 b=0
+node $if_8_1940 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1939 b=0
+node $ci_8_1941 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_1942 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_1941
+node $br_8_1943 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_1944 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_1945 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1946 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1928 b=$ci_8_1945
+node $ls_8_1947 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_1946
+node $br_8_1948 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1949 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1950 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1951 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_1952 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1953 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1951 b=$ci_8_1952
+node $if_8_1954 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1953 b=0
+node $ls_8_1955 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_1908
+node $blk_8_1956 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1957 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1958 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_1959 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_1960 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1958 b=$lg_8_1959
+node $un_8_1961 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1960 b=0
+node $bri_8_1962 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_1961 b=1
+node $ci_8_1963 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1964 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1958 b=$ci_8_1963
+node $ci_8_1965 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1966 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1964 b=$ci_8_1965
+node $rld_8_1967 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1966
+node $ci_8_1968 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1969 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1968 b=0
+node $op_8_1970 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1967 b=$un_8_1969
+node $bri_8_1971 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1970 b=1
+node $ls_8_1972 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_1964
+node $br_8_1973 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1974 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1975 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1976 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_1977 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1908 b=$lg_8_1976
+node $ls_8_1978 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1977
+node $blk_8_1979 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_1980 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1981 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1982 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_1983 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1981 b=$ci_8_1982
+node $rld_8_1984 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_1983
+node $ci_8_1985 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_1986 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_1985 b=0
+node $op_8_1987 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_1984 b=$un_8_1986
+node $bri_8_1988 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1987 b=1
+node $ci_8_1989 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1990 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1981 b=$ci_8_1989
+node $ls_8_1991 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_1990
+node $br_8_1992 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1993 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_1994 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_1995 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_1996 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_1997 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1995 b=$ci_8_1996
+node $ci_8_1998 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_1999 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_1998
+node $lg_8_2000 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_2001 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_2002 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_1997 b=$lg_8_2001
+node $lg_8_2003 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_2004 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2003 b=none
+node $call_8_2005 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_2000 c=$op_8_2002
+node $ls_8_2006 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_1997
+node $ls_8_2007 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_1997
+node $br_8_2008 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_2009 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2010 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2011 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_2012 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=4
+node $op_8_2013 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_1588 b=$ci_8_2012
+node $ls_8_2014 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_2013
+node $br_8_2015 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2016 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2017 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $blk_8_2018 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_2019 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2020 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $lg_8_2021 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $op_8_2022 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2020 b=$lg_8_2021
+node $un_8_2023 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2022 b=0
+node $bri_8_2024 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_2023 b=1
+node $ci_8_2025 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_2026 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2020 b=$ci_8_2025
+node $rld_8_2027 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_2026
+node $lg_8_2028 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=0
+node $op_8_2029 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_2027 b=$lg_8_2028
+node $if_8_2030 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2029 b=0
+node $lg_8_2031 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_2032 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2020 b=$lg_8_2031
+node $ci_8_2033 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_2034 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2032 b=$ci_8_2033
+node $rld_8_2035 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_2034
+node $lg_8_2036 = LocalGet u8x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $op_8_2037 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_2035 b=$lg_8_2036
+node $if_8_2038 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2037 b=0
+node $ci_8_2039 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_2040 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_2039
+node $ci_8_2041 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_2042 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_2041
+node $blk_8_2043 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_2044 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2045 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_8_2046 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $op_8_2047 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2045 b=$lg_8_2046
+node $un_8_2048 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2047 b=0
+node $bri_8_2049 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_2048 b=1
+node $op_8_2050 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2020 b=$lg_8_2045
+node $ci_8_2051 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_2052 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2050 b=$ci_8_2051
+node $rld_8_2053 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_2052
+node $rld_8_2054 = RegionLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$lg_8_2045
+node $op_8_2055 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_2053 b=$rld_8_2054
+node $un_8_2056 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2055 b=0
+node $if_8_2057 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_2056 b=0
+node $ci_8_2058 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_2059 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$ci_8_2058
+node $br_8_2060 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_2061 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_2062 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2063 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2045 b=$ci_8_2062
+node $ls_8_2064 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_2063
+node $br_8_2065 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2066 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2067 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2068 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $ci_8_2069 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2070 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2068 b=$ci_8_2069
+node $if_8_2071 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2070 b=0
+node $ls_8_2072 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$lg_8_2020
+node $blk_8_2073 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_2074 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2075 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_2076 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $op_8_2077 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2075 b=$lg_8_2076
+node $un_8_2078 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2077 b=0
+node $bri_8_2079 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_2078 b=1
+node $ci_8_2080 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2081 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2075 b=$ci_8_2080
+node $ci_8_2082 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_2083 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2081 b=$ci_8_2082
+node $rld_8_2084 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_2083
+node $ci_8_2085 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_2086 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_2085 b=0
+node $op_8_2087 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_2084 b=$un_8_2086
+node $bri_8_2088 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2087 b=1
+node $ls_8_2089 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$op_8_2081
+node $br_8_2090 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2091 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2092 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2093 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $op_8_2094 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2020 b=$lg_8_2093
+node $ls_8_2095 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_2094
+node $blk_8_2096 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_2097 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2098 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_2099 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_2100 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2098 b=$ci_8_2099
+node $rld_8_2101 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_2100
+node $ci_8_2102 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=10
+node $un_8_2103 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_2102 b=0
+node $op_8_2104 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_2101 b=$un_8_2103
+node $bri_8_2105 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2104 b=1
+node $ci_8_2106 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2107 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2098 b=$ci_8_2106
+node $ls_8_2108 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$op_8_2107
+node $br_8_2109 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2110 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2111 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2112 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $ci_8_2113 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2114 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2112 b=$ci_8_2113
+node $ci_8_2115 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_2116 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_2115
+node $lg_8_2117 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_8_2118 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $op_8_2119 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2114 b=$lg_8_2118
+node $lg_8_2120 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_2121 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2120 b=none
+node $call_8_2122 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_8_2117 c=$op_8_2119
+node $ls_8_2123 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$op_8_2114
+node $ls_8_2124 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_2114
+node $br_8_2125 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $end_8_2126 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2127 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2128 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_2129 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2130 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2020 b=$ci_8_2129
+node $ls_8_2131 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$op_8_2130
+node $br_8_2132 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2133 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2134 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2135 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2136 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2137 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2138 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $lg_8_2139 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $op_8_2140 = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2138 b=$lg_8_2139
+node $ci_8_2141 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_2142 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2140 b=$ci_8_2141
+node $if_8_2143 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2142 b=0
+node $call_8_2144 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$op_8_2140 c=none
+node $ci_8_2145 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_8_2146 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$ci_8_2145
+node $blk_8_2147 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_2148 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2149 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $op_8_2150 = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2149 b=$op_8_2140
+node $un_8_2151 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2150 b=0
+node $bri_8_2152 = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$un_8_2151 b=1
+node $lg_8_2153 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $op_8_2154 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2153 b=$lg_8_2149
+node $ci_8_2155 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65535
+node $op_8_2156 = BitAnd i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2154 b=$ci_8_2155
+node $rld_8_2157 = RegionLoad u8x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$op_8_2156
+node $rst_8_2158 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$lg_8_2149 c=$rld_8_2157
+node $ci_8_2159 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2160 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2149 b=$ci_8_2159
+node $ls_8_2161 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$op_8_2160
+node $br_8_2162 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2163 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2164 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ls_8_2165 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$op_8_2140
+node $end_8_2166 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2167 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $br_8_2168 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2169 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2170 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2171 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $ci_8_2172 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $op_8_2173 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2171 b=$ci_8_2172
+node $if_8_2174 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2173 b=0
+node $lg_8_2175 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $ci_8_2176 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $lg_8_2177 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ca_8_2178 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2177 b=none
+node $call_8_2179 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$lg_8_2175 c=$ci_8_2176
+node $ci_8_2180 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2181 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$call_8_2179 b=$ci_8_2180
+node $if_8_2182 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2181 b=0
+node $ci_8_2183 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_8_2184 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_8_2183
+node $end_8_2185 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2186 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2187 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $close_8_2188 = SysClose i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2187 b=0
+node $end_8_2189 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2190 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2191 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $ci_8_2192 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2193 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2191 b=$ci_8_2192
+node $ls_8_2194 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$op_8_2193
+node $br_8_2195 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2196 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2197 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_2198 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $call_8_2199 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=none c=none
+node $lg_8_2200 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $ci_8_2201 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2202 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2200 b=$ci_8_2201
+node $if_8_2203 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2202 b=0
+node $ci_8_2204 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $exit_8_2205 = SysExit i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_2204 b=0
+node $end_8_2206 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_2207 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $ci_8_2208 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $op_8_2209 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_2207 b=$ci_8_2208
+node $if_8_2210 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_8_2209 b=0
+node $ci_8_2211 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $exit_8_2212 = SysExit i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_2211 b=0
+node $end_8_2213 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_8_2214 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $exit_8_2215 = SysExit i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_8_2214 b=0
+node $end_8_2216 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+output $fn_8
