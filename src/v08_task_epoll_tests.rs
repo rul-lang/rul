@@ -2458,3 +2458,357 @@ output $res
 
     Ok(())
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "concurrent guessed-handle TaskSpawn/TaskJoin race regression across Tier 0 and ELF64 AOT"
+)]
+fn test_v08_task_spawn_join_guessed_handle_race_tier0_vs_aot() -> Result<(), String> {
+    // Part 1: Guessed-handle attacker race.
+    // - Main occupies slots 1..=8 with 8 barrier holders so long-lived attackers (slots 9..=10)
+    //   and spawners (slots 11..=12) live outside slots 1..=8 (preventing attacker-on-attacker deadlock).
+    // - Main releases & joins slots 1..=8 (now Free at gen=2) and starts 2 attackers + 2 spawners.
+    // - Both attackers continuously hammer `TaskJoin((gen << 16) | slot)` across `slot in 1..=8`,
+    //   `gen in 1..=256`.
+    // - Both spawners repeatedly `TaskSpawn` workers (128 iterations each = 256 workers total)
+    //   that touch 16 recursive stack frames and a private worker-local `i64:plain` region,
+    //   returning `16`, and then `TaskJoin` them.
+    // - Every worker MUST be joined by exactly one thread (spawner or attacker) returning `16`,
+    //   and every other `TaskJoin` MUST fail closed with `-3` (`-ESRCH`), never unmapping an
+    //   in-progress `Spawning` stack or causing SIGSEGV. Deterministic total: 2 * 128 * 16 = 4096.
+    let race_rls = "\
+cap TASK|DIVERGE
+chan 0 cap=16 kind=i64
+chan 1 cap=16 kind=i64
+chan 2 cap=4 kind=i64
+proof 1 rule=region_decl target=0 lo=0 hi=128 witness=i64:plain
+proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 3 rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof 4 rule=func_sig target=2 lo=1 hi=i64 witness=i64
+proof 5 rule=func_sig target=3 lo=0 hi=0 witness=i64
+proof 6 rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof 7 rule=func_sig target=5 lo=0 hi=0 witness=i64
+proof 8 rule=func_region_effect func=0 slot=none
+proof 9 rule=func_region_effect func=1 slot=none
+proof 10 rule=func_region_effect func=2 slot=0 pre=owned post=owned
+proof 11 rule=func_region_effect func=3 slot=none
+proof 12 rule=func_region_effect func=4 slot=none
+proof 13 rule=func_region_effect func=5 slot=none
+
+# Func 0: barrier_holder() -> i64
+node $f0 = Func i64x1 a=0 b=0
+node $b0_rv = ChanRecv i64x1 a=0 b=0
+node $b0_z = ConstI64 i64x1 const_i64=0
+node $b0_ret = Return i64x1 a=$b0_z b=0
+node $e0 = End i64x1 a=0 b=0
+
+# Func 1: stack_touch(depth: i64) -> i64
+node $f1 = Func i64x1 a=1 b=0
+node $st_d = LocalGet i64x1 a=0 b=0
+node $st_z = ConstI64 i64x1 const_i64=0
+node $st_1 = ConstI64 i64x1 const_i64=1
+node $st_pos = CmpGt maskx1 a=$st_d b=$st_z
+node $st_if = If i64x1 a=$st_pos b=0
+node $st_nx = Sub i64x1 a=$st_d b=$st_1
+node $st_rec = Call i64x1 a=1 b=$st_nx c=none
+node $st_sum = Add i64x1 a=$st_rec b=$st_1
+node $st_r1 = Return i64x1 a=$st_sum b=0
+node $st_end = End i64x1 a=0 b=0
+node $st_r0 = Return i64x1 a=$st_z b=0
+node $e1 = End i64x1 a=0 b=0
+
+# Func 2: worker(iter: i64) -> i64 (touches 16 stack frames + private region 0, returns 16)
+node $f2 = Func i64x1 a=2 b=0
+node $wk_it = LocalGet i64x1 a=0 b=0
+node $wk_0 = ConstI64 i64x1 const_i64=0
+node $wk_15 = ConstI64 i64x1 const_i64=15
+node $wk_16 = ConstI64 i64x1 const_i64=16
+node $wk_rn = RegionNew i64x1 a=0 b=$wk_16
+node $wk_d = Call i64x1 a=1 b=$wk_16 c=none
+node $wk_v = Add i64x1 a=$wk_it b=$wk_d
+node $wk_s0 = RegionStore i64x1 a=0 b=$wk_0 c=$wk_v
+node $wk_s1 = RegionStore i64x1 a=0 b=$wk_15 c=$wk_it
+node $wk_l0 = RegionLoad i64x1 a=0 b=$wk_0
+node $wk_l1 = RegionLoad i64x1 a=0 b=$wk_15
+node $wk_diff = Sub i64x1 a=$wk_l0 b=$wk_l1
+node $wk_ret = Return i64x1 a=$wk_diff b=0
+node $e2 = End i64x1 a=0 b=0
+
+# Func 3: attacker() -> i64 (hammers TaskJoin on slot 1..=8, gen 1..=256 until chan 2 closes)
+node $f3 = Func i64x1 a=3 b=0
+node $at_go = ChanRecv i64x1 a=1 b=0
+node $at_0 = ConstI64 i64x1 const_i64=0
+node $at_1 = ConstI64 i64x1 const_i64=1
+node $at_8 = ConstI64 i64x1 const_i64=8
+node $at_16 = ConstI64 i64x1 const_i64=16
+node $at_256 = ConstI64 i64x1 const_i64=256
+node $at_neg3 = ConstI64 i64x1 const_i64=-3
+node $at_poison = ConstI64 i64x1 const_i64=1000000
+node $at_acc0 = LocalSet i64x1 a=0 b=$at_0
+node $at_b_out = Block i64x1 a=0 b=0
+node $at_l_out = Loop i64x1 a=0 b=0
+node $at_st = ChanTryRecv i64x1 a=2 b=0
+node $at_closed = CmpEq maskx1 a=$at_st b=$at_0
+node $at_br_stop = BrIf i64x1 a=$at_closed b=1
+node $at_g_init = LocalSet i64x1 a=1 b=$at_1
+node $at_b_g = Block i64x1 a=0 b=0
+node $at_l_g = Loop i64x1 a=0 b=0
+node $at_g = LocalGet i64x1 a=1 b=0
+node $at_g_done = CmpGt maskx1 a=$at_g b=$at_256
+node $at_br_g = BrIf i64x1 a=$at_g_done b=1
+node $at_g_hi = Shl i64x1 a=$at_g b=$at_16
+node $at_s_init = LocalSet i64x1 a=2 b=$at_1
+node $at_b_s = Block i64x1 a=0 b=0
+node $at_l_s = Loop i64x1 a=0 b=0
+node $at_s = LocalGet i64x1 a=2 b=0
+node $at_s_done = CmpGt maskx1 a=$at_s b=$at_8
+node $at_br_s = BrIf i64x1 a=$at_s_done b=1
+node $at_h = BitOr i64x1 a=$at_g_hi b=$at_s
+node $at_res = TaskJoin i64x1 a=$at_h b=0
+node $at_is_ok = CmpEq maskx1 a=$at_res b=$at_16
+node $at_if_ok = If i64x1 a=$at_is_ok b=0
+node $at_a1 = LocalGet i64x1 a=0 b=0
+node $at_a2 = Add i64x1 a=$at_a1 b=$at_res
+node $at_as1 = LocalSet i64x1 a=0 b=$at_a2
+node $at_el_ok = Else i64x1 a=0 b=0
+node $at_is_esrch = CmpEq maskx1 a=$at_res b=$at_neg3
+node $at_if_esrch = If i64x1 a=$at_is_esrch b=0
+node $at_el_esrch = Else i64x1 a=0 b=0
+node $at_ap1 = LocalGet i64x1 a=0 b=0
+node $at_ap2 = Add i64x1 a=$at_ap1 b=$at_poison
+node $at_aps = LocalSet i64x1 a=0 b=$at_ap2
+node $at_en_esrch = End i64x1 a=0 b=0
+node $at_en_ok = End i64x1 a=0 b=0
+node $at_sn = Add i64x1 a=$at_s b=$at_1
+node $at_ss = LocalSet i64x1 a=2 b=$at_sn
+node $at_bks = Br i64x1 a=0 b=0
+node $at_els = End i64x1 a=0 b=0
+node $at_ebs = End i64x1 a=0 b=0
+node $at_gn = Add i64x1 a=$at_g b=$at_1
+node $at_gs = LocalSet i64x1 a=1 b=$at_gn
+node $at_bkg = Br i64x1 a=0 b=0
+node $at_elg = End i64x1 a=0 b=0
+node $at_ebg = End i64x1 a=0 b=0
+node $at_bko = Br i64x1 a=0 b=0
+node $at_elo = End i64x1 a=0 b=0
+node $at_ebo = End i64x1 a=0 b=0
+node $at_fin = LocalGet i64x1 a=0 b=0
+node $at_ret = Return i64x1 a=$at_fin b=0
+node $e3 = End i64x1 a=0 b=0
+
+# Func 4: spawner(iters: i64) -> i64
+node $f4 = Func i64x1 a=4 b=0
+node $sp_iters = LocalGet i64x1 a=0 b=0
+node $sp_go = ChanRecv i64x1 a=1 b=0
+node $sp_0 = ConstI64 i64x1 const_i64=0
+node $sp_1 = ConstI64 i64x1 const_i64=1
+node $sp_16 = ConstI64 i64x1 const_i64=16
+node $sp_neg3 = ConstI64 i64x1 const_i64=-3
+node $sp_poison = ConstI64 i64x1 const_i64=1000000
+node $sp_i0 = LocalSet i64x1 a=1 b=$sp_0
+node $sp_a0 = LocalSet i64x1 a=2 b=$sp_0
+node $sp_b = Block i64x1 a=0 b=0
+node $sp_l = Loop i64x1 a=0 b=0
+node $sp_i = LocalGet i64x1 a=1 b=0
+node $sp_done = CmpEq maskx1 a=$sp_i b=$sp_iters
+node $sp_br = BrIf i64x1 a=$sp_done b=1
+node $sp_h = TaskSpawn i64x1 a=2 b=$sp_i c=none
+node $sp_h_ok = CmpGt maskx1 a=$sp_h b=$sp_0
+node $sp_if_h = If i64x1 a=$sp_h_ok b=0
+node $sp_res = TaskJoin i64x1 a=$sp_h b=0
+node $sp_is_ok = CmpEq maskx1 a=$sp_res b=$sp_16
+node $sp_if_ok = If i64x1 a=$sp_is_ok b=0
+node $sp_c1 = LocalGet i64x1 a=2 b=0
+node $sp_c2 = Add i64x1 a=$sp_c1 b=$sp_res
+node $sp_cs1 = LocalSet i64x1 a=2 b=$sp_c2
+node $sp_el_ok = Else i64x1 a=0 b=0
+node $sp_is_esrch = CmpEq maskx1 a=$sp_res b=$sp_neg3
+node $sp_if_esrch = If i64x1 a=$sp_is_esrch b=0
+node $sp_el_esrch = Else i64x1 a=0 b=0
+node $sp_cp1 = LocalGet i64x1 a=2 b=0
+node $sp_cp2 = Add i64x1 a=$sp_cp1 b=$sp_poison
+node $sp_cps = LocalSet i64x1 a=2 b=$sp_cp2
+node $sp_en_esrch = End i64x1 a=0 b=0
+node $sp_en_ok = End i64x1 a=0 b=0
+node $sp_el_h = Else i64x1 a=0 b=0
+node $sp_hp1 = LocalGet i64x1 a=2 b=0
+node $sp_hp2 = Add i64x1 a=$sp_hp1 b=$sp_poison
+node $sp_hps = LocalSet i64x1 a=2 b=$sp_hp2
+node $sp_en_h = End i64x1 a=0 b=0
+node $sp_in = Add i64x1 a=$sp_i b=$sp_1
+node $sp_is = LocalSet i64x1 a=1 b=$sp_in
+node $sp_bk = Br i64x1 a=0 b=0
+node $sp_el = End i64x1 a=0 b=0
+node $sp_eb = End i64x1 a=0 b=0
+node $sp_fin = LocalGet i64x1 a=2 b=0
+node $sp_ret = Return i64x1 a=$sp_fin b=0
+node $e4 = End i64x1 a=0 b=0
+
+# Func 5: main() -> i64
+node $f5 = Func i64x1 a=5 b=0
+node $m1 = ConstI64 i64x1 const_i64=1
+node $m128 = ConstI64 i64x1 const_i64=128
+# Occupy slots 1..=8 with barrier holders
+node $bh0 = TaskSpawn i64x1 a=0 b=none c=none
+node $bh1 = TaskSpawn i64x1 a=0 b=none c=none
+node $bh2 = TaskSpawn i64x1 a=0 b=none c=none
+node $bh3 = TaskSpawn i64x1 a=0 b=none c=none
+node $bh4 = TaskSpawn i64x1 a=0 b=none c=none
+node $bh5 = TaskSpawn i64x1 a=0 b=none c=none
+node $bh6 = TaskSpawn i64x1 a=0 b=none c=none
+node $bh7 = TaskSpawn i64x1 a=0 b=none c=none
+# Spawn 2 attackers (slots 9, 10) and 2 spawners (slots 11, 12)
+node $ha0 = TaskSpawn i64x1 a=3 b=none c=none
+node $ha1 = TaskSpawn i64x1 a=3 b=none c=none
+node $hs0 = TaskSpawn i64x1 a=4 b=$m128 c=none
+node $hs1 = TaskSpawn i64x1 a=4 b=$m128 c=none
+# Release & join slots 1..=8 so workers land directly in slots 1..=8 (gen >= 2)
+node $cl0 = ChanClose i64x1 a=0 b=0
+node $jb0 = TaskJoin i64x1 a=$bh0 b=0
+node $jb1 = TaskJoin i64x1 a=$bh1 b=0
+node $jb2 = TaskJoin i64x1 a=$bh2 b=0
+node $jb3 = TaskJoin i64x1 a=$bh3 b=0
+node $jb4 = TaskJoin i64x1 a=$bh4 b=0
+node $jb5 = TaskJoin i64x1 a=$bh5 b=0
+node $jb6 = TaskJoin i64x1 a=$bh6 b=0
+node $jb7 = TaskJoin i64x1 a=$bh7 b=0
+# Unleash both attackers and both spawners simultaneously
+node $go0 = ChanSend i64x1 a=1 b=$m1
+node $go1 = ChanSend i64x1 a=1 b=$m1
+node $go2 = ChanSend i64x1 a=1 b=$m1
+node $go3 = ChanSend i64x1 a=1 b=$m1
+# Join both spawners, stop attackers, join attackers
+node $rs0 = TaskJoin i64x1 a=$hs0 b=0
+node $rs1 = TaskJoin i64x1 a=$hs1 b=0
+node $cl2 = ChanClose i64x1 a=2 b=0
+node $ra0 = TaskJoin i64x1 a=$ha0 b=0
+node $ra1 = TaskJoin i64x1 a=$ha1 b=0
+node $sum_s = Add i64x1 a=$rs0 b=$rs1
+node $sum_a = Add i64x1 a=$ra0 b=$ra1
+node $total = Add i64x1 a=$sum_s b=$sum_a
+node $mret = Return i64x1 a=$total b=0
+node $e5 = End i64x1 a=0 b=0
+output $f5
+";
+    let race_prog = assemble_rls(race_rls).map_err(|e| format!("race_rls assemble: {e}"))?;
+    verify_program(&race_prog).map_err(|e| format!("race_rls verify: {e}"))?;
+    let val = assert_tier0_eq_aot_scalar(&race_prog, "v08_task_spawn_join_guessed_handle_race")?;
+    assert_eq!(
+        val, 4096,
+        "expected deterministic joined total 2 * 128 * 16 = 4096, got {val}"
+    );
+
+    // Run the standalone ELF64 AOT binary 3 additional times to amplify race window coverage.
+    let race_exe = test_exe_path("v08_task_spawn_join_guessed_handle_race_repeat");
+    compile_rl_to_executable(&race_prog, &race_exe)
+        .map_err(|e| format!("race repeat AOT compile: {e}"))?;
+    for round in 0..3 {
+        let aot = run_compiled_executable_with_io(&race_exe, &[], &[], None)
+            .map_err(|e| format!("race repeat round {round} AOT exec: {e}"))?;
+        if aot.exit_code != 0 {
+            let _ = std::fs::remove_file(&race_exe);
+            return Err(format!(
+                "race repeat round {round}: AOT exited with non-zero code {}",
+                aot.exit_code
+            ));
+        }
+        let bytes: [u8; 8] = aot.stdout.as_slice().try_into().map_err(|_e| {
+            format!(
+                "race repeat round {round}: expected 8-byte stdout, got {:?}",
+                aot.stdout
+            )
+        })?;
+        let got = i64::from_le_bytes(bytes);
+        if got != 4096 {
+            let _ = std::fs::remove_file(&race_exe);
+            return Err(format!(
+                "race repeat round {round}: expected 4096, got {got}"
+            ));
+        }
+    }
+    let _ = std::fs::remove_file(&race_exe);
+
+    // Part 2: Child immediately sends `TaskSelf` over a channel to a sibling joiner before the
+    // parent necessarily resumes from `SYS_clone` / `Builder::spawn`, confirming `worker_trampoline`
+    // (AOT) and `spawn_task` (Tier 0) publish `Spawning -> Running` before user code runs.
+    let self_handoff_rls = "\
+cap TASK|DIVERGE
+chan 0 cap=32 kind=i64
+proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 2 rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof 3 rule=func_sig target=2 lo=0 hi=0 witness=i64
+proof 4 rule=func_region_effect func=0 slot=none
+proof 5 rule=func_region_effect func=1 slot=none
+proof 6 rule=func_region_effect func=2 slot=none
+
+# Func 0: child() -> i64 (sends TaskSelf on chan 0 immediately, returns 5)
+node $f0 = Func i64x1 a=0 b=0
+node $me = TaskSelf i64x1 a=0 b=0
+node $sn = ChanSend i64x1 a=0 b=$me
+node $c5 = ConstI64 i64x1 const_i64=5
+node $r0 = Return i64x1 a=$c5 b=0
+node $e0 = End i64x1 a=0 b=0
+
+# Func 1: sibling_joiner(n: i64) -> i64
+node $f1 = Func i64x1 a=1 b=0
+node $jn = LocalGet i64x1 a=0 b=0
+node $j0 = ConstI64 i64x1 const_i64=0
+node $j1 = ConstI64 i64x1 const_i64=1
+node $ji0 = LocalSet i64x1 a=1 b=$j0
+node $ja0 = LocalSet i64x1 a=2 b=$j0
+node $jb = Block i64x1 a=0 b=0
+node $jl = Loop i64x1 a=0 b=0
+node $ji = LocalGet i64x1 a=1 b=0
+node $jd = CmpEq maskx1 a=$ji b=$jn
+node $jbr = BrIf i64x1 a=$jd b=1
+node $jrv = ChanRecv i64x1 a=0 b=0
+node $jh = ChanRecvVal i64x1 a=0 b=0
+node $jres = TaskJoin i64x1 a=$jh b=0
+node $jac = LocalGet i64x1 a=2 b=0
+node $jan = Add i64x1 a=$jac b=$jres
+node $jas = LocalSet i64x1 a=2 b=$jan
+node $jin = Add i64x1 a=$ji b=$j1
+node $jis = LocalSet i64x1 a=1 b=$jin
+node $jbk = Br i64x1 a=0 b=0
+node $jel = End i64x1 a=0 b=0
+node $jeb = End i64x1 a=0 b=0
+node $jfin = LocalGet i64x1 a=2 b=0
+node $r1 = Return i64x1 a=$jfin b=0
+node $e1 = End i64x1 a=0 b=0
+
+# Func 2: main() -> i64
+node $f2 = Func i64x1 a=2 b=0
+node $m0 = ConstI64 i64x1 const_i64=0
+node $m1 = ConstI64 i64x1 const_i64=1
+node $m32 = ConstI64 i64x1 const_i64=32
+node $hj = TaskSpawn i64x1 a=1 b=$m32 c=none
+node $mi0 = LocalSet i64x1 a=0 b=$m0
+node $mb = Block i64x1 a=0 b=0
+node $ml = Loop i64x1 a=0 b=0
+node $mi = LocalGet i64x1 a=0 b=0
+node $md = CmpEq maskx1 a=$mi b=$m32
+node $mbr = BrIf i64x1 a=$md b=1
+node $hc = TaskSpawn i64x1 a=0 b=none c=none
+node $min = Add i64x1 a=$mi b=$m1
+node $mis = LocalSet i64x1 a=0 b=$min
+node $mbk = Br i64x1 a=0 b=0
+node $mel = End i64x1 a=0 b=0
+node $meb = End i64x1 a=0 b=0
+node $tot = TaskJoin i64x1 a=$hj b=0
+node $r2 = Return i64x1 a=$tot b=0
+node $e2 = End i64x1 a=0 b=0
+output $f2
+";
+    let handoff_prog =
+        assemble_rls(self_handoff_rls).map_err(|e| format!("self_handoff assemble: {e}"))?;
+    verify_program(&handoff_prog).map_err(|e| format!("self_handoff verify: {e}"))?;
+    let handoff_val =
+        assert_tier0_eq_aot_scalar(&handoff_prog, "v08_task_self_handoff_before_parent_resume")?;
+    assert_eq!(
+        handoff_val, 160,
+        "expected sibling TaskJoin sum 32 * 5 = 160, got {handoff_val}"
+    );
+
+    Ok(())
+}

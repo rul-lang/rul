@@ -3751,6 +3751,7 @@ enum Tier0Termination {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tier0TaskState {
     Free,
+    Spawning,
     Running,
     Joining,
 }
@@ -3876,92 +3877,79 @@ impl Tier0SharedRuntime {
         entry_args: [i64; 4],
         entry_arity: usize,
     ) -> i64 {
-        let mut claimed: Option<(usize, i64)> = None;
-        for (idx, ts) in self.tasks.iter().enumerate() {
+        for (slot_idx, ts) in self.tasks.iter().enumerate() {
             let mut g = ts
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if g.state == Tier0TaskState::Free {
-                g.state = Tier0TaskState::Running;
-                g.done = false;
-                g.ret_val = 0;
-                g.join_handle = None;
-                let handle = (i64::from(g.gen) << 16) | i64::try_from(idx + 1).unwrap_or(1);
-                claimed = Some((idx, handle));
-                break;
+            if g.state != Tier0TaskState::Free {
+                continue;
             }
-        }
-        let Some((slot_idx, handle)) = claimed else {
-            return -11; // -EAGAIN (all 64 slots live)
-        };
+            // Hold the per-slot mutex across `Builder::spawn` in `Spawning` so `join_task` can
+            // never observe `Running` before the OS thread and `join_handle` are initialized.
+            g.state = Tier0TaskState::Spawning;
+            g.done = false;
+            g.ret_val = 0;
+            g.join_handle = None;
+            let handle = (i64::from(g.gen) << 16) | i64::try_from(slot_idx + 1).unwrap_or(1);
 
-        let compiled_bg = Arc::clone(compiled);
-        let shared_bg = Arc::clone(self);
-        let spawn_res = std::thread::Builder::new()
-            .name(format!("rul-worker-{slot_idx}"))
-            .spawn(move || {
-                let mut worker_regions = init_tier0_worker_regions(&compiled_bg.program);
-                let res = run_tier0_func_thread(
-                    &compiled_bg,
-                    &shared_bg,
-                    target_func_id,
-                    entry_args,
-                    entry_arity,
-                    &mut worker_regions,
-                    handle,
-                );
-                // Explicitly drop worker-local Owned regions before signaling task completion.
-                drop(worker_regions);
-                let ret_val = match res {
-                    Ok(Tier0ThreadOutcome::Returned(val, _)) => match val {
-                        EvalValue::ScalarI64(n) => n,
-                        _ => 0,
-                    },
-                    Ok(Tier0ThreadOutcome::EarlyExit(code)) => {
-                        shared_bg.signal_termination(Tier0Termination::Exit(code));
-                        0
+            let compiled_bg = Arc::clone(compiled);
+            let shared_bg = Arc::clone(self);
+            let spawn_res = std::thread::Builder::new()
+                .name(format!("rul-worker-{slot_idx}"))
+                .spawn(move || {
+                    let mut worker_regions = init_tier0_worker_regions(&compiled_bg.program);
+                    let res = run_tier0_func_thread(
+                        &compiled_bg,
+                        &shared_bg,
+                        target_func_id,
+                        entry_args,
+                        entry_arity,
+                        &mut worker_regions,
+                        handle,
+                    );
+                    // Explicitly drop worker-local Owned regions before signaling task completion.
+                    drop(worker_regions);
+                    let ret_val = match res {
+                        Ok(Tier0ThreadOutcome::Returned(val, _)) => match val {
+                            EvalValue::ScalarI64(n) => n,
+                            _ => 0,
+                        },
+                        Ok(Tier0ThreadOutcome::EarlyExit(code)) => {
+                            shared_bg.signal_termination(Tier0Termination::Exit(code));
+                            0
+                        }
+                        Ok(Tier0ThreadOutcome::Terminated) => 0,
+                        Err(e) => {
+                            shared_bg.signal_termination(Tier0Termination::Trap(e));
+                            0
+                        }
+                    };
+                    if let Some(ts) = shared_bg.tasks.get(slot_idx) {
+                        let mut g = ts
+                            .inner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g.ret_val = ret_val;
+                        g.done = true;
+                        ts.cv.notify_all();
                     }
-                    Ok(Tier0ThreadOutcome::Terminated) => 0,
-                    Err(e) => {
-                        shared_bg.signal_termination(Tier0Termination::Trap(e));
-                        0
-                    }
-                };
-                if let Some(ts) = shared_bg.tasks.get(slot_idx) {
-                    let mut g = ts
-                        .inner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    g.ret_val = ret_val;
-                    g.done = true;
-                    ts.cv.notify_all();
-                }
-            });
+                });
 
-        match spawn_res {
-            Ok(jh) => {
-                if let Some(ts) = self.tasks.get(slot_idx) {
-                    let mut g = ts
-                        .inner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return match spawn_res {
+                Ok(jh) => {
                     g.join_handle = Some(jh);
+                    g.state = Tier0TaskState::Running;
+                    handle
                 }
-                handle
-            }
-            Err(_) => {
-                if let Some(ts) = self.tasks.get(slot_idx) {
-                    let mut g = ts
-                        .inner
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Err(_) => {
                     g.state = Tier0TaskState::Free;
                     g.done = false;
+                    -11 // -EAGAIN
                 }
-                -11 // -EAGAIN
-            }
+            };
         }
+        -11 // -EAGAIN (all 64 slots live)
     }
 
     fn join_task(&self, handle: i64, current_task_self: i64) -> ChanEvalOutcome {

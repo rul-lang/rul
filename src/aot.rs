@@ -1190,6 +1190,10 @@ const CHAN_OFF_WAKEUP_FD: u8 = 32;
 const CHAN_OFF_ELEM_BYTES: u8 = 36;
 
 const TASK_SLOT_BYTES: u64 = 64;
+const TASK_STATE_FREE: u8 = 0;
+const TASK_STATE_RUNNING: u8 = 1;
+const TASK_STATE_JOINING: u8 = 2;
+const TASK_STATE_SPAWNING: u8 = 3;
 const TASK_OFF_GEN: u8 = 4;
 const TASK_OFF_KERNEL_TID: u8 = 8;
 const TASK_OFF_RET_VAL: u8 = 16;
@@ -5798,6 +5802,20 @@ fn emit_sc_worker_trampoline(code: &mut Vec<u8>) -> Result<(), AotError> {
     code.extend_from_slice(&[0x4C, 0x8B, 0x7C, 0x24, 0x10]); // mov r15, [rsp + 16] (worker_r15)
     code.extend_from_slice(&[0x4C, 0x8B, 0x64, 0x24, 0x08]); // mov r12, [rsp + 8]  (task_slot_ptr)
     code.extend_from_slice(&[0x4C, 0x8B, 0x6C, 0x24, 0x18]); // mov r13, [rsp + 24] (is_void_flag)
+
+    // Atomically publish slot state Spawning (3) -> Running (1) for this task's generation
+    // before invoking target_func, so even if the child sends TaskSelf over a channel before
+    // the parent resumes from SYS_clone, TaskJoin sees Running (1). 64-bit generation-tagged
+    // lock cmpxchg never clobbers Joining (2), Free (0), or a reused future generation.
+    emit_mov_gpr_gpr(code, REG_RBX, REG_R12);
+    emit_load_reg_r15(code, REG_RAX, SC_TASK_SELF_OFF);
+    code.extend_from_slice(&[0x48, 0xC1, 0xE8, 16]); // shr rax, 16 (gen)
+    code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32 (gen << 32)
+    emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
+    code.extend_from_slice(&[0x48, 0x83, 0xC8, TASK_STATE_SPAWNING]); // or rax, 3 (expected: Spawning | gen)
+    code.extend_from_slice(&[0x48, 0x83, 0xCA, TASK_STATE_RUNNING]); // or rdx, 1 (desired: Running | gen)
+    code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg qword ptr [rbx], rdx
+
     code.extend_from_slice(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp + 0]  (func_entry_addr)
     code.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x20]); // mov rdi, [rsp + 32] (arg0)
     code.extend_from_slice(&[0x48, 0x8B, 0x74, 0x24, 0x28]); // mov rsi, [rsp + 40] (arg1)
@@ -5844,10 +5862,11 @@ fn emit_sc_worker_trampoline(code: &mut Vec<u8>) -> Result<(), AotError> {
     Ok(())
 }
 
-/// Emits `TaskSpawn(target_func_id, arg0..arg3)` claiming a free `TaskSlot` via `lock cmpxchg`,
-/// mapping a private `PROT_NONE`-guarded stack and 8192-byte `worker_r15`, invoking `SYS_clone(56)`
-/// with `CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID`, and returning the generation-tagged handle
-/// `(gen << 16) | slot` or `-11` (`-EAGAIN`) in `REG_RAX`.
+/// Emits `TaskSpawn(target_func_id, arg0..arg3)` claiming a free `TaskSlot` into `Spawning (3)`
+/// via `lock cmpxchg`, zeroing `slot.kernel_tid`, mapping a private `PROT_NONE`-guarded stack and
+/// 8192-byte `worker_r15`, invoking `SYS_clone(56)` with `CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID`,
+/// publishing `Spawning (3) -> Running (1)` after `SYS_clone > 0`, and returning the
+/// generation-tagged handle `(gen << 16) | slot` or `-11` (`-EAGAIN`) in `REG_RAX`.
 fn emit_sc_task_spawn(
     code: &mut Vec<u8>,
     target_func_id: usize,
@@ -5875,7 +5894,7 @@ fn emit_sc_task_spawn(
     let mut eagain_patches: Vec<usize> = Vec::new();
     let mut done_patches: Vec<usize> = Vec::new();
 
-    // 1. Scan 64 TaskSlots and atomically claim a free slot (`state: 0 -> 1`).
+    // 1. Scan 64 TaskSlots and atomically claim a free slot (`state: 0 -> 3` Spawning).
     emit_load_reg_r15(code, REG_RBX, SC_SHARED_CONC_OFF);
     if task_table_offset > 0 {
         emit_mov_gpr_imm64(code, REG_RAX, task_table_offset);
@@ -5883,8 +5902,8 @@ fn emit_sc_task_spawn(
     }
     code.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d (slot_idx = 0)
     let claim_loop = code.len();
-    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (expected = 0)
-    code.extend_from_slice(&[0xBA, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1 (desired = Running)
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (expected = 0 = Free)
+    code.extend_from_slice(&[0xBA, TASK_STATE_SPAWNING, 0x00, 0x00, 0x00]); // mov edx, 3 (desired = Spawning)
     code.extend_from_slice(&[0xF0, 0x0F, 0xB1, 0x13]); // lock cmpxchg dword ptr [rbx], edx
     code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz claimed
     let claimed_patch = code.len() - 4;
@@ -5898,6 +5917,9 @@ fn emit_sc_task_spawn(
 
     let claimed_pos = code.len();
     patch_rel32(code, claimed_patch, claimed_pos)?;
+
+    // Zero slot.kernel_tid while in Spawning (3) before SYS_clone sets it via CLONE_PARENT_SETTID.
+    code.extend_from_slice(&[0xC7, 0x43, TASK_OFF_KERNEL_TID, 0x00, 0x00, 0x00, 0x00]); // mov dword ptr [rbx + 8], 0
 
     // 2. Compute generation-tagged handle `(gen << 16) | (slot_idx + 1)` in r13.
     code.extend_from_slice(&[0x44, 0x8B, 0x6B, TASK_OFF_GEN]); // mov r13d, dword ptr [rbx + 4]
@@ -5972,12 +5994,21 @@ fn emit_sc_task_spawn(
     code.extend_from_slice(&[0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // js clone_failed
     let clone_fail_patch = code.len() - 4;
 
-    // Parent success: return handle in rax.
+    // Parent success: atomically publish (Spawning | gen) -> (Running | gen) via 64-bit
+    // lock cmpxchg (no-op if child already published or slot was already joined/reused) and
+    // return handle in rax.
+    emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
+    code.extend_from_slice(&[0x48, 0xC1, 0xE8, 16]); // shr rax, 16 (gen)
+    code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32 (gen << 32)
+    emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
+    code.extend_from_slice(&[0x48, 0x83, 0xC8, TASK_STATE_SPAWNING]); // or rax, 3 (expected: Spawning | gen)
+    code.extend_from_slice(&[0x48, 0x83, 0xCA, TASK_STATE_RUNNING]); // or rdx, 1 (desired: Running | gen)
+    code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg qword ptr [rbx], rdx
     emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
     code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
     done_patches.push(code.len() - 4);
 
-    // Clone failed: unmap worker_r15 & stack_mmap, release slot, return -EAGAIN (-11).
+    // Clone failed: while still in Spawning (3), unmap worker_r15 & stack_mmap, then release slot to Free (0).
     let clone_fail_pos = code.len();
     patch_rel32(code, clone_fail_patch, clone_fail_pos)?;
     code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_R15_BASE]); // mov rdi, [rbx + 40]
@@ -5986,7 +6017,17 @@ fn emit_sc_task_spawn(
     code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_STACK_BASE]); // mov rdi, [rbx + 24]
     code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_STACK_LEN]); // mov rsi, [rbx + 32]
     emit_sc_sys_munmap(code);
-    code.extend_from_slice(&[0xC7, 0x03, 0x00, 0x00, 0x00, 0x00, 0x0F, 0xAE, 0xF0]); // mov dword [rbx], 0; mfence
+    code.extend_from_slice(&[
+        0xC7,
+        0x03,
+        TASK_STATE_FREE,
+        0x00,
+        0x00,
+        0x00,
+        0x0F,
+        0xAE,
+        0xF0,
+    ]); // mov dword [rbx], 0; mfence
 
     let eagain_pos = code.len();
     for p in eagain_patches {
@@ -6063,11 +6104,12 @@ fn emit_sc_task_join(
     code.extend_from_slice(&[0x48, 0x01, 0xC3]); // add rbx, rax
 
     // Atomically verify (state == 1 && gen == expected_gen) and transition state 1 -> 2.
+    // Any in-progress Spawning (3), Joining (2), or Free (0) slot fails closed with -ESRCH (-3).
     emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
     code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32
     emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
-    code.extend_from_slice(&[0x48, 0x83, 0xC8, 1]); // or rax, 1 (expected: Running | gen)
-    code.extend_from_slice(&[0x48, 0x83, 0xCA, 2]); // or rdx, 2 (desired: Joining | gen)
+    code.extend_from_slice(&[0x48, 0x83, 0xC8, TASK_STATE_RUNNING]); // or rax, 1 (expected: Running | gen)
+    code.extend_from_slice(&[0x48, 0x83, 0xCA, TASK_STATE_JOINING]); // or rdx, 2 (desired: Joining | gen)
     code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg qword ptr [rbx], rdx
     code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz esrch
     esrch_patches.push(code.len() - 4);
