@@ -16,11 +16,12 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::bytecode::{
-    func_frame_units, ElemType, FuncSigInfo, Opcode, ProofEntry, ProofRuleKind, RegionRole,
-    RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS, ALLOWED_OPEN_FLAGS,
-    ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET,
-    CAP_STDIO, MAX_CALL_DEPTH, MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_EPOLL_CLOEXEC,
-    SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
+    columnar_func_frame_units, func_frame_units, ElemType, FuncSigInfo, Opcode, ProofEntry,
+    ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
+    ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ,
+    CAP_FS_WRITE, CAP_NET, CAP_STDIO, COLUMNAR_MATH_TOTAL_SLOTS, MAX_CALL_DEPTH, MAX_REGION_SLOTS,
+    MAX_STACK_UNITS, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC,
+    SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
 };
 use crate::verifier::{verify_program, ValueShape, VerifiedSummary, VerifyDiagnostic};
 
@@ -586,6 +587,8 @@ pub fn compile_to_elf64_bytes(
             | Opcode::RegionEndLease
             | Opcode::RegionMove
             | Opcode::RegionDrop
+            | Opcode::RegionColumn
+            | Opcode::RegionColumnStore
             | Opcode::Func
             | Opcode::Return
             | Opcode::Call
@@ -748,6 +751,8 @@ pub fn compile_to_elf64_bytes(
             | Opcode::RegionEndLease
             | Opcode::RegionMove
             | Opcode::RegionDrop
+            | Opcode::RegionColumn
+            | Opcode::RegionColumnStore
             | Opcode::Func
             | Opcode::Return
             | Opcode::Call
@@ -1163,6 +1168,7 @@ const REG_RAX: u8 = 0;
 const REG_RCX: u8 = 1;
 const REG_RDX: u8 = 2;
 const REG_RBX: u8 = 3;
+const REG_RSP: u8 = 4;
 const REG_RBP: u8 = 5;
 const REG_RSI: u8 = 6;
 const REG_RDI: u8 = 7;
@@ -1616,6 +1622,7 @@ struct ScalarElfLayout {
     code_offset: usize,
     text_end_offset: usize,
     rodata_segment: Option<(u64, u64)>,
+    avx2_vectorized: bool,
 }
 
 fn compile_structured_to_elf64_bytes(
@@ -1649,6 +1656,7 @@ fn compile_structured_to_elf64_bytes(
         code_offset,
         text_end_offset,
         rodata_segment,
+        avx2_vectorized,
     } = emit_x86_64_scalar_control_flow(program, flags)?;
     let total_elf_size = elf.len();
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
@@ -1667,7 +1675,7 @@ fn compile_structured_to_elf64_bytes(
     let report = AotCompileReport {
         elf_bytes: total_elf_size,
         machine_code_bytes,
-        avx2_vectorized: false,
+        avx2_vectorized,
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
@@ -6526,7 +6534,9 @@ fn sc_analyze_unit(
             | Opcode::ReduceSum
             | Opcode::ReduceMax
             | Opcode::ReduceMin
-            | Opcode::Gather => {
+            | Opcode::Gather
+            | Opcode::RegionColumn
+            | Opcode::RegionColumnStore => {
                 return Err(AotError::UnsupportedGraph(
                     "columnar opcode in scalar structured control-flow AOT",
                 ));
@@ -8700,7 +8710,7 @@ fn sc_emit_unit(
                                 emit_store_xmm_into_home(out, dst, dx, spill_base_slot);
                             } else {
                                 let dr = dst.gpr_reg().unwrap_or(REG_RAX);
-                                if decl.elem == ElemType::U8 {
+                                if matches!(decl.elem, ElemType::U8 | ElemType::BoolMask) {
                                     out.extend_from_slice(&[
                                         sc_rex(false, dr, r_idx, REG_R11),
                                         0x0F,
@@ -8748,7 +8758,7 @@ fn sc_emit_unit(
                     emit_load_reg_r15(out, REG_R11, off_base);
 
                     match (decl.elem, val_home) {
-                        (ElemType::U8, ScHome::ConstU8(b)) => {
+                        (ElemType::U8 | ElemType::BoolMask, ScHome::ConstU8(b)) => {
                             out.extend_from_slice(&[
                                 sc_rex(false, 0, r_idx, REG_R11),
                                 0xC6,
@@ -8757,7 +8767,10 @@ fn sc_emit_unit(
                                 b,
                             ]);
                         }
-                        (ElemType::U8, ScHome::Gpr(rv) | ScHome::AliasGpr(rv)) => {
+                        (
+                            ElemType::U8 | ElemType::BoolMask,
+                            ScHome::Gpr(rv) | ScHome::AliasGpr(rv),
+                        ) => {
                             out.extend_from_slice(&[
                                 sc_rex(false, rv, r_idx, REG_R11),
                                 0x88,
@@ -8794,7 +8807,7 @@ fn sc_emit_unit(
                             ]);
                         }
                         _ => {
-                            if decl.elem == ElemType::U8 {
+                            if matches!(decl.elem, ElemType::U8 | ElemType::BoolMask) {
                                 emit_alu64_rr(out, 0x03, REG_R11, r_idx);
                                 emit_load_home_into_gpr(out, REG_RAX, val_home, spill_base_slot);
                                 out.extend_from_slice(&[0x41, 0x88, 0x03]);
@@ -9596,7 +9609,9 @@ fn sc_emit_unit(
                 | Opcode::ReduceSum
                 | Opcode::ReduceMax
                 | Opcode::ReduceMin
-                | Opcode::Gather => {
+                | Opcode::Gather
+                | Opcode::RegionColumn
+                | Opcode::RegionColumnStore => {
                     return Err(AotError::UnsupportedGraph(
                         "columnar opcode in scalar structured control-flow AOT",
                     ));
@@ -9952,6 +9967,7 @@ fn emit_x86_64_scalar_control_flow(
         rodata_patches: Vec::new(),
     };
     let mut scratch = ScUnitScratch::new(flags);
+    let mut any_avx2_vectorized = false;
 
     if func_mode {
         // 1. Entry stub: map 4096B / 8192B (path scratch) / 16384B (VFD table) global page range in `r15`.
@@ -10087,19 +10103,35 @@ fn emit_x86_64_scalar_control_flow(
                 .nodes
                 .get(cursor..=fn_end)
                 .ok_or(AotError::UnsupportedGraph("Func slice out of bounds"))?;
-            sc_emit_unit(
-                &mut code,
-                program,
-                unit_slice,
-                &regions,
-                &func_sigs,
-                &tables,
-                Some(sig),
-                output_region_slot,
-                Some(stack_overflow_stub),
-                &mut patches,
-                &mut scratch,
-            )?;
+            let is_columnar_kernel = unit_slice
+                .iter()
+                .any(|f| matches!(f.opcode, Opcode::RegionColumn | Opcode::RegionColumnStore));
+            if is_columnar_kernel {
+                let used_avx2 = emit_sc_columnar_func(
+                    &mut code,
+                    unit_slice,
+                    &regions,
+                    sig,
+                    stack_overflow_stub,
+                )?;
+                if used_avx2 {
+                    any_avx2_vectorized = true;
+                }
+            } else {
+                sc_emit_unit(
+                    &mut code,
+                    program,
+                    unit_slice,
+                    &regions,
+                    &func_sigs,
+                    &tables,
+                    Some(sig),
+                    output_region_slot,
+                    Some(stack_overflow_stub),
+                    &mut patches,
+                    &mut scratch,
+                )?;
+            }
             cursor = fn_end + 1;
         }
 
@@ -10178,7 +10210,1971 @@ fn emit_x86_64_scalar_control_flow(
         code_offset,
         text_end_offset,
         rodata_segment,
+        avx2_vectorized: any_avx2_vectorized,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColFuncPhase {
+    Control,
+    PreLoopScalar,
+    Column,
+    Reduce,
+    PostReduceScalar,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColFuncReduction {
+    reduce_idx: usize,
+    reduce_input_idx: usize,
+    reduction: AotReduction,
+    is_compacted: bool,
+}
+
+const COL_ARG_DISPS: [i32; 4] = [-16, -24, -32, -72];
+const COL_BASE_GPRS: [u8; 5] = [REG_R12, REG_R13, REG_R8, REG_R9, REG_R10];
+
+#[inline]
+fn col_node_spill_home(idx: usize) -> Result<ScHome, AotError> {
+    let slot = u32::try_from(idx)
+        .ok()
+        .and_then(|i| i.checked_mul(4))
+        .and_then(|v| v.checked_add(15))
+        .ok_or(AotError::UnsupportedGraph(
+            "columnar kernel node index overflow",
+        ))?;
+    Ok(ScHome::Spill(slot))
+}
+
+fn emit_vex_vmovupd_mem(
+    code: &mut Vec<u8>,
+    is_store: bool,
+    ymm_reg: u8,
+    base_gpr: u8,
+    index_gpr: u8,
+    scale_bits: u8,
+) {
+    let r_inv = if (ymm_reg & 8) == 0 { 0x80 } else { 0x00 };
+    let x_inv = if (index_gpr & 8) == 0 { 0x40 } else { 0x00 };
+    let b_inv = if (base_gpr & 8) == 0 { 0x20 } else { 0x00 };
+    let byte1 = r_inv | x_inv | b_inv | 0x01; // mmmmm = 0F
+    let byte2 = 0x7D; // W=0, ~vvvv=1111, L=1 (256-bit), pp=01 (66)
+    let op = if is_store { 0x11 } else { 0x10 };
+    let mod_bits = if (base_gpr & 7) == 5 { 0x40 } else { 0x00 };
+    let modrm = mod_bits | ((ymm_reg & 7) << 3) | 0x04;
+    let sib = ((scale_bits & 3) << 6) | ((index_gpr & 7) << 3) | (base_gpr & 7);
+    code.extend_from_slice(&[0xC4, byte1, byte2, op, modrm, sib]);
+    if mod_bits == 0x40 {
+        code.push(0x00);
+    }
+}
+
+fn emit_avx2_load_boolmask4_ymm(code: &mut Vec<u8>, dst_ymm: u8, base_gpr: u8) {
+    let r_inv = if (dst_ymm & 8) == 0 { 0x80 } else { 0x00 };
+    let b_inv = if (base_gpr & 8) == 0 { 0x20 } else { 0x00 };
+    // vpmovzxbq ymm_dst, dword ptr [base_gpr + rcx]
+    let byte1 = r_inv | 0x40 | b_inv | 0x02; // ~X=1, mmmmm=0F38
+    let byte2 = 0x7D; // W=0, ~vvvv=1111, L=1, pp=01
+    let mod_bits = if (base_gpr & 7) == 5 { 0x40 } else { 0x00 };
+    let modrm = mod_bits | ((dst_ymm & 7) << 3) | 0x04;
+    let sib = (1 << 3) | (base_gpr & 7); // scale=1, index=rcx, base=base_gpr
+    code.extend_from_slice(&[0xC4, byte1, byte2, 0x32, modrm, sib]);
+    if mod_bits == 0x40 {
+        code.push(0x00);
+    }
+    // vpxor ymm1, ymm1, ymm1
+    code.extend_from_slice(&[0xC5, 0xF5, 0xEF, 0xC9]);
+    // vpcmpgtq ymm_dst, ymm_dst, ymm1 (0 -> 0, 1..=255 -> 0xFFFF_FFFF_FFFF_FFFF)
+    let cmp_b1 = r_inv | 0x62; // ~X=1, ~B=1, mmmmm=0F38
+    let cmp_b2 = (((!dst_ymm) & 0x0F) << 3) | 0x05; // W=0, ~vvvv=!dst, L=1, pp=01
+    let cmp_modrm = 0xC0 | ((dst_ymm & 7) << 3) | 1;
+    code.extend_from_slice(&[0xC4, cmp_b1, cmp_b2, 0x37, cmp_modrm]);
+}
+
+fn emit_avx2_store_boolmask4_ymm(code: &mut Vec<u8>, src_ymm: u8, base_gpr: u8) {
+    // vmovmskpd edx, ymm_src
+    let b_inv = if (src_ymm & 8) == 0 { 0x20 } else { 0x00 };
+    let byte1 = 0xC0 | b_inv | 0x01; // ~R=1, ~X=1, mmmmm=0F
+    let byte2 = 0x7D; // W=0, ~vvvv=1111, L=1, pp=01
+    let modrm = 0xC0 | (2 << 3) | (src_ymm & 7); // reg = edx (2)
+    code.extend_from_slice(&[0xC4, byte1, byte2, 0x50, modrm]);
+    // Spread 4 low mask bits (b0..b3) into 4 exact 0x00/0x01 bytes with zero carries:
+    // imul edx, edx, 0x0020_4081
+    code.extend_from_slice(&[0x69, 0xD2, 0x81, 0x40, 0x20, 0x00]);
+    // and edx, 0x0101_0101
+    code.extend_from_slice(&[0x81, 0xE2, 0x01, 0x01, 0x01, 0x01]);
+    // mov dword ptr [base_gpr + rcx], edx
+    if base_gpr >= 8 {
+        code.push(0x41);
+    }
+    let mod_bits = if (base_gpr & 7) == 5 { 0x40 } else { 0x00 };
+    code.extend_from_slice(&[0x89, mod_bits | (2 << 3) | 0x04, (1 << 3) | (base_gpr & 7)]);
+    if mod_bits == 0x40 {
+        code.push(0x00);
+    }
+}
+
+fn emit_sse2_movsd_mem(code: &mut Vec<u8>, is_store: bool, xmm: u8, base_gpr: u8) {
+    code.push(0xF2);
+    let rex = sc_rex(false, xmm, REG_RCX, base_gpr);
+    if rex != 0x40 {
+        code.push(rex);
+    }
+    let op = if is_store { 0x11 } else { 0x10 };
+    let mod_bits = if (base_gpr & 7) == 5 { 0x40 } else { 0x00 };
+    code.extend_from_slice(&[
+        0x0F,
+        op,
+        mod_bits | ((xmm & 7) << 3) | 0x04,
+        0xC8 | (base_gpr & 7),
+    ]);
+    if mod_bits == 0x40 {
+        code.push(0x00);
+    }
+}
+
+fn emit_load_boolmask1_mem(code: &mut Vec<u8>, base_gpr: u8, dst_disp: i32) {
+    // movzx edx, byte ptr [base_gpr + rcx]
+    if base_gpr >= 8 {
+        code.push(0x41);
+    }
+    let mod_bits = if (base_gpr & 7) == 5 { 0x40 } else { 0x00 };
+    code.extend_from_slice(&[
+        0x0F,
+        0xB6,
+        mod_bits | (2 << 3) | 0x04,
+        (1 << 3) | (base_gpr & 7),
+    ]);
+    if mod_bits == 0x40 {
+        code.push(0x00);
+    }
+    // neg rdx; sbb rdx, rdx (0 -> 0, nonzero -> 0xFFFF_FFFF_FFFF_FFFF)
+    code.extend_from_slice(&[0x48, 0xF7, 0xDA, 0x48, 0x19, 0xD2]);
+    emit_store_rbp_gpr(code, dst_disp, REG_RDX);
+}
+
+fn emit_store_boolmask1_mem(code: &mut Vec<u8>, base_gpr: u8, src_disp: i32) {
+    emit_load_gpr_rbp(code, REG_RDX, src_disp);
+    // test rdx, rdx; setne dl
+    code.extend_from_slice(&[0x48, 0x85, 0xD2, 0x0F, 0x95, 0xC2]);
+    // mov byte ptr [base_gpr + rcx], dl
+    if base_gpr >= 8 {
+        code.push(0x41);
+    }
+    let mod_bits = if (base_gpr & 7) == 5 { 0x40 } else { 0x00 };
+    code.extend_from_slice(&[0x88, mod_bits | (2 << 3) | 0x04, (1 << 3) | (base_gpr & 7)]);
+    if mod_bits == 0x40 {
+        code.push(0x00);
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "emits all scalar pre-loop and post-reduction opcodes inside a Columnar Kernel Func"
+)]
+fn emit_col_scalar_node(
+    code: &mut Vec<u8>,
+    frame: &crate::bytecode::NodeFrame,
+    idx: usize,
+    elems: &[ElemType],
+    used_as_col_scalar: &[bool],
+    local_node_disp: &mut [Option<(i32, bool)>; 64],
+    is_post_reduce: bool,
+) -> Result<(), AotError> {
+    let disp = node_disp(idx);
+    let a = frame.in_a as usize;
+    let b = frame.in_b as usize;
+    let disp_a = node_disp(a);
+    let disp_b = node_disp(b);
+    let elem = elems.get(idx).copied().unwrap_or(ElemType::F64);
+    let elem_a = elems.get(a).copied().unwrap_or(ElemType::F64);
+
+    let load_bool_scalar_rax = |out: &mut Vec<u8>, src_idx: usize, src_disp: i32| {
+        emit_load_gpr_rbp(out, REG_RAX, src_disp);
+        if is_post_reduce && used_as_col_scalar.get(src_idx).copied().unwrap_or(false) {
+            // Normalize broadcast 0xFFFF_FFFF_FFFF_FFFF back to canonical 0/1 BoolMask scalar.
+            out.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0]);
+        }
+    };
+
+    match frame.opcode {
+        Opcode::ConstF64 => {
+            let bits = frame.decode_const_f64().to_bits();
+            emit_movabs_reg(code, REG_RAX, bits);
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::ConstI64 => {
+            let val = frame.decode_const_i64();
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "preserving exact 64-bit two's-complement bit pattern"
+            )]
+            emit_movabs_reg(code, REG_RAX, val as u64);
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::LocalGet => {
+            let (src_disp, needs_norm) =
+                local_node_disp
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .ok_or(AotError::UnsupportedGraph(
+                        "uninitialized LocalGet in columnar kernel",
+                    ))?;
+            emit_load_gpr_rbp(code, REG_RAX, src_disp);
+            if elem == ElemType::BoolMask && is_post_reduce && needs_norm {
+                code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0]);
+            }
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::LocalSet => {
+            if elem == ElemType::BoolMask {
+                load_bool_scalar_rax(code, b, disp_b);
+            } else {
+                emit_load_gpr_rbp(code, REG_RAX, disp_b);
+            }
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+            if let Some(slot) = local_node_disp.get_mut(a) {
+                *slot = Some((
+                    disp,
+                    !is_post_reduce && used_as_col_scalar.get(idx).copied().unwrap_or(false),
+                ));
+            }
+        }
+        Opcode::RegionLen => {
+            let off_len = sc_region_off(a, 8);
+            emit_load_reg_r15(code, REG_RAX, off_len);
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div => {
+            if elem == ElemType::F64 {
+                let op = match frame.opcode {
+                    Opcode::Add => 0x58,
+                    Opcode::Sub => 0x5C,
+                    Opcode::Mul => 0x59,
+                    _ => 0x5E,
+                };
+                emit_load_xmm0_rbp(code, disp_a);
+                code.extend_from_slice(&[0xF2, 0x0F, op, 0x85]);
+                code.extend_from_slice(&disp_b.to_le_bytes());
+                emit_store_xmm0_rbp(code, disp);
+            } else if frame.opcode == Opcode::Div {
+                let ha = col_node_spill_home(a)?;
+                let hb = col_node_spill_home(b)?;
+                let hd = col_node_spill_home(idx)?;
+                emit_sc_int_div_rem(code, elem == ElemType::U8, false, ha, hb, hd, false, 0)?;
+            } else {
+                emit_load_gpr_rbp(code, REG_RAX, disp_a);
+                match frame.opcode {
+                    Opcode::Add => emit_alu64_rm_rbp(code, 0x03, REG_RAX, disp_b),
+                    Opcode::Sub => emit_alu64_rm_rbp(code, 0x2B, REG_RAX, disp_b),
+                    _ => emit_imul64_rm_rbp(code, REG_RAX, disp_b),
+                }
+                if elem == ElemType::U8 {
+                    emit_movzx_gpr32_gpr8(code, REG_RAX, REG_RAX);
+                }
+                emit_store_rbp_gpr(code, disp, REG_RAX);
+            }
+        }
+        Opcode::Rem => {
+            let ha = col_node_spill_home(a)?;
+            let hb = col_node_spill_home(b)?;
+            let hd = col_node_spill_home(idx)?;
+            emit_sc_int_div_rem(code, elem == ElemType::U8, true, ha, hb, hd, false, 0)?;
+        }
+        Opcode::BitAnd | Opcode::BitOr | Opcode::BitXor => {
+            emit_load_gpr_rbp(code, REG_RAX, disp_a);
+            let op = match frame.opcode {
+                Opcode::BitAnd => 0x23,
+                Opcode::BitOr => 0x0B,
+                _ => 0x33,
+            };
+            emit_alu64_rm_rbp(code, op, REG_RAX, disp_b);
+            if elem == ElemType::U8 {
+                emit_movzx_gpr32_gpr8(code, REG_RAX, REG_RAX);
+            }
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::Shl | Opcode::ShrU | Opcode::ShrS => {
+            emit_load_gpr_rbp(code, REG_RAX, disp_a);
+            emit_load_gpr_rbp(code, REG_RCX, disp_b);
+            if elem == ElemType::U8 {
+                // and ecx, 7
+                code.extend_from_slice(&[0x83, 0xE1, 0x07]);
+                let ext = if frame.opcode == Opcode::Shl {
+                    0xE0
+                } else {
+                    0xE8
+                };
+                code.extend_from_slice(&[0xD2, ext]); // shl/shr al, cl
+                emit_movzx_gpr32_gpr8(code, REG_RAX, REG_RAX);
+            } else {
+                let ext = match frame.opcode {
+                    Opcode::Shl => 0xE0,
+                    Opcode::ShrU => 0xE8,
+                    _ => 0xF8,
+                };
+                code.extend_from_slice(&[0x48, 0xD3, ext]); // shl/shr/sar rax, cl
+            }
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::Min | Opcode::Max => {
+            let op = if frame.opcode == Opcode::Min {
+                0x5D
+            } else {
+                0x5F
+            };
+            emit_load_xmm0_rbp(code, disp_a);
+            code.extend_from_slice(&[0xF2, 0x0F, op, 0x85]);
+            code.extend_from_slice(&disp_b.to_le_bytes());
+            emit_store_xmm0_rbp(code, disp);
+        }
+        Opcode::Fma => {
+            let (in_b, in_c) = frame.decode_fma_bc();
+            let disp_b_fma = node_disp(in_b as usize);
+            let disp_c_fma = node_disp(in_c as usize);
+            emit_load_xmm0_rbp(code, disp_a);
+            code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+            code.extend_from_slice(&disp_b_fma.to_le_bytes());
+            emit_vex_fma213_xmm_rm_rbp(code, 0, 1, disp_c_fma);
+            emit_store_xmm0_rbp(code, disp);
+        }
+        Opcode::Abs => {
+            emit_load_gpr_rbp(code, REG_RAX, disp_a);
+            code.extend_from_slice(&[0x48, 0x0F, 0xBA, 0xF0, 0x3F]); // btr rax, 63
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::Sqrt => {
+            code.extend_from_slice(&[0xF2, 0x0F, 0x51, 0x85]);
+            code.extend_from_slice(&disp_a.to_le_bytes());
+            emit_store_xmm0_rbp(code, disp);
+        }
+        Opcode::Floor | Opcode::Ceil => {
+            let imm8 = if frame.opcode == Opcode::Floor {
+                0x09
+            } else {
+                0x0A
+            };
+            emit_load_xmm0_rbp(code, disp_a);
+            code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, imm8]);
+            emit_store_xmm0_rbp(code, disp);
+        }
+        Opcode::Ln => emit_x87_ln_slot(code, disp_a, disp),
+        Opcode::Exp => emit_x87_exp_slot(code, disp_a, disp),
+        Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq | Opcode::CmpLtU => {
+            if elem_a == ElemType::F64 {
+                match frame.opcode {
+                    Opcode::CmpGt => {
+                        emit_load_xmm0_rbp(code, disp_b);
+                        code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                        code.extend_from_slice(&disp_a.to_le_bytes());
+                        code.extend_from_slice(&[0xF2, 0x0F, 0xC2, 0xC1, 0x01]);
+                    }
+                    Opcode::CmpLt => {
+                        emit_load_xmm0_rbp(code, disp_a);
+                        code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                        code.extend_from_slice(&disp_b.to_le_bytes());
+                        code.extend_from_slice(&[0xF2, 0x0F, 0xC2, 0xC1, 0x01]);
+                    }
+                    _ => {
+                        emit_load_xmm0_rbp(code, disp_a);
+                        code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                        code.extend_from_slice(&disp_b.to_le_bytes());
+                        code.extend_from_slice(&[0xF2, 0x0F, 0xC2, 0xC1, 0x00]);
+                    }
+                }
+                emit_movq_gpr_xmm(code, REG_RAX, 0);
+                // Convert 0 / 0xFFFF_FFFF_FFFF_FFFF -> 0 / 1
+                code.extend_from_slice(&[0x83, 0xE0, 0x01]); // and eax, 1
+                emit_store_rbp_gpr(code, disp, REG_RAX);
+            } else {
+                let ha = col_node_spill_home(a)?;
+                let hb = col_node_spill_home(b)?;
+                let cc = emit_sc_int_cmp(code, frame.opcode, elem_a, ha, hb, 0);
+                // setcc al; movzx eax, al
+                code.extend_from_slice(&[0x0F, 0x90 | (cc & 0x0F), 0xC0, 0x0F, 0xB6, 0xC0]);
+                emit_store_rbp_gpr(code, disp, REG_RAX);
+            }
+        }
+        Opcode::MaskAnd | Opcode::MaskOr => {
+            load_bool_scalar_rax(code, a, disp_a);
+            emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
+            load_bool_scalar_rax(code, b, disp_b);
+            if frame.opcode == Opcode::MaskAnd {
+                emit_alu64_rr(code, 0x23, REG_RAX, REG_RDX);
+            } else {
+                emit_alu64_rr(code, 0x0B, REG_RAX, REG_RDX);
+            }
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::MaskNot => {
+            load_bool_scalar_rax(code, a, disp_a);
+            code.extend_from_slice(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::SelectZero => {
+            load_bool_scalar_rax(code, a, disp_a);
+            // neg rax; sbb rax, rax (0 or !0)
+            code.extend_from_slice(&[0x48, 0xF7, 0xD8, 0x48, 0x19, 0xC0]);
+            if elem == ElemType::BoolMask {
+                emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
+                load_bool_scalar_rax(code, b, disp_b);
+                emit_alu64_rr(code, 0x23, REG_RAX, REG_RDX);
+            } else {
+                emit_alu64_rm_rbp(code, 0x23, REG_RAX, disp_b);
+            }
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        Opcode::Cast => {
+            let ha = if elem_a == ElemType::BoolMask
+                && is_post_reduce
+                && used_as_col_scalar.get(a).copied().unwrap_or(false)
+            {
+                load_bool_scalar_rax(code, a, disp_a);
+                ScHome::AliasGpr(REG_RAX)
+            } else {
+                col_node_spill_home(a)?
+            };
+            let hd = col_node_spill_home(idx)?;
+            emit_sc_cast(code, elem_a, elem, ha, hd, 0)?;
+        }
+        Opcode::AssertContract => {
+            if elem_a == ElemType::BoolMask {
+                load_bool_scalar_rax(code, a, disp_a);
+            } else {
+                emit_load_gpr_rbp(code, REG_RAX, disp_a);
+            }
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+            if elem_a == ElemType::F64 {
+                emit_movabs_reg(code, REG_RDX, 0x7FF0_0000_0000_0000_u64);
+                code.extend_from_slice(&[0x48, 0x21, 0xD0, 0x48, 0x39, 0xD0, 0x75, 0x0C]);
+                emit_sys_exit(code, AOT_EXIT_CONTRACT_FAILED as u32);
+            }
+        }
+        _ => {
+            return Err(AotError::UnsupportedGraph(
+                "unsupported scalar opcode in Columnar Kernel Func",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compiles a verified **Columnar Kernel `Func`** (`RegionColumn` / `RegionColumnStore`) into
+/// native `x86_64` 256-bit AVX2 `YMM` machine code conforming to Rul's internal `Func` ABI
+/// (`SC_ARG_GPRS`, `r14` budget, `r15` region table, return in `rax`, 32-byte `rsp` alignment,
+/// `vzeroupper` before `ret`).
+///
+/// Returns `Ok(true)` when the 256-bit AVX2 vector loop was emitted (`filter_mask_node.is_none()`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained single-pass Columnar Kernel Func AVX2 + scalar-tail emitter"
+)]
+fn emit_sc_columnar_func(
+    code: &mut Vec<u8>,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    sig: FuncSigInfo,
+    stack_overflow_stub: usize,
+) -> Result<bool, AotError> {
+    let node_count = unit_nodes.len();
+    if node_count < 2 {
+        return Err(AotError::UnsupportedGraph("malformed Columnar Kernel Func"));
+    }
+
+    // 1. Single forward pass over `unit_nodes`: classify phases, types, region slots, and reductions.
+    let mut phases = vec![ColFuncPhase::Control; node_count];
+    let mut elems = vec![ElemType::F64; node_count];
+    let mut is_compacted = vec![false; node_count];
+    let mut local_elems: [Option<ElemType>; 64] = [None; 64];
+    let mut local_post_reduce = [false; 64];
+    for i in 0..usize::from(sig.arity) {
+        if let (Some(slot), Some(&el)) = (local_elems.get_mut(i), sig.params.get(i)) {
+            *slot = Some(el);
+        }
+    }
+
+    let mut len_key: u16 = CALL_ARG_SENTINEL;
+    let mut seen_slots_mask: u64 = 0;
+    let mut region_slots: Vec<u16> = Vec::new();
+    let mut reductions: Vec<ColFuncReduction> = Vec::new();
+    let mut filter_mask_node: Option<usize> = None;
+    let mut pre_loop_nodes: Vec<usize> = Vec::new();
+    let mut post_reduce_nodes: Vec<usize> = Vec::new();
+    let mut store_nodes: Vec<usize> = Vec::new();
+    let mut return_node: Option<usize> = None;
+    let mut total_red_count = 0usize;
+    let mut has_any_ln_or_exp = false;
+    let mut reached_return = false;
+
+    for (idx, frame) in unit_nodes.iter().enumerate() {
+        if matches!(
+            frame.opcode,
+            Opcode::ReduceSum | Opcode::ReduceMax | Opcode::ReduceMin
+        ) {
+            total_red_count = total_red_count.saturating_add(1);
+        }
+        if matches!(frame.opcode, Opcode::Ln | Opcode::Exp) {
+            has_any_ln_or_exp = true;
+        }
+        if reached_return {
+            continue;
+        }
+
+        let a = frame.in_a as usize;
+        let b = frame.in_b as usize;
+        let phase_a = phases.get(a).copied();
+        let phase_b = phases.get(b).copied();
+        let elem_a = elems.get(a).copied().unwrap_or(ElemType::F64);
+        let elem_b = elems.get(b).copied().unwrap_or(ElemType::F64);
+        let comp_a = is_compacted.get(a).copied().unwrap_or(false);
+        let comp_b = is_compacted.get(b).copied().unwrap_or(false);
+
+        let (phase, elem, compacted) = match frame.opcode {
+            Opcode::Func => (ColFuncPhase::Control, ElemType::I64, false),
+            Opcode::Return => {
+                if sig.ret_elem.is_some() {
+                    return_node = Some(a);
+                }
+                reached_return = true;
+                (ColFuncPhase::Control, ElemType::I64, false)
+            }
+            Opcode::End => {
+                if sig.ret_elem.is_some() && frame.in_b != 0 {
+                    return_node = Some(a);
+                }
+                reached_return = true;
+                (ColFuncPhase::Control, ElemType::I64, false)
+            }
+            Opcode::ConstF64 => {
+                pre_loop_nodes.push(idx);
+                (ColFuncPhase::PreLoopScalar, ElemType::F64, false)
+            }
+            Opcode::ConstI64 => {
+                pre_loop_nodes.push(idx);
+                (ColFuncPhase::PreLoopScalar, ElemType::I64, false)
+            }
+            Opcode::LocalGet => {
+                let el = local_elems
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(ElemType::I64);
+                let is_post = local_post_reduce.get(a).copied().unwrap_or(false);
+                if is_post {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, el, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, el, false)
+                }
+            }
+            Opcode::LocalSet => {
+                if let Some(slot) = local_elems.get_mut(a) {
+                    *slot = Some(elem_b);
+                }
+                let is_post = matches!(
+                    phase_b,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                );
+                if let Some(flag) = local_post_reduce.get_mut(a) {
+                    *flag = is_post;
+                }
+                if is_post {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, elem_b, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, elem_b, false)
+                }
+            }
+            Opcode::RegionLen => {
+                pre_loop_nodes.push(idx);
+                (ColFuncPhase::PreLoopScalar, ElemType::I64, false)
+            }
+            Opcode::RegionColumn => {
+                let slot = u16::try_from(frame.in_a).unwrap_or(0);
+                len_key = u16::try_from(frame.in_b).unwrap_or(CALL_ARG_SENTINEL);
+                if usize::from(slot) < MAX_REGION_SLOTS && (seen_slots_mask & (1u64 << slot)) == 0 {
+                    seen_slots_mask |= 1u64 << slot;
+                    region_slots.push(slot);
+                }
+                let decl = regions
+                    .get(usize::from(slot))
+                    .and_then(|d| *d)
+                    .ok_or(AotError::UnsupportedGraph("undeclared RegionColumn slot"))?;
+                (ColFuncPhase::Column, decl.elem, false)
+            }
+            Opcode::RegionColumnStore => {
+                let (slot_raw, len_raw) = frame.decode_in_a_u16_pair();
+                let slot = u16::try_from(slot_raw).unwrap_or(0);
+                len_key = u16::try_from(len_raw).unwrap_or(CALL_ARG_SENTINEL);
+                if usize::from(slot) < MAX_REGION_SLOTS && (seen_slots_mask & (1u64 << slot)) == 0 {
+                    seen_slots_mask |= 1u64 << slot;
+                    region_slots.push(slot);
+                }
+                let decl = regions.get(usize::from(slot)).and_then(|d| *d).ok_or(
+                    AotError::UnsupportedGraph("undeclared RegionColumnStore slot"),
+                )?;
+                store_nodes.push(idx);
+                (ColFuncPhase::Column, decl.elem, false)
+            }
+            Opcode::FilterCompact => {
+                if phase_a != Some(ColFuncPhase::Column) && phase_b != Some(ColFuncPhase::Column) {
+                    return Err(AotError::UnsupportedGraph(
+                        "FilterCompact in Columnar Kernel Func requires Column operand",
+                    ));
+                }
+                if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) || matches!(
+                    phase_b,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    return Err(AotError::UnsupportedGraph(
+                        "FilterCompact in Columnar Kernel Func depends on reduction output",
+                    ));
+                }
+                if let Some(prev) = filter_mask_node {
+                    if prev != a {
+                        return Err(AotError::UnsupportedGraph(
+                            "Columnar Kernel Func supports at most one distinct FilterCompact mask",
+                        ));
+                    }
+                } else {
+                    filter_mask_node = Some(a);
+                }
+                (ColFuncPhase::Column, elem_b, true)
+            }
+            Opcode::ReduceSum | Opcode::ReduceMax | Opcode::ReduceMin => {
+                if phase_a != Some(ColFuncPhase::Column) {
+                    return Err(AotError::UnsupportedGraph(
+                        "Reduce* in Columnar Kernel Func requires Column operand",
+                    ));
+                }
+                let reduction = match frame.opcode {
+                    Opcode::ReduceSum => AotReduction::Sum,
+                    Opcode::ReduceMax => AotReduction::Max,
+                    _ => AotReduction::Min,
+                };
+                reductions.push(ColFuncReduction {
+                    reduce_idx: idx,
+                    reduce_input_idx: a,
+                    reduction,
+                    is_compacted: comp_a,
+                });
+                (ColFuncPhase::Reduce, ElemType::F64, false)
+            }
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Min | Opcode::Max => {
+                if phase_a == Some(ColFuncPhase::Column) || phase_b == Some(ColFuncPhase::Column) {
+                    if matches!(
+                        phase_a,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) || matches!(
+                        phase_b,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) {
+                        return Err(AotError::UnsupportedGraph(
+                            "column arithmetic in Columnar Kernel Func depends on reduction output",
+                        ));
+                    }
+                    (ColFuncPhase::Column, ElemType::F64, comp_a || comp_b)
+                } else if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) || matches!(
+                    phase_b,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, elem_a, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, elem_a, false)
+                }
+            }
+            Opcode::Fma => {
+                let (in_b, in_c) = frame.decode_fma_bc();
+                let pb = phases.get(in_b as usize).copied();
+                let pc = phases.get(in_c as usize).copied();
+                let cb = is_compacted.get(in_b as usize).copied().unwrap_or(false);
+                let cc = is_compacted.get(in_c as usize).copied().unwrap_or(false);
+                if phase_a == Some(ColFuncPhase::Column)
+                    || pb == Some(ColFuncPhase::Column)
+                    || pc == Some(ColFuncPhase::Column)
+                {
+                    if matches!(
+                        phase_a,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) || matches!(
+                        pb,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) || matches!(
+                        pc,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) {
+                        return Err(AotError::UnsupportedGraph(
+                            "column Fma in Columnar Kernel Func depends on reduction output",
+                        ));
+                    }
+                    (ColFuncPhase::Column, ElemType::F64, comp_a || cb || cc)
+                } else if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) || matches!(
+                    pb,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) || matches!(
+                    pc,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, ElemType::F64, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, ElemType::F64, false)
+                }
+            }
+            Opcode::Abs
+            | Opcode::Sqrt
+            | Opcode::Floor
+            | Opcode::Ceil
+            | Opcode::Ln
+            | Opcode::Exp => {
+                if phase_a == Some(ColFuncPhase::Column) {
+                    (ColFuncPhase::Column, ElemType::F64, comp_a)
+                } else if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, ElemType::F64, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, ElemType::F64, false)
+                }
+            }
+            Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq => {
+                if phase_a == Some(ColFuncPhase::Column) || phase_b == Some(ColFuncPhase::Column) {
+                    if matches!(
+                        phase_a,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) || matches!(
+                        phase_b,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) {
+                        return Err(AotError::UnsupportedGraph(
+                            "column comparison in Columnar Kernel Func depends on reduction output",
+                        ));
+                    }
+                    (ColFuncPhase::Column, ElemType::BoolMask, comp_a || comp_b)
+                } else if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) || matches!(
+                    phase_b,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, ElemType::BoolMask, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, ElemType::BoolMask, false)
+                }
+            }
+            Opcode::MaskAnd | Opcode::MaskOr => {
+                if phase_a == Some(ColFuncPhase::Column) || phase_b == Some(ColFuncPhase::Column) {
+                    if matches!(
+                        phase_a,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) || matches!(
+                        phase_b,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) {
+                        return Err(AotError::UnsupportedGraph(
+                            "column mask op in Columnar Kernel Func depends on reduction output",
+                        ));
+                    }
+                    (ColFuncPhase::Column, ElemType::BoolMask, comp_a || comp_b)
+                } else if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) || matches!(
+                    phase_b,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, ElemType::BoolMask, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, ElemType::BoolMask, false)
+                }
+            }
+            Opcode::SelectZero => {
+                if phase_a == Some(ColFuncPhase::Column) || phase_b == Some(ColFuncPhase::Column) {
+                    if matches!(
+                        phase_a,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) || matches!(
+                        phase_b,
+                        Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                    ) {
+                        return Err(AotError::UnsupportedGraph(
+                            "column SelectZero in Columnar Kernel Func depends on reduction output",
+                        ));
+                    }
+                    (ColFuncPhase::Column, elem_b, comp_a || comp_b)
+                } else if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) || matches!(
+                    phase_b,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, elem_b, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, elem_b, false)
+                }
+            }
+            Opcode::CmpLtU => {
+                if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) || matches!(
+                    phase_b,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, ElemType::BoolMask, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, ElemType::BoolMask, false)
+                }
+            }
+            Opcode::Rem
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::ShrU
+            | Opcode::ShrS => {
+                if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) || matches!(
+                    phase_b,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, elem_a, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, elem_a, false)
+                }
+            }
+            Opcode::MaskNot => {
+                if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, ElemType::BoolMask, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, ElemType::BoolMask, false)
+                }
+            }
+            Opcode::Cast => {
+                let dst_el = frame.type_lane.elem;
+                if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, dst_el, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, dst_el, false)
+                }
+            }
+            Opcode::AssertContract => {
+                if phase_a == Some(ColFuncPhase::Column) {
+                    return Err(AotError::UnsupportedGraph(
+                        "AssertContract on a column in Columnar Kernel Func",
+                    ));
+                }
+                if matches!(
+                    phase_a,
+                    Some(ColFuncPhase::Reduce | ColFuncPhase::PostReduceScalar)
+                ) {
+                    post_reduce_nodes.push(idx);
+                    (ColFuncPhase::PostReduceScalar, elem_a, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (ColFuncPhase::PreLoopScalar, elem_a, false)
+                }
+            }
+            _ => {
+                return Err(AotError::UnsupportedGraph(
+                    "unsupported opcode inside Columnar Kernel Func",
+                ));
+            }
+        };
+
+        if let Some(p) = phases.get_mut(idx) {
+            *p = phase;
+        }
+        if let Some(e) = elems.get_mut(idx) {
+            *e = elem;
+        }
+        if let Some(c) = is_compacted.get_mut(idx) {
+            *c = compacted;
+        }
+    }
+
+    if region_slots.is_empty() {
+        return Err(AotError::UnsupportedGraph(
+            "Columnar Kernel Func has no RegionColumn or RegionColumnStore",
+        ));
+    }
+
+    // 2. Single backward pass for `eval_in_loop` and `used_as_col_scalar`.
+    let mut eval_in_loop = vec![false; node_count];
+    let mut used_as_col_scalar = vec![false; node_count];
+    for spec in &reductions {
+        if let Some(slot) = eval_in_loop.get_mut(spec.reduce_input_idx) {
+            *slot = true;
+        }
+    }
+    for &st_idx in &store_nodes {
+        if let Some(slot) = eval_in_loop.get_mut(st_idx) {
+            *slot = true;
+        }
+    }
+    if let Some(mask_idx) = filter_mask_node {
+        if let Some(slot) = eval_in_loop.get_mut(mask_idx) {
+            *slot = true;
+        }
+    }
+    let mark_col_input = |op_idx: usize,
+                          phases: &[ColFuncPhase],
+                          eval_in_loop: &mut [bool],
+                          used_as_col_scalar: &mut [bool]| {
+        match phases.get(op_idx).copied() {
+            Some(ColFuncPhase::Column) => {
+                if let Some(s) = eval_in_loop.get_mut(op_idx) {
+                    *s = true;
+                }
+            }
+            Some(ColFuncPhase::PreLoopScalar) => {
+                if let Some(s) = used_as_col_scalar.get_mut(op_idx) {
+                    *s = true;
+                }
+            }
+            _ => {}
+        }
+    };
+    let mut has_live_abs = false;
+    let mut has_live_ln = false;
+    let mut has_live_exp = false;
+    for idx in (0..node_count).rev() {
+        if !eval_in_loop.get(idx).copied().unwrap_or(false)
+            || phases.get(idx).copied() != Some(ColFuncPhase::Column)
+        {
+            continue;
+        }
+        let Some(frame) = unit_nodes.get(idx) else {
+            continue;
+        };
+        match frame.opcode {
+            Opcode::RegionColumn => {}
+            Opcode::RegionColumnStore => {
+                mark_col_input(
+                    frame.in_b as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+            }
+            Opcode::Abs
+            | Opcode::Sqrt
+            | Opcode::Floor
+            | Opcode::Ceil
+            | Opcode::Ln
+            | Opcode::Exp => {
+                if frame.opcode == Opcode::Abs {
+                    has_live_abs = true;
+                } else if frame.opcode == Opcode::Ln {
+                    has_live_ln = true;
+                } else if frame.opcode == Opcode::Exp {
+                    has_live_exp = true;
+                }
+                mark_col_input(
+                    frame.in_a as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+            }
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Min
+            | Opcode::Max
+            | Opcode::CmpGt
+            | Opcode::CmpLt
+            | Opcode::CmpEq
+            | Opcode::MaskAnd
+            | Opcode::MaskOr
+            | Opcode::SelectZero
+            | Opcode::FilterCompact => {
+                mark_col_input(
+                    frame.in_a as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+                mark_col_input(
+                    frame.in_b as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+            }
+            Opcode::Fma => {
+                let (in_b, in_c) = frame.decode_fma_bc();
+                mark_col_input(
+                    frame.in_a as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+                mark_col_input(
+                    in_b as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+                mark_col_input(
+                    in_c as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let avx2_vectorized = filter_mask_node.is_none();
+    let needs_vec_math = avx2_vectorized && (has_live_ln || has_live_exp);
+    let math_frame_bytes = if needs_vec_math {
+        MATH_TOTAL_SLOTS.saturating_mul(32)
+    } else {
+        0
+    };
+    let raw_frame = 128usize
+        .saturating_add(node_count.saturating_mul(32))
+        .saturating_add(reductions.len().saturating_mul(64))
+        .saturating_add(math_frame_bytes);
+    let frame_bytes = u32::try_from(raw_frame.div_ceil(32).saturating_mul(32))
+        .map_err(|_e| AotError::UnsupportedGraph("Columnar Kernel Func frame size overflow"))?;
+    let fn_frame_units = columnar_func_frame_units(node_count, total_red_count, has_any_ln_or_exp);
+    let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
+
+    // 3. Function prologue: `r14` budget check, callee-saved GPRs, 32-byte `rsp` alignment, save args.
+    emit_sc_budget_sub_check(code, REG_R14, budget_delta_u32, stack_overflow_stub, None)?;
+    for &reg in &[REG_RBP, REG_RBX, REG_R12, REG_R13, REG_R8, REG_R9, REG_R10] {
+        emit_push_gpr(code, reg);
+    }
+    // mov rax, rsp; and rsp, -32; mov rbp, rsp; sub rsp, frame_bytes; mov [rbp - 8], rax
+    code.extend_from_slice(&[0x48, 0x89, 0xE0, 0x48, 0x83, 0xE4, 0xE0, 0x48, 0x89, 0xE5]);
+    code.extend_from_slice(&[0x48, 0x81, 0xEC]);
+    code.extend_from_slice(&frame_bytes.to_le_bytes());
+    emit_store_rbp_gpr(code, -8, REG_RAX);
+
+    let mut local_node_disp: [Option<(i32, bool)>; 64] = [None; 64];
+    for i in 0..usize::from(sig.arity) {
+        if let (Some(&arg_gpr), Some(&arg_disp)) = (SC_ARG_GPRS.get(i), COL_ARG_DISPS.get(i)) {
+            emit_store_rbp_gpr(code, arg_disp, arg_gpr);
+            if let Some(slot) = local_node_disp.get_mut(i) {
+                *slot = Some((arg_disp, false));
+            }
+        }
+    }
+
+    // 4. Evaluate all `PreLoopScalar` nodes in topological SSA order.
+    for &idx in &pre_loop_nodes {
+        let Some(frame) = unit_nodes.get(idx) else {
+            continue;
+        };
+        emit_col_scalar_node(
+            code,
+            frame,
+            idx,
+            &elems,
+            &used_as_col_scalar,
+            &mut local_node_disp,
+            false,
+        )?;
+    }
+
+    // 5. Upfront runtime slice/length bounds check BEFORE any load or store!
+    //    `rbx` receives the validated element count `N` (`0 <= N <= region[slot].len`).
+    if len_key != CALL_ARG_SENTINEL {
+        emit_load_gpr_rbp(code, REG_RBX, node_disp(usize::from(len_key)));
+        // test rbx, rbx; jns +12 (reject N < 0)
+        code.extend_from_slice(&[0x48, 0x85, 0xDB, 0x79, 0x0C]);
+        emit_sys_exit(code, AOT_EXIT_GATHER_OOB as u32);
+        for &slot in &region_slots {
+            let off_len = sc_region_off(usize::from(slot), 8);
+            emit_cmp_reg_r15(code, REG_RBX, off_len);
+            // jbe +12 (unsigned N <= region[slot].len)
+            code.extend_from_slice(&[0x76, 0x0C]);
+            emit_sys_exit(code, AOT_EXIT_GATHER_OOB as u32);
+        }
+    } else {
+        let first_slot = region_slots.first().copied().unwrap_or(0);
+        emit_load_reg_r15(code, REG_RBX, sc_region_off(usize::from(first_slot), 8));
+        for &slot in region_slots.get(1..).unwrap_or(&[]) {
+            let off_len = sc_region_off(usize::from(slot), 8);
+            emit_cmp_reg_r15(code, REG_RBX, off_len);
+            // je +12 (region[slot].len == region[first_slot].len)
+            code.extend_from_slice(&[0x74, 0x0C]);
+            emit_sys_exit(code, AOT_EXIT_GATHER_OOB as u32);
+        }
+    }
+
+    // 6. Broadcast `PreLoopScalar` nodes consumed by `Column` ops into all 4 lanes of their 32B YMM slot.
+    if has_live_abs {
+        emit_movabs_reg(code, REG_RAX, 0x7FFF_FFFF_FFFF_FFFF_u64);
+        for lane_off in [0i32, 8, 16, 24] {
+            emit_store_rbp_gpr(code, (-64i32).saturating_add(lane_off), REG_RAX);
+        }
+    }
+    for &idx in &pre_loop_nodes {
+        if !used_as_col_scalar.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let disp = node_disp(idx);
+        let el = elems.get(idx).copied().unwrap_or(ElemType::F64);
+        emit_load_gpr_rbp(code, REG_RAX, disp);
+        if el == ElemType::BoolMask {
+            // Convert canonical 0/1 to 0x0000_0000_0000_0000 / 0xFFFF_FFFF_FFFF_FFFF.
+            code.extend_from_slice(&[0x48, 0xF7, 0xD8, 0x48, 0x19, 0xC0]);
+            emit_store_rbp_gpr(code, disp, REG_RAX);
+        }
+        for lane_off in [8i32, 16, 24] {
+            emit_store_rbp_gpr(code, disp.saturating_add(lane_off), REG_RAX);
+        }
+    }
+    if needs_vec_math {
+        for &(slot_idx, bits) in MATH_CONST_TABLE {
+            let disp = math_slot_disp(node_count, reductions.len(), slot_idx);
+            if bits == 0 {
+                code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+            } else {
+                emit_movabs_reg(code, REG_RAX, bits);
+            }
+            for lane_off in [0i32, 8, 16, 24] {
+                emit_store_rbp_gpr(code, disp.saturating_add(lane_off), REG_RAX);
+            }
+        }
+    }
+
+    // 7. Preload up to 5 region base pointers into callee-saved GPRs (`r12, r13, r8, r9, r10`).
+    let mut slot_base_gpr: [Option<u8>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
+    for (k, &slot) in region_slots.iter().enumerate() {
+        if let (Some(&gpr), Some(entry)) = (
+            COL_BASE_GPRS.get(k),
+            slot_base_gpr.get_mut(usize::from(slot)),
+        ) {
+            emit_load_reg_r15(code, gpr, sc_region_off(usize::from(slot), 0));
+            *entry = Some(gpr);
+        }
+    }
+
+    // 8. Initialize loop index (`rcx = 0`), active counter (`r11 = 0`), and reduction accumulators.
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    code.extend_from_slice(&[0x45, 0x31, 0xDB]); // xor r11d, r11d
+    for (red_k, spec) in reductions.iter().enumerate() {
+        let init_bits = match spec.reduction {
+            AotReduction::Sum => 0.0_f64.to_bits(),
+            AotReduction::Max => f64::NEG_INFINITY.to_bits(),
+            AotReduction::Min => f64::INFINITY.to_bits(),
+        };
+        if init_bits == 0 {
+            code.extend_from_slice(&[0x31, 0xC0]);
+        } else {
+            emit_movabs_reg(code, REG_RAX, init_bits);
+        }
+        for lane in 0..8i32 {
+            emit_store_rbp_gpr(code, red_acc_disp(node_count, red_k, lane), REG_RAX);
+        }
+    }
+
+    // 9a. Primary 256-Bit AVX2 `YMM` Vector Loop (`4` elements per step; `ymm2..ymm13` linear scan
+    //     + `ymm14`/`ymm15` alternating 8-lane reduction accumulators).
+    if avx2_vectorized {
+        let mut last_use = vec![0usize; node_count];
+        for (idx, frame) in unit_nodes.iter().enumerate() {
+            if !eval_in_loop.get(idx).copied().unwrap_or(false)
+                || phases.get(idx).copied() != Some(ColFuncPhase::Column)
+            {
+                continue;
+            }
+            match frame.opcode {
+                Opcode::RegionColumn => {}
+                Opcode::RegionColumnStore => {
+                    if let Some(lu) = last_use.get_mut(frame.in_b as usize) {
+                        *lu = idx;
+                    }
+                }
+                Opcode::Abs
+                | Opcode::Sqrt
+                | Opcode::Floor
+                | Opcode::Ceil
+                | Opcode::Ln
+                | Opcode::Exp => {
+                    if let Some(lu) = last_use.get_mut(frame.in_a as usize) {
+                        *lu = idx;
+                    }
+                }
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Min
+                | Opcode::Max
+                | Opcode::CmpGt
+                | Opcode::CmpLt
+                | Opcode::CmpEq
+                | Opcode::MaskAnd
+                | Opcode::MaskOr
+                | Opcode::SelectZero => {
+                    if let Some(lu) = last_use.get_mut(frame.in_a as usize) {
+                        *lu = idx;
+                    }
+                    if let Some(lu) = last_use.get_mut(frame.in_b as usize) {
+                        *lu = idx;
+                    }
+                }
+                Opcode::Fma => {
+                    let (in_b, in_c) = frame.decode_fma_bc();
+                    if let Some(lu) = last_use.get_mut(frame.in_a as usize) {
+                        *lu = idx;
+                    }
+                    if let Some(lu) = last_use.get_mut(in_b as usize) {
+                        *lu = idx;
+                    }
+                    if let Some(lu) = last_use.get_mut(in_c as usize) {
+                        *lu = idx;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for spec in &reductions {
+            if let Some(lu) = last_use.get_mut(spec.reduce_input_idx) {
+                *lu = node_count;
+            }
+        }
+
+        if reductions.len() == 1 {
+            emit_load_ymm_rbp(code, 14, red_acc_disp(node_count, 0, 0));
+            emit_load_ymm_rbp(code, 15, red_acc_disp(node_count, 0, 4));
+        }
+
+        let mut free_ymm_mask: u16 = 0x3FFC;
+        let mut node_ymm: Vec<Option<u8>> = vec![None; node_count];
+
+        let avx2_loop_top = code.len();
+        // lea rax, [rcx + 4]; cmp rax, rbx; ja avx2_exit
+        code.extend_from_slice(&[
+            0x48, 0x8D, 0x41, 0x04, 0x48, 0x39, 0xD8, 0x0F, 0x87, 0, 0, 0, 0,
+        ]);
+        let ja_avx2_exit_patch = code.len() - 4;
+
+        for (idx, frame) in unit_nodes.iter().enumerate() {
+            if !eval_in_loop.get(idx).copied().unwrap_or(false)
+                || phases.get(idx).copied() != Some(ColFuncPhase::Column)
+            {
+                continue;
+            }
+            let a = frame.in_a as usize;
+            let b = frame.in_b as usize;
+            let disp = node_disp(idx);
+            let disp_a = node_disp(a);
+            let disp_b = node_disp(b);
+
+            match frame.opcode {
+                Opcode::RegionColumn => {
+                    let slot = a;
+                    let base_gpr = if let Some(g) = slot_base_gpr.get(slot).copied().flatten() {
+                        g
+                    } else {
+                        emit_load_reg_r15(code, REG_RAX, sc_region_off(slot, 0));
+                        REG_RAX
+                    };
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+                    let el = elems.get(idx).copied().unwrap_or(ElemType::F64);
+                    if el == ElemType::BoolMask {
+                        emit_avx2_load_boolmask4_ymm(code, dst_reg, base_gpr);
+                    } else {
+                        emit_vex_vmovupd_mem(code, false, dst_reg, base_gpr, REG_RCX, 3);
+                    }
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    }
+                }
+                Opcode::RegionColumnStore => {
+                    let (slot_raw, _) = frame.decode_in_a_u16_pair();
+                    let slot = slot_raw as usize;
+                    let reg_val = if let Some(rv) = node_ymm.get(b).copied().flatten() {
+                        rv
+                    } else {
+                        emit_load_ymm_rbp(code, 0, disp_b);
+                        0
+                    };
+                    free_if_dying(b, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    let base_gpr = if let Some(g) = slot_base_gpr.get(slot).copied().flatten() {
+                        g
+                    } else {
+                        emit_load_reg_r15(code, REG_RAX, sc_region_off(slot, 0));
+                        REG_RAX
+                    };
+                    let el = elems.get(idx).copied().unwrap_or(ElemType::F64);
+                    if el == ElemType::BoolMask {
+                        emit_avx2_store_boolmask4_ymm(code, reg_val, base_gpr);
+                    } else {
+                        emit_vex_vmovupd_mem(code, true, reg_val, base_gpr, REG_RCX, 3);
+                    }
+                }
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Min
+                | Opcode::Max => {
+                    let vex_op = match frame.opcode {
+                        Opcode::Add => 0x58,
+                        Opcode::Sub => 0x5C,
+                        Opcode::Mul => 0x59,
+                        Opcode::Div => 0x5E,
+                        Opcode::Min => 0x5D,
+                        _ => 0x5F,
+                    };
+                    let reg_a = if let Some(ra) = node_ymm.get(a).copied().flatten() {
+                        ra
+                    } else {
+                        emit_load_ymm_rbp(code, 0, disp_a);
+                        0
+                    };
+                    let opt_rb = node_ymm.get(b).copied().flatten();
+                    free_if_dying(a, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    if b != a {
+                        free_if_dying(b, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    }
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+                    if let Some(rb) = opt_rb {
+                        emit_vex_ymm_rr(code, vex_op, dst_reg, reg_a, rb);
+                    } else {
+                        emit_vex_ymm_rm_rbp(code, vex_op, dst_reg, reg_a, disp_b);
+                    }
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    }
+                }
+                Opcode::Fma => {
+                    let (in_b, in_c) = frame.decode_fma_bc();
+                    let b_idx = in_b as usize;
+                    let c_idx = in_c as usize;
+                    let disp_b_fma = node_disp(b_idx);
+                    let disp_c_fma = node_disp(c_idx);
+
+                    let reg_a = if let Some(ra) = node_ymm.get(a).copied().flatten() {
+                        ra
+                    } else {
+                        emit_load_ymm_rbp(code, 0, disp_a);
+                        0
+                    };
+                    let reg_b = if let Some(rb) = node_ymm.get(b_idx).copied().flatten() {
+                        rb
+                    } else if b_idx == a {
+                        reg_a
+                    } else {
+                        emit_load_ymm_rbp(code, 1, disp_b_fma);
+                        1
+                    };
+                    let opt_rc = if c_idx == a {
+                        Some(reg_a)
+                    } else if c_idx == b_idx {
+                        Some(reg_b)
+                    } else {
+                        node_ymm.get(c_idx).copied().flatten()
+                    };
+
+                    free_if_dying(a, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    if b_idx != a {
+                        free_if_dying(b_idx, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    }
+                    if c_idx != a && c_idx != b_idx {
+                        free_if_dying(c_idx, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    }
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+
+                    if dst_reg == reg_a {
+                        if let Some(rc) = opt_rc {
+                            emit_vex_fma_ymm_rr(code, 0xA8, dst_reg, reg_b, rc);
+                        } else {
+                            emit_vex_fma_ymm_rm_rbp(code, 0xA8, dst_reg, reg_b, disp_c_fma);
+                        }
+                    } else if dst_reg == reg_b {
+                        if let Some(rc) = opt_rc {
+                            emit_vex_fma_ymm_rr(code, 0xA8, dst_reg, reg_a, rc);
+                        } else {
+                            emit_vex_fma_ymm_rm_rbp(code, 0xA8, dst_reg, reg_a, disp_c_fma);
+                        }
+                    } else if Some(dst_reg) == opt_rc {
+                        emit_vex_fma_ymm_rr(code, 0xB8, dst_reg, reg_a, reg_b);
+                    } else {
+                        emit_vex_ymm_rr(code, 0x28, dst_reg, 0, reg_a);
+                        if let Some(rc) = opt_rc {
+                            emit_vex_fma_ymm_rr(code, 0xA8, dst_reg, reg_b, rc);
+                        } else {
+                            emit_vex_fma_ymm_rm_rbp(code, 0xA8, dst_reg, reg_b, disp_c_fma);
+                        }
+                    }
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    }
+                }
+                Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq => {
+                    let (lhs, disp_lhs, rhs, disp_rhs, imm8) = match frame.opcode {
+                        Opcode::CmpGt => (b, disp_b, a, disp_a, 0x01u8),
+                        Opcode::CmpLt => (a, disp_a, b, disp_b, 0x01u8),
+                        _ => (a, disp_a, b, disp_b, 0x00u8),
+                    };
+                    let reg_lhs = if let Some(rl) = node_ymm.get(lhs).copied().flatten() {
+                        rl
+                    } else {
+                        emit_load_ymm_rbp(code, 0, disp_lhs);
+                        0
+                    };
+                    let reg_rhs = if let Some(rr) = node_ymm.get(rhs).copied().flatten() {
+                        rr
+                    } else {
+                        emit_load_ymm_rbp(code, 1, disp_rhs);
+                        1
+                    };
+                    free_if_dying(a, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    if b != a {
+                        free_if_dying(b, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    }
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+                    emit_vex_ymm_rr(code, 0xC2, dst_reg, reg_lhs, reg_rhs);
+                    code.push(imm8);
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    }
+                }
+                Opcode::SelectZero | Opcode::MaskAnd | Opcode::MaskOr => {
+                    let vex_op = if frame.opcode == Opcode::MaskOr {
+                        0x56
+                    } else {
+                        0x54
+                    };
+                    let reg_a = if let Some(ra) = node_ymm.get(a).copied().flatten() {
+                        ra
+                    } else {
+                        emit_load_ymm_rbp(code, 0, disp_a);
+                        0
+                    };
+                    let opt_rb = node_ymm.get(b).copied().flatten();
+                    free_if_dying(a, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    if b != a {
+                        free_if_dying(b, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    }
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+                    if let Some(rb) = opt_rb {
+                        emit_vex_ymm_rr(code, vex_op, dst_reg, reg_a, rb);
+                    } else {
+                        emit_vex_ymm_rm_rbp(code, vex_op, dst_reg, reg_a, disp_b);
+                    }
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    }
+                }
+                Opcode::Sqrt => {
+                    let opt_ra = node_ymm.get(a).copied().flatten();
+                    free_if_dying(a, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+                    if let Some(ra) = opt_ra {
+                        emit_vex_ymm_rr(code, 0x51, dst_reg, 0, ra);
+                    } else {
+                        emit_vex_ymm_rm_rbp(code, 0x51, dst_reg, 0, disp_a);
+                    }
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    }
+                }
+                Opcode::Floor | Opcode::Ceil => {
+                    let imm8 = if frame.opcode == Opcode::Floor {
+                        0x09u8
+                    } else {
+                        0x0Au8
+                    };
+                    let opt_ra = node_ymm.get(a).copied().flatten();
+                    free_if_dying(a, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+                    if let Some(ra) = opt_ra {
+                        emit_vex_roundpd_rr(code, dst_reg, ra, imm8);
+                    } else {
+                        emit_vex_roundpd_rm_rbp(code, dst_reg, disp_a, imm8);
+                    }
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    }
+                }
+                Opcode::Abs => {
+                    let reg_a = if let Some(ra) = node_ymm.get(a).copied().flatten() {
+                        ra
+                    } else {
+                        emit_load_ymm_rbp(code, 0, disp_a);
+                        0
+                    };
+                    free_if_dying(a, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+                    emit_vex_ymm_rm_rbp(code, 0x54, dst_reg, reg_a, -64);
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    }
+                }
+                Opcode::Ln => {
+                    if let Some(ra) = node_ymm.get(a).copied().flatten() {
+                        emit_vex_ymm_rr(code, 0x28, 0, 0, ra);
+                    } else {
+                        emit_load_ymm_rbp(code, 0, disp_a);
+                    }
+                    free_if_dying(a, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    emit_avx2_ln_ymm(code, node_count, reductions.len(), disp);
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    } else {
+                        emit_vex_ymm_rr(code, 0x28, dst_reg, 0, 0);
+                    }
+                }
+                Opcode::Exp => {
+                    if let Some(ra) = node_ymm.get(a).copied().flatten() {
+                        emit_vex_ymm_rr(code, 0x28, 0, 0, ra);
+                    } else {
+                        emit_load_ymm_rbp(code, 0, disp_a);
+                    }
+                    free_if_dying(a, idx, &last_use, &mut free_ymm_mask, &mut node_ymm);
+                    emit_avx2_exp_ymm(code, node_count, reductions.len(), disp);
+                    let dst_reg = alloc_ymm_slot(idx, &mut free_ymm_mask, &mut node_ymm);
+                    if dst_reg == 0 {
+                        emit_store_ymm_rbp(code, 0, disp);
+                    } else {
+                        emit_vex_ymm_rr(code, 0x28, dst_reg, 0, 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let [spec] = reductions.as_slice() {
+            let reg_in = if let Some(r) = node_ymm.get(spec.reduce_input_idx).copied().flatten() {
+                r
+            } else {
+                emit_load_ymm_rbp(code, 0, node_disp(spec.reduce_input_idx));
+                0
+            };
+            match spec.reduction {
+                AotReduction::Sum => {
+                    code.extend_from_slice(&[0x41, 0xF6, 0xC3, 0x01, 0x75, 0x07]);
+                    emit_vex_ymm_rr(code, 0x58, 14, 14, reg_in);
+                    code.extend_from_slice(&[0xEB, 0x05]);
+                    emit_vex_ymm_rr(code, 0x58, 15, 15, reg_in);
+                    code.extend_from_slice(&[0x49, 0xFF, 0xC3]);
+                }
+                AotReduction::Max => {
+                    emit_vex_ymm_rr(code, 0x5F, 14, reg_in, 14);
+                    code.extend_from_slice(&[0x49, 0xFF, 0xC3]);
+                }
+                AotReduction::Min => {
+                    emit_vex_ymm_rr(code, 0x5D, 14, reg_in, 14);
+                    code.extend_from_slice(&[0x49, 0xFF, 0xC3]);
+                }
+            }
+        } else if !reductions.is_empty() {
+            for spec in &reductions {
+                if let Some(r) = node_ymm.get(spec.reduce_input_idx).copied().flatten() {
+                    emit_store_ymm_rbp(code, r, node_disp(spec.reduce_input_idx));
+                }
+            }
+            code.extend_from_slice(&[
+                0x4C, 0x89, 0xDA, 0x83, 0xE2, 0x01, 0x48, 0xC1, 0xE2, 0x05, 0x49, 0xFF, 0xC3,
+            ]);
+            for (red_k, spec) in reductions.iter().enumerate() {
+                let disp_red_in = node_disp(spec.reduce_input_idx);
+                let acc0 = red_acc_disp(node_count, red_k, 0);
+                match spec.reduction {
+                    AotReduction::Sum => {
+                        code.extend_from_slice(&[0xC5, 0xFD, 0x10, 0x84, 0x15]);
+                        code.extend_from_slice(&acc0.to_le_bytes());
+                        code.extend_from_slice(&[0xC5, 0xFD, 0x58, 0x85]);
+                        code.extend_from_slice(&disp_red_in.to_le_bytes());
+                        code.extend_from_slice(&[0xC5, 0xFD, 0x11, 0x84, 0x15]);
+                        code.extend_from_slice(&acc0.to_le_bytes());
+                    }
+                    AotReduction::Max => {
+                        emit_load_ymm0_rbp(code, disp_red_in);
+                        code.extend_from_slice(&[0xC5, 0xFD, 0x5F, 0x85]);
+                        code.extend_from_slice(&acc0.to_le_bytes());
+                        emit_store_ymm0_rbp(code, acc0);
+                    }
+                    AotReduction::Min => {
+                        emit_load_ymm0_rbp(code, disp_red_in);
+                        code.extend_from_slice(&[0xC5, 0xFD, 0x5D, 0x85]);
+                        code.extend_from_slice(&acc0.to_le_bytes());
+                        emit_store_ymm0_rbp(code, acc0);
+                    }
+                }
+            }
+        }
+
+        // add rcx, 4; jmp avx2_loop_top
+        code.extend_from_slice(&[0x48, 0x83, 0xC1, 0x04, 0xE9, 0, 0, 0, 0]);
+        let jmp_avx2_back = code.len() - 4;
+        patch_rel32(code, jmp_avx2_back, avx2_loop_top)?;
+
+        let avx2_exit_pos = code.len();
+        patch_rel32(code, ja_avx2_exit_patch, avx2_exit_pos)?;
+
+        if reductions.len() == 1 {
+            emit_store_ymm_rbp(code, 14, red_acc_disp(node_count, 0, 0));
+            if reductions.first().map(|s| s.reduction) == Some(AotReduction::Sum) {
+                emit_store_ymm_rbp(code, 15, red_acc_disp(node_count, 0, 4));
+            }
+        }
+        // vzeroupper
+        code.extend_from_slice(&[0xC5, 0xF8, 0x77]);
+        if !reductions.is_empty() {
+            // shl r11, 2
+            code.extend_from_slice(&[0x49, 0xC1, 0xE3, 0x02]);
+        }
+    }
+
+    // 9b. Scalar Cleanup / `FilterCompact` Loop (`rcx .. rbx`).
+    let loop_top = code.len();
+    // cmp rcx, rbx; jae loop_exit
+    code.extend_from_slice(&[0x48, 0x39, 0xD9, 0x0F, 0x83, 0, 0, 0, 0]);
+    let jae_exit_patch = code.len() - 4;
+
+    for (idx, frame) in unit_nodes.iter().enumerate() {
+        if !eval_in_loop.get(idx).copied().unwrap_or(false)
+            || phases.get(idx).copied() != Some(ColFuncPhase::Column)
+        {
+            continue;
+        }
+        let disp = node_disp(idx);
+        let disp_a = node_disp(frame.in_a as usize);
+        let disp_b = node_disp(frame.in_b as usize);
+
+        match frame.opcode {
+            Opcode::RegionColumn => {
+                let slot = frame.in_a as usize;
+                let base_gpr = if let Some(g) = slot_base_gpr.get(slot).copied().flatten() {
+                    g
+                } else {
+                    emit_load_reg_r15(code, REG_RAX, sc_region_off(slot, 0));
+                    REG_RAX
+                };
+                let el = elems.get(idx).copied().unwrap_or(ElemType::F64);
+                if el == ElemType::BoolMask {
+                    emit_load_boolmask1_mem(code, base_gpr, disp);
+                } else {
+                    emit_sse2_movsd_mem(code, false, 0, base_gpr);
+                    emit_store_xmm0_rbp(code, disp);
+                }
+            }
+            Opcode::RegionColumnStore => {
+                let (slot_raw, _) = frame.decode_in_a_u16_pair();
+                let slot = slot_raw as usize;
+                let base_gpr = if let Some(g) = slot_base_gpr.get(slot).copied().flatten() {
+                    g
+                } else {
+                    emit_load_reg_r15(code, REG_RAX, sc_region_off(slot, 0));
+                    REG_RAX
+                };
+                let el = elems.get(idx).copied().unwrap_or(ElemType::F64);
+                if el == ElemType::BoolMask {
+                    emit_store_boolmask1_mem(code, base_gpr, disp_b);
+                } else {
+                    emit_load_xmm0_rbp(code, disp_b);
+                    emit_sse2_movsd_mem(code, true, 0, base_gpr);
+                }
+            }
+            Opcode::FilterCompact => {
+                emit_load_xmm0_rbp(code, disp_b);
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Min | Opcode::Max => {
+                let op = match frame.opcode {
+                    Opcode::Add => 0x58,
+                    Opcode::Sub => 0x5C,
+                    Opcode::Mul => 0x59,
+                    Opcode::Div => 0x5E,
+                    Opcode::Min => 0x5D,
+                    _ => 0x5F,
+                };
+                emit_load_xmm0_rbp(code, disp_a);
+                code.extend_from_slice(&[0xF2, 0x0F, op, 0x85]);
+                code.extend_from_slice(&disp_b.to_le_bytes());
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::Fma => {
+                let (in_b, in_c) = frame.decode_fma_bc();
+                let disp_b_fma = node_disp(in_b as usize);
+                let disp_c_fma = node_disp(in_c as usize);
+                emit_load_xmm0_rbp(code, disp_a);
+                code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                code.extend_from_slice(&disp_b_fma.to_le_bytes());
+                emit_vex_fma213_xmm_rm_rbp(code, 0, 1, disp_c_fma);
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::CmpGt => {
+                emit_load_xmm0_rbp(code, disp_b);
+                code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                code.extend_from_slice(&disp_a.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0xC2, 0xC1, 0x01]);
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::CmpLt => {
+                emit_load_xmm0_rbp(code, disp_a);
+                code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                code.extend_from_slice(&disp_b.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0xC2, 0xC1, 0x01]);
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::CmpEq => {
+                emit_load_xmm0_rbp(code, disp_a);
+                code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                code.extend_from_slice(&disp_b.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0xC2, 0xC1, 0x00]);
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::SelectZero | Opcode::MaskAnd => {
+                emit_load_xmm0_rbp(code, disp_a);
+                code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                code.extend_from_slice(&disp_b.to_le_bytes());
+                code.extend_from_slice(&[0x66, 0x0F, 0x54, 0xC1]);
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::MaskOr => {
+                emit_load_xmm0_rbp(code, disp_a);
+                code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                code.extend_from_slice(&disp_b.to_le_bytes());
+                code.extend_from_slice(&[0x66, 0x0F, 0x56, 0xC1]);
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::Abs => {
+                emit_load_gpr_rbp(code, REG_RAX, disp_a);
+                code.extend_from_slice(&[0x48, 0x0F, 0xBA, 0xF0, 0x3F]);
+                emit_store_rbp_gpr(code, disp, REG_RAX);
+            }
+            Opcode::Sqrt => {
+                code.extend_from_slice(&[0xF2, 0x0F, 0x51, 0x85]);
+                code.extend_from_slice(&disp_a.to_le_bytes());
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::Floor => {
+                emit_load_xmm0_rbp(code, disp_a);
+                code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x09]);
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::Ceil => {
+                emit_load_xmm0_rbp(code, disp_a);
+                code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x0A]);
+                emit_store_xmm0_rbp(code, disp);
+            }
+            Opcode::Ln => emit_x87_ln_slot(code, disp_a, disp),
+            Opcode::Exp => emit_x87_exp_slot(code, disp_a, disp),
+            _ => {}
+        }
+    }
+
+    if !reductions.is_empty() {
+        let emit_scalar_red_accum = |out: &mut Vec<u8>, red_k: usize, spec: ColFuncReduction| {
+            let disp_red_in = node_disp(spec.reduce_input_idx);
+            let acc0 = red_acc_disp(node_count, red_k, 0);
+            let acc4 = red_acc_disp(node_count, red_k, 4);
+            match spec.reduction {
+                AotReduction::Sum => {
+                    out.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x84, 0xD5]);
+                    out.extend_from_slice(&acc0.to_le_bytes());
+                    out.extend_from_slice(&[0xF2, 0x0F, 0x58, 0x85]);
+                    out.extend_from_slice(&disp_red_in.to_le_bytes());
+                    out.extend_from_slice(&[0xF2, 0x0F, 0x11, 0x84, 0xD5]);
+                    out.extend_from_slice(&acc0.to_le_bytes());
+                }
+                AotReduction::Max => {
+                    emit_load_xmm0_rbp(out, disp_red_in);
+                    out.extend_from_slice(&[0xF2, 0x0F, 0x5F, 0x85]);
+                    out.extend_from_slice(&acc4.to_le_bytes());
+                    emit_store_xmm0_rbp(out, acc4);
+                }
+                AotReduction::Min => {
+                    emit_load_xmm0_rbp(out, disp_red_in);
+                    out.extend_from_slice(&[0xF2, 0x0F, 0x5D, 0x85]);
+                    out.extend_from_slice(&acc4.to_le_bytes());
+                    emit_store_xmm0_rbp(out, acc4);
+                }
+            }
+        };
+
+        if let Some(mask_idx) = filter_mask_node {
+            // Uncompacted reductions accumulate unconditionally at lane `rcx & 7`.
+            let has_uncompacted = reductions.iter().any(|r| !r.is_compacted);
+            if has_uncompacted {
+                // mov rdx, rcx; and edx, 7
+                code.extend_from_slice(&[0x48, 0x89, 0xCA, 0x83, 0xE2, 0x07]);
+                for (red_k, &spec) in reductions.iter().enumerate() {
+                    if !spec.is_compacted {
+                        emit_scalar_red_accum(code, red_k, spec);
+                    }
+                }
+            }
+            // Compacted reductions accumulate only when `[rbp + disp_mask] != 0` at lane `r11 & 7`.
+            let has_compacted = reductions.iter().any(|r| r.is_compacted);
+            if has_compacted {
+                let disp_mask = node_disp(mask_idx);
+                emit_load_gpr_rbp(code, REG_RAX, disp_mask);
+                code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]);
+                let jz_skip_patch = code.len() - 4;
+                // mov rdx, r11; and edx, 7; inc r11
+                code.extend_from_slice(&[0x4C, 0x89, 0xDA, 0x83, 0xE2, 0x07, 0x49, 0xFF, 0xC3]);
+                for (red_k, &spec) in reductions.iter().enumerate() {
+                    if spec.is_compacted {
+                        emit_scalar_red_accum(code, red_k, spec);
+                    }
+                }
+                let target = code.len();
+                patch_rel32(code, jz_skip_patch, target)?;
+            }
+        } else {
+            // mov rdx, r11; and edx, 7; inc r11
+            code.extend_from_slice(&[0x4C, 0x89, 0xDA, 0x83, 0xE2, 0x07, 0x49, 0xFF, 0xC3]);
+            for (red_k, &spec) in reductions.iter().enumerate() {
+                emit_scalar_red_accum(code, red_k, spec);
+            }
+        }
+    }
+
+    // inc rcx; jmp loop_top
+    code.extend_from_slice(&[0x48, 0xFF, 0xC1, 0xE9, 0, 0, 0, 0]);
+    let jmp_back_pos = code.len() - 4;
+    patch_rel32(code, jmp_back_pos, loop_top)?;
+
+    let loop_exit_pos = code.len();
+    patch_rel32(code, jae_exit_patch, loop_exit_pos)?;
+
+    // 10. Post-loop horizontal reduction fold matching `stencil_reduce_sum_f64x8` bit-for-bit.
+    for (red_k, spec) in reductions.iter().enumerate() {
+        match spec.reduction {
+            AotReduction::Sum => {
+                let d0 = red_acc_disp(node_count, red_k, 0);
+                let d1 = red_acc_disp(node_count, red_k, 1);
+                let d2 = red_acc_disp(node_count, red_k, 2);
+                let d3 = red_acc_disp(node_count, red_k, 3);
+                let d4 = red_acc_disp(node_count, red_k, 4);
+                let d5 = red_acc_disp(node_count, red_k, 5);
+                let d6 = red_acc_disp(node_count, red_k, 6);
+                let d7 = red_acc_disp(node_count, red_k, 7);
+
+                emit_load_xmm0_rbp(code, d0);
+                code.extend_from_slice(&[0xF2, 0x0F, 0x58, 0x85]);
+                code.extend_from_slice(&d1.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                code.extend_from_slice(&d2.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0x58, 0x8D]);
+                code.extend_from_slice(&d3.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0x58, 0xC1]);
+                code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                code.extend_from_slice(&d4.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0x58, 0x8D]);
+                code.extend_from_slice(&d5.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0x58, 0xC1]);
+                code.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8D]);
+                code.extend_from_slice(&d6.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0x58, 0x8D]);
+                code.extend_from_slice(&d7.to_le_bytes());
+                code.extend_from_slice(&[0xF2, 0x0F, 0x58, 0xC1]);
+            }
+            AotReduction::Max => {
+                emit_load_xmm0_rbp(code, red_acc_disp(node_count, red_k, 4));
+                for lane in 0..4i32 {
+                    let dl = red_acc_disp(node_count, red_k, lane);
+                    code.extend_from_slice(&[0xF2, 0x0F, 0x5F, 0x85]);
+                    code.extend_from_slice(&dl.to_le_bytes());
+                }
+            }
+            AotReduction::Min => {
+                emit_load_xmm0_rbp(code, red_acc_disp(node_count, red_k, 4));
+                for lane in 0..4i32 {
+                    let dl = red_acc_disp(node_count, red_k, lane);
+                    code.extend_from_slice(&[0xF2, 0x0F, 0x5D, 0x85]);
+                    code.extend_from_slice(&dl.to_le_bytes());
+                }
+            }
+        }
+        emit_store_xmm0_rbp(code, node_disp(spec.reduce_idx));
+    }
+
+    // 11. Post-reduction scalar epilogue nodes.
+    for &idx in &post_reduce_nodes {
+        let Some(frame) = unit_nodes.get(idx) else {
+            continue;
+        };
+        emit_col_scalar_node(
+            code,
+            frame,
+            idx,
+            &elems,
+            &used_as_col_scalar,
+            &mut local_node_disp,
+            true,
+        )?;
+    }
+
+    // 12. Epilogue: load return value into `rax`, restore `rsp`, callee-saved GPRs, `r14`, `vzeroupper`, `ret`.
+    if sig.ret_elem.is_some() {
+        if let Some(ret_idx) = return_node {
+            emit_load_gpr_rbp(code, REG_RAX, node_disp(ret_idx));
+            if elems.get(ret_idx).copied() == Some(ElemType::BoolMask)
+                && used_as_col_scalar.get(ret_idx).copied().unwrap_or(false)
+            {
+                code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0]);
+            }
+        }
+    }
+    emit_load_gpr_rbp(code, REG_RSP, -8);
+    for &reg in &[REG_R10, REG_R9, REG_R8, REG_R13, REG_R12, REG_RBX, REG_RBP] {
+        emit_pop_gpr(code, reg);
+    }
+    emit_alu64_ri(code, 0, REG_R14, i64::from(budget_delta_u32));
+    if avx2_vectorized {
+        code.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
+    }
+    code.push(0xC3); // ret
+
+    Ok(avx2_vectorized)
 }
 
 // =========================================================================
@@ -10582,6 +12578,8 @@ fn emit_x86_64_machine_code(
                 | Opcode::RegionEndLease
                 | Opcode::RegionMove
                 | Opcode::RegionDrop
+                | Opcode::RegionColumn
+                | Opcode::RegionColumnStore
                 | Opcode::Func
                 | Opcode::Return
                 | Opcode::Call
@@ -10962,6 +12960,8 @@ fn emit_x86_64_machine_code(
                 | Opcode::RegionEndLease
                 | Opcode::RegionMove
                 | Opcode::RegionDrop
+                | Opcode::RegionColumn
+                | Opcode::RegionColumnStore
                 | Opcode::Func
                 | Opcode::Return
                 | Opcode::Call
@@ -11373,6 +13373,8 @@ fn emit_x86_64_machine_code(
             | Opcode::RegionEndLease
             | Opcode::RegionMove
             | Opcode::RegionDrop
+            | Opcode::RegionColumn
+            | Opcode::RegionColumnStore
             | Opcode::Func
             | Opcode::Return
             | Opcode::Call
@@ -11895,7 +13897,7 @@ const MATH_EXP_C12: usize = 34;
 const MATH_DBL_MIN: usize = 35;
 const MATH_TWO54: usize = 36;
 const MATH_FIFTY_FOUR: usize = 37;
-const MATH_TOTAL_SLOTS: usize = 38;
+const MATH_TOTAL_SLOTS: usize = COLUMNAR_MATH_TOTAL_SLOTS;
 
 const MATH_CONST_TABLE: &[(usize, u64)] = &[
     (MATH_ZERO, 0x0000_0000_0000_0000),
@@ -12434,6 +14436,24 @@ fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {
                     *a = true;
                 }
                 if let Some(b) = live.get_mut(val_node as usize) {
+                    *b = true;
+                }
+            }
+            Opcode::RegionColumn => {
+                if frame.in_b != u32::from(CALL_ARG_SENTINEL) {
+                    if let Some(b) = live.get_mut(frame.in_b as usize) {
+                        *b = true;
+                    }
+                }
+            }
+            Opcode::RegionColumnStore => {
+                let (_slot, len_raw) = frame.decode_in_a_u16_pair();
+                if len_raw != u32::from(CALL_ARG_SENTINEL) {
+                    if let Some(a) = live.get_mut(len_raw as usize) {
+                        *a = true;
+                    }
+                }
+                if let Some(b) = live.get_mut(frame.in_b as usize) {
                     *b = true;
                 }
             }

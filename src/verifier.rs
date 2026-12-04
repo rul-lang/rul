@@ -12,12 +12,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::bytecode::{
-    func_frame_units, ElemType, FuncSigInfo, LinkDirection, LinkMetadata, LinkSymbolKind,
-    NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError,
-    RulProgram, SimdWidth, TokenMode, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE,
-    CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, MAX_CONST_DATA_BYTES,
-    MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
-    MAX_TABLE_ENTRIES,
+    columnar_func_frame_units, func_frame_units, ElemType, FuncSigInfo, LinkDirection,
+    LinkMetadata, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole,
+    RegionState, RulFormatError, RulProgram, SimdWidth, TokenMode, TypeLane, CALL_ARG_SENTINEL,
+    CAP_CLOCK, CAP_DIVERGE, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO,
+    MAX_CONST_DATA_BYTES, MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS,
+    MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
 };
 
 /// Shape and static length inferred in $O(1)$ per node during the single-pass scan.
@@ -32,6 +32,22 @@ pub enum ValueShape {
         /// Upper bound on element count.
         max_len: u32,
         /// Mask node index that produced this compaction.
+        mask_node: u32,
+    },
+    /// A dynamic-length columnar view over a declared region inside a Columnar Kernel `Func`.
+    RegionCol {
+        /// Symbolic length key (`0xFFFF` = full region length, else function-relative `I64` node index).
+        len_key: u16,
+        /// Static upper bound on element count (`<= RegionDecl.max_len`).
+        max_len: u32,
+    },
+    /// A dynamically compacted stream over a `RegionCol` produced by `FilterCompact`.
+    CompactedRegionCol {
+        /// Symbolic length key inherited from the source `RegionCol`.
+        len_key: u16,
+        /// Static upper bound on element count.
+        max_len: u32,
+        /// Function-relative mask node index that produced this compaction.
         mask_node: u32,
     },
 }
@@ -358,6 +374,12 @@ enum ControlKind {
 struct ActiveFunc {
     sig: FuncSigInfo,
     start_node: u32,
+    is_columnar_kernel: bool,
+    has_non_columnar_op: bool,
+    col_len_key: Option<(u16, u32)>,
+    col_written_mask: u64,
+    col_reduction_count: usize,
+    col_has_vec_math: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1060,7 +1082,10 @@ const fn align_up_4096(bytes: u64) -> u64 {
 const fn shape_steps(shape: ValueShape) -> u64 {
     match shape {
         ValueShape::Scalar => 1,
-        ValueShape::Column(len) | ValueShape::Compacted { max_len: len, .. } => {
+        ValueShape::Column(len)
+        | ValueShape::Compacted { max_len: len, .. }
+        | ValueShape::RegionCol { max_len: len, .. }
+        | ValueShape::CompactedRegionCol { max_len: len, .. } => {
             if len == 0 {
                 1
             } else {
@@ -1956,17 +1981,8 @@ fn verify_program_core(
             });
         }
 
-        if let Some(active) = state.current_func {
-            let scope_nodes_so_far = (node_idx - active.start_node) as usize + 1;
-            if scope_nodes_so_far > MAX_FUNC_NODES {
-                return Err(VerifyDiagnostic {
-                    node_idx,
-                    kind: VerifyErrorKind::FunctionTooLarge {
-                        func_id: active.sig.func_id,
-                        node_count: scope_nodes_so_far,
-                    },
-                });
-            }
+        if let Some(active) = state.current_func.as_mut() {
+            check_active_func_frame(node_idx, frame.opcode, active)?;
         }
 
         if frame.schedule.fusion_group > max_fusion_group {
@@ -2002,6 +2018,14 @@ fn verify_program_core(
                     let abs_src = state
                         .current_func
                         .map_or(frame.in_a, |a| a.start_node.saturating_add(frame.in_a));
+                    metas
+                        .get(abs_src as usize)
+                        .map_or(1, |m| shape_steps(m.shape))
+                }
+                Opcode::RegionColumnStore => {
+                    let abs_src = state
+                        .current_func
+                        .map_or(frame.in_b, |a| a.start_node.saturating_add(frame.in_b));
                     metas
                         .get(abs_src as usize)
                         .map_or(1, |m| shape_steps(m.shape))
@@ -2750,6 +2774,35 @@ fn unify_elementwise_shapes(
                 mask_node: mb,
             },
         ) if a == b && ma == mb => Ok(left),
+        (
+            ValueShape::RegionCol {
+                len_key: la,
+                max_len: ma,
+            },
+            ValueShape::RegionCol {
+                len_key: lb,
+                max_len: mb,
+            },
+        ) if la == lb => Ok(ValueShape::RegionCol {
+            len_key: la,
+            max_len: ma.min(mb),
+        }),
+        (
+            ValueShape::CompactedRegionCol {
+                len_key: la,
+                max_len: ma,
+                mask_node: mask_a,
+            },
+            ValueShape::CompactedRegionCol {
+                len_key: lb,
+                max_len: mb,
+                mask_node: mask_b,
+            },
+        ) if la == lb && mask_a == mask_b => Ok(ValueShape::CompactedRegionCol {
+            len_key: la,
+            max_len: ma.min(mb),
+            mask_node: mask_a,
+        }),
         _ => Err(VerifyDiagnostic {
             node_idx,
             kind: VerifyErrorKind::ShapeMismatch { left, right },
@@ -2848,6 +2901,362 @@ fn verify_const_data_index_proof(
         return Err(err(proof.bound_hi));
     }
     Ok(())
+}
+
+fn check_active_func_frame(
+    node_idx: u32,
+    opcode: Opcode,
+    active: &mut ActiveFunc,
+) -> Result<(), VerifyDiagnostic> {
+    let scope_nodes_so_far = (node_idx - active.start_node) as usize + 1;
+    if scope_nodes_so_far > MAX_FUNC_NODES {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::FunctionTooLarge {
+                func_id: active.sig.func_id,
+                node_count: scope_nodes_so_far,
+            },
+        });
+    }
+    let is_forbidden_in_columnar_kernel = matches!(
+        opcode,
+        Opcode::Block
+            | Opcode::Loop
+            | Opcode::If
+            | Opcode::Else
+            | Opcode::Br
+            | Opcode::BrIf
+            | Opcode::BrTable
+            | Opcode::Call
+            | Opcode::CallArg
+            | Opcode::CallIndirect
+            | Opcode::RegionNew
+            | Opcode::RegionGrow
+            | Opcode::RegionLoad
+            | Opcode::RegionStore
+            | Opcode::RegionFree
+            | Opcode::RegionLease
+            | Opcode::RegionEndLease
+            | Opcode::RegionMove
+            | Opcode::RegionDrop
+            | Opcode::ConstDataLen
+            | Opcode::ConstDataLoad
+            | Opcode::ArenaInput
+            | Opcode::ArenaSlice
+            | Opcode::ArenaMutate
+            | Opcode::Gather
+            | Opcode::RingEnqueue
+    ) || opcode.is_sys_op();
+    if is_forbidden_in_columnar_kernel {
+        if active.is_columnar_kernel {
+            return Err(VerifyDiagnostic {
+                node_idx,
+                kind: VerifyErrorKind::InvalidControlFlow(
+                    "Columnar Kernel Func cannot mix RegionColumn/RegionColumnStore with structured control-flow, call, syscall, or region-resize/scalar-access opcodes",
+                ),
+            });
+        }
+        active.has_non_columnar_op = true;
+    }
+    if matches!(
+        opcode,
+        Opcode::ReduceSum | Opcode::ReduceMax | Opcode::ReduceMin
+    ) {
+        active.col_reduction_count = active.col_reduction_count.saturating_add(1);
+    }
+    if matches!(opcode, Opcode::Ln | Opcode::Exp) {
+        active.col_has_vec_math = true;
+    }
+    Ok(())
+}
+
+fn verify_region_column(
+    frame: &NodeFrame,
+    node_idx: u32,
+    metas: &[NodeMeta],
+    state: &mut VerifierState,
+) -> Result<NodeMeta, VerifyDiagnostic> {
+    require_pure_token(node_idx, frame)?;
+    if frame.proof_idx != 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidControlFlow("RegionColumn requires proof_idx == 0"),
+        });
+    }
+    let active = state.current_func.ok_or(VerifyDiagnostic {
+        node_idx,
+        kind: VerifyErrorKind::InvalidControlFlow(
+            "RegionColumn is only permitted inside a Func scope",
+        ),
+    })?;
+    if active.has_non_columnar_op {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidControlFlow(
+                "Columnar Kernel Func cannot mix RegionColumn/RegionColumnStore with structured control-flow, call, syscall, or region-resize/scalar-access opcodes",
+            ),
+        });
+    }
+    let decl = lookup_region_decl(node_idx, frame.in_a, &state.regions)?;
+    check_region_in_footprint(node_idx, decl.slot, state)?;
+    if !matches!(decl.elem, ElemType::F64 | ElemType::BoolMask) {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::ElementTypeMismatch {
+                expected: ElemType::F64,
+                actual: decl.elem,
+            },
+        });
+    }
+    if frame.type_lane.elem != decl.elem {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::ElementTypeMismatch {
+                expected: decl.elem,
+                actual: frame.type_lane.elem,
+            },
+        });
+    }
+    if !matches!(frame.type_lane.width, SimdWidth::Lane4 | SimdWidth::Lane8) {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::ShapeMismatch {
+                left: ValueShape::RegionCol {
+                    len_key: CALL_ARG_SENTINEL,
+                    max_len: decl.max_len,
+                },
+                right: ValueShape::Scalar,
+            },
+        });
+    }
+    check_region_read(node_idx, decl.slot, state)?;
+    let len_key = if frame.in_b == u32::from(CALL_ARG_SENTINEL) {
+        CALL_ARG_SENTINEL
+    } else {
+        let len_meta = get_prior_meta(node_idx, frame.in_b, metas, state)?;
+        if len_meta.elem != ElemType::I64 {
+            return Err(VerifyDiagnostic {
+                node_idx,
+                kind: VerifyErrorKind::ElementTypeMismatch {
+                    expected: ElemType::I64,
+                    actual: len_meta.elem,
+                },
+            });
+        }
+        if len_meta.shape != ValueShape::Scalar {
+            return Err(VerifyDiagnostic {
+                node_idx,
+                kind: VerifyErrorKind::ShapeMismatch {
+                    left: ValueShape::Scalar,
+                    right: len_meta.shape,
+                },
+            });
+        }
+        u16::try_from(frame.in_b).map_err(|_e| VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidControlFlow(
+                "RegionColumn len_node index exceeds u16::MAX",
+            ),
+        })?
+    };
+    if (active.col_written_mask & (1u64 << decl.slot)) != 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidControlFlow(
+                "RegionColumn cannot read a region slot already written by RegionColumnStore in the same kernel",
+            ),
+        });
+    }
+    if let Some((existing_key, existing_max)) = active.col_len_key {
+        if existing_key != len_key {
+            return Err(VerifyDiagnostic {
+                node_idx,
+                kind: VerifyErrorKind::ShapeMismatch {
+                    left: ValueShape::RegionCol {
+                        len_key: existing_key,
+                        max_len: existing_max,
+                    },
+                    right: ValueShape::RegionCol {
+                        len_key,
+                        max_len: decl.max_len,
+                    },
+                },
+            });
+        }
+    }
+    if let Some(active_mut) = state.current_func.as_mut() {
+        active_mut.is_columnar_kernel = true;
+        if active_mut.col_len_key.is_none() {
+            active_mut.col_len_key = Some((len_key, decl.max_len));
+        }
+    }
+    state.has_unproven_region_access = true;
+    Ok(NodeMeta::value(
+        ValueShape::RegionCol {
+            len_key,
+            max_len: decl.max_len,
+        },
+        decl.elem,
+        None,
+    ))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass O(N) RegionColumnStore ownership, shape, and aliasing verifier"
+)]
+fn verify_region_column_store(
+    frame: &NodeFrame,
+    node_idx: u32,
+    metas: &[NodeMeta],
+    state: &mut VerifierState,
+) -> Result<NodeMeta, VerifyDiagnostic> {
+    require_pure_token(node_idx, frame)?;
+    if frame.proof_idx != 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidControlFlow("RegionColumnStore requires proof_idx == 0"),
+        });
+    }
+    let active = state.current_func.ok_or(VerifyDiagnostic {
+        node_idx,
+        kind: VerifyErrorKind::InvalidControlFlow(
+            "RegionColumnStore is only permitted inside a Func scope",
+        ),
+    })?;
+    if active.has_non_columnar_op {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidControlFlow(
+                "Columnar Kernel Func cannot mix RegionColumn/RegionColumnStore with structured control-flow, call, syscall, or region-resize/scalar-access opcodes",
+            ),
+        });
+    }
+    let (slot_raw, len_raw) = frame.decode_in_a_u16_pair();
+    let decl = lookup_region_decl(node_idx, slot_raw, &state.regions)?;
+    check_region_in_footprint(node_idx, decl.slot, state)?;
+    if !matches!(decl.elem, ElemType::F64 | ElemType::BoolMask) {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::ElementTypeMismatch {
+                expected: ElemType::F64,
+                actual: decl.elem,
+            },
+        });
+    }
+    check_region_mutate(node_idx, decl.slot, state)?;
+    let len_key = if len_raw == u32::from(CALL_ARG_SENTINEL) {
+        CALL_ARG_SENTINEL
+    } else {
+        let len_meta = get_prior_meta(node_idx, len_raw, metas, state)?;
+        if len_meta.elem != ElemType::I64 {
+            return Err(VerifyDiagnostic {
+                node_idx,
+                kind: VerifyErrorKind::ElementTypeMismatch {
+                    expected: ElemType::I64,
+                    actual: len_meta.elem,
+                },
+            });
+        }
+        if len_meta.shape != ValueShape::Scalar {
+            return Err(VerifyDiagnostic {
+                node_idx,
+                kind: VerifyErrorKind::ShapeMismatch {
+                    left: ValueShape::Scalar,
+                    right: len_meta.shape,
+                },
+            });
+        }
+        u16::try_from(len_raw).map_err(|_e| VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidControlFlow(
+                "RegionColumnStore len_node index exceeds u16::MAX",
+            ),
+        })?
+    };
+    let val_meta = get_prior_meta(node_idx, frame.in_b, metas, state)?;
+    if val_meta.elem != decl.elem {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::ElementTypeMismatch {
+                expected: decl.elem,
+                actual: val_meta.elem,
+            },
+        });
+    }
+    if frame.type_lane.elem != decl.elem {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::ElementTypeMismatch {
+                expected: decl.elem,
+                actual: frame.type_lane.elem,
+            },
+        });
+    }
+    if !matches!(frame.type_lane.width, SimdWidth::Lane4 | SimdWidth::Lane8) {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::ShapeMismatch {
+                left: ValueShape::RegionCol {
+                    len_key,
+                    max_len: decl.max_len,
+                },
+                right: ValueShape::Scalar,
+            },
+        });
+    }
+    match val_meta.shape {
+        ValueShape::RegionCol {
+            len_key: val_len_key,
+            ..
+        } if val_len_key == len_key => {}
+        other => {
+            return Err(VerifyDiagnostic {
+                node_idx,
+                kind: VerifyErrorKind::ShapeMismatch {
+                    left: ValueShape::RegionCol {
+                        len_key,
+                        max_len: decl.max_len,
+                    },
+                    right: other,
+                },
+            });
+        }
+    }
+    if let Some((existing_key, existing_max)) = active.col_len_key {
+        if existing_key != len_key {
+            return Err(VerifyDiagnostic {
+                node_idx,
+                kind: VerifyErrorKind::ShapeMismatch {
+                    left: ValueShape::RegionCol {
+                        len_key: existing_key,
+                        max_len: existing_max,
+                    },
+                    right: ValueShape::RegionCol {
+                        len_key,
+                        max_len: decl.max_len,
+                    },
+                },
+            });
+        }
+    }
+    if (active.col_written_mask & (1u64 << decl.slot)) != 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidControlFlow(
+                "RegionColumnStore cannot write the same region slot more than once in the same kernel",
+            ),
+        });
+    }
+    if let Some(active_mut) = state.current_func.as_mut() {
+        active_mut.is_columnar_kernel = true;
+        active_mut.col_written_mask |= 1u64 << decl.slot;
+        if active_mut.col_len_key.is_none() {
+            active_mut.col_len_key = Some((len_key, decl.max_len));
+        }
+    }
+    state.has_unproven_region_access = true;
+    Ok(NodeMeta::VOID)
 }
 
 #[expect(
@@ -3660,18 +4069,27 @@ fn verify_node_semantics(
                 });
             }
             let unified = unify_elementwise_shapes(node_idx, mask_meta.shape, val_meta.shape)?;
-            let max_len = match unified {
-                ValueShape::Column(n) | ValueShape::Compacted { max_len: n, .. } => n,
-                ValueShape::Scalar => 1,
-            };
-            Ok(NodeMeta::value(
-                ValueShape::Compacted {
+            let out_shape = match unified {
+                ValueShape::Column(n) | ValueShape::Compacted { max_len: n, .. } => {
+                    ValueShape::Compacted {
+                        max_len: n,
+                        mask_node: frame.in_a,
+                    }
+                }
+                ValueShape::RegionCol { len_key, max_len }
+                | ValueShape::CompactedRegionCol {
+                    len_key, max_len, ..
+                } => ValueShape::CompactedRegionCol {
+                    len_key,
                     max_len,
                     mask_node: frame.in_a,
                 },
-                val_meta.elem,
-                None,
-            ))
+                ValueShape::Scalar => ValueShape::Compacted {
+                    max_len: 1,
+                    mask_node: frame.in_a,
+                },
+            };
+            Ok(NodeMeta::value(out_shape, val_meta.elem, None))
         }
         Opcode::ReduceSum | Opcode::ReduceMax | Opcode::ReduceMin => {
             let src_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
@@ -4373,7 +4791,19 @@ fn verify_node_semantics(
                         }
                     }
                     let func_node_count = (node_idx - start_node) as usize + 1;
-                    let frame_units = func_frame_units(func_node_count);
+                    let frame_units = if let Some(active) = state.current_func {
+                        if active.is_columnar_kernel {
+                            columnar_func_frame_units(
+                                func_node_count,
+                                active.col_reduction_count,
+                                active.col_has_vec_math,
+                            )
+                        } else {
+                            func_frame_units(func_node_count)
+                        }
+                    } else {
+                        func_frame_units(func_node_count)
+                    };
                     let max_call_depth = 1u32.saturating_add(state.cur_max_callee_depth);
                     let max_stack_units =
                         frame_units.saturating_add(state.cur_max_callee_stack_units);
@@ -5169,6 +5599,8 @@ fn verify_node_semantics(
             }
             Ok(NodeMeta::VOID)
         }
+        Opcode::RegionColumn => verify_region_column(frame, node_idx, metas, state),
+        Opcode::RegionColumnStore => verify_region_column_store(frame, node_idx, metas, state),
         Opcode::Func => {
             require_pure_token(node_idx, frame)?;
             if frame.proof_idx != 0 {
@@ -5277,6 +5709,12 @@ fn verify_node_semantics(
             state.current_func = Some(ActiveFunc {
                 sig,
                 start_node: node_idx,
+                is_columnar_kernel: false,
+                has_non_columnar_op: false,
+                col_len_key: None,
+                col_written_mask: 0,
+                col_reduction_count: 0,
+                col_has_vec_math: false,
             });
             state.next_func_id =
                 advance_next_func_id(expected_id.saturating_add(1), &state.imported_funcs);

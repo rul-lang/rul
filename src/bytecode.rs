@@ -59,6 +59,9 @@ pub const MAX_LINK_NAME_LEN: usize = 128;
 /// Maximum permitted number of table entries in a [`ProofRuleKind::BrTableSpec`] or [`ProofRuleKind::CallTable`].
 pub const MAX_TABLE_ENTRIES: u32 = 4096;
 
+/// Number of 32-byte AVX2 transcendental math constant & scratch slots (`Ln`/`Exp`) in a columnar stack frame.
+pub const COLUMNAR_MATH_TOTAL_SLOTS: usize = 38;
+
 /// Computes the ISA-defined stack budget in 8-byte frame units for a function spanning `node_count` nodes.
 #[must_use]
 pub const fn func_frame_units(node_count: usize) -> u32 {
@@ -68,6 +71,39 @@ pub const fn func_frame_units(node_count: usize) -> u32 {
     )]
     let count_u32 = node_count as u32;
     72_u32.saturating_add(count_u32)
+}
+
+/// Computes the exact worst-case stack budget in 8-byte frame units for a Columnar Kernel `Func`
+/// (which aligns `rsp` to 32 bytes and allocates 32-byte AVX2 `YMM` node slots, 64-byte 8-lane
+/// reduction accumulators, and optional `COLUMNAR_MATH_TOTAL_SLOTS * 32` math slots).
+#[must_use]
+pub const fn columnar_func_frame_units(
+    node_count: usize,
+    reduction_count: usize,
+    has_vec_math: bool,
+) -> u32 {
+    let math_bytes = if has_vec_math {
+        COLUMNAR_MATH_TOTAL_SLOTS.saturating_mul(32)
+    } else {
+        0
+    };
+    let raw_frame = 128usize
+        .saturating_add(node_count.saturating_mul(32))
+        .saturating_add(reduction_count.saturating_mul(64))
+        .saturating_add(math_bytes);
+    let aligned_frame = raw_frame.div_ceil(32).saturating_mul(32);
+    // 8B return address + 7 * 8B saved GPRs + up to 24B 32-byte alignment padding = 88B.
+    let total_bytes = aligned_frame.saturating_add(88);
+    let units = total_bytes.div_ceil(8);
+    let base = func_frame_units(node_count) as usize;
+    let final_units = if units > base { units } else { base };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "verified columnar kernel frames fit well within u32 stack units"
+    )]
+    {
+        final_units as u32
+    }
 }
 
 /// Capability bit: Pure compute only (no external I/O allowed).
@@ -320,6 +356,10 @@ pub enum Opcode {
     RegionMove = 0x68,
     /// Unmap and drop a declared region (`in_a = slot`, `in_b = 0`; `Owned -> Moved`; requires `Plain` role and `min_len == 0`; void).
     RegionDrop = 0x69,
+    /// Zero-copy columnar view of a declared `F64`/`BoolMask` region inside a Columnar Kernel `Func` (`in_a = slot`, `in_b = len_node_or_0xFFFF`).
+    RegionColumn = 0x6A,
+    /// In-place columnar write to an `Owned` `F64`/`BoolMask` region inside a Columnar Kernel `Func` (`in_a = (slot, len_node_or_0xFFFF)`, `in_b = col_val_node`; void).
+    RegionColumnStore = 0x6B,
     /// Query user argument count (`argc - 1 >= 0`, excluding `argv[0]`; `in_a = 0`, `in_b = 0`; yields `I64`; requires [`CAP_STDIO`]).
     SysArgc = 0x70,
     /// Copy user argument `idx` into a `U8` region slice (`in_a = (arg_idx_node, dst_slot)`, `in_b = (dst_off_node, max_len_node)`; yields `I64`; requires [`CAP_STDIO`]).
@@ -439,6 +479,8 @@ impl Opcode {
             0x67 => Ok(Self::RegionEndLease),
             0x68 => Ok(Self::RegionMove),
             0x69 => Ok(Self::RegionDrop),
+            0x6A => Ok(Self::RegionColumn),
+            0x6B => Ok(Self::RegionColumnStore),
             0x70 => Ok(Self::SysArgc),
             0x71 => Ok(Self::SysArgv),
             0x72 => Ok(Self::SysOpenAt),
@@ -507,6 +549,8 @@ impl Opcode {
                 | Self::RegionEndLease
                 | Self::RegionMove
                 | Self::RegionDrop
+                | Self::RegionColumn
+                | Self::RegionColumnStore
                 | Self::SysArgc
                 | Self::SysArgv
                 | Self::SysOpenAt
@@ -591,6 +635,8 @@ impl Opcode {
                 | Self::RegionEndLease
                 | Self::RegionMove
                 | Self::RegionDrop
+                | Self::RegionColumn
+                | Self::RegionColumnStore
         )
     }
 }
@@ -1167,7 +1213,7 @@ impl ProofEntry {
 
     /// Decodes `(ElemType, RegionRole)` from a [`ProofRuleKind::RegionDecl`] `witness_node` field.
     ///
-    /// Returns `None` if upper bits are non-zero, the element type is not in `{F64, I64, U8}`, or the role is unknown.
+    /// Returns `None` if upper bits are non-zero, the element type is not in `{F64, I64, BoolMask, U8}`, or the role is unknown.
     #[must_use]
     pub const fn decode_region_decl_witness(witness_node: u32) -> Option<(ElemType, RegionRole)> {
         if (witness_node >> 16) != 0 {
@@ -1176,6 +1222,7 @@ impl ProofEntry {
         let elem = match (witness_node & 0xFF) as u8 {
             0x1 => ElemType::F64,
             0x2 => ElemType::I64,
+            0x3 => ElemType::BoolMask,
             0x5 => ElemType::U8,
             _ => return None,
         };

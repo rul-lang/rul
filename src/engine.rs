@@ -22,11 +22,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bytecode::{
-    func_frame_units, ElemType, ExecPolicy, FuncSigInfo, NodeFrame, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RulProgram, ScheduleHint, ALLOWED_EPOLL_CREATE_FLAGS,
-    ALLOWED_EPOLL_EVENTS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
-    CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, MAX_CALL_DEPTH,
-    MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_AF_INET, SYS_AF_INET6, SYS_AT_FDCWD,
+    columnar_func_frame_units, func_frame_units, ElemType, ExecPolicy, FuncSigInfo, NodeFrame,
+    Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, ScheduleHint,
+    ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
+    ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
+    MAX_CALL_DEPTH, MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_AF_INET, SYS_AF_INET6, SYS_AT_FDCWD,
     SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME, SYS_EPOLLERR, SYS_EPOLLHUP,
     SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS,
     SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_NONBLOCK,
@@ -618,6 +618,24 @@ pub fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {
                     *a = true;
                 }
                 if let Some(b) = live.get_mut(val_node as usize) {
+                    *b = true;
+                }
+            }
+            Opcode::RegionColumn => {
+                if frame.in_b != u32::from(CALL_ARG_SENTINEL) {
+                    if let Some(b) = live.get_mut(frame.in_b as usize) {
+                        *b = true;
+                    }
+                }
+            }
+            Opcode::RegionColumnStore => {
+                let (_slot, len_raw) = frame.decode_in_a_u16_pair();
+                if len_raw != u32::from(CALL_ARG_SENTINEL) {
+                    if let Some(a) = live.get_mut(len_raw as usize) {
+                        *a = true;
+                    }
+                }
+                if let Some(b) = live.get_mut(frame.in_b as usize) {
                     *b = true;
                 }
             }
@@ -2911,6 +2929,7 @@ enum RegionStorage {
     U8(Vec<u8>),
     I64(Vec<i64>),
     F64(Vec<f64>),
+    BoolMask(Vec<bool>),
 }
 
 impl RegionStorage {
@@ -2937,7 +2956,13 @@ impl RegionStorage {
                 v.resize(len, 0.0);
                 Ok(Self::F64(v))
             }
-            ElemType::BoolMask => Err(ExecError::RegionAllocationFailed { slot }),
+            ElemType::BoolMask => {
+                let mut v = Vec::new();
+                v.try_reserve_exact(len)
+                    .map_err(|_e| ExecError::RegionAllocationFailed { slot })?;
+                v.resize(len, false);
+                Ok(Self::BoolMask(v))
+            }
         }
     }
 
@@ -2954,6 +2979,7 @@ impl RegionStorage {
             Self::U8(v) => v.len(),
             Self::I64(v) => v.len(),
             Self::F64(v) => v.len(),
+            Self::BoolMask(v) => v.len(),
         }
     }
 
@@ -2992,6 +3018,17 @@ impl RegionStorage {
                     v.resize(new_len, 0.0);
                 }
             }
+            Self::BoolMask(v) => {
+                if new_len > v.capacity() {
+                    *v = Vec::new();
+                    v.try_reserve_exact(new_len)
+                        .map_err(|_e| ExecError::RegionAllocationFailed { slot })?;
+                    v.resize(new_len, false);
+                } else {
+                    v.clear();
+                    v.resize(new_len, false);
+                }
+            }
         }
         Ok(())
     }
@@ -3013,6 +3050,11 @@ impl RegionStorage {
                     .map_err(|_e| ExecError::RegionAllocationFailed { slot })?;
                 v.resize(v.len() + add_len, 0.0);
             }
+            Self::BoolMask(v) => {
+                v.try_reserve(add_len)
+                    .map_err(|_e| ExecError::RegionAllocationFailed { slot })?;
+                v.resize(v.len() + add_len, false);
+            }
         }
         Ok(())
     }
@@ -3028,6 +3070,10 @@ impl RegionStorage {
                 v.shrink_to_fit();
             }
             Self::F64(v) => {
+                v.clear();
+                v.shrink_to_fit();
+            }
+            Self::BoolMask(v) => {
                 v.clear();
                 v.shrink_to_fit();
             }
@@ -3061,6 +3107,7 @@ fn move_tier0_region_storage(
             RegionStorage::U8(_) => RegionStorage::U8(Vec::new()),
             RegionStorage::I64(_) => RegionStorage::I64(Vec::new()),
             RegionStorage::F64(_) => RegionStorage::F64(Vec::new()),
+            RegionStorage::BoolMask(_) => RegionStorage::BoolMask(Vec::new()),
         };
         std::mem::replace(&mut src_reg.storage, empty)
     };
@@ -3125,7 +3172,7 @@ fn take_output_region_bytes(
             .and_then(Option::as_mut)
             .and_then(|r| match &mut r.storage {
                 RegionStorage::U8(v) => Some(std::mem::take(v)),
-                RegionStorage::I64(_) | RegionStorage::F64(_) => None,
+                RegionStorage::I64(_) | RegionStorage::F64(_) | RegionStorage::BoolMask(_) => None,
             })
     })
 }
@@ -3327,14 +3374,17 @@ fn select_br_table_header(
 
 #[derive(Debug, Clone, Copy)]
 struct Tier0FuncMeta {
+    func_id: usize,
     start: usize,
     end: usize,
     node_count: usize,
     frame_units: u32,
     sig: FuncSigInfo,
+    columnar_len_key: u16,
 }
 
 struct Tier0Activation<'a> {
+    func_id: usize,
     func_start: usize,
     func_end: usize,
     frame_units: u32,
@@ -3344,6 +3394,7 @@ struct Tier0Activation<'a> {
     locals: [EvalValue<'a>; 64],
     loop_fuel: Vec<u32>,
     pending_call_args: Option<(u32, u32)>,
+    columnar_len: Option<usize>,
 }
 
 enum FuncStepAction<'a> {
@@ -3506,6 +3557,7 @@ fn eval_functions_tier0<'a>(
     }
 
     let mut funcs: Vec<Tier0FuncMeta> = Vec::with_capacity(func_count);
+    let mut func_columnar_slots: Vec<Vec<(u16, u32)>> = Vec::with_capacity(func_count);
     for fid in 0..func_count {
         let start = func_starts
             .get(fid)
@@ -3521,13 +3573,68 @@ fn eval_functions_tier0<'a>(
             .flatten()
             .ok_or(ExecError::InvalidOperandState(0))?;
         let node_count = end.saturating_sub(start).saturating_add(1);
+        let mut is_columnar = false;
+        let mut columnar_len_key = CALL_ARG_SENTINEL;
+        let mut seen_slots_mask = 0u64;
+        let mut col_slots: Vec<(u16, u32)> = Vec::new();
+        let mut red_count = 0usize;
+        let mut has_vec_math = false;
+        for (rel, nf) in program
+            .nodes
+            .get(start..=end)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let abs_idx = u32::try_from(start.saturating_add(rel)).unwrap_or(u32::MAX);
+            match nf.opcode {
+                Opcode::RegionColumn => {
+                    is_columnar = true;
+                    columnar_len_key = u16::try_from(nf.in_b).unwrap_or(CALL_ARG_SENTINEL);
+                    let slot = u16::try_from(nf.in_a).unwrap_or(0);
+                    if usize::from(slot) < MAX_REGION_SLOTS
+                        && (seen_slots_mask & (1u64 << slot)) == 0
+                    {
+                        seen_slots_mask |= 1u64 << slot;
+                        col_slots.push((slot, abs_idx));
+                    }
+                }
+                Opcode::RegionColumnStore => {
+                    is_columnar = true;
+                    let (slot_raw, len_raw) = nf.decode_in_a_u16_pair();
+                    columnar_len_key = u16::try_from(len_raw).unwrap_or(CALL_ARG_SENTINEL);
+                    let slot = u16::try_from(slot_raw).unwrap_or(0);
+                    if usize::from(slot) < MAX_REGION_SLOTS
+                        && (seen_slots_mask & (1u64 << slot)) == 0
+                    {
+                        seen_slots_mask |= 1u64 << slot;
+                        col_slots.push((slot, abs_idx));
+                    }
+                }
+                Opcode::ReduceSum | Opcode::ReduceMax | Opcode::ReduceMin => {
+                    red_count = red_count.saturating_add(1);
+                }
+                Opcode::Ln | Opcode::Exp => {
+                    has_vec_math = true;
+                }
+                _ => {}
+            }
+        }
+        let frame_units = if is_columnar {
+            columnar_func_frame_units(node_count, red_count, has_vec_math)
+        } else {
+            func_frame_units(node_count)
+        };
         funcs.push(Tier0FuncMeta {
+            func_id: fid,
             start,
             end,
             node_count,
-            frame_units: func_frame_units(node_count),
+            frame_units,
             sig,
+            columnar_len_key,
         });
+        func_columnar_slots.push(col_slots);
     }
 
     let entry_id = func_count
@@ -3586,6 +3693,7 @@ fn eval_functions_tier0<'a>(
             }
         }
         call_stack.push(Tier0Activation {
+            func_id: meta.func_id,
             func_start: meta.start,
             func_end: meta.end,
             frame_units: meta.frame_units,
@@ -3595,6 +3703,7 @@ fn eval_functions_tier0<'a>(
             locals,
             loop_fuel,
             pending_call_args: None,
+            columnar_len: None,
         });
         Ok(())
     };
@@ -4112,6 +4221,9 @@ fn eval_functions_tier0<'a>(
                             v.get(idx_usize).copied().map(EvalValue::ScalarI64)
                         }
                         RegionStorage::F64(v) => v.get(idx_usize).copied().map(EvalValue::Scalar),
+                        RegionStorage::BoolMask(v) => {
+                            v.get(idx_usize).copied().map(EvalValue::ScalarMask)
+                        }
                     }
                     .ok_or(ExecError::RegionBoundsOutOfRange {
                         node_idx,
@@ -4189,6 +4301,17 @@ fn eval_functions_tier0<'a>(
                                     })?;
                             *dst = x;
                         }
+                        (RegionStorage::BoolMask(v), EvalValue::ScalarMask(b)) => {
+                            let dst =
+                                v.get_mut(idx_usize)
+                                    .ok_or(ExecError::RegionBoundsOutOfRange {
+                                        node_idx,
+                                        slot: frame.in_a,
+                                        index: idx_i64,
+                                        len,
+                                    })?;
+                            *dst = b;
+                        }
                         _ => return Err(ExecError::InvalidOperandState(node_idx)),
                     }
                     act.pc += 1;
@@ -4210,6 +4333,120 @@ fn eval_functions_tier0<'a>(
                 }
                 Opcode::RegionMove => {
                     move_tier0_region_storage(&mut regions, frame.in_a, frame.in_b)?;
+                    act.pc += 1;
+                    FuncStepAction::Continue
+                }
+                Opcode::RegionColumn => {
+                    let kernel_len = ensure_tier0_columnar_bounds(
+                        act,
+                        &funcs,
+                        &func_columnar_slots,
+                        &regions,
+                        node_idx,
+                    )?;
+                    let slot_idx = frame.in_a as usize;
+                    let region = regions
+                        .get(slot_idx)
+                        .and_then(Option::as_ref)
+                        .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_a })?;
+                    let loaded = match &region.storage {
+                        RegionStorage::F64(v) => {
+                            let sub =
+                                v.get(..kernel_len)
+                                    .ok_or(ExecError::RegionBoundsOutOfRange {
+                                        node_idx,
+                                        slot: frame.in_a,
+                                        index: i64::try_from(kernel_len).unwrap_or(i64::MAX),
+                                        len: v.len(),
+                                    })?;
+                            intermediate_bytes =
+                                intermediate_bytes.saturating_add(kernel_len.saturating_mul(8));
+                            EvalValue::ColumnF64(Cow::Owned(sub.to_vec()))
+                        }
+                        RegionStorage::BoolMask(v) => {
+                            let sub =
+                                v.get(..kernel_len)
+                                    .ok_or(ExecError::RegionBoundsOutOfRange {
+                                        node_idx,
+                                        slot: frame.in_a,
+                                        index: i64::try_from(kernel_len).unwrap_or(i64::MAX),
+                                        len: v.len(),
+                                    })?;
+                            intermediate_bytes = intermediate_bytes.saturating_add(kernel_len);
+                            EvalValue::ColumnMask(sub.to_vec())
+                        }
+                        _ => return Err(ExecError::InvalidOperandState(node_idx)),
+                    };
+                    let slot = act
+                        .values
+                        .get_mut(rel_pc)
+                        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                    *slot = loaded;
+                    act.pc += 1;
+                    FuncStepAction::Continue
+                }
+                Opcode::RegionColumnStore => {
+                    let kernel_len = ensure_tier0_columnar_bounds(
+                        act,
+                        &funcs,
+                        &func_columnar_slots,
+                        &regions,
+                        node_idx,
+                    )?;
+                    let (slot_raw, _) = frame.decode_in_a_u16_pair();
+                    let slot_idx = slot_raw as usize;
+                    let val = act
+                        .values
+                        .get(frame.in_b as usize)
+                        .cloned()
+                        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                    let region = regions
+                        .get_mut(slot_idx)
+                        .and_then(Option::as_mut)
+                        .ok_or(ExecError::RegionAllocationFailed { slot: slot_raw })?;
+                    match (&mut region.storage, val) {
+                        (RegionStorage::F64(dst), EvalValue::ColumnF64(src)) => {
+                            let len = dst.len();
+                            if src.len() != kernel_len {
+                                return Err(ExecError::RegionBoundsOutOfRange {
+                                    node_idx,
+                                    slot: slot_raw,
+                                    index: i64::try_from(src.len()).unwrap_or(i64::MAX),
+                                    len,
+                                });
+                            }
+                            let dst_slice = dst.get_mut(..kernel_len).ok_or(
+                                ExecError::RegionBoundsOutOfRange {
+                                    node_idx,
+                                    slot: slot_raw,
+                                    index: i64::try_from(kernel_len).unwrap_or(i64::MAX),
+                                    len,
+                                },
+                            )?;
+                            dst_slice.copy_from_slice(&src);
+                        }
+                        (RegionStorage::BoolMask(dst), EvalValue::ColumnMask(src)) => {
+                            let len = dst.len();
+                            if src.len() != kernel_len {
+                                return Err(ExecError::RegionBoundsOutOfRange {
+                                    node_idx,
+                                    slot: slot_raw,
+                                    index: i64::try_from(src.len()).unwrap_or(i64::MAX),
+                                    len,
+                                });
+                            }
+                            let dst_slice = dst.get_mut(..kernel_len).ok_or(
+                                ExecError::RegionBoundsOutOfRange {
+                                    node_idx,
+                                    slot: slot_raw,
+                                    index: i64::try_from(kernel_len).unwrap_or(i64::MAX),
+                                    len,
+                                },
+                            )?;
+                            dst_slice.copy_from_slice(&src);
+                        }
+                        _ => return Err(ExecError::InvalidOperandState(node_idx)),
+                    }
                     act.pc += 1;
                     FuncStepAction::Continue
                 }
@@ -4331,6 +4568,94 @@ fn eval_functions_tier0<'a>(
     }
     let output_bytes = take_output_region_bytes(&mut regions, output_region_slot);
     Ok((out_values, intermediate_bytes, output_bytes, None))
+}
+
+fn ensure_tier0_columnar_bounds(
+    act: &mut Tier0Activation<'_>,
+    funcs: &[Tier0FuncMeta],
+    func_columnar_slots: &[Vec<(u16, u32)>],
+    regions: &[Option<Tier0Region>; MAX_REGION_SLOTS],
+    node_idx: u32,
+) -> Result<usize, ExecError> {
+    if let Some(len) = act.columnar_len {
+        return Ok(len);
+    }
+    let meta = funcs
+        .get(act.func_id)
+        .copied()
+        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+    let slots = func_columnar_slots
+        .get(act.func_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let &(first_slot, first_node) = slots
+        .first()
+        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+    let first_region = regions
+        .get(usize::from(first_slot))
+        .and_then(Option::as_ref)
+        .ok_or(ExecError::RegionAllocationFailed {
+            slot: u32::from(first_slot),
+        })?;
+    let first_len = first_region.storage.len();
+
+    let kernel_len = if meta.columnar_len_key == CALL_ARG_SENTINEL {
+        for &(slot, err_node) in slots.get(1..).unwrap_or(&[]) {
+            let reg = regions
+                .get(usize::from(slot))
+                .and_then(Option::as_ref)
+                .ok_or(ExecError::RegionAllocationFailed {
+                    slot: u32::from(slot),
+                })?;
+            let rlen = reg.storage.len();
+            if rlen != first_len {
+                return Err(ExecError::RegionBoundsOutOfRange {
+                    node_idx: err_node,
+                    slot: u32::from(slot),
+                    index: i64::try_from(first_len).unwrap_or(i64::MAX),
+                    len: rlen,
+                });
+            }
+        }
+        first_len
+    } else {
+        let len_val = act
+            .values
+            .get(usize::from(meta.columnar_len_key))
+            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+        let EvalValue::ScalarI64(n_i64) = *len_val else {
+            return Err(ExecError::InvalidOperandState(node_idx));
+        };
+        let Ok(n_usize) = usize::try_from(n_i64) else {
+            return Err(ExecError::RegionBoundsOutOfRange {
+                node_idx: first_node,
+                slot: u32::from(first_slot),
+                index: n_i64,
+                len: first_len,
+            });
+        };
+        for &(slot, err_node) in slots {
+            let reg = regions
+                .get(usize::from(slot))
+                .and_then(Option::as_ref)
+                .ok_or(ExecError::RegionAllocationFailed {
+                    slot: u32::from(slot),
+                })?;
+            let rlen = reg.storage.len();
+            if n_usize > rlen {
+                return Err(ExecError::RegionBoundsOutOfRange {
+                    node_idx: err_node,
+                    slot: u32::from(slot),
+                    index: n_i64,
+                    len: rlen,
+                });
+            }
+        }
+        n_usize
+    };
+
+    act.columnar_len = Some(kernel_len);
+    Ok(kernel_len)
 }
 
 fn step_func_branch_target(
@@ -4804,6 +5129,9 @@ fn eval_structured_tier0_with_io<'a>(
                     RegionStorage::U8(v) => v.get(idx_usize).copied().map(EvalValue::ScalarU8),
                     RegionStorage::I64(v) => v.get(idx_usize).copied().map(EvalValue::ScalarI64),
                     RegionStorage::F64(v) => v.get(idx_usize).copied().map(EvalValue::Scalar),
+                    RegionStorage::BoolMask(v) => {
+                        v.get(idx_usize).copied().map(EvalValue::ScalarMask)
+                    }
                 }
                 .ok_or(ExecError::RegionBoundsOutOfRange {
                     node_idx,
@@ -4876,6 +5204,17 @@ fn eval_structured_tier0_with_io<'a>(
                                     len,
                                 })?;
                         *dst = x;
+                    }
+                    (RegionStorage::BoolMask(v), EvalValue::ScalarMask(b)) => {
+                        let dst =
+                            v.get_mut(idx_usize)
+                                .ok_or(ExecError::RegionBoundsOutOfRange {
+                                    node_idx,
+                                    slot: frame.in_a,
+                                    index: idx_i64,
+                                    len,
+                                })?;
+                        *dst = b;
                     }
                     _ => return Err(ExecError::InvalidOperandState(node_idx)),
                 }
@@ -5215,6 +5554,18 @@ fn eval_node_tier0<'a>(
                         .collect();
                     Ok(EvalValue::ColumnMask(out))
                 }
+                (EvalValue::ScalarMask(s), EvalValue::ColumnMask(col))
+                | (EvalValue::ColumnMask(col), EvalValue::ScalarMask(s)) => {
+                    *intermediate_bytes = intermediate_bytes.saturating_add(col.len());
+                    let out: Vec<bool> = col
+                        .iter()
+                        .map(|&x| match frame.opcode {
+                            Opcode::MaskAnd => *s && x,
+                            _ => *s || x,
+                        })
+                        .collect();
+                    Ok(EvalValue::ColumnMask(out))
+                }
                 _ => Err(ExecError::InvalidOperandState(node_idx)),
             }
         }
@@ -5252,6 +5603,15 @@ fn eval_node_tier0<'a>(
                     let out: Vec<f64> = mask.iter().map(|&m| if m { *s } else { 0.0 }).collect();
                     Ok(EvalValue::ColumnF64(Cow::Owned(out)))
                 }
+                (EvalValue::ScalarMask(m), EvalValue::ColumnF64(col)) => {
+                    *intermediate_bytes = intermediate_bytes.saturating_add(col.len() * 8);
+                    let out: Vec<f64> = if *m {
+                        col.iter().copied().collect()
+                    } else {
+                        vec![0.0; col.len()]
+                    };
+                    Ok(EvalValue::ColumnF64(Cow::Owned(out)))
+                }
                 _ => Err(ExecError::InvalidOperandState(node_idx)),
             }
         }
@@ -5262,16 +5622,28 @@ fn eval_node_tier0<'a>(
             let col_val = values
                 .get(frame.in_b as usize)
                 .ok_or(ExecError::InvalidOperandState(node_idx))?;
-            if let (EvalValue::ColumnMask(mask), EvalValue::ColumnF64(col)) = (mask_val, col_val) {
-                let out: Vec<f64> = mask
-                    .iter()
-                    .zip(col.iter())
-                    .filter_map(|(&m, &v)| if m { Some(v) } else { None })
-                    .collect();
-                *intermediate_bytes = intermediate_bytes.saturating_add(out.len() * 8);
-                Ok(EvalValue::ColumnF64(Cow::Owned(out)))
-            } else {
-                Err(ExecError::InvalidOperandState(node_idx))
+            match (mask_val, col_val) {
+                (EvalValue::ColumnMask(mask), EvalValue::ColumnF64(col)) => {
+                    let out: Vec<f64> = mask
+                        .iter()
+                        .zip(col.iter())
+                        .filter_map(|(&m, &v)| if m { Some(v) } else { None })
+                        .collect();
+                    *intermediate_bytes = intermediate_bytes.saturating_add(out.len() * 8);
+                    Ok(EvalValue::ColumnF64(Cow::Owned(out)))
+                }
+                (EvalValue::ColumnMask(mask), EvalValue::Scalar(s)) => {
+                    let count = mask.iter().filter(|&&m| m).count();
+                    let out = vec![*s; count];
+                    *intermediate_bytes = intermediate_bytes.saturating_add(out.len() * 8);
+                    Ok(EvalValue::ColumnF64(Cow::Owned(out)))
+                }
+                (EvalValue::ScalarMask(m), EvalValue::ColumnF64(col)) => {
+                    let out = if *m { col.to_vec() } else { Vec::new() };
+                    *intermediate_bytes = intermediate_bytes.saturating_add(out.len() * 8);
+                    Ok(EvalValue::ColumnF64(Cow::Owned(out)))
+                }
+                _ => Err(ExecError::InvalidOperandState(node_idx)),
             }
         }
         Opcode::ReduceSum => {
@@ -5397,6 +5769,8 @@ fn eval_node_tier0<'a>(
         | Opcode::RegionEndLease
         | Opcode::RegionMove
         | Opcode::RegionDrop
+        | Opcode::RegionColumn
+        | Opcode::RegionColumnStore
         | Opcode::Func
         | Opcode::Return
         | Opcode::Call
@@ -5687,8 +6061,33 @@ fn eval_unary_math_tier0<'a>(
     }
 }
 
+/// Compares two `f64` scalars for equivalence with exact NaN/Inf handling and `1e-9` relative
+/// tolerance (used for transcendental `Ln`/`Exp` minimax series differential comparisons).
+#[must_use]
+pub fn scalars_equivalent_f64(expected: f64, actual: f64) -> bool {
+    if expected.is_nan() && actual.is_nan() {
+        return true;
+    }
+    if expected.is_nan() || actual.is_nan() {
+        return false;
+    }
+    if expected.is_infinite() || actual.is_infinite() {
+        return expected.is_infinite()
+            && actual.is_infinite()
+            && expected.is_sign_positive() == actual.is_sign_positive();
+    }
+    let diff = (expected - actual).abs();
+    let scale = expected.abs().max(actual.abs()).max(1.0);
+    diff <= 1e-9 * scale
+}
+
 /// Pre-baked 8-lane SIMD reduction stencil (`f64x8` unrolled accumulator to break
 /// floating-point latency chains on AVX2 / AVX-512 / NEON).
+///
+/// Accumulates every element `k` (`0..slice.len()`, including tail lanes `slice.len() % 8`)
+/// into `acc[k & 7]` BEFORE horizontally folding
+/// `(((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])`,
+/// matching `src/aot.rs`'s AVX2 `ymm14`/`ymm15` + tail reduction bit-for-bit.
 #[must_use]
 pub fn stencil_reduce_sum_f64x8(slice: &[f64]) -> f64 {
     let mut acc = [0.0f64; 8];
@@ -5698,11 +6097,10 @@ pub fn stencil_reduce_sum_f64x8(slice: &[f64]) -> f64 {
             *lane += val;
         }
     }
-    let mut total = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-    for &val in remainder {
-        total += val;
+    for (lane, &val) in acc.iter_mut().zip(remainder.iter()) {
+        *lane += val;
     }
-    total
+    (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
 }
 
 /// **Tier 1 — Dead-Node-Eliminated Vector Stencil Engine**.
@@ -6083,6 +6481,8 @@ fn build_l1_tile_plan(program: &RulProgram, live: &[bool]) -> Option<L1TilePlan>
             | Opcode::RegionEndLease
             | Opcode::RegionMove
             | Opcode::RegionDrop
+            | Opcode::RegionColumn
+            | Opcode::RegionColumnStore
             | Opcode::Func
             | Opcode::Return
             | Opcode::Call
@@ -6423,12 +6823,10 @@ fn eval_unconditional_tile_f64x8(tile: &[f64], expr: ExactValueExpr) -> f64 {
                     *lane += x * x;
                 }
             }
-            let mut sum =
-                (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-            for &x in remainder {
-                sum += x * x;
+            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
+                *lane += x * x;
             }
-            sum
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::MulConst(k) => {
             for chunk in chunks {
@@ -6436,12 +6834,10 @@ fn eval_unconditional_tile_f64x8(tile: &[f64], expr: ExactValueExpr) -> f64 {
                     *lane += x * k;
                 }
             }
-            let mut sum =
-                (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-            for &x in remainder {
-                sum += x * k;
+            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
+                *lane += x * k;
             }
-            sum
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::DivConst(k) => {
             for chunk in chunks {
@@ -6449,12 +6845,10 @@ fn eval_unconditional_tile_f64x8(tile: &[f64], expr: ExactValueExpr) -> f64 {
                     *lane += x / k;
                 }
             }
-            let mut sum =
-                (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-            for &x in remainder {
-                sum += x / k;
+            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
+                *lane += x / k;
             }
-            sum
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::AddConst(k) => {
             for chunk in chunks {
@@ -6462,12 +6856,10 @@ fn eval_unconditional_tile_f64x8(tile: &[f64], expr: ExactValueExpr) -> f64 {
                     *lane += x + k;
                 }
             }
-            let mut sum =
-                (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-            for &x in remainder {
-                sum += x + k;
+            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
+                *lane += x + k;
             }
-            sum
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::Identity => stencil_reduce_sum_f64x8(tile),
     }
@@ -6484,14 +6876,10 @@ fn eval_predicated_slice_f64x8(slice: &[f64], threshold: f64, expr: ExactValueEx
                     *lane += if x > threshold { x * x } else { 0.0 };
                 }
             }
-            let mut sum =
-                (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-            for &x in remainder {
-                if x > threshold {
-                    sum += x * x;
-                }
+            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
+                *lane += if x > threshold { x * x } else { 0.0 };
             }
-            sum
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::MulConst(k) => {
             for chunk in chunks {
@@ -6499,14 +6887,10 @@ fn eval_predicated_slice_f64x8(slice: &[f64], threshold: f64, expr: ExactValueEx
                     *lane += if x > threshold { x * k } else { 0.0 };
                 }
             }
-            let mut sum =
-                (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-            for &x in remainder {
-                if x > threshold {
-                    sum += x * k;
-                }
+            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
+                *lane += if x > threshold { x * k } else { 0.0 };
             }
-            sum
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::DivConst(k) => {
             for chunk in chunks {
@@ -6514,14 +6898,10 @@ fn eval_predicated_slice_f64x8(slice: &[f64], threshold: f64, expr: ExactValueEx
                     *lane += if x > threshold { x / k } else { 0.0 };
                 }
             }
-            let mut sum =
-                (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-            for &x in remainder {
-                if x > threshold {
-                    sum += x / k;
-                }
+            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
+                *lane += if x > threshold { x / k } else { 0.0 };
             }
-            sum
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::AddConst(k) => {
             for chunk in chunks {
@@ -6529,14 +6909,10 @@ fn eval_predicated_slice_f64x8(slice: &[f64], threshold: f64, expr: ExactValueEx
                     *lane += if x > threshold { x + k } else { 0.0 };
                 }
             }
-            let mut sum =
-                (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-            for &x in remainder {
-                if x > threshold {
-                    sum += x + k;
-                }
+            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
+                *lane += if x > threshold { x + k } else { 0.0 };
             }
-            sum
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::Identity => {
             for chunk in chunks {
@@ -6544,14 +6920,10 @@ fn eval_predicated_slice_f64x8(slice: &[f64], threshold: f64, expr: ExactValueEx
                     *lane += if x > threshold { x } else { 0.0 };
                 }
             }
-            let mut sum =
-                (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-            for &x in remainder {
-                if x > threshold {
-                    sum += x;
-                }
+            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
+                *lane += if x > threshold { x } else { 0.0 };
             }
-            sum
+            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
     }
 }
