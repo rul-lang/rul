@@ -2,6 +2,41 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and `ELF64` AOT compiler are documented in this file.
 
+## [0.8.0] — 2026-12-05
+
+Milestone 4 (**Thread-Per-Core Concurrency & Network Servers**: `v0-8-chan-ownership-1` through `v0-8-http-kv-exit-4`) — completing the 103-opcode `v0.8` ISA with zero binary container layout changes, zero external crates in root `Cargo.toml`, and zero new opcodes in the HTTP stdlib or exit server.
+
+### Added (`v0-8-http-kv-exit-4` — Standalone Thread-Per-Core HTTP/1.1 KV Server, Go/Axum Benchmark Gate & `v0.8` Spec)
+- **Standalone thread-per-core HTTP/1.1 Key-Value Server (`perf/v0_8_exit/http_kv_server.rls`, `perf/v0_8_exit/http_kv_server.rs`, `src/v08_exit_tests.rs`, `tests/cli_exit_v08.rs`)**:
+  - Linked `perf/v0_8_exit/http_kv_server.rls` with `stdlib/io.rls` and `stdlib/http.rls` under least-privilege `CapabilityMask = 0x348` (`CAP_TASK | CAP_STDIO | CAP_NET | CAP_DIVERGE` — zero `CAP_FS_READ`, zero `CAP_FS_WRITE`, zero `CAP_CLOCK`).
+  - Runs a globally consistent, key-sharded (`fnv1a64(k) % W`), share-nothing thread-per-core `SO_REUSEPORT` + `epoll` + `ChanBindEventfd`-wired linear-`Region(U8)` channel server (`W` in `1..=8`, lock-free local-shard fast path + steady-state recycled `http.env` envelope pool for remote shards, `SysGetsockname` ephemeral port discovery, `READY <P>\n` after all `W` workers enter `epoll`, `TCP_NODELAY`, partial non-blocking `EPOLLOUT` writes, pipelining, and clean `POST /shutdown` -> `TaskJoin` -> `SysExit(0)`).
+  - Verified byte-for-byte HTTP/1.1 parity across `Tier 0 == ELF64 AOT == rustc -O` on `W = 4` workers (`GET /health`, global cross-worker `PUT`/`GET`/`DELETE` linearizability across 16 concurrent persistent connections, binary `0x00`/`\r\n`, `32 KiB` payloads, 10-request pipelined `keep-alive` batches, split 7-byte TCP segments, `Connection: close`, `400`/`404`/`405`/`413`, and clean `POST /shutdown`), plus end-to-end `rul link --cap 0x348` + `rul build` + `rul run` CLI testing (`tests/cli_exit_v08.rs`).
+- **Isolated head-to-head Go (`net/http`) & Rust (`axum`) benchmark suite (`perf/v0_8_bench/`)**:
+  - Added `perf/v0_8_bench/go_net_http/` (Go `1.27` stdlib `net/http`) and `perf/v0_8_bench/rust_axum/` (standalone `[workspace]` `axum 0.8.9` + `tokio 1.54.1` with committed `Cargo.lock`, built strictly into `temp_dir` inside the `#[ignore]` release gate so root `Cargo.toml` stays 100% zero-dependency).
+- **AOT shared out-of-line runtime stubs & single-pass codegen speedups (`src/aot.rs`)**:
+  - Factored repeated `func_mode` `Sys*`/`Chan*`/`Region{New,Grow,Free}`/`exit(71)` sequences into on-demand out-of-line runtime stubs (shrinking `http_kv_server` `ELF64` from `128,688 B` to **`63,152 B`** `<= 64 KiB`), replaced per-node `call_prefix` with sorted `barrier_positions` + monotonic cursor, fused program/function/columnar scanning, outlined cold `Sys*`/`Chan*`/`Task*` analysis/emission paths, added inline `else_end_patch` on `AotCtrlKind::If`, and reused `ScUnitScratch` via thread-local storage.
+- **Measured `v0.8` Head-to-Head Benchmark Gate (`x86_64`, release build, `W = 4`, `64` persistent `keep-alive` connections, `120,000` mixed `50% GET / 40% PUT / 10% DELETE` across `4,096` keys with 64B values, median of 5 runs after warmup; exact ratios vary with host CPU frequency/load)**:
+  - `Rul ELF64 AOT`: **`109,823.6 RPS`**, `p50 = 402.8 us`, `p99 = 2,415.9 us`, **`63,152 B` ELF64** (`<= 65,536 B`), **`807.50 us` AOT codegen** (`< 1.0 ms`).
+  - `Go net/http` (`GOMAXPROCS=4`): `38,701.9 RPS`, `p50 = 967.0 us`, `p99 = 12,840.8 us`, `8,875,042 B` binary -> Rul **`2.84x` RPS** (`>= 0.85x`), **`0.19x` p99** (`<= 1.50x`).
+  - `Rust axum` (4-worker `tokio`): `47,648.6 RPS`, `p50 = 948.8 us`, `p99 = 7,037.8 us`, `1,490,280 B` binary -> Rul **`2.30x` RPS** (`>= 0.85x`), **`0.34x` p99** (`<= 1.50x`).
+  - *(Alternate lower-load run: Rul `85,812.8 RPS` / `p99 3,465.9 us` vs Go `65,077.4 RPS` / `p99 4,890.8 us` = `1.32x` RPS / `0.71x` p99 and Rust `axum` `60,630.0 RPS` / `p99 5,465.7 us` = `1.42x` RPS / `0.63x` p99.)*
+- **Measured `v0.8` Linearity Gate (`x86_64`, release build, 2-module `stress_6k` vs `stress_60k` mixing `TaskSpawn`, `Chan*`, `SysEpoll*`, and Columnar Kernel `Func`s + linked `http_kv`)**:
+  - `http_kv` (7,778 nodes): verify `636.24 us`, link `1.50 ms`, AOT codegen `866.61 us` (`111.42 ns/node`).
+  - `stress_6k` (6,000 nodes): verify `486.12 us`, link `1.07 ms`, AOT codegen `251.03 us` (`41.84 ns/node`).
+  - `stress_60k` (60,000 nodes): verify `4.90 ms` (**`10.09x`** `<= 15.0x`), link `11.41 ms` (**`10.65x`** `<= 15.0x`), AOT codegen `2.48 ms` (**`41.33 ns/node`** `<= 50.0 ns/node`, **`9.88x`** `<= 15.0x`).
+- **Specification, Roadmap & Automated Consistency Gate**: Finalized `docs/rul_spec_v0.md` to `v0.8.0` (all 103 opcodes `0x01..=0x90`, 13 `ProofRuleKind`s, `LinkSymbolKind::Chan = 2`, `CAP_TASK = 0x200`, per-thread `r15` vs shared concurrency/VFD invariants, `stdlib/http.rls`, and `http_kv_server`) preserving all `v0.4`–`v0.7` normative sections, updated `ROADMAP.md` Milestone 4, and added `test_v08_spec_opcode_catalog_consistency`.
+
+### Added (`v0-8-net-http-stdlib-3` — Zero-New-Opcode HTTP/1.1 Parser, Formatter, Shard Codec & Worker-Private KV Stdlib)
+- Added `stdlib/http.rls` (`cap NONE = 0x0`, 16 `RegionRole::Plain` `min_len == 0` regions, 19 exported `http::*` functions) providing streaming HTTP/1.1 parsing (`400`/`404`/`405`/`413`, pipelining, partial TCP chunks), canonical response formatting, 64-bit FNV-1a key sharding, linear-`Region(U8)` shard envelope codecs, and lock-free worker-private byte-slice KV storage with automatic compaction (`src/v08_stdlib_http_tests.rs`).
+
+### Added (`v0-8-task-epoll-2` — 103-Opcode ISA: `SysEventfd`, `ChanBindEventfd` & Share-Nothing 1:1 Worker Tasks)
+- Added `SysEventfd = 0x8B`, `ChanBindEventfd = 0x8C`, `TaskSpawn = 0x8D`, `TaskJoin = 0x8E`, `TaskSelf = 0x8F`, and `SysCpuCount = 0x90`, transitive $O(1)$ share-nothing region isolation on `TaskSpawn`, per-thread `r15` with shared concurrency/VFD tables, and `eventfd` channel-to-`epoll` wakeups across `Tier 0 == ELF64 AOT` (`src/v08_task_epoll_tests.rs`).
+
+### Added (`v0-8-chan-ownership-1` — 97-Opcode ISA: `CAP_TASK`, `ChanDecl`, `LinkSymbolKind::Chan` & Bounded MPMC Channels)
+- Added `CAP_TASK = 0x200`, `ProofRuleKind::ChanDecl = 13`, `LinkSymbolKind::Chan = 2` (`export chan` / `import chan`), and 6 bounded MPMC scalar/region channel opcodes (`ChanSend = 0x85`, `ChanTrySend = 0x86`, `ChanRecv = 0x87`, `ChanTryRecv = 0x88`, `ChanRecvVal = 0x89`, `ChanClose = 0x8A`) with linear zero-copy `Region` ownership transfer across `Tier 0 == ELF64 AOT` (`src/v08_chan_tests.rs`, `tests/cli_chan_v08.rs`).
+
+---
+
 ## [0.7.0] — 2026-12-04
 
 Milestone 3 (**Capability-Gated Linux Systems I/O & Columnar Bridge**: `v0-7-fs-clock-args-1` through `v0-7-cli-csv-exit-4`) — completing the 91-opcode `v0.7` ISA with zero binary container layout changes and zero new opcodes or proof rules in the final exit-program slice.

@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "rul_v08_rust_axum_kv"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "matched-path"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1395,7 +1395,7 @@ enum AotCtrlKind {
     If {
         end_node_idx: usize,
         false_jump_patch: usize,
-        has_else: bool,
+        else_end_patch: Option<usize>,
     },
 }
 
@@ -1442,11 +1442,38 @@ struct AotDispatchTables {
     total_chan_bytes: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeStubKind {
+    SysClose = 0,
+    SysEpollCtl = 1,
+    ChanSendRegion = 2,
+    ChanTrySendRegion = 3,
+    ChanRecvRegion = 4,
+    ChanTryRecvRegion = 5,
+    ChanBindEventfd = 6,
+    ChanClose = 7,
+    RegionNew = 8,
+    RegionGrow = 9,
+    RegionFree = 10,
+    SysRead = 11,
+    SysWrite = 12,
+    SysSetsockopt = 13,
+    ExitOob71 = 14,
+}
+
+const RUNTIME_STUB_COUNT: usize = 15;
+
 struct AotPatchLists {
     call_patches: Vec<(usize, usize)>,
     call_table_patches: Vec<(usize, usize)>,
     rodata_patches: Vec<(usize, u32)>,
     worker_trampoline_patches: Vec<usize>,
+    stub_patches: Vec<(usize, RuntimeStubKind)>,
+}
+
+fn emit_call_runtime_stub(out: &mut Vec<u8>, patches: &mut AotPatchLists, kind: RuntimeStubKind) {
+    out.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00]); // call rel32
+    patches.stub_patches.push((out.len() - 4, kind));
 }
 
 #[derive(Clone, Copy)]
@@ -1461,8 +1488,13 @@ struct ScProgramFlags {
     needs_vfd_table: bool,
 }
 
+struct ScProgramScan {
+    flags: ScProgramFlags,
+    func_spans: Vec<(usize, usize, usize, bool)>,
+}
+
 impl ScProgramFlags {
-    fn from_program(program: &RulProgram) -> Self {
+    fn scan_program(program: &RulProgram) -> Result<ScProgramScan, AotError> {
         let mut func_mode = false;
         let mut has_any_sys_op = false;
         let mut has_any_chan_op = false;
@@ -1471,31 +1503,67 @@ impl ScProgramFlags {
         let mut has_task_spawn_or_join = false;
         let mut needs_path_scratch = false;
         let mut needs_vfd_table = false;
-        for node in &program.nodes {
-            if node.opcode == Opcode::Func {
-                func_mode = true;
+
+        let mut func_spans: Vec<(usize, usize, usize, bool)> = Vec::new();
+        let mut depth = 0usize;
+        let mut cur_func_id = 0usize;
+        let mut cur_func_start = 0usize;
+        let mut cur_is_columnar = false;
+
+        for (idx, node) in program.nodes.iter().enumerate() {
+            let op = node.opcode;
+            match op {
+                Opcode::Func => {
+                    func_mode = true;
+                    if depth == 0 {
+                        cur_func_id = node.in_a as usize;
+                        cur_func_start = idx;
+                        cur_is_columnar = false;
+                    }
+                    depth += 1;
+                }
+                Opcode::Block | Opcode::Loop | Opcode::If => {
+                    if func_mode {
+                        depth += 1;
+                    }
+                }
+                Opcode::End => {
+                    if func_mode {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            func_spans.push((cur_func_id, cur_func_start, idx, cur_is_columnar));
+                        }
+                    }
+                }
+                Opcode::RegionColumn | Opcode::RegionColumnStore => {
+                    cur_is_columnar = true;
+                }
+                _ => {}
             }
-            if node.opcode.is_sys_op() {
+            if op.is_sys_op() {
                 has_any_sys_op = true;
-                if node.opcode.needs_path_scratch() {
+                if op.needs_path_scratch() {
                     needs_path_scratch = true;
                 }
-                if node.opcode.allocates_vfd() {
+                if op.allocates_vfd() {
                     needs_vfd_table = true;
                 }
             }
-            if node.opcode.is_chan_op() {
+            if op.is_chan_op() {
                 has_any_chan_op = true;
-                if node.opcode == Opcode::ChanBindEventfd {
+                if op == Opcode::ChanBindEventfd {
                     has_chan_bind_eventfd = true;
                 }
             }
-            if node.opcode.is_task_op() {
+            if op.is_task_op() {
                 has_any_task_op = true;
-                if matches!(node.opcode, Opcode::TaskSpawn | Opcode::TaskJoin) {
+                if matches!(op, Opcode::TaskSpawn | Opcode::TaskJoin) {
                     has_task_spawn_or_join = true;
                 }
             }
+        }
+        if func_mode && depth != 0 {
+            return Err(AotError::UnsupportedGraph("unclosed Func scope in AOT"));
         }
         if !func_mode {
             func_mode = program
@@ -1503,16 +1571,19 @@ impl ScProgramFlags {
                 .iter()
                 .any(|proof| proof.rule_kind == ProofRuleKind::FuncSig);
         }
-        Self {
-            func_mode,
-            has_any_sys_op,
-            has_any_chan_op,
-            has_chan_bind_eventfd,
-            has_any_task_op,
-            has_task_spawn_or_join,
-            needs_path_scratch,
-            needs_vfd_table,
-        }
+        Ok(ScProgramScan {
+            flags: Self {
+                func_mode,
+                has_any_sys_op,
+                has_any_chan_op,
+                has_chan_bind_eventfd,
+                has_any_task_op,
+                has_task_spawn_or_join,
+                needs_path_scratch,
+                needs_vfd_table,
+            },
+            func_spans,
+        })
     }
 }
 
@@ -1524,8 +1595,7 @@ struct ScUnitScratch {
     needs_path_scratch: bool,
     needs_vfd_table: bool,
     nodes: Vec<ScNodeInfo>,
-    call_prefix: Vec<u32>,
-    has_any_barrier: bool,
+    barrier_positions: Vec<u32>,
     has_any_loop: bool,
     local_get_head: [u32; 64],
     loop_stack: Vec<u32>,
@@ -1548,8 +1618,7 @@ impl ScUnitScratch {
             needs_path_scratch: flags.needs_path_scratch,
             needs_vfd_table: flags.needs_vfd_table,
             nodes: Vec::new(),
-            call_prefix: Vec::new(),
-            has_any_barrier: false,
+            barrier_positions: Vec::new(),
             has_any_loop: false,
             local_get_head: [u32::MAX; 64],
             loop_stack: Vec::new(),
@@ -1563,11 +1632,19 @@ impl ScUnitScratch {
         }
     }
 
+    fn configure(&mut self, flags: ScProgramFlags) {
+        self.has_any_sys_op = flags.has_any_sys_op;
+        self.has_any_chan_op = flags.has_any_chan_op;
+        self.has_chan_bind_eventfd = flags.has_chan_bind_eventfd;
+        self.has_any_task_op = flags.has_any_task_op;
+        self.needs_path_scratch = flags.needs_path_scratch;
+        self.needs_vfd_table = flags.needs_vfd_table;
+    }
+
     fn reset_for_unit(&mut self, len: usize) {
         self.nodes.clear();
         self.nodes.resize(len, ScNodeInfo::DEFAULT);
-        self.call_prefix.clear();
-        self.has_any_barrier = false;
+        self.barrier_positions.clear();
         self.has_any_loop = false;
         self.local_get_head = [u32::MAX; 64];
         self.loop_stack.clear();
@@ -1670,16 +1747,13 @@ impl ScUnitScratch {
 
     #[inline]
     fn spans_barrier(&self, start_idx: usize, end_idx: usize) -> bool {
-        if !self.has_any_barrier || end_idx <= start_idx {
+        if self.barrier_positions.is_empty() || end_idx <= start_idx.saturating_add(1) {
             return false;
         }
-        let c_start = self
-            .call_prefix
-            .get(start_idx.saturating_add(1))
-            .copied()
-            .unwrap_or(0);
-        let c_end = self.call_prefix.get(end_idx).copied().unwrap_or(0);
-        c_end > c_start
+        let s = u32::try_from(start_idx).unwrap_or(u32::MAX);
+        let e = u32::try_from(end_idx).unwrap_or(u32::MAX);
+        let pos = self.barrier_positions.partition_point(|&b| b <= s);
+        self.barrier_positions.get(pos).is_some_and(|&b| b < e)
     }
 
     #[inline]
@@ -1735,7 +1809,8 @@ fn compile_structured_to_elf64_bytes(
             "structured control-flow AOT requires scalar-only programs without columnar arenas",
         ));
     }
-    let flags = ScProgramFlags::from_program(program);
+    let scan = ScProgramFlags::scan_program(program)?;
+    let flags = scan.flags;
     if !flags.func_mode && program.nodes.len() > 65_536 {
         return Err(AotError::UnsupportedGraph(
             "structured control-flow AOT exceeds 65,536-node stack frame limit",
@@ -1756,7 +1831,7 @@ fn compile_structured_to_elf64_bytes(
         text_end_offset,
         rodata_segment,
         avx2_vectorized,
-    } = emit_x86_64_scalar_control_flow(program, flags)?;
+    } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans)?;
     let total_elf_size = elf.len();
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
     let mut hdr = Vec::with_capacity(code_offset);
@@ -2548,6 +2623,19 @@ fn emit_sc_check_region_slice_r12_r13(code: &mut Vec<u8>, slot: usize) {
     let off_len = sc_region_off(slot, 8);
     emit_load_reg_r15(code, REG_RBX, off_base);
     emit_load_reg_r15(code, REG_R8, off_len);
+    emit_sc_check_region_slice_bounds_r12_r13(code);
+}
+
+fn emit_sc_check_region_slice_r12_r13_from_arg3(code: &mut Vec<u8>) {
+    emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG3_OFF); // slot_off
+    emit_mov_gpr_gpr(code, REG_R9, REG_R15);
+    emit_alu64_rr(code, 0x03, REG_R9, REG_RAX); // r9 = &desc
+    code.extend_from_slice(&[0x49, 0x8B, 0x19]); // mov rbx, [r9 + 0]
+    code.extend_from_slice(&[0x4D, 0x8B, 0x41, 0x08]); // mov r8, [r9 + 8]
+    emit_sc_check_region_slice_bounds_r12_r13(code);
+}
+
+fn emit_sc_check_region_slice_bounds_r12_r13(code: &mut Vec<u8>) {
     // test r12, r12; jns +12; exit(71)
     code.extend_from_slice(&[0x4D, 0x85, 0xE4, 0x79, 0x0C]);
     emit_sys_exit(code, AOT_EXIT_GATHER_OOB as u32);
@@ -2905,11 +2993,24 @@ fn emit_sc_sys_read(
     emit_load_home_into_gpr(code, REG_RAX, len_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG2_OFF);
 
+    emit_sc_sys_read_body(code, cap, has_vfd_table, Some(dst_slot))
+}
+
+fn emit_sc_sys_read_body(
+    code: &mut Vec<u8>,
+    cap: u64,
+    has_vfd_table: bool,
+    dst_slot_opt: Option<usize>,
+) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
     emit_load_reg_r15(code, REG_R12, SC_SYS_ARG1_OFF); // dst_off
     emit_load_reg_r15(code, REG_R13, SC_SYS_ARG2_OFF); // len
-    emit_sc_check_region_slice_r12_r13(code, dst_slot);
+    if let Some(dst_slot) = dst_slot_opt {
+        emit_sc_check_region_slice_r12_r13(code, dst_slot);
+    } else {
+        emit_sc_check_region_slice_r12_r13_from_arg3(code);
+    }
 
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut eperm_patches: Vec<usize> = Vec::new();
@@ -3132,11 +3233,24 @@ fn emit_sc_sys_write(
     emit_load_home_into_gpr(code, REG_RAX, len_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG2_OFF);
 
+    emit_sc_sys_write_body(code, cap, has_vfd_table, Some(src_slot))
+}
+
+fn emit_sc_sys_write_body(
+    code: &mut Vec<u8>,
+    cap: u64,
+    has_vfd_table: bool,
+    src_slot_opt: Option<usize>,
+) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
     emit_load_reg_r15(code, REG_R12, SC_SYS_ARG1_OFF); // src_off
     emit_load_reg_r15(code, REG_R13, SC_SYS_ARG2_OFF); // len
-    emit_sc_check_region_slice_r12_r13(code, src_slot);
+    if let Some(src_slot) = src_slot_opt {
+        emit_sc_check_region_slice_r12_r13(code, src_slot);
+    } else {
+        emit_sc_check_region_slice_r12_r13_from_arg3(code);
+    }
 
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut eperm_patches: Vec<usize> = Vec::new();
@@ -3383,10 +3497,19 @@ fn emit_sc_sys_close(
     fd_home: ScHome,
     spill_base_slot: u32,
 ) -> Result<(), AotError> {
+    emit_load_home_into_gpr(code, REG_RDI, fd_home, spill_base_slot);
+    emit_sc_sys_close_body(code, has_vfd_table, has_chan_bind_eventfd, chans)
+}
+
+fn emit_sc_sys_close_body(
+    code: &mut Vec<u8>,
+    has_vfd_table: bool,
+    has_chan_bind_eventfd: bool,
+    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+) -> Result<(), AotError> {
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut done_patches: Vec<usize> = Vec::new();
 
-    emit_load_home_into_gpr(code, REG_RDI, fd_home, spill_base_slot);
     // fd < 0 -> -EBADF (-9)
     code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rdi, rdi; js ebadf
     ebadf_patches.push(code.len() - 4);
@@ -4126,6 +4249,10 @@ fn emit_sc_sys_setsockopt(
     emit_load_home_into_gpr(code, REG_RAX, val_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG2_OFF);
 
+    emit_sc_sys_setsockopt_body(code, has_vfd_table)
+}
+
+fn emit_sc_sys_setsockopt_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
     let mut ebadf_patches: Vec<usize> = Vec::new();
@@ -4823,6 +4950,10 @@ fn emit_sc_sys_epoll_ctl(
     emit_load_home_into_gpr(code, REG_RAX, token_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG4_OFF);
 
+    emit_sc_sys_epoll_ctl_body(code, has_vfd_table)
+}
+
+fn emit_sc_sys_epoll_ctl_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
     let mut ebadf_patches: Vec<usize> = Vec::new();
@@ -5498,6 +5629,290 @@ fn emit_sc_chan_recv_or_tryrecv(
     Ok(())
 }
 
+/// Shared out-of-line stub for `ChanSend` (`is_blocking = true`) or `ChanTrySend` (`is_blocking = false`)
+/// on `ChanKind::Region` channels. Calling convention: `rdi = chan.byte_offset`, `rsi = slot_off`, returns `rax`.
+fn emit_sc_chan_send_region_stub(code: &mut Vec<u8>, is_blocking: bool) -> Result<(), AotError> {
+    emit_sc_save_callee_to_r15(code);
+    emit_mov_gpr_gpr(code, REG_R12, REG_RSI); // r12 = region slot byte offset in r15
+    emit_load_reg_r15(code, REG_RBX, SC_SHARED_CONC_OFF);
+    emit_alu64_rr(code, 0x03, REG_RBX, REG_RDI); // rbx = shared_conc + chan.byte_offset
+
+    let retry_pos = code.len();
+    emit_chan_lock_rbx(code);
+
+    // if [rbx + CHAN_OFF_CLOSED] != 0 -> closed
+    code.extend_from_slice(&[0x83, 0x7B, CHAN_OFF_CLOSED, 0x00, 0x0F, 0x85, 0, 0, 0, 0]);
+    let closed_patch = code.len() - 4;
+
+    // if [rbx + CHAN_OFF_COUNT] < [rbx + CHAN_OFF_CAP] -> has_space
+    code.extend_from_slice(&[
+        0x8B,
+        0x43,
+        CHAN_OFF_COUNT,
+        0x3B,
+        0x43,
+        CHAN_OFF_CAP,
+        0x0F,
+        0x82,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    let has_space_patch = code.len() - 4;
+
+    let mut done_patches: Vec<usize> = Vec::new();
+    if is_blocking {
+        code.extend_from_slice(&[0x8B, 0x53, CHAN_OFF_NOT_FULL_SEQ]);
+        emit_chan_unlock_rbx(code);
+        emit_chan_futex_wait_rbx(code, CHAN_OFF_NOT_FULL_SEQ);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        let retry_patch = code.len() - 4;
+        patch_rel32(code, retry_patch, retry_pos)?;
+    } else {
+        emit_chan_unlock_rbx(code);
+        #[expect(clippy::cast_sign_loss, reason = "-EAGAIN (-11) two's complement")]
+        emit_mov_gpr_imm64(code, REG_RAX, (-11_i64) as u64);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        done_patches.push(code.len() - 4);
+    }
+
+    let has_space_pos = code.len();
+    patch_rel32(code, has_space_patch, has_space_pos)?;
+
+    // eax = tail; rdx = tail * 32; rsi = rbx + rdx + 64
+    code.extend_from_slice(&[
+        0x8B,
+        0x43,
+        CHAN_OFF_TAIL,
+        0x48,
+        0x89,
+        0xC2,
+        0x48,
+        0xC1,
+        0xE2,
+        0x05,
+        0x48,
+        0x8D,
+        0x74,
+        0x13,
+        0x40,
+    ]);
+    // r9 = r15 + r12 (&region_desc); copy (base, len, cap) to [rsi] and zero [r9]
+    emit_mov_gpr_gpr(code, REG_R9, REG_R15);
+    emit_alu64_rr(code, 0x03, REG_R9, REG_R12);
+    // mov rcx, [r9]; mov rdx, [r9+8]; mov r8, [r9+16]
+    code.extend_from_slice(&[
+        0x49, 0x8B, 0x09, 0x49, 0x8B, 0x51, 0x08, 0x4D, 0x8B, 0x41, 0x10,
+    ]);
+    // mov [rsi], rcx; mov [rsi+8], rdx; mov [rsi+16], r8
+    code.extend_from_slice(&[
+        0x48, 0x89, 0x0E, 0x48, 0x89, 0x56, 0x08, 0x4C, 0x89, 0x46, 0x10,
+    ]);
+    // xor ecx, ecx; mov [r9], rcx; mov [r9+8], rcx; mov [r9+16], rcx
+    code.extend_from_slice(&[
+        0x31, 0xC9, 0x49, 0x89, 0x09, 0x49, 0x89, 0x49, 0x08, 0x49, 0x89, 0x49, 0x10,
+    ]);
+    // tail = (tail + 1 == cap) ? 0 : tail + 1; count += 1; not_empty_seq += 1
+    code.extend_from_slice(&[
+        0xFF,
+        0xC0,
+        0x31,
+        0xC9,
+        0x3B,
+        0x43,
+        CHAN_OFF_CAP,
+        0x0F,
+        0x44,
+        0xC1,
+        0x89,
+        0x43,
+        CHAN_OFF_TAIL,
+        0xFF,
+        0x43,
+        CHAN_OFF_COUNT,
+        0xFF,
+        0x43,
+        CHAN_OFF_NOT_EMPTY_SEQ,
+    ]);
+    code.extend_from_slice(&[0x44, 0x8B, 0x6B, CHAN_OFF_WAKEUP_FD]);
+    emit_chan_wakeup_eventfd_r13d(code)?;
+    emit_chan_unlock_rbx(code);
+    emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_EMPTY_SEQ, 1);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    done_patches.push(code.len() - 4);
+
+    let closed_pos = code.len();
+    patch_rel32(code, closed_patch, closed_pos)?;
+    emit_chan_unlock_rbx(code);
+    if is_blocking {
+        emit_mov_gpr_gpr(code, REG_R9, REG_R15);
+        emit_alu64_rr(code, 0x03, REG_R9, REG_R12);
+        code.extend_from_slice(&[0x49, 0x8B, 0x71, 0x10]); // mov rsi, [r9 + 16]
+        code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test rsi, rsi; jz skip
+        let skip_munmap_patch = code.len() - 4;
+        code.extend_from_slice(&[0x49, 0x8B, 0x39]); // mov rdi, [r9]
+        emit_sc_sys_munmap(code);
+        let skip_munmap_pos = code.len();
+        patch_rel32(code, skip_munmap_patch, skip_munmap_pos)?;
+        emit_mov_gpr_gpr(code, REG_R9, REG_R15);
+        emit_alu64_rr(code, 0x03, REG_R9, REG_R12);
+        code.extend_from_slice(&[
+            0x31, 0xC0, 0x49, 0x89, 0x01, 0x49, 0x89, 0x41, 0x08, 0x49, 0x89, 0x41, 0x10,
+        ]);
+    }
+    #[expect(clippy::cast_sign_loss, reason = "-EPIPE (-32) two's complement")]
+    emit_mov_gpr_imm64(code, REG_RAX, (-32_i64) as u64);
+
+    let done_pos = code.len();
+    for p in done_patches {
+        patch_rel32(code, p, done_pos)?;
+    }
+    emit_sc_restore_callee_from_r15(code);
+    code.push(0xC3); // ret
+    Ok(())
+}
+
+/// Shared out-of-line stub for `ChanRecv` (`is_blocking = true`) or `ChanTryRecv` (`is_blocking = false`)
+/// on `ChanKind::Region` channels. Calling convention: `rdi = chan.byte_offset`, `rsi = slot_off`, returns `rax`.
+fn emit_sc_chan_recv_region_stub(code: &mut Vec<u8>, is_blocking: bool) -> Result<(), AotError> {
+    emit_sc_save_callee_to_r15(code);
+    emit_mov_gpr_gpr(code, REG_R12, REG_RSI); // r12 = region slot byte offset in r15
+    emit_load_reg_r15(code, REG_RBX, SC_SHARED_CONC_OFF);
+    emit_alu64_rr(code, 0x03, REG_RBX, REG_RDI);
+
+    let retry_pos = code.len();
+    emit_chan_lock_rbx(code);
+
+    code.extend_from_slice(&[0x83, 0x7B, CHAN_OFF_COUNT, 0x00, 0x0F, 0x85, 0, 0, 0, 0]);
+    let has_item_patch = code.len() - 4;
+
+    code.extend_from_slice(&[0x83, 0x7B, CHAN_OFF_CLOSED, 0x00, 0x0F, 0x85, 0, 0, 0, 0]);
+    let closed_empty_patch = code.len() - 4;
+
+    let mut done_patches: Vec<usize> = Vec::new();
+    if is_blocking {
+        code.extend_from_slice(&[0x8B, 0x53, CHAN_OFF_NOT_EMPTY_SEQ]);
+        emit_chan_unlock_rbx(code);
+        emit_chan_futex_wait_rbx(code, CHAN_OFF_NOT_EMPTY_SEQ);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        let retry_patch = code.len() - 4;
+        patch_rel32(code, retry_patch, retry_pos)?;
+    } else {
+        emit_chan_unlock_rbx(code);
+        emit_mov_gpr_gpr(code, REG_R9, REG_R15);
+        emit_alu64_rr(code, 0x03, REG_R9, REG_R12);
+        code.extend_from_slice(&[
+            0x31, 0xC0, 0x49, 0x89, 0x01, 0x49, 0x89, 0x41, 0x08, 0x49, 0x89, 0x41, 0x10,
+        ]);
+        #[expect(clippy::cast_sign_loss, reason = "-EAGAIN (-11) two's complement")]
+        emit_mov_gpr_imm64(code, REG_RAX, (-11_i64) as u64);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        done_patches.push(code.len() - 4);
+    }
+
+    let closed_empty_pos = code.len();
+    patch_rel32(code, closed_empty_patch, closed_empty_pos)?;
+    emit_chan_unlock_rbx(code);
+    emit_mov_gpr_gpr(code, REG_R9, REG_R15);
+    emit_alu64_rr(code, 0x03, REG_R9, REG_R12);
+    code.extend_from_slice(&[
+        0x31, 0xC0, 0x49, 0x89, 0x01, 0x49, 0x89, 0x41, 0x08, 0x49, 0x89, 0x41, 0x10,
+    ]);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    done_patches.push(code.len() - 4);
+
+    let has_item_pos = code.len();
+    patch_rel32(code, has_item_patch, has_item_pos)?;
+
+    code.extend_from_slice(&[
+        0x8B,
+        0x43,
+        CHAN_OFF_HEAD,
+        0x48,
+        0x89,
+        0xC2,
+        0x48,
+        0xC1,
+        0xE2,
+        0x05,
+        0x48,
+        0x8D,
+        0x74,
+        0x13,
+        0x40,
+    ]);
+    emit_mov_gpr_gpr(code, REG_R9, REG_R15);
+    emit_alu64_rr(code, 0x03, REG_R9, REG_R12);
+    // mov rcx, [rsi]; mov rdx, [rsi+8]; mov r8, [rsi+16]
+    code.extend_from_slice(&[
+        0x48, 0x8B, 0x0E, 0x48, 0x8B, 0x56, 0x08, 0x4C, 0x8B, 0x46, 0x10,
+    ]);
+    // mov [r9], rcx; mov [r9+8], rdx; mov [r9+16], r8
+    code.extend_from_slice(&[
+        0x49, 0x89, 0x09, 0x49, 0x89, 0x51, 0x08, 0x4D, 0x89, 0x41, 0x10,
+    ]);
+    code.extend_from_slice(&[
+        0xFF,
+        0xC0,
+        0x31,
+        0xC9,
+        0x3B,
+        0x43,
+        CHAN_OFF_CAP,
+        0x0F,
+        0x44,
+        0xC1,
+        0x89,
+        0x43,
+        CHAN_OFF_HEAD,
+        0xFF,
+        0x4B,
+        CHAN_OFF_COUNT,
+        0xFF,
+        0x43,
+        CHAN_OFF_NOT_FULL_SEQ,
+    ]);
+    emit_chan_unlock_rbx(code);
+    emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_FULL_SEQ, 1);
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+
+    let done_pos = code.len();
+    for p in done_patches {
+        patch_rel32(code, p, done_pos)?;
+    }
+    emit_sc_restore_callee_from_r15(code);
+    code.push(0xC3); // ret
+    Ok(())
+}
+
+/// Shared out-of-line stub for `ChanClose`. Calling convention: `rdi = chan.byte_offset`, returns `rax = 0`.
+fn emit_sc_chan_close_stub(code: &mut Vec<u8>) -> Result<(), AotError> {
+    emit_sc_save_callee_to_r15(code);
+    emit_load_reg_r15(code, REG_RBX, SC_SHARED_CONC_OFF);
+    emit_alu64_rr(code, 0x03, REG_RBX, REG_RDI);
+    emit_chan_lock_rbx(code);
+    code.extend_from_slice(&[0xC7, 0x43, CHAN_OFF_CLOSED, 0x01, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[
+        0xFF,
+        0x43,
+        CHAN_OFF_NOT_EMPTY_SEQ,
+        0xFF,
+        0x43,
+        CHAN_OFF_NOT_FULL_SEQ,
+    ]);
+    code.extend_from_slice(&[0x44, 0x8B, 0x6B, CHAN_OFF_WAKEUP_FD]);
+    emit_chan_wakeup_eventfd_r13d(code)?;
+    emit_chan_unlock_rbx(code);
+    emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_EMPTY_SEQ, i32::MAX as u32);
+    emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_FULL_SEQ, i32::MAX as u32);
+    code.extend_from_slice(&[0x31, 0xC0]);
+    emit_sc_restore_callee_from_r15(code);
+    code.push(0xC3); // ret
+    Ok(())
+}
+
 /// Emits `ChanClose(chan)` setting `closed = 1` idempotently, waking all futex and bound-eventfd waiters, and returning `0` in `REG_RAX`.
 fn emit_sc_chan_close(code: &mut Vec<u8>, chan: AotChanDecl) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
@@ -5718,6 +6133,103 @@ fn emit_sc_chan_bind_eventfd(
         patch_rel32(code, p, done_pos)?;
     }
     emit_sc_restore_callee_from_r15(code);
+    Ok(())
+}
+
+/// Shared out-of-line stub for `ChanBindEventfd`.
+/// Calling convention: `[r15 + SC_SYS_ARG0_OFF] = evfd`, `[r15 + SC_SYS_ARG1_OFF] = chan.byte_offset`, returns `rax`.
+fn emit_sc_chan_bind_eventfd_stub(code: &mut Vec<u8>, has_vfd_table: bool) -> Result<(), AotError> {
+    emit_sc_save_callee_to_r15(code);
+
+    let mut ebadf_patches: Vec<usize> = Vec::new();
+    let mut einval_patches: Vec<usize> = Vec::new();
+    let mut done_patches: Vec<usize> = Vec::new();
+
+    emit_load_reg_r15(code, REG_R14, SC_SYS_ARG0_OFF);
+    code.extend_from_slice(&[0x49, 0x83, 0xFE, 0xFF, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // cmp r14, -1; jne check_vfd
+    let check_vfd_patch = code.len() - 4;
+    emit_load_reg_r15(code, REG_RBX, SC_SHARED_CONC_OFF);
+    emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG1_OFF);
+    emit_alu64_rr(code, 0x03, REG_RBX, REG_RAX);
+    emit_chan_lock_rbx(code);
+    code.extend_from_slice(&[0xC7, 0x43, CHAN_OFF_WAKEUP_FD, 0xFF, 0xFF, 0xFF, 0xFF]);
+    emit_chan_unlock_rbx(code);
+    code.extend_from_slice(&[0x31, 0xC0]);
+    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+    done_patches.push(code.len() - 4);
+
+    let check_vfd_pos = code.len();
+    patch_rel32(code, check_vfd_patch, check_vfd_pos)?;
+    code.extend_from_slice(&[0x4D, 0x85, 0xF6, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]);
+    ebadf_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x49, 0x83, 0xFE, 2, 0x0F, 0x86, 0x00, 0x00, 0x00, 0x00]);
+    einval_patches.push(code.len() - 4);
+    if !has_vfd_table {
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+        ebadf_patches.push(code.len() - 4);
+    } else {
+        code.extend_from_slice(&[0x49, 0x81, 0xFE]);
+        code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]);
+        ebadf_patches.push(code.len() - 4);
+
+        emit_load_reg_r15(code, REG_RBX, SC_SHARED_CONC_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG1_OFF);
+        emit_alu64_rr(code, 0x03, REG_RBX, REG_RAX);
+        emit_chan_lock_rbx(code);
+        emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
+        code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xF1]);
+        code.extend_from_slice(&[0x48, 0x8B, 0x01]);
+        code.extend_from_slice(&[0x48, 0x89, 0xC2]);
+        code.extend_from_slice(&[0x48, 0xC1, 0xFA, 0x20]);
+        code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]);
+        let unlock_ebadf_patch = code.len() - 4;
+        code.extend_from_slice(&[
+            0x83,
+            0xE2,
+            SC_VFD_KIND_MASK,
+            0x83,
+            0xFA,
+            SC_VFD_KIND_EVENTFD,
+            0x0F,
+            0x85,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ]);
+        let unlock_einval_patch = code.len() - 4;
+        code.extend_from_slice(&[0x89, 0x43, CHAN_OFF_WAKEUP_FD]);
+        emit_chan_unlock_rbx(code);
+        code.extend_from_slice(&[0x31, 0xC0]);
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+        done_patches.push(code.len() - 4);
+
+        let unlock_ebadf_pos = code.len();
+        patch_rel32(code, unlock_ebadf_patch, unlock_ebadf_pos)?;
+        emit_chan_unlock_rbx(code);
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+        ebadf_patches.push(code.len() - 4);
+
+        let unlock_einval_pos = code.len();
+        patch_rel32(code, unlock_einval_patch, unlock_einval_pos)?;
+        emit_chan_unlock_rbx(code);
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+        einval_patches.push(code.len() - 4);
+    }
+
+    emit_sc_error_stubs(
+        code,
+        &[(&ebadf_patches, -9), (&einval_patches, -22)],
+        &mut done_patches,
+    )?;
+
+    let done_pos = code.len();
+    for p in done_patches {
+        patch_rel32(code, p, done_pos)?;
+    }
+    emit_sc_restore_callee_from_r15(code);
+    code.push(0xC3); // ret
     Ok(())
 }
 
@@ -6375,6 +6887,188 @@ fn emit_sc_region_new(
     let done_pos = code.len();
     patch_rel32(code, done_patch, done_pos)?;
     emit_sc_restore_callee_from_r15(code);
+    Ok(())
+}
+
+/// Shared out-of-line stub for `RegionNew`.
+/// Calling convention: `rax = len`, `rdi = slot_off`, `rsi = elem_shift (0|3)`, `rdx = min_len`, `rcx = max_len`.
+fn emit_sc_region_new_stub(code: &mut Vec<u8>) -> Result<(), AotError> {
+    emit_sc_save_callee_to_r15(code);
+    emit_mov_gpr_gpr(code, REG_R12, REG_RAX); // r12 = len
+    emit_mov_gpr_gpr(code, REG_R13, REG_R15);
+    emit_alu64_rr(code, 0x03, REG_R13, REG_RDI); // r13 = &desc
+
+    // Check r12 >= rdx (min_len) -> else exit(74)
+    emit_alu64_rr(code, 0x3B, REG_R12, REG_RDX);
+    code.extend_from_slice(&[0x73, 0x0C]); // jae +12
+    emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+    // Check r12 <= rcx (max_len) -> else exit(74)
+    emit_alu64_rr(code, 0x3B, REG_R12, REG_RCX);
+    code.extend_from_slice(&[0x76, 0x0C]); // jbe +12
+    emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+
+    // rbx = r12 << sil (needed bytes)
+    emit_mov_gpr_gpr(code, REG_RBX, REG_R12);
+    emit_mov_gpr_gpr(code, REG_RCX, REG_RSI);
+    code.extend_from_slice(&[0x48, 0xD3, 0xE3]); // shl rbx, cl
+
+    // rsi = [r13 + 16] (cap); if rbx <= rsi -> reuse
+    code.extend_from_slice(&[0x49, 0x8B, 0x75, 0x10]);
+    code.extend_from_slice(&[0x48, 0x39, 0xF3, 0x0F, 0x86, 0, 0, 0, 0]);
+    let reuse_patch = code.len() - 4;
+
+    // if rsi != 0 -> munmap([r13 + 0], rsi)
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]);
+    let skip_unmap_patch = code.len() - 4;
+    code.extend_from_slice(&[0x49, 0x8B, 0x7D, 0x00]); // mov rdi, [r13 + 0]
+    emit_sc_sys_munmap(code);
+    code.extend_from_slice(&[
+        0x31, 0xC0, 0x49, 0x89, 0x45, 0x00, 0x49, 0x89, 0x45, 0x08, 0x49, 0x89, 0x45, 0x10,
+    ]);
+
+    let skip_unmap_pos = code.len();
+    patch_rel32(code, skip_unmap_patch, skip_unmap_pos)?;
+
+    code.extend_from_slice(&[0x48, 0x81, 0xC3, 0xFF, 0x0F, 0x00, 0x00]);
+    code.extend_from_slice(&[0x48, 0x81, 0xE3, 0x00, 0xF0, 0xFF, 0xFF]);
+    code.extend_from_slice(&[0x48, 0x89, 0xDE]); // mov rsi, rbx
+    emit_sc_sys_mmap_anon(code);
+    // [r13 + 0] = rax; [r13 + 8] = r12; [r13 + 16] = rbx
+    code.extend_from_slice(&[
+        0x49, 0x89, 0x45, 0x00, 0x4D, 0x89, 0x65, 0x08, 0x49, 0x89, 0x5D, 0x10,
+    ]);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    let done_patch = code.len() - 4;
+
+    let reuse_pos = code.len();
+    patch_rel32(code, reuse_patch, reuse_pos)?;
+    code.extend_from_slice(&[0x49, 0x8B, 0x7D, 0x00]); // mov rdi, [r13 + 0]
+    code.extend_from_slice(&[0x48, 0x89, 0xD9, 0x31, 0xC0, 0xFC, 0xF3, 0xAA]); // mov rcx, rbx; xor eax, eax; cld; rep stosb
+    code.extend_from_slice(&[0x4D, 0x89, 0x65, 0x08]); // mov [r13 + 8], r12
+
+    let done_pos = code.len();
+    patch_rel32(code, done_patch, done_pos)?;
+    emit_sc_restore_callee_from_r15(code);
+    code.push(0xC3); // ret
+    Ok(())
+}
+
+/// Shared out-of-line stub for `RegionGrow`.
+/// Calling convention: `rax = add_len`, `rdi = slot_off`, `rsi = elem_shift (0|3)`, `rdx = max_len`; returns `rax = new_len`.
+fn emit_sc_region_grow_stub(code: &mut Vec<u8>) -> Result<(), AotError> {
+    emit_sc_save_callee_to_r15(code);
+    emit_mov_gpr_gpr(code, REG_R12, REG_RAX); // r12 = add_len
+    emit_mov_gpr_gpr(code, REG_R9, REG_R15);
+    emit_alu64_rr(code, 0x03, REG_R9, REG_RDI); // r9 = &desc
+    emit_mov_gpr_gpr(code, REG_R10, REG_RSI); // r10 = elem_shift (0|3)
+    emit_mov_gpr_gpr(code, REG_R8, REG_RDX); // r8 = max_len
+
+    // Check r12 <= r8
+    emit_alu64_rr(code, 0x3B, REG_R12, REG_R8);
+    code.extend_from_slice(&[0x76, 0x0C]);
+    emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+
+    // r13 = [r9 + 8] (old_len); r14 = r13 + r12 (new_len); check r14 <= r8
+    code.extend_from_slice(&[0x4D, 0x8B, 0x69, 0x08]); // mov r13, [r9 + 8]
+    code.extend_from_slice(&[0x4D, 0x89, 0xEE, 0x4D, 0x01, 0xE6]); // mov r14, r13; add r14, r12
+    emit_alu64_rr(code, 0x3B, REG_R14, REG_R8);
+    code.extend_from_slice(&[0x76, 0x0C]);
+    emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+
+    // if r12 == 0 -> done
+    code.extend_from_slice(&[0x4D, 0x85, 0xE4, 0x0F, 0x84, 0, 0, 0, 0]);
+    let done_patch = code.len() - 4;
+
+    // rbx = r14 << r10 (needed bytes)
+    emit_mov_gpr_gpr(code, REG_RBX, REG_R14);
+    emit_mov_gpr_gpr(code, REG_RCX, REG_R10);
+    code.extend_from_slice(&[0x48, 0xD3, 0xE3]); // shl rbx, cl
+
+    // rsi = [r9 + 16] (cap); if rbx <= rsi -> zero_tail
+    code.extend_from_slice(&[0x49, 0x8B, 0x71, 0x10]); // mov rsi, [r9 + 16]
+    code.extend_from_slice(&[0x48, 0x39, 0xF3, 0x0F, 0x86, 0, 0, 0, 0]);
+    let zero_tail_patch_1 = code.len() - 4;
+
+    // rdx = align_up_4096(rbx)
+    code.extend_from_slice(&[
+        0x48, 0x89, 0xDA, 0x48, 0x81, 0xC2, 0xFF, 0x0F, 0x00, 0x00, 0x48, 0x81, 0xE2, 0x00, 0xF0,
+        0xFF, 0xFF,
+    ]);
+    // Save r9, r10, r8 across syscalls (SYS_mmap/mremap clobber r8/r9/r10/rcx/r11!)
+    emit_store_r15_reg(code, REG_R9, SC_SYS_ARG0_OFF);
+    emit_store_r15_reg(code, REG_R10, SC_SYS_ARG1_OFF);
+    emit_store_r15_reg(code, REG_R8, SC_SYS_ARG2_OFF);
+
+    // if rsi != 0 -> mremap
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x85, 0, 0, 0, 0]);
+    let mremap_patch = code.len() - 4;
+
+    code.extend_from_slice(&[0x48, 0x89, 0xD3, 0x48, 0x89, 0xD6]); // mov rbx, rdx; mov rsi, rdx
+    emit_sc_sys_mmap_anon(code);
+    emit_load_reg_r15(code, REG_R9, SC_SYS_ARG0_OFF);
+    code.extend_from_slice(&[0x49, 0x89, 0x01, 0x49, 0x89, 0x59, 0x10]); // mov [r9], rax; mov [r9+16], rbx
+    emit_load_reg_r15(code, REG_R10, SC_SYS_ARG1_OFF);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    let zero_tail_patch_2 = code.len() - 4;
+
+    let mremap_pos = code.len();
+    patch_rel32(code, mremap_patch, mremap_pos)?;
+    // rdx = max(rdx, rsi * 2), clamped to align_up_4096(max_len << elem_shift)
+    code.extend_from_slice(&[0x48, 0x89, 0xF0, 0x48, 0xD1, 0xE0]); // mov rax, rsi; shl rax, 1
+    code.extend_from_slice(&[0x48, 0x39, 0xD0, 0x48, 0x0F, 0x47, 0xD0]); // cmp rax, rdx; cmova rdx, rax
+                                                                         // rax = align_up_4096(r8 << r10)
+    emit_mov_gpr_gpr(code, REG_RAX, REG_R8);
+    emit_mov_gpr_gpr(code, REG_RCX, REG_R10);
+    code.extend_from_slice(&[0x48, 0xD3, 0xE0]); // shl rax, cl
+    code.extend_from_slice(&[
+        0x48, 0x05, 0xFF, 0x0F, 0x00, 0x00, 0x48, 0x25, 0x00, 0xF0, 0xFF, 0xFF,
+    ]); // add rax, 4095; and rax, -4096
+    code.extend_from_slice(&[0x48, 0x39, 0xC2, 0x48, 0x0F, 0x47, 0xD0]); // cmp rdx, rax; cmova rdx, rax
+    code.extend_from_slice(&[0x48, 0x89, 0xD3]); // mov rbx, rdx
+    code.extend_from_slice(&[0x49, 0x8B, 0x39]); // mov rdi, [r9]
+    emit_sc_sys_mremap(code);
+    emit_load_reg_r15(code, REG_R9, SC_SYS_ARG0_OFF);
+    code.extend_from_slice(&[0x49, 0x89, 0x01, 0x49, 0x89, 0x59, 0x10]); // mov [r9], rax; mov [r9+16], rbx
+    emit_load_reg_r15(code, REG_R10, SC_SYS_ARG1_OFF);
+
+    let zero_tail_pos = code.len();
+    patch_rel32(code, zero_tail_patch_1, zero_tail_pos)?;
+    patch_rel32(code, zero_tail_patch_2, zero_tail_pos)?;
+
+    // rdi = [r9] + (r13 << r10); rcx = r12 << r10; rep stosb; [r9 + 8] = r14
+    code.extend_from_slice(&[0x49, 0x8B, 0x39]); // mov rdi, [r9]
+    emit_mov_gpr_gpr(code, REG_RCX, REG_R10);
+    code.extend_from_slice(&[0x4C, 0x89, 0xE8, 0x48, 0xD3, 0xE0, 0x48, 0x01, 0xC7]); // mov rax, r13; shl rax, cl; add rdi, rax
+    code.extend_from_slice(&[0x4C, 0x89, 0xE0, 0x48, 0xD3, 0xE0, 0x48, 0x89, 0xC1]); // mov rax, r12; shl rax, cl; mov rcx, rax
+    code.extend_from_slice(&[0x31, 0xC0, 0xFC, 0xF3, 0xAA]); // xor eax, eax; cld; rep stosb
+    code.extend_from_slice(&[0x4D, 0x89, 0x71, 0x08]); // mov [r9 + 8], r14
+
+    let done_pos = code.len();
+    patch_rel32(code, done_patch, done_pos)?;
+    code.extend_from_slice(&[0x4C, 0x89, 0xF0]); // mov rax, r14
+    emit_sc_restore_callee_from_r15(code);
+    code.push(0xC3); // ret
+    Ok(())
+}
+
+/// Shared out-of-line stub for `RegionFree` and `RegionDrop`.
+/// Calling convention: `rdi = slot_off`.
+fn emit_sc_region_free_stub(code: &mut Vec<u8>) -> Result<(), AotError> {
+    emit_sc_save_callee_to_r15(code);
+    emit_mov_gpr_gpr(code, REG_RBX, REG_R15);
+    emit_alu64_rr(code, 0x03, REG_RBX, REG_RDI); // rbx = &desc
+    code.extend_from_slice(&[0x48, 0x8B, 0x73, 0x10]); // mov rsi, [rbx + 16]
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test rsi, rsi; jz skip
+    let skip_patch = code.len() - 4;
+    code.extend_from_slice(&[0x48, 0x8B, 0x3B]); // mov rdi, [rbx]
+    emit_sc_sys_munmap(code);
+    let skip_pos = code.len();
+    patch_rel32(code, skip_patch, skip_pos)?;
+    code.extend_from_slice(&[
+        0x31, 0xC0, 0x48, 0x89, 0x03, 0x48, 0x89, 0x43, 0x08, 0x48, 0x89, 0x43, 0x10,
+    ]);
+    emit_sc_restore_callee_from_r15(code);
+    code.push(0xC3); // ret
     Ok(())
 }
 
@@ -7140,6 +7834,286 @@ struct ScUnitMeta {
     has_x87: bool,
 }
 
+#[inline]
+fn sc_record_use(scratch: &mut ScUnitScratch, v: usize, at_idx: usize) -> Option<ElemType> {
+    let at_u32 = u32::try_from(at_idx).unwrap_or(u32::MAX);
+    if let Some(info) = scratch.nodes.get_mut(v) {
+        info.inc_use();
+        if at_u32 > info.last_use {
+            info.last_use = at_u32;
+        }
+        if !scratch.loop_stack.is_empty() {
+            let d = usize::from(info.home_data);
+            if let Some(&hdr) = scratch.loop_stack.get(d) {
+                info.outer_loop_header = hdr;
+            }
+        }
+        Some(info.elem())
+    } else {
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold outlined analysis for OS/channel/task opcodes"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive OS/channel/task opcode analysis"
+)]
+fn sc_analyze_sys_chan_task_op(
+    frame: &crate::bytecode::NodeFrame,
+    idx: usize,
+    idx_u32: u32,
+    a_idx: usize,
+    b_idx: usize,
+    tables: &AotDispatchTables,
+    pending_call_args: &mut Option<(u32, u32)>,
+    scratch: &mut ScUnitScratch,
+) {
+    match frame.opcode {
+        Opcode::SysArgc => {
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysArgv | Opcode::SysRead | Opcode::SysWrite => {
+            let (a_node, _slot) = frame.decode_in_a_u16_pair();
+            let (c_node, d_node) = frame.decode_u16_pair();
+            sc_record_use(scratch, a_node as usize, idx);
+            sc_record_use(scratch, c_node as usize, idx);
+            sc_record_use(scratch, d_node as usize, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysOpenAt => {
+            sc_record_use(scratch, a_idx, idx);
+            if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                sc_record_use(scratch, (raw_a & 0xFFFF) as usize, idx);
+                sc_record_use(scratch, (raw_a >> 16) as usize, idx);
+                sc_record_use(scratch, (raw_b & 0xFFFF) as usize, idx);
+                sc_record_use(scratch, (raw_b >> 16) as usize, idx);
+            }
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysClose | Opcode::SysClockGettime => {
+            sc_record_use(scratch, a_idx, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysStat => {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let (fd_node, _path_slot) = frame.decode_in_a_u16_pair();
+            let (_out_slot, out_off) = frame.decode_u16_pair();
+            sc_record_use(scratch, fd_node as usize, idx);
+            sc_record_use(scratch, out_off as usize, idx);
+            if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                let p_off = raw_a & 0xFFFF;
+                let p_len = raw_a >> 16;
+                if p_off != sentinel {
+                    sc_record_use(scratch, p_off as usize, idx);
+                }
+                if p_len != sentinel {
+                    sc_record_use(scratch, p_len as usize, idx);
+                }
+                if raw_b != sentinel {
+                    sc_record_use(scratch, raw_b as usize, idx);
+                }
+            }
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysExit => {
+            sc_record_use(scratch, a_idx, idx);
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysSocket | Opcode::SysSetsockopt => {
+            let (a_node, b_node) = frame.decode_in_a_u16_pair();
+            sc_record_use(scratch, a_node as usize, idx);
+            sc_record_use(scratch, b_node as usize, idx);
+            sc_record_use(scratch, b_idx, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysBind | Opcode::SysConnect | Opcode::SysGetsockname => {
+            let (fd_node, _slot) = frame.decode_in_a_u16_pair();
+            let (off_node, len_node) = frame.decode_u16_pair();
+            sc_record_use(scratch, fd_node as usize, idx);
+            sc_record_use(scratch, off_node as usize, idx);
+            sc_record_use(scratch, len_node as usize, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysListen => {
+            sc_record_use(scratch, a_idx, idx);
+            sc_record_use(scratch, b_idx, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysAccept => {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let (fd_node, _addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off, flags_node) = frame.decode_u16_pair();
+            sc_record_use(scratch, fd_node as usize, idx);
+            if addr_off != sentinel {
+                sc_record_use(scratch, addr_off as usize, idx);
+            }
+            sc_record_use(scratch, flags_node as usize, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysSendTo | Opcode::SysRecvFrom => {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let (fd_node, _buf_slot) = frame.decode_in_a_u16_pair();
+            let (buf_off, buf_len) = frame.decode_u16_pair();
+            sc_record_use(scratch, fd_node as usize, idx);
+            sc_record_use(scratch, buf_off as usize, idx);
+            sc_record_use(scratch, buf_len as usize, idx);
+            if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                let addr_off = raw_a >> 16;
+                if addr_off != sentinel {
+                    sc_record_use(scratch, addr_off as usize, idx);
+                }
+                if raw_b != sentinel {
+                    sc_record_use(scratch, raw_b as usize, idx);
+                }
+            }
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysEpollCreate => {
+            sc_record_use(scratch, a_idx, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysEpollCtl => {
+            let (epfd_node, op_node) = frame.decode_in_a_u16_pair();
+            sc_record_use(scratch, epfd_node as usize, idx);
+            sc_record_use(scratch, op_node as usize, idx);
+            sc_record_use(scratch, b_idx, idx);
+            if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                sc_record_use(scratch, raw_a as usize, idx);
+                sc_record_use(scratch, raw_b as usize, idx);
+            }
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysEpollWait => {
+            let (epfd_node, _out_slot) = frame.decode_in_a_u16_pair();
+            sc_record_use(scratch, epfd_node as usize, idx);
+            sc_record_use(scratch, b_idx, idx);
+            if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                sc_record_use(scratch, raw_a as usize, idx);
+                sc_record_use(scratch, raw_b as usize, idx);
+            }
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::ChanSend | Opcode::ChanTrySend => {
+            if let Some(cdecl) = tables.chans.get(a_idx).copied().flatten() {
+                if cdecl.kind == ChanKind::Scalar {
+                    sc_record_use(scratch, b_idx, idx);
+                }
+            }
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::ChanRecv | Opcode::ChanTryRecv | Opcode::ChanClose => {
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::ChanRecvVal | Opcode::TaskSelf => {
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+        }
+        Opcode::SysEventfd => {
+            sc_record_use(scratch, a_idx, idx);
+            sc_record_use(scratch, b_idx, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::ChanBindEventfd => {
+            sc_record_use(scratch, b_idx, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::TaskSpawn => {
+            let (arg0_raw, arg1_raw) = frame.decode_u16_pair();
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            if arg0_raw != sentinel {
+                sc_record_use(scratch, arg0_raw as usize, idx);
+            }
+            if arg1_raw != sentinel {
+                sc_record_use(scratch, arg1_raw as usize, idx);
+            }
+            if let Some((a2, a3)) = pending_call_args.take() {
+                if a2 != sentinel {
+                    sc_record_use(scratch, a2 as usize, idx);
+                }
+                if a3 != sentinel {
+                    sc_record_use(scratch, a3 as usize, idx);
+                }
+            }
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::TaskJoin => {
+            sc_record_use(scratch, a_idx, idx);
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        Opcode::SysCpuCount => {
+            if let Some(info) = scratch.nodes.get_mut(idx) {
+                info.set_elem(ElemType::I64);
+            }
+            scratch.barrier_positions.push(idx_u32);
+        }
+        _ => {}
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single-pass O(N) liveness, loop-extension, local-scoring, and branch-fusion pre-scan"
@@ -7177,33 +8151,9 @@ fn sc_analyze_unit(
         }
     }
 
-    let record_use = |scratch: &mut ScUnitScratch, v: usize, at_idx: usize| -> Option<ElemType> {
-        let at_u32 = u32::try_from(at_idx).unwrap_or(u32::MAX);
-        if let Some(info) = scratch.nodes.get_mut(v) {
-            info.inc_use();
-            if at_u32 > info.last_use {
-                info.last_use = at_u32;
-            }
-            if !scratch.loop_stack.is_empty() {
-                let d = usize::from(info.home_data);
-                if let Some(&hdr) = scratch.loop_stack.get(d) {
-                    info.outer_loop_header = hdr;
-                }
-            }
-            Some(info.elem())
-        } else {
-            None
-        }
-    };
-
-    let mut barriers: u32 = 0;
+    let record_use = sc_record_use;
 
     for (idx, frame) in unit_nodes.iter().enumerate() {
-        if scratch.has_any_barrier {
-            if let Some(cp) = scratch.call_prefix.get_mut(idx) {
-                *cp = barriers;
-            }
-        }
         let loop_depth_u16 = u16::try_from(scratch.loop_stack.len()).unwrap_or(u16::MAX);
         if loop_depth_u16 != 0 {
             if let Some(info) = scratch.nodes.get_mut(idx) {
@@ -7549,11 +8499,7 @@ fn sc_analyze_unit(
                         info.set_elem(ret_elem);
                     }
                 }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
+                scratch.barrier_positions.push(idx_u32);
             }
             Opcode::Return => {
                 if frame.in_a != 0 {
@@ -7589,37 +8535,21 @@ fn sc_analyze_unit(
                         info.set_elem(ret_elem);
                     }
                 }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
+                scratch.barrier_positions.push(idx_u32);
             }
             Opcode::RegionNew => {
                 record_use(scratch, b_idx, idx);
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
+                scratch.barrier_positions.push(idx_u32);
             }
             Opcode::RegionGrow => {
                 record_use(scratch, b_idx, idx);
                 if let Some(info) = scratch.nodes.get_mut(idx) {
                     info.set_elem(ElemType::I64);
                 }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
+                scratch.barrier_positions.push(idx_u32);
             }
             Opcode::RegionFree | Opcode::RegionDrop => {
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
+                scratch.barrier_positions.push(idx_u32);
             }
             Opcode::RegionLease | Opcode::RegionEndLease | Opcode::RegionMove => {}
             Opcode::RegionLen => {
@@ -7643,324 +8573,49 @@ fn sc_analyze_unit(
                 record_use(scratch, idx_node as usize, idx);
                 record_use(scratch, val_node as usize, idx);
             }
-            Opcode::SysArgc => {
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysArgv | Opcode::SysRead | Opcode::SysWrite => {
-                let (a_node, _slot) = frame.decode_in_a_u16_pair();
-                let (c_node, d_node) = frame.decode_u16_pair();
-                record_use(scratch, a_node as usize, idx);
-                record_use(scratch, c_node as usize, idx);
-                record_use(scratch, d_node as usize, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysOpenAt => {
-                record_use(scratch, a_idx, idx);
-                if let Some((raw_a, raw_b)) = pending_call_args.take() {
-                    record_use(scratch, (raw_a & 0xFFFF) as usize, idx);
-                    record_use(scratch, (raw_a >> 16) as usize, idx);
-                    record_use(scratch, (raw_b & 0xFFFF) as usize, idx);
-                    record_use(scratch, (raw_b >> 16) as usize, idx);
-                }
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysClose | Opcode::SysClockGettime => {
-                record_use(scratch, a_idx, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysStat => {
-                let sentinel = u32::from(CALL_ARG_SENTINEL);
-                let (fd_node, _path_slot) = frame.decode_in_a_u16_pair();
-                let (_out_slot, out_off) = frame.decode_u16_pair();
-                record_use(scratch, fd_node as usize, idx);
-                record_use(scratch, out_off as usize, idx);
-                if let Some((raw_a, raw_b)) = pending_call_args.take() {
-                    let p_off = raw_a & 0xFFFF;
-                    let p_len = raw_a >> 16;
-                    if p_off != sentinel {
-                        record_use(scratch, p_off as usize, idx);
-                    }
-                    if p_len != sentinel {
-                        record_use(scratch, p_len as usize, idx);
-                    }
-                    if raw_b != sentinel {
-                        record_use(scratch, raw_b as usize, idx);
-                    }
-                }
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysExit => {
-                record_use(scratch, a_idx, idx);
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysSocket | Opcode::SysSetsockopt => {
-                let (a_node, b_node) = frame.decode_in_a_u16_pair();
-                record_use(scratch, a_node as usize, idx);
-                record_use(scratch, b_node as usize, idx);
-                record_use(scratch, b_idx, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysBind | Opcode::SysConnect | Opcode::SysGetsockname => {
-                let (fd_node, _slot) = frame.decode_in_a_u16_pair();
-                let (off_node, len_node) = frame.decode_u16_pair();
-                record_use(scratch, fd_node as usize, idx);
-                record_use(scratch, off_node as usize, idx);
-                record_use(scratch, len_node as usize, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysListen => {
-                record_use(scratch, a_idx, idx);
-                record_use(scratch, b_idx, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysAccept => {
-                let sentinel = u32::from(CALL_ARG_SENTINEL);
-                let (fd_node, _addr_slot) = frame.decode_in_a_u16_pair();
-                let (addr_off, flags_node) = frame.decode_u16_pair();
-                record_use(scratch, fd_node as usize, idx);
-                if addr_off != sentinel {
-                    record_use(scratch, addr_off as usize, idx);
-                }
-                record_use(scratch, flags_node as usize, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysSendTo | Opcode::SysRecvFrom => {
-                let sentinel = u32::from(CALL_ARG_SENTINEL);
-                let (fd_node, _buf_slot) = frame.decode_in_a_u16_pair();
-                let (buf_off, buf_len) = frame.decode_u16_pair();
-                record_use(scratch, fd_node as usize, idx);
-                record_use(scratch, buf_off as usize, idx);
-                record_use(scratch, buf_len as usize, idx);
-                if let Some((raw_a, raw_b)) = pending_call_args.take() {
-                    let addr_off = raw_a >> 16;
-                    if addr_off != sentinel {
-                        record_use(scratch, addr_off as usize, idx);
-                    }
-                    if raw_b != sentinel {
-                        record_use(scratch, raw_b as usize, idx);
-                    }
-                }
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysEpollCreate => {
-                record_use(scratch, a_idx, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysEpollCtl => {
-                let (epfd_node, op_node) = frame.decode_in_a_u16_pair();
-                record_use(scratch, epfd_node as usize, idx);
-                record_use(scratch, op_node as usize, idx);
-                record_use(scratch, b_idx, idx);
-                if let Some((raw_a, raw_b)) = pending_call_args.take() {
-                    record_use(scratch, raw_a as usize, idx);
-                    record_use(scratch, raw_b as usize, idx);
-                }
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysEpollWait => {
-                let (epfd_node, _out_slot) = frame.decode_in_a_u16_pair();
-                record_use(scratch, epfd_node as usize, idx);
-                record_use(scratch, b_idx, idx);
-                if let Some((raw_a, raw_b)) = pending_call_args.take() {
-                    record_use(scratch, raw_a as usize, idx);
-                    record_use(scratch, raw_b as usize, idx);
-                }
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::ChanSend | Opcode::ChanTrySend => {
-                if let Some(cdecl) = tables.chans.get(a_idx).copied().flatten() {
-                    if cdecl.kind == ChanKind::Scalar {
-                        record_use(scratch, b_idx, idx);
-                    }
-                }
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::ChanRecv | Opcode::ChanTryRecv | Opcode::ChanClose => {
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::ChanRecvVal | Opcode::TaskSelf => {
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-            }
-            Opcode::SysEventfd => {
-                record_use(scratch, a_idx, idx);
-                record_use(scratch, b_idx, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::ChanBindEventfd => {
-                record_use(scratch, b_idx, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::TaskSpawn => {
-                let (arg0_raw, arg1_raw) = frame.decode_u16_pair();
-                let sentinel = u32::from(CALL_ARG_SENTINEL);
-                if arg0_raw != sentinel {
-                    record_use(scratch, arg0_raw as usize, idx);
-                }
-                if arg1_raw != sentinel {
-                    record_use(scratch, arg1_raw as usize, idx);
-                }
-                if let Some((a2, a3)) = pending_call_args.take() {
-                    if a2 != sentinel {
-                        record_use(scratch, a2 as usize, idx);
-                    }
-                    if a3 != sentinel {
-                        record_use(scratch, a3 as usize, idx);
-                    }
-                }
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::TaskJoin => {
-                record_use(scratch, a_idx, idx);
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
-            }
-            Opcode::SysCpuCount => {
-                if let Some(info) = scratch.nodes.get_mut(idx) {
-                    info.set_elem(ElemType::I64);
-                }
-                if !scratch.has_any_barrier {
-                    scratch.has_any_barrier = true;
-                    scratch.call_prefix.resize(len.saturating_add(1), 0);
-                }
-                barriers = barriers.saturating_add(1);
+            Opcode::SysArgc
+            | Opcode::SysArgv
+            | Opcode::SysOpenAt
+            | Opcode::SysRead
+            | Opcode::SysWrite
+            | Opcode::SysClose
+            | Opcode::SysStat
+            | Opcode::SysClockGettime
+            | Opcode::SysExit
+            | Opcode::SysSocket
+            | Opcode::SysSetsockopt
+            | Opcode::SysBind
+            | Opcode::SysListen
+            | Opcode::SysAccept
+            | Opcode::SysConnect
+            | Opcode::SysGetsockname
+            | Opcode::SysSendTo
+            | Opcode::SysRecvFrom
+            | Opcode::SysEpollCreate
+            | Opcode::SysEpollCtl
+            | Opcode::SysEpollWait
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose
+            | Opcode::SysEventfd
+            | Opcode::ChanBindEventfd
+            | Opcode::TaskSpawn
+            | Opcode::TaskJoin
+            | Opcode::TaskSelf
+            | Opcode::SysCpuCount => {
+                sc_analyze_sys_chan_task_op(
+                    frame,
+                    idx,
+                    idx_u32,
+                    a_idx,
+                    b_idx,
+                    tables,
+                    &mut pending_call_args,
+                    scratch,
+                );
             }
             Opcode::ArenaInput
             | Opcode::ArenaSlice
@@ -7979,11 +8634,6 @@ fn sc_analyze_unit(
         }
     }
 
-    if scratch.has_any_barrier {
-        if let Some(cp) = scratch.call_prefix.get_mut(len) {
-            *cp = barriers;
-        }
-    }
     if let Some(out_idx) = output_node_opt {
         record_use(scratch, out_idx, len);
     }
@@ -8457,6 +9107,876 @@ fn can_use_transient_rax(
         .is_some_and(|r| r != REG_RAX)
 }
 
+#[inline]
+fn sc_direct_local_dst(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    cur_idx: usize,
+) -> Option<ScHome> {
+    if scratch.nodes.get(cur_idx).map_or(0, |n| n.use_count()) != 1 {
+        return None;
+    }
+    let next_idx = cur_idx.saturating_add(1);
+    let next_f = unit_nodes.get(next_idx)?;
+    if next_f.opcode != Opcode::LocalSet || next_f.in_b as usize != cur_idx {
+        return None;
+    }
+    if scratch.nodes.get(next_idx).map_or(0, |n| n.use_count()) != 0 {
+        return None;
+    }
+    match local_home.get(next_f.in_a as usize).copied()? {
+        ScLocalHome::Gpr(r) => Some(ScHome::AliasGpr(r)),
+        ScLocalHome::Xmm(x) => Some(ScHome::AliasXmm(x)),
+        ScLocalHome::Slot(_) | ScLocalHome::Unused => None,
+    }
+}
+
+struct ScColdEmitCtx<'a> {
+    capability_mask: u64,
+    unit_nodes: &'a [crate::bytecode::NodeFrame],
+    regions: &'a [Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    func_sigs: &'a [Option<FuncSigInfo>],
+    tables: &'a AotDispatchTables,
+    local_home: &'a [ScLocalHome; 64],
+    spill_base_slot: u32,
+    func_mode: bool,
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold outlined emission for OS/channel/task opcodes"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive OS/channel/task opcode lowering"
+)]
+fn sc_emit_sys_chan_task_op(
+    out: &mut Vec<u8>,
+    ctx: &ScColdEmitCtx<'_>,
+    frame: &crate::bytecode::NodeFrame,
+    idx: usize,
+    a_idx: usize,
+    b_idx: usize,
+    home_a: ScHome,
+    home_b: ScHome,
+    uc: u8,
+    eff_lu: usize,
+    spans_bar: bool,
+    alloc: &mut ScRegAllocState,
+    scratch: &mut ScUnitScratch,
+    patches: &mut AotPatchLists,
+    pending_call_args: &mut Option<(u32, u32)>,
+) -> Result<(), AotError> {
+    let unit_nodes = ctx.unit_nodes;
+    let regions = ctx.regions;
+    let func_sigs = ctx.func_sigs;
+    let tables = ctx.tables;
+    let local_home = *ctx.local_home;
+    let spill_base_slot = ctx.spill_base_slot;
+    let func_mode = ctx.func_mode;
+    let _ = (regions, func_sigs);
+    match frame.opcode {
+        Opcode::SysArgc => {
+            emit_sc_sys_argc(out);
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysArgv => {
+            let (arg_idx_node, dst_slot) = frame.decode_in_a_u16_pair();
+            let (dst_off_node, max_len_node) = frame.decode_u16_pair();
+            let arg_idx_home = scratch.get_home(arg_idx_node as usize, unit_nodes);
+            let dst_off_home = scratch.get_home(dst_off_node as usize, unit_nodes);
+            let max_len_home = scratch.get_home(max_len_node as usize, unit_nodes);
+            emit_sc_sys_argv(
+                out,
+                dst_slot as usize,
+                arg_idx_home,
+                dst_off_home,
+                max_len_home,
+                spill_base_slot,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysOpenAt => {
+            let Some((raw_a, raw_b)) = pending_call_args.take() else {
+                return Err(AotError::UnsupportedGraph(
+                    "SysOpenAt missing preceding CallArg",
+                ));
+            };
+            let path_off_home = scratch.get_home((raw_a & 0xFFFF) as usize, unit_nodes);
+            let path_len_home = scratch.get_home((raw_a >> 16) as usize, unit_nodes);
+            let flags_home = scratch.get_home((raw_b & 0xFFFF) as usize, unit_nodes);
+            let mode_home = scratch.get_home((raw_b >> 16) as usize, unit_nodes);
+            emit_sc_sys_openat(
+                out,
+                ctx.capability_mask,
+                frame.in_b as usize,
+                home_a,
+                path_off_home,
+                path_len_home,
+                flags_home,
+                mode_home,
+                spill_base_slot,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysRead => {
+            let (fd_node, dst_slot) = frame.decode_in_a_u16_pair();
+            let (dst_off_node, len_node) = frame.decode_u16_pair();
+            let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+            let dst_off_home = scratch.get_home(dst_off_node as usize, unit_nodes);
+            let len_home = scratch.get_home(len_node as usize, unit_nodes);
+            if func_mode {
+                emit_load_home_into_gpr(out, REG_RAX, fd_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG0_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, dst_off_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG1_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, len_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG2_OFF);
+                emit_mov_gpr_imm64(out, REG_RAX, sc_region_off(dst_slot as usize, 0) as u64);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG3_OFF);
+                emit_call_runtime_stub(out, patches, RuntimeStubKind::SysRead);
+            } else {
+                emit_sc_sys_read(
+                    out,
+                    ctx.capability_mask,
+                    scratch.needs_vfd_table,
+                    dst_slot as usize,
+                    fd_home,
+                    dst_off_home,
+                    len_home,
+                    spill_base_slot,
+                )?;
+            }
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysWrite => {
+            let (fd_node, src_slot) = frame.decode_in_a_u16_pair();
+            let (src_off_node, len_node) = frame.decode_u16_pair();
+            let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+            let src_off_home = scratch.get_home(src_off_node as usize, unit_nodes);
+            let len_home = scratch.get_home(len_node as usize, unit_nodes);
+            if func_mode {
+                emit_load_home_into_gpr(out, REG_RAX, fd_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG0_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, src_off_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG1_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, len_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG2_OFF);
+                emit_mov_gpr_imm64(out, REG_RAX, sc_region_off(src_slot as usize, 0) as u64);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG3_OFF);
+                emit_call_runtime_stub(out, patches, RuntimeStubKind::SysWrite);
+            } else {
+                emit_sc_sys_write(
+                    out,
+                    ctx.capability_mask,
+                    scratch.needs_vfd_table,
+                    src_slot as usize,
+                    fd_home,
+                    src_off_home,
+                    len_home,
+                    spill_base_slot,
+                )?;
+            }
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysClose => {
+            if func_mode {
+                emit_load_home_into_gpr(out, REG_RDI, home_a, spill_base_slot);
+                emit_call_runtime_stub(out, patches, RuntimeStubKind::SysClose);
+            } else {
+                emit_sc_sys_close(
+                    out,
+                    scratch.needs_vfd_table,
+                    scratch.has_chan_bind_eventfd,
+                    &tables.chans,
+                    home_a,
+                    spill_base_slot,
+                )?;
+            }
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysStat => {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let (fd_or_dirfd_node, path_slot_raw) = frame.decode_in_a_u16_pair();
+            let (out_slot, out_off_node) = frame.decode_u16_pair();
+            let fd_or_dirfd_home = scratch.get_home(fd_or_dirfd_node as usize, unit_nodes);
+            let out_off_home = scratch.get_home(out_off_node as usize, unit_nodes);
+            let path_slot_opt = if path_slot_raw == sentinel {
+                None
+            } else {
+                Some(path_slot_raw as usize)
+            };
+            let (path_off_home, path_len_home, flags_home) =
+                if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                    let p_off = raw_a & 0xFFFF;
+                    let p_len = raw_a >> 16;
+                    (
+                        if p_off == sentinel {
+                            None
+                        } else {
+                            Some(scratch.get_home(p_off as usize, unit_nodes))
+                        },
+                        if p_len == sentinel {
+                            None
+                        } else {
+                            Some(scratch.get_home(p_len as usize, unit_nodes))
+                        },
+                        if raw_b == sentinel {
+                            None
+                        } else {
+                            Some(scratch.get_home(raw_b as usize, unit_nodes))
+                        },
+                    )
+                } else {
+                    (None, None, None)
+                };
+            emit_sc_sys_stat(
+                out,
+                scratch.needs_vfd_table,
+                fd_or_dirfd_home,
+                path_slot_opt,
+                path_off_home,
+                path_len_home,
+                flags_home,
+                out_slot as usize,
+                out_off_home,
+                spill_base_slot,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysClockGettime => {
+            emit_sc_sys_clock_gettime(out, home_a, spill_base_slot)?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysExit => {
+            emit_sc_sys_exit_clamped(out, home_a, spill_base_slot);
+            alloc.expire_at(idx, scratch);
+            Ok(())
+        }
+        Opcode::SysSocket => {
+            let (domain_node, type_node) = frame.decode_in_a_u16_pair();
+            let domain_home = scratch.get_home(domain_node as usize, unit_nodes);
+            let type_home = scratch.get_home(type_node as usize, unit_nodes);
+            emit_sc_sys_socket(out, domain_home, type_home, home_b, spill_base_slot)?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysSetsockopt => {
+            let (fd_node, opt_kind_node) = frame.decode_in_a_u16_pair();
+            let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+            let opt_kind_home = scratch.get_home(opt_kind_node as usize, unit_nodes);
+            if func_mode {
+                emit_load_home_into_gpr(out, REG_RAX, fd_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG0_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, opt_kind_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG1_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, home_b, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG2_OFF);
+                emit_call_runtime_stub(out, patches, RuntimeStubKind::SysSetsockopt);
+            } else {
+                emit_sc_sys_setsockopt(
+                    out,
+                    scratch.needs_vfd_table,
+                    fd_home,
+                    opt_kind_home,
+                    home_b,
+                    spill_base_slot,
+                )?;
+            }
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysBind | Opcode::SysConnect => {
+            let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off_node, addr_len_node) = frame.decode_u16_pair();
+            let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+            let addr_off_home = scratch.get_home(addr_off_node as usize, unit_nodes);
+            let addr_len_home = scratch.get_home(addr_len_node as usize, unit_nodes);
+            emit_sc_sys_bind_or_connect(
+                out,
+                frame.opcode == Opcode::SysConnect,
+                scratch.needs_vfd_table,
+                addr_slot as usize,
+                fd_home,
+                addr_off_home,
+                addr_len_home,
+                spill_base_slot,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysListen => {
+            emit_sc_sys_listen(
+                out,
+                scratch.needs_vfd_table,
+                home_a,
+                home_b,
+                spill_base_slot,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysAccept => {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let (fd_node, addr_slot_raw) = frame.decode_in_a_u16_pair();
+            let (addr_off_node, flags_node) = frame.decode_u16_pair();
+            let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+            let flags_home = scratch.get_home(flags_node as usize, unit_nodes);
+            let (addr_slot_opt, addr_off_home) = if addr_slot_raw == sentinel {
+                (None, None)
+            } else {
+                (
+                    Some(addr_slot_raw as usize),
+                    Some(scratch.get_home(addr_off_node as usize, unit_nodes)),
+                )
+            };
+            emit_sc_sys_accept(
+                out,
+                fd_home,
+                addr_slot_opt,
+                addr_off_home,
+                flags_home,
+                spill_base_slot,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysGetsockname => {
+            let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off_node, max_len_node) = frame.decode_u16_pair();
+            let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+            let addr_off_home = scratch.get_home(addr_off_node as usize, unit_nodes);
+            let max_len_home = scratch.get_home(max_len_node as usize, unit_nodes);
+            emit_sc_sys_getsockname(
+                out,
+                scratch.needs_vfd_table,
+                addr_slot as usize,
+                fd_home,
+                addr_off_home,
+                max_len_home,
+                spill_base_slot,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysSendTo | Opcode::SysRecvFrom => {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let Some((raw_a, raw_b)) = pending_call_args.take() else {
+                return Err(AotError::UnsupportedGraph(
+                    "SysSendTo/SysRecvFrom missing preceding CallArg",
+                ));
+            };
+            let addr_slot_raw = raw_a & 0xFFFF;
+            let addr_off_node = raw_a >> 16;
+            let addr_len_node = raw_b;
+            let (fd_node, buf_slot) = frame.decode_in_a_u16_pair();
+            let (buf_off_node, buf_len_node) = frame.decode_u16_pair();
+            let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+            let buf_off_home = scratch.get_home(buf_off_node as usize, unit_nodes);
+            let buf_len_home = scratch.get_home(buf_len_node as usize, unit_nodes);
+            let (addr_slot_opt, addr_off_home, addr_len_home) = if addr_slot_raw == sentinel {
+                (None, None, None)
+            } else {
+                (
+                    Some(addr_slot_raw as usize),
+                    Some(scratch.get_home(addr_off_node as usize, unit_nodes)),
+                    Some(scratch.get_home(addr_len_node as usize, unit_nodes)),
+                )
+            };
+            emit_sc_sys_sendto_or_recvfrom(
+                out,
+                frame.opcode == Opcode::SysSendTo,
+                scratch.needs_vfd_table,
+                buf_slot as usize,
+                fd_home,
+                buf_off_home,
+                buf_len_home,
+                addr_slot_opt,
+                addr_off_home,
+                addr_len_home,
+                spill_base_slot,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysEpollCreate => {
+            emit_sc_sys_epoll_create(out, home_a, spill_base_slot)?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysEpollCtl => {
+            let Some((events_node, token_node)) = pending_call_args.take() else {
+                return Err(AotError::UnsupportedGraph(
+                    "SysEpollCtl missing preceding CallArg",
+                ));
+            };
+            let (epfd_node, op_node) = frame.decode_in_a_u16_pair();
+            let epfd_home = scratch.get_home(epfd_node as usize, unit_nodes);
+            let op_home = scratch.get_home(op_node as usize, unit_nodes);
+            let events_home = scratch.get_home(events_node as usize, unit_nodes);
+            let token_home = scratch.get_home(token_node as usize, unit_nodes);
+            if func_mode {
+                emit_load_home_into_gpr(out, REG_RAX, epfd_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG0_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, op_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG1_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, home_b, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG2_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, events_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG3_OFF);
+                emit_load_home_into_gpr(out, REG_RAX, token_home, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG4_OFF);
+                emit_call_runtime_stub(out, patches, RuntimeStubKind::SysEpollCtl);
+            } else {
+                emit_sc_sys_epoll_ctl(
+                    out,
+                    scratch.needs_vfd_table,
+                    epfd_home,
+                    op_home,
+                    home_b,
+                    events_home,
+                    token_home,
+                    spill_base_slot,
+                )?;
+            }
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysEpollWait => {
+            let Some((max_events_node, timeout_ms_node)) = pending_call_args.take() else {
+                return Err(AotError::UnsupportedGraph(
+                    "SysEpollWait missing preceding CallArg",
+                ));
+            };
+            let (epfd_node, out_slot) = frame.decode_in_a_u16_pair();
+            let epfd_home = scratch.get_home(epfd_node as usize, unit_nodes);
+            let max_events_home = scratch.get_home(max_events_node as usize, unit_nodes);
+            let timeout_ms_home = scratch.get_home(timeout_ms_node as usize, unit_nodes);
+            emit_sc_sys_epoll_wait(
+                out,
+                scratch.needs_vfd_table,
+                out_slot as usize,
+                epfd_home,
+                home_b,
+                max_events_home,
+                timeout_ms_home,
+                spill_base_slot,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::ChanSend | Opcode::ChanTrySend => {
+            let chan =
+                tables
+                    .chans
+                    .get(a_idx)
+                    .copied()
+                    .flatten()
+                    .ok_or(AotError::UnsupportedGraph(
+                        "ChanSend/ChanTrySend unknown channel",
+                    ))?;
+            let is_blocking = frame.opcode == Opcode::ChanSend;
+            if func_mode && chan.kind == ChanKind::Region {
+                emit_mov_gpr_imm64(out, REG_RDI, chan.byte_offset);
+                emit_mov_gpr_imm64(out, REG_RSI, sc_region_off(b_idx, 0) as u64);
+                emit_call_runtime_stub(
+                    out,
+                    patches,
+                    if is_blocking {
+                        RuntimeStubKind::ChanSendRegion
+                    } else {
+                        RuntimeStubKind::ChanTrySendRegion
+                    },
+                );
+            } else {
+                emit_sc_chan_send_or_trysend(
+                    out,
+                    chan,
+                    is_blocking,
+                    home_b,
+                    b_idx,
+                    spill_base_slot,
+                )?;
+            }
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::ChanRecv | Opcode::ChanTryRecv => {
+            let chan =
+                tables
+                    .chans
+                    .get(a_idx)
+                    .copied()
+                    .flatten()
+                    .ok_or(AotError::UnsupportedGraph(
+                        "ChanRecv/ChanTryRecv unknown channel",
+                    ))?;
+            let is_blocking = frame.opcode == Opcode::ChanRecv;
+            if func_mode && chan.kind == ChanKind::Region {
+                emit_mov_gpr_imm64(out, REG_RDI, chan.byte_offset);
+                emit_mov_gpr_imm64(out, REG_RSI, sc_region_off(b_idx, 0) as u64);
+                emit_call_runtime_stub(
+                    out,
+                    patches,
+                    if is_blocking {
+                        RuntimeStubKind::ChanRecvRegion
+                    } else {
+                        RuntimeStubKind::ChanTryRecvRegion
+                    },
+                );
+            } else {
+                emit_sc_chan_recv_or_tryrecv(out, chan, is_blocking, b_idx)?;
+            }
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::ChanRecvVal => {
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_load_reg_r15(out, REG_RAX, SC_LAST_CHAN_VAL_OFF);
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::ChanClose => {
+            let chan = tables
+                .chans
+                .get(a_idx)
+                .copied()
+                .flatten()
+                .ok_or(AotError::UnsupportedGraph("ChanClose unknown channel"))?;
+            if func_mode {
+                emit_mov_gpr_imm64(out, REG_RDI, chan.byte_offset);
+                emit_call_runtime_stub(out, patches, RuntimeStubKind::ChanClose);
+            } else {
+                emit_sc_chan_close(out, chan)?;
+            }
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysEventfd => {
+            emit_sc_sys_eventfd(out, home_a, home_b, spill_base_slot)?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::ChanBindEventfd => {
+            let chan =
+                tables
+                    .chans
+                    .get(a_idx)
+                    .copied()
+                    .flatten()
+                    .ok_or(AotError::UnsupportedGraph(
+                        "ChanBindEventfd unknown channel",
+                    ))?;
+            if func_mode {
+                emit_load_home_into_gpr(out, REG_RAX, home_b, spill_base_slot);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG0_OFF);
+                emit_mov_gpr_imm64(out, REG_RAX, chan.byte_offset);
+                emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG1_OFF);
+                emit_call_runtime_stub(out, patches, RuntimeStubKind::ChanBindEventfd);
+            } else {
+                emit_sc_chan_bind_eventfd(
+                    out,
+                    chan,
+                    scratch.needs_vfd_table,
+                    home_b,
+                    spill_base_slot,
+                )?;
+            }
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::TaskSpawn => {
+            let target_id = frame.in_a as usize;
+            let callee_sig =
+                func_sigs
+                    .get(target_id)
+                    .copied()
+                    .flatten()
+                    .ok_or(AotError::UnsupportedGraph(
+                        "TaskSpawn unknown worker FuncSig",
+                    ))?;
+            let (arg0_raw, arg1_raw) = frame.decode_u16_pair();
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let mut raw_args = [sentinel; 4];
+            raw_args[0] = arg0_raw;
+            raw_args[1] = arg1_raw;
+            if let Some((a2, a3)) = pending_call_args.take() {
+                raw_args[2] = a2;
+                raw_args[3] = a3;
+            }
+            let mut arg_homes: [Option<ScHome>; 4] = [None; 4];
+            for (i, &r) in raw_args.iter().enumerate() {
+                if r != sentinel {
+                    if let Some(slot) = arg_homes.get_mut(i) {
+                        *slot = Some(scratch.get_home(r as usize, unit_nodes));
+                    }
+                }
+            }
+            emit_sc_task_spawn(
+                out,
+                target_id,
+                callee_sig.ret_elem.is_none(),
+                &arg_homes,
+                tables.task_table_offset,
+                spill_base_slot,
+                patches,
+            )?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::TaskJoin => {
+            emit_sc_task_join(out, home_a, tables.task_table_offset, spill_base_slot)?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::TaskSelf => {
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_load_reg_r15(out, REG_RAX, SC_TASK_SELF_OFF);
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        Opcode::SysCpuCount => {
+            emit_sc_sys_cpu_count(out)?;
+            alloc.expire_at(idx, scratch);
+            if uc > 0 {
+                let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                    .unwrap_or_else(|| {
+                        alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                    });
+                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                scratch.set_home(idx, dst)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -8498,22 +10018,34 @@ fn sc_emit_unit(
         scratch,
     )?;
 
-    let has_any_barrier = scratch.has_any_barrier;
+    let has_any_barrier = !scratch.barrier_positions.is_empty();
 
     // Assign homes to hot locals (pinned registers first, ties broken by slot number).
-    let mut gpr_candidates: Vec<(u64, usize)> = Vec::new();
-    let mut xmm_candidates: Vec<(u64, usize)> = Vec::new();
+    let mut gpr_candidates_buf = [(0u64, 0usize); 64];
+    let mut gpr_cand_len = 0usize;
+    let mut xmm_candidates_buf = [(0u64, 0usize); 64];
+    let mut xmm_cand_len = 0usize;
     for slot in 0..64usize {
         if !local_used.get(slot).copied().unwrap_or(false) {
             continue;
         }
         let score = local_score.get(slot).copied().unwrap_or(0);
         if local_elem.get(slot).copied() == Some(ElemType::F64) {
-            xmm_candidates.push((score, slot));
-        } else {
-            gpr_candidates.push((score, slot));
+            if let Some(dst) = xmm_candidates_buf.get_mut(xmm_cand_len) {
+                *dst = (score, slot);
+                xmm_cand_len += 1;
+            }
+        } else if let Some(dst) = gpr_candidates_buf.get_mut(gpr_cand_len) {
+            *dst = (score, slot);
+            gpr_cand_len += 1;
         }
     }
+    let gpr_candidates = gpr_candidates_buf
+        .get_mut(..gpr_cand_len)
+        .unwrap_or(&mut []);
+    let xmm_candidates = xmm_candidates_buf
+        .get_mut(..xmm_cand_len)
+        .unwrap_or(&mut []);
     gpr_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     xmm_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -8666,34 +10198,13 @@ fn sc_emit_unit(
     let body_call_table_patch_start = patches.call_table_patches.len();
     let body_rodata_patch_start = patches.rodata_patches.len();
     let body_worker_trampoline_patch_start = patches.worker_trampoline_patches.len();
+    let body_stub_patch_start = patches.stub_patches.len();
     let mut pending_call_args: Option<(u32, u32)> = None;
 
     {
         let out: &mut Vec<u8> = if func_mode { &mut fn_body_buf } else { code };
 
-        // Helper: check if `cur_idx` can write directly into the pinned register of an immediately following `LocalSet`.
-        let direct_local_dst = |unit_nodes: &[crate::bytecode::NodeFrame],
-                                scratch: &ScUnitScratch,
-                                local_home: &[ScLocalHome; 64],
-                                cur_idx: usize|
-         -> Option<ScHome> {
-            if scratch.nodes.get(cur_idx).map_or(0, |n| n.use_count()) != 1 {
-                return None;
-            }
-            let next_idx = cur_idx.saturating_add(1);
-            let next_f = unit_nodes.get(next_idx)?;
-            if next_f.opcode != Opcode::LocalSet || next_f.in_b as usize != cur_idx {
-                return None;
-            }
-            if scratch.nodes.get(next_idx).map_or(0, |n| n.use_count()) != 0 {
-                return None;
-            }
-            match local_home.get(next_f.in_a as usize).copied()? {
-                ScLocalHome::Gpr(r) => Some(ScHome::AliasGpr(r)),
-                ScLocalHome::Xmm(x) => Some(ScHome::AliasXmm(x)),
-                ScLocalHome::Slot(_) | ScLocalHome::Unused => None,
-            }
-        };
+        let direct_local_dst = sc_direct_local_dst;
 
         // Helper: check if an integer node `cur_idx` is immediately returned by `Return` or `Func End`.
         let is_immediate_func_return = |cur_idx: usize| -> bool {
@@ -8711,11 +10222,20 @@ fn sc_emit_unit(
                     && next_f.in_a as usize == cur_idx)
         };
 
+        let mut next_barrier_cursor = 0usize;
         for (idx, frame) in unit_nodes.iter().enumerate().skip(start_idx) {
             let a_idx = frame.in_a as usize;
             let b_idx = frame.in_b as usize;
-            let home_a = scratch.get_home(a_idx, unit_nodes);
-            let home_b = scratch.get_home(b_idx, unit_nodes);
+            let home_a = if a_idx < idx {
+                scratch.get_home(a_idx, unit_nodes)
+            } else {
+                ScHome::None
+            };
+            let home_b = if b_idx < idx {
+                scratch.get_home(b_idx, unit_nodes)
+            } else {
+                ScHome::None
+            };
             let (uc, eff_lu) = if let Some(info) = scratch.nodes.get(idx) {
                 let lu = info.last_use as usize;
                 let elu = if !scratch.has_any_loop || info.outer_loop_header == u32::MAX {
@@ -8731,7 +10251,17 @@ fn sc_emit_unit(
             } else {
                 (0, 0)
             };
-            let spans_bar = scratch.spans_barrier(idx, eff_lu);
+            while scratch
+                .barrier_positions
+                .get(next_barrier_cursor)
+                .is_some_and(|&b| (b as usize) <= idx)
+            {
+                next_barrier_cursor += 1;
+            }
+            let spans_bar = scratch
+                .barrier_positions
+                .get(next_barrier_cursor)
+                .is_some_and(|&b| (b as usize) < eff_lu);
 
             match frame.opcode {
                 Opcode::Func => {}
@@ -9577,7 +11107,7 @@ fn sc_emit_unit(
                         kind: AotCtrlKind::If {
                             end_node_idx: end_idx,
                             false_jump_patch,
-                            has_else: false,
+                            else_end_patch: None,
                         },
                         end_patches: Vec::new(),
                         table_patches: Vec::new(),
@@ -9608,12 +11138,12 @@ fn sc_emit_unit(
                     let else_body_pos = out.len();
                     patch_rel32(out, false_jump_patch, else_body_pos)?;
                     if let Some(top) = scratch.ctrl_stack.last_mut() {
-                        top.end_patches.push(end_patch);
                         if let AotCtrlKind::If {
-                            ref mut has_else, ..
+                            ref mut else_end_patch,
+                            ..
                         } = top.kind
                         {
-                            *has_else = true;
+                            *else_end_patch = Some(end_patch);
                         }
                     }
                 }
@@ -9645,9 +11175,9 @@ fn sc_emit_unit(
                             AotCtrlKind::If {
                                 end_node_idx,
                                 false_jump_patch,
-                                has_else,
+                                else_end_patch,
                             } => {
-                                if has_else {
+                                if let Some(ep) = else_end_patch {
                                     if frame.in_b != 0 {
                                         let res_home = scratch.get_home(end_node_idx, unit_nodes);
                                         emit_move_home_to_home(
@@ -9658,6 +11188,7 @@ fn sc_emit_unit(
                                         );
                                     }
                                     let join_pos = out.len();
+                                    patch_rel32(out, ep, join_pos)?;
                                     for p in popped.end_patches {
                                         patch_rel32(out, p, join_pos)?;
                                     }
@@ -9988,8 +11519,15 @@ fn sc_emit_unit(
                                     0xF8 | (r_idx & 7),
                                 ]);
                                 out.extend_from_slice(&max_valid.to_le_bytes());
-                                out.extend_from_slice(&[0x76, 0x0C]); // jbe +12
-                                emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+                                if func_mode {
+                                    out.extend_from_slice(&[0x0F, 0x87, 0x00, 0x00, 0x00, 0x00]); // ja ExitOob71
+                                    patches
+                                        .stub_patches
+                                        .push((out.len() - 4, RuntimeStubKind::ExitOob71));
+                                } else {
+                                    out.extend_from_slice(&[0x76, 0x0C]); // jbe +12
+                                    emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+                                }
                             }
                             if uc > 0 {
                                 // lea r11, [rip + disp32] -> &const_data[seg.offset]
@@ -10026,7 +11564,24 @@ fn sc_emit_unit(
                         .get(slot)
                         .and_then(|d| *d)
                         .ok_or(AotError::UnsupportedGraph("undeclared RegionNew slot"))?;
-                    emit_sc_region_new(out, slot, decl, home_b, spill_base_slot)?;
+                    if func_mode {
+                        emit_load_home_into_gpr(out, REG_RAX, home_b, spill_base_slot);
+                        emit_mov_gpr_imm64(out, REG_RDI, sc_region_off(slot, 0) as u64);
+                        emit_mov_gpr_imm64(
+                            out,
+                            REG_RSI,
+                            if decl.elem.region_elem_bytes() == 8 {
+                                3
+                            } else {
+                                0
+                            },
+                        );
+                        emit_mov_gpr_imm64(out, REG_RDX, decl.min_len);
+                        emit_mov_gpr_imm64(out, REG_RCX, decl.max_len);
+                        emit_call_runtime_stub(out, patches, RuntimeStubKind::RegionNew);
+                    } else {
+                        emit_sc_region_new(out, slot, decl, home_b, spill_base_slot)?;
+                    }
                 }
                 Opcode::RegionGrow => {
                     let slot = frame.in_a as usize;
@@ -10039,7 +11594,24 @@ fn sc_emit_unit(
                     } else {
                         ScHome::None
                     };
-                    emit_sc_region_grow(out, slot, decl, home_b, dst, spill_base_slot)?;
+                    if func_mode {
+                        emit_load_home_into_gpr(out, REG_RAX, home_b, spill_base_slot);
+                        emit_mov_gpr_imm64(out, REG_RDI, sc_region_off(slot, 0) as u64);
+                        emit_mov_gpr_imm64(
+                            out,
+                            REG_RSI,
+                            if decl.elem.region_elem_bytes() == 8 {
+                                3
+                            } else {
+                                0
+                            },
+                        );
+                        emit_mov_gpr_imm64(out, REG_RDX, decl.max_len);
+                        emit_call_runtime_stub(out, patches, RuntimeStubKind::RegionGrow);
+                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                    } else {
+                        emit_sc_region_grow(out, slot, decl, home_b, dst, spill_base_slot)?;
+                    }
                     scratch.set_home(idx, dst)?;
                 }
                 Opcode::RegionLen => {
@@ -10141,8 +11713,15 @@ fn sc_emit_unit(
                         };
                         if frame.proof_idx == 0 {
                             emit_cmp_reg_r15(out, r_idx, off_len);
-                            out.extend_from_slice(&[0x72, 0x0C]);
-                            emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+                            if func_mode {
+                                out.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae ExitOob71
+                                patches
+                                    .stub_patches
+                                    .push((out.len() - 4, RuntimeStubKind::ExitOob71));
+                            } else {
+                                out.extend_from_slice(&[0x72, 0x0C]);
+                                emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+                            }
                         }
                         if uc > 0 {
                             emit_load_reg_r15(out, REG_R11, off_base);
@@ -10201,8 +11780,15 @@ fn sc_emit_unit(
                     };
                     if frame.proof_idx == 0 {
                         emit_cmp_reg_r15(out, r_idx, off_len);
-                        out.extend_from_slice(&[0x72, 0x0C]);
-                        emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+                        if func_mode {
+                            out.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae ExitOob71
+                            patches
+                                .stub_patches
+                                .push((out.len() - 4, RuntimeStubKind::ExitOob71));
+                        } else {
+                            out.extend_from_slice(&[0x72, 0x0C]);
+                            emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+                        }
                     }
                     emit_load_reg_r15(out, REG_R11, off_base);
 
@@ -10275,7 +11861,12 @@ fn sc_emit_unit(
                 }
                 Opcode::RegionFree | Opcode::RegionDrop => {
                     let slot = frame.in_a as usize;
-                    emit_sc_region_free(out, slot)?;
+                    if func_mode {
+                        emit_mov_gpr_imm64(out, REG_RDI, sc_region_off(slot, 0) as u64);
+                        emit_call_runtime_stub(out, patches, RuntimeStubKind::RegionFree);
+                    } else {
+                        emit_sc_region_free(out, slot)?;
+                    }
                 }
                 Opcode::RegionLease | Opcode::RegionEndLease => {}
                 Opcode::RegionMove => {
@@ -10569,682 +12160,66 @@ fn sc_emit_unit(
                     }
                     continue;
                 }
-                Opcode::SysArgc => {
-                    emit_sc_sys_argc(out);
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysArgv => {
-                    let (arg_idx_node, dst_slot) = frame.decode_in_a_u16_pair();
-                    let (dst_off_node, max_len_node) = frame.decode_u16_pair();
-                    let arg_idx_home = scratch.get_home(arg_idx_node as usize, unit_nodes);
-                    let dst_off_home = scratch.get_home(dst_off_node as usize, unit_nodes);
-                    let max_len_home = scratch.get_home(max_len_node as usize, unit_nodes);
-                    emit_sc_sys_argv(
-                        out,
-                        dst_slot as usize,
-                        arg_idx_home,
-                        dst_off_home,
-                        max_len_home,
+                Opcode::SysArgc
+                | Opcode::SysArgv
+                | Opcode::SysOpenAt
+                | Opcode::SysRead
+                | Opcode::SysWrite
+                | Opcode::SysClose
+                | Opcode::SysStat
+                | Opcode::SysClockGettime
+                | Opcode::SysExit
+                | Opcode::SysSocket
+                | Opcode::SysSetsockopt
+                | Opcode::SysBind
+                | Opcode::SysListen
+                | Opcode::SysAccept
+                | Opcode::SysConnect
+                | Opcode::SysGetsockname
+                | Opcode::SysSendTo
+                | Opcode::SysRecvFrom
+                | Opcode::SysEpollCreate
+                | Opcode::SysEpollCtl
+                | Opcode::SysEpollWait
+                | Opcode::ChanSend
+                | Opcode::ChanTrySend
+                | Opcode::ChanRecv
+                | Opcode::ChanTryRecv
+                | Opcode::ChanRecvVal
+                | Opcode::ChanClose
+                | Opcode::SysEventfd
+                | Opcode::ChanBindEventfd
+                | Opcode::TaskSpawn
+                | Opcode::TaskJoin
+                | Opcode::TaskSelf
+                | Opcode::SysCpuCount => {
+                    let ctx = ScColdEmitCtx {
+                        capability_mask: program.capability_mask,
+                        unit_nodes,
+                        regions,
+                        func_sigs,
+                        tables,
+                        local_home: &local_home,
                         spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysOpenAt => {
-                    let Some((raw_a, raw_b)) = pending_call_args.take() else {
-                        return Err(AotError::UnsupportedGraph(
-                            "SysOpenAt missing preceding CallArg",
-                        ));
+                        func_mode,
                     };
-                    let path_off_home = scratch.get_home((raw_a & 0xFFFF) as usize, unit_nodes);
-                    let path_len_home = scratch.get_home((raw_a >> 16) as usize, unit_nodes);
-                    let flags_home = scratch.get_home((raw_b & 0xFFFF) as usize, unit_nodes);
-                    let mode_home = scratch.get_home((raw_b >> 16) as usize, unit_nodes);
-                    emit_sc_sys_openat(
+                    sc_emit_sys_chan_task_op(
                         out,
-                        program.capability_mask,
-                        frame.in_b as usize,
-                        home_a,
-                        path_off_home,
-                        path_len_home,
-                        flags_home,
-                        mode_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysRead => {
-                    let (fd_node, dst_slot) = frame.decode_in_a_u16_pair();
-                    let (dst_off_node, len_node) = frame.decode_u16_pair();
-                    let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
-                    let dst_off_home = scratch.get_home(dst_off_node as usize, unit_nodes);
-                    let len_home = scratch.get_home(len_node as usize, unit_nodes);
-                    emit_sc_sys_read(
-                        out,
-                        program.capability_mask,
-                        scratch.needs_vfd_table,
-                        dst_slot as usize,
-                        fd_home,
-                        dst_off_home,
-                        len_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysWrite => {
-                    let (fd_node, src_slot) = frame.decode_in_a_u16_pair();
-                    let (src_off_node, len_node) = frame.decode_u16_pair();
-                    let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
-                    let src_off_home = scratch.get_home(src_off_node as usize, unit_nodes);
-                    let len_home = scratch.get_home(len_node as usize, unit_nodes);
-                    emit_sc_sys_write(
-                        out,
-                        program.capability_mask,
-                        scratch.needs_vfd_table,
-                        src_slot as usize,
-                        fd_home,
-                        src_off_home,
-                        len_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysClose => {
-                    emit_sc_sys_close(
-                        out,
-                        scratch.needs_vfd_table,
-                        scratch.has_chan_bind_eventfd,
-                        &tables.chans,
-                        home_a,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysStat => {
-                    let sentinel = u32::from(CALL_ARG_SENTINEL);
-                    let (fd_or_dirfd_node, path_slot_raw) = frame.decode_in_a_u16_pair();
-                    let (out_slot, out_off_node) = frame.decode_u16_pair();
-                    let fd_or_dirfd_home = scratch.get_home(fd_or_dirfd_node as usize, unit_nodes);
-                    let out_off_home = scratch.get_home(out_off_node as usize, unit_nodes);
-                    let path_slot_opt = if path_slot_raw == sentinel {
-                        None
-                    } else {
-                        Some(path_slot_raw as usize)
-                    };
-                    let (path_off_home, path_len_home, flags_home) =
-                        if let Some((raw_a, raw_b)) = pending_call_args.take() {
-                            let p_off = raw_a & 0xFFFF;
-                            let p_len = raw_a >> 16;
-                            (
-                                if p_off == sentinel {
-                                    None
-                                } else {
-                                    Some(scratch.get_home(p_off as usize, unit_nodes))
-                                },
-                                if p_len == sentinel {
-                                    None
-                                } else {
-                                    Some(scratch.get_home(p_len as usize, unit_nodes))
-                                },
-                                if raw_b == sentinel {
-                                    None
-                                } else {
-                                    Some(scratch.get_home(raw_b as usize, unit_nodes))
-                                },
-                            )
-                        } else {
-                            (None, None, None)
-                        };
-                    emit_sc_sys_stat(
-                        out,
-                        scratch.needs_vfd_table,
-                        fd_or_dirfd_home,
-                        path_slot_opt,
-                        path_off_home,
-                        path_len_home,
-                        flags_home,
-                        out_slot as usize,
-                        out_off_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysClockGettime => {
-                    emit_sc_sys_clock_gettime(out, home_a, spill_base_slot)?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysExit => {
-                    emit_sc_sys_exit_clamped(out, home_a, spill_base_slot);
-                    alloc.expire_at(idx, scratch);
-                    continue;
-                }
-                Opcode::SysSocket => {
-                    let (domain_node, type_node) = frame.decode_in_a_u16_pair();
-                    let domain_home = scratch.get_home(domain_node as usize, unit_nodes);
-                    let type_home = scratch.get_home(type_node as usize, unit_nodes);
-                    emit_sc_sys_socket(out, domain_home, type_home, home_b, spill_base_slot)?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysSetsockopt => {
-                    let (fd_node, opt_kind_node) = frame.decode_in_a_u16_pair();
-                    let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
-                    let opt_kind_home = scratch.get_home(opt_kind_node as usize, unit_nodes);
-                    emit_sc_sys_setsockopt(
-                        out,
-                        scratch.needs_vfd_table,
-                        fd_home,
-                        opt_kind_home,
-                        home_b,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysBind | Opcode::SysConnect => {
-                    let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
-                    let (addr_off_node, addr_len_node) = frame.decode_u16_pair();
-                    let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
-                    let addr_off_home = scratch.get_home(addr_off_node as usize, unit_nodes);
-                    let addr_len_home = scratch.get_home(addr_len_node as usize, unit_nodes);
-                    emit_sc_sys_bind_or_connect(
-                        out,
-                        frame.opcode == Opcode::SysConnect,
-                        scratch.needs_vfd_table,
-                        addr_slot as usize,
-                        fd_home,
-                        addr_off_home,
-                        addr_len_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysListen => {
-                    emit_sc_sys_listen(
-                        out,
-                        scratch.needs_vfd_table,
-                        home_a,
-                        home_b,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysAccept => {
-                    let sentinel = u32::from(CALL_ARG_SENTINEL);
-                    let (fd_node, addr_slot_raw) = frame.decode_in_a_u16_pair();
-                    let (addr_off_node, flags_node) = frame.decode_u16_pair();
-                    let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
-                    let flags_home = scratch.get_home(flags_node as usize, unit_nodes);
-                    let (addr_slot_opt, addr_off_home) = if addr_slot_raw == sentinel {
-                        (None, None)
-                    } else {
-                        (
-                            Some(addr_slot_raw as usize),
-                            Some(scratch.get_home(addr_off_node as usize, unit_nodes)),
-                        )
-                    };
-                    emit_sc_sys_accept(
-                        out,
-                        fd_home,
-                        addr_slot_opt,
-                        addr_off_home,
-                        flags_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysGetsockname => {
-                    let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
-                    let (addr_off_node, max_len_node) = frame.decode_u16_pair();
-                    let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
-                    let addr_off_home = scratch.get_home(addr_off_node as usize, unit_nodes);
-                    let max_len_home = scratch.get_home(max_len_node as usize, unit_nodes);
-                    emit_sc_sys_getsockname(
-                        out,
-                        scratch.needs_vfd_table,
-                        addr_slot as usize,
-                        fd_home,
-                        addr_off_home,
-                        max_len_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysSendTo | Opcode::SysRecvFrom => {
-                    let sentinel = u32::from(CALL_ARG_SENTINEL);
-                    let Some((raw_a, raw_b)) = pending_call_args.take() else {
-                        return Err(AotError::UnsupportedGraph(
-                            "SysSendTo/SysRecvFrom missing preceding CallArg",
-                        ));
-                    };
-                    let addr_slot_raw = raw_a & 0xFFFF;
-                    let addr_off_node = raw_a >> 16;
-                    let addr_len_node = raw_b;
-                    let (fd_node, buf_slot) = frame.decode_in_a_u16_pair();
-                    let (buf_off_node, buf_len_node) = frame.decode_u16_pair();
-                    let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
-                    let buf_off_home = scratch.get_home(buf_off_node as usize, unit_nodes);
-                    let buf_len_home = scratch.get_home(buf_len_node as usize, unit_nodes);
-                    let (addr_slot_opt, addr_off_home, addr_len_home) = if addr_slot_raw == sentinel
-                    {
-                        (None, None, None)
-                    } else {
-                        (
-                            Some(addr_slot_raw as usize),
-                            Some(scratch.get_home(addr_off_node as usize, unit_nodes)),
-                            Some(scratch.get_home(addr_len_node as usize, unit_nodes)),
-                        )
-                    };
-                    emit_sc_sys_sendto_or_recvfrom(
-                        out,
-                        frame.opcode == Opcode::SysSendTo,
-                        scratch.needs_vfd_table,
-                        buf_slot as usize,
-                        fd_home,
-                        buf_off_home,
-                        buf_len_home,
-                        addr_slot_opt,
-                        addr_off_home,
-                        addr_len_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysEpollCreate => {
-                    emit_sc_sys_epoll_create(out, home_a, spill_base_slot)?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysEpollCtl => {
-                    let Some((events_node, token_node)) = pending_call_args.take() else {
-                        return Err(AotError::UnsupportedGraph(
-                            "SysEpollCtl missing preceding CallArg",
-                        ));
-                    };
-                    let (epfd_node, op_node) = frame.decode_in_a_u16_pair();
-                    let epfd_home = scratch.get_home(epfd_node as usize, unit_nodes);
-                    let op_home = scratch.get_home(op_node as usize, unit_nodes);
-                    let events_home = scratch.get_home(events_node as usize, unit_nodes);
-                    let token_home = scratch.get_home(token_node as usize, unit_nodes);
-                    emit_sc_sys_epoll_ctl(
-                        out,
-                        scratch.needs_vfd_table,
-                        epfd_home,
-                        op_home,
-                        home_b,
-                        events_home,
-                        token_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysEpollWait => {
-                    let Some((max_events_node, timeout_ms_node)) = pending_call_args.take() else {
-                        return Err(AotError::UnsupportedGraph(
-                            "SysEpollWait missing preceding CallArg",
-                        ));
-                    };
-                    let (epfd_node, out_slot) = frame.decode_in_a_u16_pair();
-                    let epfd_home = scratch.get_home(epfd_node as usize, unit_nodes);
-                    let max_events_home = scratch.get_home(max_events_node as usize, unit_nodes);
-                    let timeout_ms_home = scratch.get_home(timeout_ms_node as usize, unit_nodes);
-                    emit_sc_sys_epoll_wait(
-                        out,
-                        scratch.needs_vfd_table,
-                        out_slot as usize,
-                        epfd_home,
-                        home_b,
-                        max_events_home,
-                        timeout_ms_home,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::ChanSend | Opcode::ChanTrySend => {
-                    let chan = tables.chans.get(a_idx).copied().flatten().ok_or(
-                        AotError::UnsupportedGraph("ChanSend/ChanTrySend unknown channel"),
-                    )?;
-                    let is_blocking = frame.opcode == Opcode::ChanSend;
-                    emit_sc_chan_send_or_trysend(
-                        out,
-                        chan,
-                        is_blocking,
-                        home_b,
+                        &ctx,
+                        frame,
+                        idx,
+                        a_idx,
                         b_idx,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::ChanRecv | Opcode::ChanTryRecv => {
-                    let chan = tables.chans.get(a_idx).copied().flatten().ok_or(
-                        AotError::UnsupportedGraph("ChanRecv/ChanTryRecv unknown channel"),
-                    )?;
-                    let is_blocking = frame.opcode == Opcode::ChanRecv;
-                    emit_sc_chan_recv_or_tryrecv(out, chan, is_blocking, b_idx)?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::ChanRecvVal => {
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_load_reg_r15(out, REG_RAX, SC_LAST_CHAN_VAL_OFF);
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::ChanClose => {
-                    let chan = tables
-                        .chans
-                        .get(a_idx)
-                        .copied()
-                        .flatten()
-                        .ok_or(AotError::UnsupportedGraph("ChanClose unknown channel"))?;
-                    emit_sc_chan_close(out, chan)?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysEventfd => {
-                    emit_sc_sys_eventfd(out, home_a, home_b, spill_base_slot)?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::ChanBindEventfd => {
-                    let chan = tables.chans.get(a_idx).copied().flatten().ok_or(
-                        AotError::UnsupportedGraph("ChanBindEventfd unknown channel"),
-                    )?;
-                    emit_sc_chan_bind_eventfd(
-                        out,
-                        chan,
-                        scratch.needs_vfd_table,
+                        home_a,
                         home_b,
-                        spill_base_slot,
-                    )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::TaskSpawn => {
-                    let target_id = frame.in_a as usize;
-                    let callee_sig = func_sigs.get(target_id).copied().flatten().ok_or(
-                        AotError::UnsupportedGraph("TaskSpawn unknown worker FuncSig"),
-                    )?;
-                    let (arg0_raw, arg1_raw) = frame.decode_u16_pair();
-                    let sentinel = u32::from(CALL_ARG_SENTINEL);
-                    let mut raw_args = [sentinel; 4];
-                    raw_args[0] = arg0_raw;
-                    raw_args[1] = arg1_raw;
-                    if let Some((a2, a3)) = pending_call_args.take() {
-                        raw_args[2] = a2;
-                        raw_args[3] = a3;
-                    }
-                    let mut arg_homes: [Option<ScHome>; 4] = [None; 4];
-                    for (i, &r) in raw_args.iter().enumerate() {
-                        if r != sentinel {
-                            if let Some(slot) = arg_homes.get_mut(i) {
-                                *slot = Some(scratch.get_home(r as usize, unit_nodes));
-                            }
-                        }
-                    }
-                    emit_sc_task_spawn(
-                        out,
-                        target_id,
-                        callee_sig.ret_elem.is_none(),
-                        &arg_homes,
-                        tables.task_table_offset,
-                        spill_base_slot,
+                        uc,
+                        eff_lu,
+                        spans_bar,
+                        &mut alloc,
+                        scratch,
                         patches,
+                        &mut pending_call_args,
                     )?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::TaskJoin => {
-                    emit_sc_task_join(out, home_a, tables.task_table_offset, spill_base_slot)?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::TaskSelf => {
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_load_reg_r15(out, REG_RAX, SC_TASK_SELF_OFF);
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
-                    continue;
-                }
-                Opcode::SysCpuCount => {
-                    emit_sc_sys_cpu_count(out)?;
-                    alloc.expire_at(idx, scratch);
-                    if uc > 0 {
-                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
-                            .unwrap_or_else(|| {
-                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
-                            });
-                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
-                        scratch.set_home(idx, dst)?;
-                    }
                     continue;
                 }
                 Opcode::ArenaInput
@@ -11424,6 +12399,11 @@ fn sc_emit_unit(
                 *patch_pos = patch_pos.saturating_add(body_base);
             }
         }
+        if let Some(slice) = patches.stub_patches.get_mut(body_stub_patch_start..) {
+            for (patch_pos, _) in slice {
+                *patch_pos = patch_pos.saturating_add(body_base);
+            }
+        }
         scratch.fn_body = fn_body_buf;
     } else {
         scratch.fn_body = fn_body_buf;
@@ -11462,6 +12442,7 @@ fn sc_emit_unit(
 fn emit_x86_64_scalar_control_flow(
     program: &RulProgram,
     flags: ScProgramFlags,
+    func_spans: &[(usize, usize, usize, bool)],
 ) -> Result<ScalarElfLayout, AotError> {
     let node_count = program.nodes.len();
     let func_mode = flags.func_mode;
@@ -11471,7 +12452,7 @@ fn emit_x86_64_scalar_control_flow(
     } else {
         ELF_CODE_OFFSET
     };
-    let mut code: Vec<u8> = Vec::with_capacity(code_offset + 256 + node_count.saturating_mul(16));
+    let mut code: Vec<u8> = Vec::with_capacity(code_offset + 512 + node_count.saturating_mul(8));
     code.resize(code_offset, 0);
 
     let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
@@ -11661,8 +12642,39 @@ fn emit_x86_64_scalar_control_flow(
         call_table_patches: Vec::new(),
         rodata_patches: Vec::new(),
         worker_trampoline_patches: Vec::new(),
+        stub_patches: Vec::new(),
     };
-    let mut scratch = ScUnitScratch::new(flags);
+    thread_local! {
+        static SC_SCRATCH_TLS: std::cell::RefCell<Option<ScUnitScratch>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    struct ScScratchGuard(Option<ScUnitScratch>);
+    impl Drop for ScScratchGuard {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.take() {
+                let _ = SC_SCRATCH_TLS.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        *slot = Some(s);
+                    }
+                });
+            }
+        }
+    }
+    let taken_scratch = SC_SCRATCH_TLS
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut s| s.take()))
+        .ok()
+        .flatten();
+    let mut scratch_guard = ScScratchGuard(Some(match taken_scratch {
+        Some(mut s) => {
+            s.configure(flags);
+            s
+        }
+        None => ScUnitScratch::new(flags),
+    }));
+    let scratch = scratch_guard
+        .0
+        .as_mut()
+        .ok_or(AotError::UnsupportedGraph("missing scratch pool"))?;
     let mut any_avx2_vectorized = false;
 
     if func_mode {
@@ -11763,49 +12775,18 @@ fn emit_x86_64_scalar_control_flow(
         };
 
         // 5. Emit each `Func..End` unit independently with its own O(N) pre-scan and linear-scan allocation.
-        let mut cursor = 0usize;
-        while cursor < node_count {
-            let Some(hdr) = program.nodes.get(cursor) else {
-                break;
-            };
-            if hdr.opcode != Opcode::Func {
+        let mut covered_nodes = 0usize;
+        for &(func_id, fn_start, fn_end, is_columnar_kernel) in func_spans {
+            if fn_start != covered_nodes {
                 return Err(AotError::UnsupportedGraph(
                     "expected Func header at top level of function program",
                 ));
             }
-            let func_id = hdr.in_a as usize;
             let sig = func_sigs
                 .get(func_id)
                 .copied()
                 .flatten()
                 .ok_or(AotError::UnsupportedGraph("missing FuncSig in AOT"))?;
-            // Find matching End of this Func scope in one scan.
-            let mut depth = 0usize;
-            let mut fn_end = cursor;
-            for (rel, nf) in program
-                .nodes
-                .get(cursor..)
-                .unwrap_or(&[])
-                .iter()
-                .enumerate()
-            {
-                match nf.opcode {
-                    Opcode::Func | Opcode::Block | Opcode::Loop | Opcode::If => {
-                        depth += 1;
-                    }
-                    Opcode::End => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            fn_end = cursor + rel;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if depth != 0 {
-                return Err(AotError::UnsupportedGraph("unclosed Func scope in AOT"));
-            }
             // Align each function entry to a 16-byte boundary (never executed padding between functions).
             while (code.len() & 15) != 0 {
                 code.push(0x90);
@@ -11815,11 +12796,8 @@ fn emit_x86_64_scalar_control_flow(
             }
             let unit_slice = program
                 .nodes
-                .get(cursor..=fn_end)
+                .get(fn_start..=fn_end)
                 .ok_or(AotError::UnsupportedGraph("Func slice out of bounds"))?;
-            let is_columnar_kernel = unit_slice
-                .iter()
-                .any(|f| matches!(f.opcode, Opcode::RegionColumn | Opcode::RegionColumnStore));
             if is_columnar_kernel {
                 let used_avx2 = emit_sc_columnar_func(
                     &mut code,
@@ -11843,10 +12821,15 @@ fn emit_x86_64_scalar_control_flow(
                     output_region_slot,
                     Some(stack_overflow_stub),
                     &mut patches,
-                    &mut scratch,
+                    scratch,
                 )?;
             }
-            cursor = fn_end + 1;
+            covered_nodes = fn_end + 1;
+        }
+        if covered_nodes != node_count {
+            return Err(AotError::UnsupportedGraph(
+                "expected Func header at top level of function program",
+            ));
         }
 
         // 6. Emit PC-relative `CallTable` i32 displacement tables in `.text` after all functions.
@@ -11891,6 +12874,121 @@ fn emit_x86_64_scalar_control_flow(
                 patch_rel32(&mut code, patch_pos, tramp_off)?;
             }
         }
+
+        // 7. Emit shared out-of-line runtime helper stubs (only those actually referenced) and patch calls.
+        if !patches.stub_patches.is_empty() {
+            let mut used = [false; RUNTIME_STUB_COUNT];
+            for &(_, kind) in &patches.stub_patches {
+                if let Some(u) = used.get_mut(kind as usize) {
+                    *u = true;
+                }
+            }
+            let mut stub_offsets: [Option<usize>; RUNTIME_STUB_COUNT] = [None; RUNTIME_STUB_COUNT];
+            let all_kinds = [
+                RuntimeStubKind::SysClose,
+                RuntimeStubKind::SysEpollCtl,
+                RuntimeStubKind::ChanSendRegion,
+                RuntimeStubKind::ChanTrySendRegion,
+                RuntimeStubKind::ChanRecvRegion,
+                RuntimeStubKind::ChanTryRecvRegion,
+                RuntimeStubKind::ChanBindEventfd,
+                RuntimeStubKind::ChanClose,
+                RuntimeStubKind::RegionNew,
+                RuntimeStubKind::RegionGrow,
+                RuntimeStubKind::RegionFree,
+                RuntimeStubKind::SysRead,
+                RuntimeStubKind::SysWrite,
+                RuntimeStubKind::SysSetsockopt,
+                RuntimeStubKind::ExitOob71,
+            ];
+            for kind in all_kinds {
+                if !used.get(kind as usize).copied().unwrap_or(false) {
+                    continue;
+                }
+                while (code.len() & 15) != 0 {
+                    code.push(0x90);
+                }
+                let off = code.len();
+                if let Some(slot) = stub_offsets.get_mut(kind as usize) {
+                    *slot = Some(off);
+                }
+                match kind {
+                    RuntimeStubKind::SysClose => {
+                        emit_sc_sys_close_body(
+                            &mut code,
+                            flags.needs_vfd_table,
+                            flags.has_chan_bind_eventfd,
+                            &tables.chans,
+                        )?;
+                        code.push(0xC3);
+                    }
+                    RuntimeStubKind::SysEpollCtl => {
+                        emit_sc_sys_epoll_ctl_body(&mut code, flags.needs_vfd_table)?;
+                        code.push(0xC3);
+                    }
+                    RuntimeStubKind::ChanSendRegion => {
+                        emit_sc_chan_send_region_stub(&mut code, true)?;
+                    }
+                    RuntimeStubKind::ChanTrySendRegion => {
+                        emit_sc_chan_send_region_stub(&mut code, false)?;
+                    }
+                    RuntimeStubKind::ChanRecvRegion => {
+                        emit_sc_chan_recv_region_stub(&mut code, true)?;
+                    }
+                    RuntimeStubKind::ChanTryRecvRegion => {
+                        emit_sc_chan_recv_region_stub(&mut code, false)?;
+                    }
+                    RuntimeStubKind::ChanBindEventfd => {
+                        emit_sc_chan_bind_eventfd_stub(&mut code, flags.needs_vfd_table)?;
+                    }
+                    RuntimeStubKind::ChanClose => {
+                        emit_sc_chan_close_stub(&mut code)?;
+                    }
+                    RuntimeStubKind::RegionNew => {
+                        emit_sc_region_new_stub(&mut code)?;
+                    }
+                    RuntimeStubKind::RegionGrow => {
+                        emit_sc_region_grow_stub(&mut code)?;
+                    }
+                    RuntimeStubKind::RegionFree => {
+                        emit_sc_region_free_stub(&mut code)?;
+                    }
+                    RuntimeStubKind::SysRead => {
+                        emit_sc_sys_read_body(
+                            &mut code,
+                            program.capability_mask,
+                            flags.needs_vfd_table,
+                            None,
+                        )?;
+                        code.push(0xC3);
+                    }
+                    RuntimeStubKind::SysWrite => {
+                        emit_sc_sys_write_body(
+                            &mut code,
+                            program.capability_mask,
+                            flags.needs_vfd_table,
+                            None,
+                        )?;
+                        code.push(0xC3);
+                    }
+                    RuntimeStubKind::SysSetsockopt => {
+                        emit_sc_sys_setsockopt_body(&mut code, flags.needs_vfd_table)?;
+                        code.push(0xC3);
+                    }
+                    RuntimeStubKind::ExitOob71 => {
+                        emit_sys_exit(&mut code, AOT_EXIT_GATHER_OOB as u32);
+                    }
+                }
+            }
+            for (patch_pos, kind) in patches.stub_patches {
+                let target_off = stub_offsets
+                    .get(kind as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or(AotError::UnsupportedGraph("unresolved runtime stub"))?;
+                patch_rel32(&mut code, patch_pos, target_off)?;
+            }
+        }
     } else {
         sc_emit_unit(
             &mut code,
@@ -11903,7 +13001,7 @@ fn emit_x86_64_scalar_control_flow(
             output_region_slot,
             None,
             &mut patches,
-            &mut scratch,
+            scratch,
         )?;
     }
 
@@ -13904,9 +15002,11 @@ fn emit_sc_columnar_func(
 //     `PROT_NONE` guard page in function programs).
 //   * `rbp`: activation frame base pointer for unpinned locals, x87 scratch, and spill slots
 //     (omitted in zero-spill functions whose active locals are all pinned to registers).
-//   * `r15`: 4096-byte program-global descriptor page (`[0..2048)` = 64 x 32B region descriptors,
+//   * `r15`: 4096-byte per-thread descriptor page (`[0..2048)` = 64 x 32B region descriptors,
 //     `[2064..2072)` = scalar stdout / EOF probe scratch, `[2080..2136)` = callee-save spill area
-//     used only around `RegionNew`/`RegionGrow`/`RegionFree` syscalls).
+//     used around out-of-line runtime stubs and OS syscall wrappers (`RegionNew`/`RegionGrow`/
+//     `RegionFree`, `Chan*` send/recv/close/`ChanBindEventfd`, `Sys*` I/O/net/epoll/eventfd,
+//     `Task*`)).
 //   * `r14`: in function programs, packed remaining stack budget
 //     `((MAX_CALL_DEPTH - live_call_depth) << 22) | (MAX_STACK_UNITS - live_stack_units)`.
 //     Each `Func` prologue subtracts the 32-bit immediate `(1 << 22) | func_frame_units(node_count)`
@@ -13926,8 +15026,9 @@ fn emit_sc_columnar_func(
 //     Preferred first for non-call-spanning intervals so leaf functions avoid prologue pushes.
 //     `rdx` (`Div`/`Rem`) and `rcx` (dynamic shift) are preserved on the stack only if live.
 //   * Callee-saved (6): `rbx`, `r12`, `r13`, `r8`, `r9`, `r10`.
-//     Intervals spanning any `Call` / `RegionNew` / `RegionGrow` / `RegionFree` barrier take a
-//     callee-saved GPR or a frame spill slot. Each `Func` saves only the subset it assigns.
+//     Intervals spanning any barrier (`Call` / `CallIndirect` / `RegionNew` / `RegionGrow` /
+//     `RegionFree` / `Sys*` / `Chan*` / `Task*` runtime stubs) take a callee-saved GPR or a
+//     frame spill slot. Each `Func` saves only the subset it assigns.
 // - Allocatable XMM Pool (14 registers for `F64`):
 //   * `xmm2 ..= xmm15` (all caller-saved across `Call` barriers; `F64` values spanning a barrier
 //     take an 8-byte frame spill slot).
