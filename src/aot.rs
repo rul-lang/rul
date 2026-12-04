@@ -8665,7 +8665,7 @@ fn sc_emit_unit(
                                 emit_store_xmm_into_home(out, dst, dx, spill_base_slot);
                             } else {
                                 let dr = dst.gpr_reg().unwrap_or(REG_RAX);
-                                if decl.elem == ElemType::U8 {
+                                if matches!(decl.elem, ElemType::U8 | ElemType::BoolMask) {
                                     out.extend_from_slice(&[
                                         sc_rex(false, dr, 0, REG_R11),
                                         0x0F,

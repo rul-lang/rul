@@ -1441,3 +1441,181 @@ output $f2
 
     Ok(())
 }
+
+/// Regression test for proven-constant `RegionLoad` on a 1-byte `BoolMask` region at the exact
+/// 4096-byte page boundary (`lo=4096 hi=4096` -> single 4096-byte `mmap` page, `region_index_in_bounds`
+/// `lo=0 hi=4096`).
+///
+/// Verifies both `index = 4095` (final byte of the page; an 8-byte `mov r64, [r11 + 4095]` would
+/// read 7 bytes past the end of the page and trigger `SIGSEGV`) and `index = 4094` (storing `false`
+/// at `4094` adjacent to `true` at `4095`; an 8-byte load would bleed byte `4095 = 0x01` into bits
+/// 8..15 even if the next page happens to be mapped), asserting `Tier 0 == ELF64 AOT` with zero
+/// `SIGSEGV` and zero upper-byte corruption.
+#[test]
+fn test_v07_boolmask_proven_const_region_load_page_boundary() -> Result<(), String> {
+    // 1. Direct `BoolMask` proven-constant `RegionLoad` return cases covering both `0` and `1` at
+    //    `index = 4094` and `index = 4095` on an exact 4096-byte page (`lo=4096 hi=4096`).
+    let direct_cases: &[(&str, bool, bool, usize, u64)] = &[
+        ("idx4094_false_next_true", false, true, 4094, 0),
+        ("idx4094_true_next_false", true, false, 4094, 1),
+        ("idx4095_true_prev_false", false, true, 4095, 1),
+        ("idx4095_false_prev_true", true, false, 4095, 0),
+    ];
+
+    for &(tag, val_4094, val_4095, load_idx, expected_bits) in direct_cases {
+        let v4094_node = if val_4094 { "$m_true" } else { "$m_false" };
+        let v4095_node = if val_4095 { "$m_true" } else { "$m_false" };
+        let load_idx_node = if load_idx == 4094 { "$i4094" } else { "$i4095" };
+        let rls = format!(
+            "\
+cap NONE
+proof 1 rule=region_decl target=0 lo=4096 hi=4096 witness=bool:plain
+proof 2 rule=region_index_in_bounds target=0 lo=0 hi=4096 witness=0
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $i4094 = ConstI64 i64x1 const_i64=4094
+node $i4095 = ConstI64 i64x1 const_i64=4095
+node $m_false = CmpLt maskx1 a=$one b=$z
+node $m_true = CmpEq maskx1 a=$z b=$z
+node $st_4094 = RegionStore maskx1 proof=2 a=0 b=$i4094 c={v4094_node}
+node $st_4095 = RegionStore maskx1 proof=2 a=0 b=$i4095 c={v4095_node}
+node $ld = RegionLoad maskx1 proof=2 a=0 b={load_idx_node}
+output $ld
+"
+        );
+        let prog = assemble_rls(&rls).map_err(|e| format!("{tag} assemble: {e}"))?;
+        let summary = verify_program(&prog).map_err(|e| format!("{tag} verify: {e}"))?;
+        assert_eq!(summary.output_elem, ElemType::BoolMask);
+
+        let t0 = execute_tier0_interpreter(&prog, &[]).map_err(|e| format!("{tag} Tier0: {e}"))?;
+        let t0_ts = t0
+            .output
+            .as_typed_scalar()
+            .ok_or_else(|| format!("{tag}: expected scalar Tier 0 output, got {:?}", t0.output))?;
+        assert_eq!(t0_ts.elem, ElemType::BoolMask);
+        assert_eq!(
+            t0_ts.bits, expected_bits,
+            "{tag}: Tier 0 returned {}, expected {expected_bits}",
+            t0_ts.bits
+        );
+
+        let exe = test_tmp_path(&format!("boolmask_direct_{tag}"), "");
+        compile_rl_to_executable(&prog, &exe).map_err(|e| format!("{tag} AOT compile: {e}"))?;
+        let aot_res = run_compiled_structured_executable(&exe, &[]);
+        let _ = std::fs::remove_file(&exe);
+        let aot_bytes = aot_res.map_err(|e| format!("{tag} AOT exec: {e}"))?;
+        let raw: [u8; 8] = aot_bytes.as_slice().try_into().map_err(|_e| {
+            format!(
+                "{tag}: expected 8-byte stdout from AOT, got {} bytes",
+                aot_bytes.len()
+            )
+        })?;
+        let aot_bits = u64::from_le_bytes(raw);
+        assert_eq!(
+            aot_bits, t0_ts.bits,
+            "{tag}: Tier 0 ({}) != AOT (0x{aot_bits:016x}) — possible upper-byte corruption",
+            t0_ts.bits
+        );
+    }
+
+    // 2. Combined single-program differential check exercising `If` (`test r64, r64`), `SelectZero`
+    //    (`neg rax; and`), and `Cast i64x1` across both store orientations (`[false, true]` and
+    //    `[true, false]`) at `[4094, 4095]` via proven-constant `RegionLoad`.
+    let combined_rls = "\
+cap NONE
+proof 1 rule=region_decl target=0 lo=4096 hi=4096 witness=bool:plain
+proof 2 rule=region_index_in_bounds target=0 lo=0 hi=4096 witness=0
+node $z = ConstI64 i64x1 const_i64=0
+node $k1 = ConstI64 i64x1 const_i64=1
+node $k2 = ConstI64 i64x1 const_i64=2
+node $k4 = ConstI64 i64x1 const_i64=4
+node $k8 = ConstI64 i64x1 const_i64=8
+node $k16 = ConstI64 i64x1 const_i64=16
+node $k32 = ConstI64 i64x1 const_i64=32
+node $k64 = ConstI64 i64x1 const_i64=64
+node $k128 = ConstI64 i64x1 const_i64=128
+node $k1000 = ConstI64 i64x1 const_i64=1000
+node $i4094 = ConstI64 i64x1 const_i64=4094
+node $i4095 = ConstI64 i64x1 const_i64=4095
+node $m_false = CmpLt maskx1 a=$k1 b=$z
+node $m_true = CmpEq maskx1 a=$z b=$z
+node $st1_a = RegionStore maskx1 proof=2 a=0 b=$i4094 c=$m_false
+node $st1_b = RegionStore maskx1 proof=2 a=0 b=$i4095 c=$m_true
+node $ld_4094_f = RegionLoad maskx1 proof=2 a=0 b=$i4094
+node $ld_4095_t = RegionLoad maskx1 proof=2 a=0 b=$i4095
+node $if1 = If i64x1 a=$ld_4094_f b=0
+node $set1_t = LocalSet i64x1 a=0 b=$k1
+node $el1 = Else i64x1 a=0 b=0
+node $set1_f = LocalSet i64x1 a=0 b=$z
+node $end1 = End i64x1 a=0 b=0
+node $r1 = LocalGet i64x1 a=0 b=0
+node $if2 = If i64x1 a=$ld_4095_t b=0
+node $set2_t = LocalSet i64x1 a=1 b=$k2
+node $el2 = Else i64x1 a=0 b=0
+node $set2_f = LocalSet i64x1 a=1 b=$z
+node $end2 = End i64x1 a=0 b=0
+node $r2 = LocalGet i64x1 a=1 b=0
+node $sel_bleed = SelectZero i64x1 a=$ld_4094_f b=$k1000
+node $c1 = Cast i64x1 a=$ld_4094_f b=0
+node $c2 = Cast i64x1 a=$ld_4095_t b=0
+node $st2_a = RegionStore maskx1 proof=2 a=0 b=$i4094 c=$m_true
+node $st2_b = RegionStore maskx1 proof=2 a=0 b=$i4095 c=$m_false
+node $ld_4094_t = RegionLoad maskx1 proof=2 a=0 b=$i4094
+node $ld_4095_f = RegionLoad maskx1 proof=2 a=0 b=$i4095
+node $if3 = If i64x1 a=$ld_4094_t b=0
+node $set3_t = LocalSet i64x1 a=2 b=$k4
+node $el3 = Else i64x1 a=0 b=0
+node $set3_f = LocalSet i64x1 a=2 b=$z
+node $end3 = End i64x1 a=0 b=0
+node $r3 = LocalGet i64x1 a=2 b=0
+node $if4 = If i64x1 a=$ld_4095_f b=0
+node $set4_t = LocalSet i64x1 a=3 b=$k8
+node $el4 = Else i64x1 a=0 b=0
+node $set4_f = LocalSet i64x1 a=3 b=$z
+node $end4 = End i64x1 a=0 b=0
+node $r4 = LocalGet i64x1 a=3 b=0
+node $c3 = Cast i64x1 a=$ld_4094_t b=0
+node $c4 = Cast i64x1 a=$ld_4095_f b=0
+node $p1 = Mul i64x1 a=$c1 b=$k16
+node $p2 = Mul i64x1 a=$c2 b=$k32
+node $p3 = Mul i64x1 a=$c3 b=$k64
+node $p4 = Mul i64x1 a=$c4 b=$k128
+node $s1 = Add i64x1 a=$r1 b=$r2
+node $s2 = Add i64x1 a=$s1 b=$r3
+node $s3 = Add i64x1 a=$s2 b=$r4
+node $s4 = Add i64x1 a=$s3 b=$p1
+node $s5 = Add i64x1 a=$s4 b=$p2
+node $s6 = Add i64x1 a=$s5 b=$p3
+node $s7 = Add i64x1 a=$s6 b=$p4
+node $out = Add i64x1 a=$s7 b=$sel_bleed
+output $out
+";
+    let prog = assemble_rls(combined_rls).map_err(|e| format!("combined assemble: {e}"))?;
+    verify_program(&prog).map_err(|e| format!("combined verify: {e}"))?;
+
+    let t0 = execute_tier0_interpreter(&prog, &[]).map_err(|e| format!("combined Tier0: {e}"))?;
+    let t0_val = t0
+        .output
+        .as_typed_scalar()
+        .and_then(crate::engine::TypedScalar::as_i64)
+        .ok_or_else(|| format!("combined: expected i64 Tier 0 output, got {:?}", t0.output))?;
+    assert_eq!(t0_val, 102, "combined Tier 0 expected 102, got {t0_val}");
+
+    let exe = test_tmp_path("boolmask_combined", "");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("combined AOT compile: {e}"))?;
+    let aot_res = run_compiled_structured_executable(&exe, &[]);
+    let _ = std::fs::remove_file(&exe);
+    let aot_bytes = aot_res.map_err(|e| format!("combined AOT exec: {e}"))?;
+    let raw: [u8; 8] = aot_bytes.as_slice().try_into().map_err(|_e| {
+        format!(
+            "combined: expected 8-byte i64 stdout, got {} bytes",
+            aot_bytes.len()
+        )
+    })?;
+    let aot_val = i64::from_le_bytes(raw);
+    assert_eq!(
+        aot_val, t0_val,
+        "combined Tier 0 ({t0_val}) != AOT ({aot_val})"
+    );
+    Ok(())
+}
