@@ -429,7 +429,7 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
             format!("func_id={}", frame.in_a)
         } else if frame.opcode == Opcode::Return {
             format!("ret_val={}", frame.in_a)
-        } else if frame.opcode == Opcode::Call {
+        } else if matches!(frame.opcode, Opcode::Call | Opcode::TaskSpawn) {
             let (arg0, arg1) = frame.decode_u16_pair();
             format!("func_id={}, arg0={arg0}, arg1={arg1}", frame.in_a)
         } else if frame.opcode == Opcode::CallArg {
@@ -543,6 +543,19 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
             "last_val".to_owned()
         } else if frame.opcode == Opcode::ChanClose {
             format!("chan={}", frame.in_a)
+        } else if frame.opcode == Opcode::SysEventfd {
+            format!("initval={}, flags={}", frame.in_a, frame.in_b)
+        } else if frame.opcode == Opcode::ChanBindEventfd {
+            format!("chan={}, evfd={}", frame.in_a, frame.in_b)
+        } else if frame.opcode == Opcode::TaskSpawn {
+            let (arg0, arg1) = frame.decode_u16_pair();
+            format!("func={}, arg0={arg0}, arg1={arg1}", frame.in_a)
+        } else if frame.opcode == Opcode::TaskJoin {
+            format!("handle={}", frame.in_a)
+        } else if frame.opcode == Opcode::TaskSelf {
+            "self".to_owned()
+        } else if frame.opcode == Opcode::SysCpuCount {
+            "cpu_count".to_owned()
         } else if frame.opcode == Opcode::ConstDataLen {
             format!("seg={}", frame.in_a)
         } else if frame.opcode == Opcode::ConstDataLoad {
@@ -972,7 +985,7 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                 "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={slot} b={b_ref} c={c_ref}",
                 frame.schedule.fusion_group, frame.proof_idx
             );
-        } else if frame.opcode == Opcode::Call {
+        } else if matches!(frame.opcode, Opcode::Call | Opcode::TaskSpawn) {
             let (arg0, arg1) = frame.decode_u16_pair();
             let sentinel = u32::from(CALL_ARG_SENTINEL);
             let b_ref = if arg0 == sentinel {
@@ -1278,6 +1291,7 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                 | Opcode::RegionNew
                 | Opcode::RegionGrow
                 | Opcode::RegionLoad
+                | Opcode::ChanBindEventfd
         ) {
             let b_ref = format_node_ref(
                 current_func_start,
@@ -1335,6 +1349,8 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                 | Opcode::ChanTryRecv
                 | Opcode::ChanRecvVal
                 | Opcode::ChanClose
+                | Opcode::TaskSelf
+                | Opcode::SysCpuCount
         ) {
             let _ = writeln!(
                 out,
@@ -1351,6 +1367,7 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                 | Opcode::SysClockGettime
                 | Opcode::SysExit
                 | Opcode::SysEpollCreate
+                | Opcode::TaskJoin
         ) {
             let a_ref = format_node_ref(
                 current_func_start,
@@ -2262,6 +2279,7 @@ fn parse_node_line<'a>(
                     | Opcode::RegionColumn
                     | Opcode::Func
                     | Opcode::Call
+                    | Opcode::TaskSpawn
                     | Opcode::SysArgc
                     | Opcode::ChanSend
                     | Opcode::ChanTrySend
@@ -2269,6 +2287,9 @@ fn parse_node_line<'a>(
                     | Opcode::ChanTryRecv
                     | Opcode::ChanRecvVal
                     | Opcode::ChanClose
+                    | Opcode::ChanBindEventfd
+                    | Opcode::TaskSelf
+                    | Opcode::SysCpuCount
             ) {
                 a_str.parse::<u32>().map_err(|_e| RlsError::LineParse {
                     line: line_no,
@@ -2324,7 +2345,10 @@ fn parse_node_line<'a>(
                 message: "RegionColumnStore requires a=, b=, and c=".to_owned(),
             })?;
             resolve_sym_or_u32(line_no, c_str, active_symbols)?
-        } else if matches!(opcode, Opcode::Call | Opcode::CallIndirect) {
+        } else if matches!(
+            opcode,
+            Opcode::Call | Opcode::CallIndirect | Opcode::TaskSpawn
+        ) {
             let arg0 = match raw_b {
                 None | Some("none") => CALL_ARG_SENTINEL,
                 Some(b_str) => {
@@ -2507,6 +2531,9 @@ fn parse_node_line<'a>(
                     | Opcode::ChanTryRecv
                     | Opcode::ChanRecvVal
                     | Opcode::ChanClose
+                    | Opcode::TaskJoin
+                    | Opcode::TaskSelf
+                    | Opcode::SysCpuCount
             ) {
                 b_str.parse::<u32>().map_err(|_e| RlsError::LineParse {
                     line: line_no,
@@ -2832,6 +2859,12 @@ fn format_opcode(op: Opcode) -> &'static str {
         Opcode::ChanTryRecv => "ChanTryRecv",
         Opcode::ChanRecvVal => "ChanRecvVal",
         Opcode::ChanClose => "ChanClose",
+        Opcode::SysEventfd => "SysEventfd",
+        Opcode::ChanBindEventfd => "ChanBindEventfd",
+        Opcode::TaskSpawn => "TaskSpawn",
+        Opcode::TaskJoin => "TaskJoin",
+        Opcode::TaskSelf => "TaskSelf",
+        Opcode::SysCpuCount => "SysCpuCount",
     }
 }
 
@@ -2956,6 +2989,12 @@ fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RlsError> {
         "ChanTryRecv" => Opcode::ChanTryRecv,
         "ChanRecvVal" => Opcode::ChanRecvVal,
         "ChanClose" => Opcode::ChanClose,
+        "SysEventfd" => Opcode::SysEventfd,
+        "ChanBindEventfd" => Opcode::ChanBindEventfd,
+        "TaskSpawn" => Opcode::TaskSpawn,
+        "TaskJoin" => Opcode::TaskJoin,
+        "TaskSelf" => Opcode::TaskSelf,
+        "SysCpuCount" => Opcode::SysCpuCount,
         _ => {
             return Err(RlsError::LineParse {
                 line: line_no,

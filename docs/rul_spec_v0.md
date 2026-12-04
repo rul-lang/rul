@@ -116,7 +116,7 @@ Byte:  0          1            2            3            4..7 (32-bit)
 Byte:  8..11 (32-bit)                       12..15 (32-bit)
 ```
 
-1. **`opcode (u8)` — 97-Opcode Instruction Set (30 columnar opcodes from `v0.4`, 30 `v0.5` TC Core opcodes across slices `1..3`, 8 `v0.6` ownership, constant-data, and dispatch opcodes, 23 `v0.7` OS systems I/O, networking/epoll, and columnar region bridge opcodes, and 6 `v0.8` bounded MPMC channel opcodes)**:
+1. **`opcode (u8)` — 103-Opcode Instruction Set (30 columnar opcodes from `v0.4`, 30 `v0.5` TC Core opcodes across slices `1..3`, 8 `v0.6` ownership, constant-data, and dispatch opcodes, 23 `v0.7` OS systems I/O, networking/epoll, and columnar region bridge opcodes, and 12 `v0.8` bounded MPMC channel, eventfd wakeup, and share-nothing 1:1 worker task opcodes)**:
    - **Data, Constants & Locals (`0x01..=0x09`)**:
      - `0x01` `ArenaInput`: Load columnar slice from `ArenaDescriptor[in_a]`.
      - `0x02` `ConstF64`: 64-bit IEEE-754 floating-point constant (`bits = in_a | (in_b << 32)`).
@@ -205,7 +205,7 @@ Byte:  8..11 (32-bit)                       12..15 (32-bit)
      - `0x78` `SysExit`: Terminate the process immediately with exit status clamped to `0..=63` (`<= 0 -> 0`, `1..=63 -> code`, `> 63 -> 63`; `in_a = code_node`, `in_b = 0`; void terminator with bottom typestate `⊥`; requires `CAP_STDIO`).
    - **Capability-Gated OS Sockets & Portable `epoll` Multiplexing (`0x79..=0x84`, all require `CAP_NET = 0x40`)**:
      - `0x79` `SysSocket`: Create an IPv4 (`AF_INET = 2`) or IPv6 (`AF_INET6 = 10`) TCP (`SOCK_STREAM = 1`) or UDP (`SOCK_DGRAM = 2`) socket (`in_a = (domain_node, type_node)`, `in_b = flags_node` with `SOCK_CLOEXEC` always OR-ed and optional `SOCK_NONBLOCK`; yields VFD `>= 3` or `-errno`).
-     - `0x7A` `SysSetsockopt`: Configure portable socket options (`1 = SO_REUSEADDR`, `2 = TCP_NODELAY`; `in_a = (fd_node, opt_kind_node)`, `in_b = val_node`; yields `0` or `-errno`).
+     - `0x7A` `SysSetsockopt`: Configure portable socket options (`1 = SO_REUSEADDR`, `2 = TCP_NODELAY`, `3 = SO_REUSEPORT`; `in_a = (fd_node, opt_kind_node)`, `in_b = val_node`; yields `0` or `-errno`).
      - `0x7B` `SysBind`: Bind a socket VFD to a POSIX `sockaddr_in` (`16 B`) or `sockaddr_in6` (`28 B`) in an `Owned`/`Leased` `U8` region (`in_a = (fd_node, addr_slot)`, `in_b = (addr_off_node, addr_len_node)`; yields `0` or `-errno`).
      - `0x7C` `SysListen`: Mark a bound TCP socket as passive listening (`in_a = fd_node`, `in_b = backlog_node`; yields `0` or `-errno`).
      - `0x7D` `SysAccept`: Accept a pending TCP connection (`in_a = (fd_node, addr_slot_or_0xFFFF)`, `in_b = (addr_off_node_or_0xFFFF, flags_node)` with `SOCK_CLOEXEC` always OR-ed; optional `Owned` `U8` `addr_slot`; yields client VFD `>= 3` or `-errno`).
@@ -214,7 +214,7 @@ Byte:  8..11 (32-bit)                       12..15 (32-bit)
      - `0x80` `SysSendTo`: Send bytes from an `Owned`/`Leased` `U8` region on a socket VFD with `MSG_NOSIGNAL` (never raising `SIGPIPE`) and optional destination `sockaddr` (`in_a = (fd_node, buf_slot)`, `in_b = (buf_off_node, buf_len_node)`, preceded by `CallArg(addr_slot_or_0xFFFF, addr_off_node, addr_len_node)`; yields bytes sent or `-errno`).
      - `0x81` `SysRecvFrom`: Receive bytes into an `Owned` `U8` region from a socket VFD with optional `Owned` `U8` peer `sockaddr` (`in_a = (fd_node, buf_slot)`, `in_b = (buf_off_node, buf_len_node)`, preceded by `CallArg(addr_slot_or_0xFFFF, addr_off_node, addr_max_len_node)`; yields bytes received or `-errno`).
      - `0x82` `SysEpollCreate`: Create a Linux `epoll` instance (`in_a = flags_node`, `in_b = 0`, always OR-ing `EPOLL_CLOEXEC`; yields epoll VFD `>= 3` or `-errno`).
-     - `0x83` `SysEpollCtl`: Add (`1`), delete (`2`), or modify (`3`) a socket VFD watch on an `epoll` VFD (`in_a = (epfd_node, op_node)`, `in_b = fd_node`, preceded by `CallArg(events_node, token_node)` permitting `EPOLLIN | EPOLLERR | EPOLLHUP`; yields `0` or `-errno`).
+     - `0x83` `SysEpollCtl`: Add (`1`), delete (`2`), or modify (`3`) a socket or `eventfd` VFD watch on an `epoll` VFD (`in_a = (epfd_node, op_node)`, `in_b = fd_node`, preceded by `CallArg(events_node, token_node)` permitting `EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP`; yields `0` or `-errno`).
      - `0x84` `SysEpollWait`: Wait for ready socket events (`max_events` in `1..=1024`) and unpack canonical `[events_mask, user_token]` `I64` pairs into an `Owned` `I64` region `out_slot[out_off .. out_off + 2 * max_events]` (`in_a = (epfd_node, out_slot)`, `in_b = out_off_node`, preceded by `CallArg(max_events_node, timeout_ms_node)`; yields ready event count or `-errno`).
    - *Bounded MPMC Channels (`v0.8`, `CAP_TASK = 0x200`; blocking ops also require `CAP_DIVERGE = 0x08`)*:
      - `0x85` `ChanSend`: Blocking send on channel `in_a` (`in_b = val_node` for `Scalar` or `src_region_slot` `Owned -> Moved` for `Region`; yields `0` or `-32` `-EPIPE`; requires `CAP_TASK | CAP_DIVERGE`).
@@ -223,6 +223,13 @@ Byte:  8..11 (32-bit)                       12..15 (32-bit)
      - `0x88` `ChanTryRecv`: Non-blocking receive on channel `in_a` (`in_b = 0` for `Scalar` or `dst_region_slot` `Moved -> Owned` for `Region`; yields `1`, `0`, or `-11` `-EAGAIN`; requires `CAP_TASK`).
      - `0x89` `ChanRecvVal`: Read thread-private last dequeued scalar `I64` payload from `[r15 + 2184]` (`in_a = 0`, `in_b = 0`; yields `I64`; requires `CAP_TASK`).
      - `0x8A` `ChanClose`: Close channel `in_a` idempotently and wake all waiters (`in_a = chan_slot`, `in_b = 0`; yields `0`; requires `CAP_TASK`).
+   - *Eventfd Wakeup & Share-Nothing 1:1 Worker Tasks (`v0.8`, `0x8B..=0x90`)*:
+     - `0x8B` `SysEventfd`: Create a Linux `eventfd2` VFD (`in_a = initval_node` in `0..=u32::MAX`, `in_b = flags_node` permitting `EFD_NONBLOCK | EFD_CLOEXEC`, always OR-ing `EFD_CLOEXEC`; yields VFD `>= 3` or `-errno`; requires `CAP_NET = 0x40`).
+     - `0x8C` `ChanBindEventfd`: Bind an `eventfd` VFD (`in_b = evfd_node`) or unbind (`-1`) on channel `in_a` so `ChanSend`, `ChanTrySend`, and `ChanClose` automatically wake `SysEpollWait` (`yields 0` or `-EBADF`/`-EINVAL`; requires `CAP_TASK | CAP_NET = 0x240`). Closing a bound `eventfd` VFD via `SysClose` automatically unbinds it from every channel that references it (and removes it from all `epoll` instances), so subsequent wakes never write to a closed or reused OS descriptor.
+     - `0x8D` `TaskSpawn`: Spawn a 1:1 OS worker thread executing declared `target_func_id` (`in_a = func_id` with `0..=4` `I64` args packed in `in_b` + optional preceding `CallArg`, return `I64` or `void`, transitive $O(1)$ region isolation forbidding `Input`/`Output` regions in `dom`, `pre_leased != 0`, and `pre_owned` on `min_len > 0` regions while permitting `Plain` `min_len > 0` regions with `pre=moved` allocated via `RegionNew`; yields generation-tagged handle `(gen << 16) | slot` in `1..=64` or `-11` `-EAGAIN`; requires `CAP_TASK | CAP_DIVERGE = 0x208`).
+     - `0x8E` `TaskJoin`: Join worker task handle `in_a` (`in_b = 0`), reclaiming its stack, `worker_r15`, and un-dropped worker-local regions (`yields` worker `I64` result or `0` for `void`, or `-EINVAL`/`-ESRCH`/`-EDEADLK`; requires `CAP_TASK | CAP_DIVERGE = 0x208`).
+     - `0x8F` `TaskSelf`: Read the current thread's handle (`0` on `main`, `(gen << 16) | slot` on a worker; `in_a = 0`, `in_b = 0`; yields `I64`; requires `CAP_TASK = 0x200`).
+     - `0x90` `SysCpuCount`: Query available hardware CPU count `>= 1` (`in_a = 0`, `in_b = 0`; yields `I64`; requires `CAP_TASK = 0x200`).
 2. **`type_lane (u8)`**:
    - High 4 bits (`ElemType`): `0x1 = F64`, `0x2 = I64`, `0x3 = BoolMask`, `0x5 = U8`.
    - Low 4 bits (`SimdWidth`): `0x1 = Scalar`, `0x4 = Lane4 (256-bit AVX2)`, `0x8 = Lane8 (512-bit AVX-512 / 8-way unrolled)`.

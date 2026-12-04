@@ -228,6 +228,8 @@ pub const ALLOWED_SOCK_FLAGS: i64 = SYS_SOCK_NONBLOCK | SYS_SOCK_CLOEXEC;
 pub const SYS_SOCKOPT_REUSEADDR: i64 = 1;
 /// Portable `SysSetsockopt` option kind: `TCP_NODELAY` (`2`).
 pub const SYS_SOCKOPT_TCP_NODELAY: i64 = 2;
+/// Portable `SysSetsockopt` option kind: `SO_REUSEPORT` (`3`).
+pub const SYS_SOCKOPT_REUSEPORT: i64 = 3;
 /// Canonical byte length of Linux `struct sockaddr_in` (`AF_INET`).
 pub const SYS_SOCKADDR_IN_LEN: usize = 16;
 /// Canonical byte length of Linux `struct sockaddr_in6` (`AF_INET6`).
@@ -244,14 +246,24 @@ pub const SYS_EPOLL_CTL_DEL: i64 = 2;
 pub const SYS_EPOLL_CTL_MOD: i64 = 3;
 /// Linux `EPOLLIN` (`1`) readiness bit for `SysEpollCtl` / `SysEpollWait`.
 pub const SYS_EPOLLIN: i64 = 1;
+/// Linux `EPOLLOUT` (`4`) readiness bit for `SysEpollCtl` / `SysEpollWait`.
+pub const SYS_EPOLLOUT: i64 = 4;
 /// Linux `EPOLLERR` (`8`) readiness bit for `SysEpollCtl` / `SysEpollWait`.
 pub const SYS_EPOLLERR: i64 = 8;
 /// Linux `EPOLLHUP` (`16`) readiness bit for `SysEpollCtl` / `SysEpollWait`.
 pub const SYS_EPOLLHUP: i64 = 16;
-/// Bitmask of all readiness event bits permitted by `SysEpollCtl`.
-pub const ALLOWED_EPOLL_EVENTS: i64 = SYS_EPOLLIN | SYS_EPOLLERR | SYS_EPOLLHUP;
+/// Bitmask of all readiness event bits permitted by `SysEpollCtl` (`0x1D`).
+pub const ALLOWED_EPOLL_EVENTS: i64 = SYS_EPOLLIN | SYS_EPOLLOUT | SYS_EPOLLERR | SYS_EPOLLHUP;
 /// Maximum `max_events` permitted in a single `SysEpollWait` call (`1..=1024`).
 pub const SYS_EPOLL_MAX_EVENTS: i64 = 1024;
+/// Linux `EFD_NONBLOCK` (`0x800`) flag for `SysEventfd`.
+pub const SYS_EFD_NONBLOCK: i64 = 0x800;
+/// Linux `EFD_CLOEXEC` (`0x80000`) flag for `SysEventfd` (always OR-ed automatically).
+pub const SYS_EFD_CLOEXEC: i64 = 0x80000;
+/// Bitmask of all flags permitted by `SysEventfd`.
+pub const ALLOWED_EVENTFD_FLAGS: i64 = SYS_EFD_NONBLOCK | SYS_EFD_CLOEXEC;
+/// Maximum concurrent live worker tasks (`1..=64`) supported by `TaskSpawn` / `TaskJoin`.
+pub const MAX_LIVE_TASKS: usize = 64;
 
 /// Core opcodes of the Rul binary instruction set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,7 +379,7 @@ pub enum Opcode {
     Return = 0x58,
     /// Direct function call (`in_a = target_func_id`, `in_b = (arg0: u16) | ((arg1: u16) << 16)` with `0xFFFF` sentinel).
     Call = 0x59,
-    /// Additional call arguments immediately preceding `Call` or `CallIndirect` for arity 3 or 4 (`in_a = arg2`, `in_b = arg3` or `0xFFFF`).
+    /// Additional call arguments immediately preceding `Call`, `CallIndirect`, `TaskSpawn`, or multi-arg `Sys*` ops.
     CallArg = 0x5A,
     /// Dense multi-way structured switch branch (`in_a = selector_node` of `I64` or `U8`, `in_b = br_table_id` dense `0..N`, `proof_idx = 0`).
     BrTable = 0x5B,
@@ -417,7 +429,7 @@ pub enum Opcode {
     SysExit = 0x78,
     /// Create a TCP (`SOCK_STREAM`) or UDP (`SOCK_DGRAM`) IPv4/IPv6 socket (`in_a = (domain_node, type_node)`, `in_b = flags_node`; yields `I64`; requires [`CAP_NET`]).
     SysSocket = 0x79,
-    /// Configure a portable socket option (`1 = SO_REUSEADDR`, `2 = TCP_NODELAY`) (`in_a = (fd_node, opt_kind_node)`, `in_b = val_node`; yields `I64`; requires [`CAP_NET`]).
+    /// Configure a portable socket option (`1 = SO_REUSEADDR`, `2 = TCP_NODELAY`, `3 = SO_REUSEPORT`) (`in_a = (fd_node, opt_kind_node)`, `in_b = val_node`; yields `I64`; requires [`CAP_NET`]).
     SysSetsockopt = 0x7A,
     /// Bind a socket to a POSIX `sockaddr_in` (16B) or `sockaddr_in6` (28B) in a `U8` region (`in_a = (fd_node, addr_slot)`, `in_b = (addr_off_node, addr_len_node)`; yields `I64`; requires [`CAP_NET`]).
     SysBind = 0x7B,
@@ -451,6 +463,18 @@ pub enum Opcode {
     ChanRecvVal = 0x89,
     /// Close a statically declared bounded MPMC channel idempotently (`in_a = chan_slot`, `in_b = 0`; yields `0`; requires [`CAP_TASK`]).
     ChanClose = 0x8A,
+    /// Create a Linux `eventfd2` notification descriptor (`in_a = initval_node`, `in_b = flags_node`; yields VFD or `-errno`; requires [`CAP_NET`]).
+    SysEventfd = 0x8B,
+    /// Bind or unbind an `eventfd` VFD (`-1` unbinds) to a declared channel so `ChanSend`/`ChanTrySend`/`ChanClose` wakes `SysEpollWait` (`in_a = chan_slot`, `in_b = evfd_node`; yields `0` or `-errno`; requires `CAP_TASK | CAP_NET`).
+    ChanBindEventfd = 0x8C,
+    /// Spawn a share-nothing 1:1 OS worker thread executing `target_func_id` with `0..=4` `I64` arguments (`in_a = target_func_id`, `in_b = (arg0, arg1)`, optional preceding `CallArg`; yields generation-tagged handle or `-11`; requires `CAP_TASK | CAP_DIVERGE`).
+    TaskSpawn = 0x8D,
+    /// Wait for a spawned worker task handle to exit, reclaim its stack and `r15`, and return its `I64` result (`0` for `void`) (`in_a = handle_node`, `in_b = 0`; requires `CAP_TASK | CAP_DIVERGE`).
+    TaskJoin = 0x8E,
+    /// Return the current thread's task handle (`0` on `main`, `handle > 0` on a worker) (`in_a = 0`, `in_b = 0`; requires [`CAP_TASK`]).
+    TaskSelf = 0x8F,
+    /// Query available hardware CPU threads (`>= 1`) (`in_a = 0`, `in_b = 0`; requires [`CAP_TASK`]).
+    SysCpuCount = 0x90,
 }
 
 impl Opcode {
@@ -557,6 +581,12 @@ impl Opcode {
             0x88 => Ok(Self::ChanTryRecv),
             0x89 => Ok(Self::ChanRecvVal),
             0x8A => Ok(Self::ChanClose),
+            0x8B => Ok(Self::SysEventfd),
+            0x8C => Ok(Self::ChanBindEventfd),
+            0x8D => Ok(Self::TaskSpawn),
+            0x8E => Ok(Self::TaskJoin),
+            0x8F => Ok(Self::TaskSelf),
+            0x90 => Ok(Self::SysCpuCount),
             other => Err(RulFormatError::UnknownOpcode(other)),
         }
     }
@@ -633,10 +663,16 @@ impl Opcode {
                 | Self::ChanTryRecv
                 | Self::ChanRecvVal
                 | Self::ChanClose
+                | Self::SysEventfd
+                | Self::ChanBindEventfd
+                | Self::TaskSpawn
+                | Self::TaskJoin
+                | Self::TaskSelf
+                | Self::SysCpuCount
         )
     }
 
-    /// Returns `true` if this opcode belongs to the v0.8 bounded channel ISA (`0x85..=0x8A`).
+    /// Returns `true` if this opcode belongs to the v0.8 bounded channel ISA (`0x85..=0x8A`, `0x8C`).
     #[must_use]
     pub const fn is_chan_op(self) -> bool {
         matches!(
@@ -647,10 +683,20 @@ impl Opcode {
                 | Self::ChanTryRecv
                 | Self::ChanRecvVal
                 | Self::ChanClose
+                | Self::ChanBindEventfd
         )
     }
 
-    /// Returns `true` if this opcode belongs to the v0.7 OS syscall / process / network interface (`0x70..=0x84`).
+    /// Returns `true` if this opcode belongs to the v0.8 share-nothing worker task ISA (`0x8D..=0x90`).
+    #[must_use]
+    pub const fn is_task_op(self) -> bool {
+        matches!(
+            self,
+            Self::TaskSpawn | Self::TaskJoin | Self::TaskSelf | Self::SysCpuCount
+        )
+    }
+
+    /// Returns `true` if this opcode belongs to the v0.7/v0.8 OS syscall / process / network interface.
     #[must_use]
     pub const fn is_sys_op(self) -> bool {
         matches!(
@@ -676,6 +722,8 @@ impl Opcode {
                 | Self::SysEpollCreate
                 | Self::SysEpollCtl
                 | Self::SysEpollWait
+                | Self::SysEventfd
+                | Self::SysCpuCount
         )
     }
 
@@ -691,7 +739,11 @@ impl Opcode {
     pub const fn allocates_vfd(self) -> bool {
         matches!(
             self,
-            Self::SysOpenAt | Self::SysSocket | Self::SysAccept | Self::SysEpollCreate
+            Self::SysOpenAt
+                | Self::SysSocket
+                | Self::SysAccept
+                | Self::SysEpollCreate
+                | Self::SysEventfd
         )
     }
 
@@ -2033,10 +2085,16 @@ impl RulProgram {
         self.nodes.iter().any(|node| node.opcode.is_sys_op())
     }
 
-    /// Returns `true` if the program contains any v0.8 channel opcode (`ChanSend..=ChanClose`).
+    /// Returns `true` if the program contains any v0.8 channel opcode (`ChanSend..=ChanClose`, `ChanBindEventfd`).
     #[must_use]
     pub fn has_any_chan_op(&self) -> bool {
         self.nodes.iter().any(|node| node.opcode.is_chan_op())
+    }
+
+    /// Returns `true` if the program contains any v0.8 worker task opcode (`TaskSpawn..=SysCpuCount`).
+    #[must_use]
+    pub fn has_any_task_op(&self) -> bool {
+        self.nodes.iter().any(|node| node.opcode.is_task_op())
     }
 
     /// Returns `true` if the program declares any `ProofRuleKind::ChanDecl` channel slot.

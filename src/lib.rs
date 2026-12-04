@@ -47,6 +47,8 @@ mod v07_fs_clock_args_tests;
 mod v07_net_epoll_tests;
 #[cfg(test)]
 mod v08_chan_tests;
+#[cfg(test)]
+mod v08_task_epoll_tests;
 
 #[cfg(test)]
 mod tests {
