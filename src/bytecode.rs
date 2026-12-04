@@ -23,6 +23,41 @@ pub const MAX_REGION_SLOTS: usize = 64;
 /// Maximum permitted byte capacity of a single declared region (`256 MiB`).
 pub const MAX_REGION_BYTES: usize = 256 * 1024 * 1024;
 
+/// Maximum number of statically declared bounded MPMC channel slots (`0..64`).
+pub const MAX_CHAN_SLOTS: usize = 64;
+
+/// Maximum permitted ring capacity of a single statically declared channel (`1..=65_536`).
+pub const MAX_CHAN_CAPACITY: u32 = 65_536;
+
+/// Size in bytes of each 64-byte cache-line-aligned shared channel header in AOT runtime memory.
+pub const CHAN_HEADER_BYTES: u64 = 64;
+
+/// Size in bytes of each ring entry (`ptr_or_val`, `len`, `cap_bytes`, `reserved`) in AOT runtime memory.
+pub const CHAN_RING_ENTRY_BYTES: u64 = 32;
+
+/// Computes the 64-byte cache-line-aligned byte size of a single shared channel header + ring buffer.
+#[must_use]
+pub const fn chan_block_bytes(capacity: u32) -> u64 {
+    let raw =
+        CHAN_HEADER_BYTES.saturating_add((capacity as u64).saturating_mul(CHAN_RING_ENTRY_BYTES));
+    raw.div_ceil(64).saturating_mul(64)
+}
+
+/// Computes the exact 4096-byte page-aligned byte size of the shared channel arena mapped by AOT
+/// for the given declared channels (`0` when no channels are declared).
+#[must_use]
+pub fn shared_chan_arena_bytes(chans: &[Option<ChanDeclInfo>; MAX_CHAN_SLOTS]) -> u64 {
+    let mut total: u64 = 0;
+    for decl in chans.iter().flatten() {
+        total = total.saturating_add(chan_block_bytes(decl.capacity));
+    }
+    if total == 0 {
+        0
+    } else {
+        total.div_ceil(4096).saturating_mul(4096)
+    }
+}
+
 /// Maximum number of live function activations (entry function included) permitted by the ISA.
 pub const MAX_CALL_DEPTH: u32 = 4096;
 
@@ -126,6 +161,8 @@ pub const CAP_NET: u64 = 0x40;
 pub const CAP_CLOCK: u64 = 0x80;
 /// Capability bit: Standard streams (`fd 0` read, `fd 1/2` write), process arguments (`SysArgc`/`SysArgv`), and clean exit (`SysExit`).
 pub const CAP_STDIO: u64 = 0x100;
+/// Capability bit: Concurrency primitives (bounded MPMC channels and structured task ops).
+pub const CAP_TASK: u64 = 0x200;
 /// Combined bitmask of all OS I/O & host-environment capability bits (`CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_STDIO`).
 pub const CAP_OS_IO_MASK: u64 = CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_STDIO;
 
@@ -402,6 +439,18 @@ pub enum Opcode {
     SysEpollCtl = 0x83,
     /// Wait for ready socket events and unpack canonical `[events_mask, user_token]` `I64` pairs into an `Owned` `I64` region (`in_a = (epfd_node, out_slot)`, `in_b = out_off_node`; preceded by `CallArg(in_a = max_events_node, in_b = timeout_ms_node)`; yields `I64`; requires [`CAP_NET`]).
     SysEpollWait = 0x84,
+    /// Blocking send on a statically declared bounded MPMC channel (`in_a = chan_slot`, `in_b = val_node` or `src_region_slot`; yields `0` or `-32` `-EPIPE`; requires `CAP_TASK | CAP_DIVERGE`).
+    ChanSend = 0x85,
+    /// Non-blocking try-send on a statically declared bounded MPMC channel (`in_a = chan_slot`, `in_b = val_node` or `src_region_slot`; yields `0`, `-11` `-EAGAIN`, or `-32` `-EPIPE`; requires [`CAP_TASK`]).
+    ChanTrySend = 0x86,
+    /// Blocking receive on a statically declared bounded MPMC channel (`in_a = chan_slot`, `in_b = 0` or `dst_region_slot`; yields `1` or `0`; requires `CAP_TASK | CAP_DIVERGE`).
+    ChanRecv = 0x87,
+    /// Non-blocking try-receive on a statically declared bounded MPMC channel (`in_a = chan_slot`, `in_b = 0` or `dst_region_slot`; yields `1`, `0`, or `-11` `-EAGAIN`; requires [`CAP_TASK`]).
+    ChanTryRecv = 0x88,
+    /// Read the thread-private last dequeued scalar `I64` channel payload (`in_a = 0`, `in_b = 0`; yields `I64`; requires [`CAP_TASK`]).
+    ChanRecvVal = 0x89,
+    /// Close a statically declared bounded MPMC channel idempotently (`in_a = chan_slot`, `in_b = 0`; yields `0`; requires [`CAP_TASK`]).
+    ChanClose = 0x8A,
 }
 
 impl Opcode {
@@ -502,6 +551,12 @@ impl Opcode {
             0x82 => Ok(Self::SysEpollCreate),
             0x83 => Ok(Self::SysEpollCtl),
             0x84 => Ok(Self::SysEpollWait),
+            0x85 => Ok(Self::ChanSend),
+            0x86 => Ok(Self::ChanTrySend),
+            0x87 => Ok(Self::ChanRecv),
+            0x88 => Ok(Self::ChanTryRecv),
+            0x89 => Ok(Self::ChanRecvVal),
+            0x8A => Ok(Self::ChanClose),
             other => Err(RulFormatError::UnknownOpcode(other)),
         }
     }
@@ -572,6 +627,26 @@ impl Opcode {
                 | Self::SysEpollCreate
                 | Self::SysEpollCtl
                 | Self::SysEpollWait
+                | Self::ChanSend
+                | Self::ChanTrySend
+                | Self::ChanRecv
+                | Self::ChanTryRecv
+                | Self::ChanRecvVal
+                | Self::ChanClose
+        )
+    }
+
+    /// Returns `true` if this opcode belongs to the v0.8 bounded channel ISA (`0x85..=0x8A`).
+    #[must_use]
+    pub const fn is_chan_op(self) -> bool {
+        matches!(
+            self,
+            Self::ChanSend
+                | Self::ChanTrySend
+                | Self::ChanRecv
+                | Self::ChanTryRecv
+                | Self::ChanRecvVal
+                | Self::ChanClose
         )
     }
 
@@ -1040,6 +1115,8 @@ pub enum ProofRuleKind {
     BrTableSpec = 11,
     /// Declares a typed `CallIndirect` function table stored in `const_data` (`target_arena = table_id`, `bound_lo = const_data_offset`, `bound_hi = entry_count`, `witness_node = 0`).
     CallTable = 12,
+    /// Declares a statically typed bounded MPMC channel (`target_arena = slot`, `bound_lo = capacity`, `bound_hi = region_max_len`, `witness_node = kind | (elem << 8)`).
+    ChanDecl = 13,
 }
 
 impl ProofRuleKind {
@@ -1057,9 +1134,47 @@ impl ProofRuleKind {
             10 => Ok(Self::ConstDataInBounds),
             11 => Ok(Self::BrTableSpec),
             12 => Ok(Self::CallTable),
+            13 => Ok(Self::ChanDecl),
             other => Err(RulFormatError::InvalidProofRule(other)),
         }
     }
+}
+
+/// Message payload kind carried by a statically declared bounded MPMC channel (`ProofRuleKind::ChanDecl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ChanKind {
+    /// Full-range 64-bit signed integer (`I64`) message (`0`).
+    Scalar = 0,
+    /// Zero-copy linear `Region` ownership transfer (`1`).
+    Region = 1,
+}
+
+impl ChanKind {
+    /// Decodes a raw `u8` tag into a [`ChanKind`].
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Scalar),
+            1 => Some(Self::Region),
+            _ => None,
+        }
+    }
+}
+
+/// Decoded channel declaration metadata from a [`ProofRuleKind::ChanDecl`] sidecar entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChanDeclInfo {
+    /// Channel slot identifier (`0..64`).
+    pub slot: u16,
+    /// Bounded ring buffer capacity (`1..=65_536`).
+    pub capacity: u32,
+    /// Message kind (`Scalar` or `Region`).
+    pub kind: ChanKind,
+    /// Element type (`I64` for `Scalar`; `F64`/`I64`/`BoolMask`/`U8` for `Region`).
+    pub elem: ElemType,
+    /// Maximum region element length (`0` for `Scalar`, `>= 1` for `Region`).
+    pub region_max_len: u32,
 }
 
 /// Compile-time ownership typestate of a statically declared region slot (`0..64`).
@@ -1350,6 +1465,52 @@ impl ProofEntry {
         }
     }
 
+    /// Constructs a [`ProofRuleKind::ChanDecl`] entry encoding `(kind, elem)` in `witness_node`.
+    #[must_use]
+    pub const fn chan_decl(
+        slot: u16,
+        capacity: u32,
+        kind: ChanKind,
+        elem: ElemType,
+        region_max_len: u32,
+    ) -> Self {
+        Self {
+            rule_kind: ProofRuleKind::ChanDecl,
+            target_arena: slot,
+            bound_lo: capacity,
+            bound_hi: region_max_len,
+            witness_node: (kind as u32) | ((elem as u32) << 8),
+        }
+    }
+
+    /// Decodes a [`ChanDeclInfo`] from a [`ProofRuleKind::ChanDecl`] proof entry.
+    ///
+    /// Returns `None` if `rule_kind != ChanDecl`, upper witness bits are non-zero,
+    /// `kind` is invalid, or `elem` is not in `{F64, I64, BoolMask, U8}`.
+    #[must_use]
+    pub const fn decode_chan_decl(self) -> Option<ChanDeclInfo> {
+        if !matches!(self.rule_kind, ProofRuleKind::ChanDecl) || (self.witness_node >> 16) != 0 {
+            return None;
+        }
+        let Some(kind) = ChanKind::from_u8((self.witness_node & 0xFF) as u8) else {
+            return None;
+        };
+        let elem = match ((self.witness_node >> 8) & 0xFF) as u8 {
+            0x1 => ElemType::F64,
+            0x2 => ElemType::I64,
+            0x3 => ElemType::BoolMask,
+            0x5 => ElemType::U8,
+            _ => return None,
+        };
+        Some(ChanDeclInfo {
+            slot: self.target_arena,
+            capacity: self.bound_lo,
+            kind,
+            elem,
+            region_max_len: self.bound_hi,
+        })
+    }
+
     /// Encodes the proof entry into 16 bytes.
     #[must_use]
     pub fn to_bytes(self) -> [u8; RL_FRAME_SIZE] {
@@ -1588,6 +1749,8 @@ pub enum LinkSymbolKind {
     Func = 0,
     /// Region slot (`1`).
     Region = 1,
+    /// Bounded MPMC channel slot (`2`).
+    Chan = 2,
 }
 
 impl LinkSymbolKind {
@@ -1595,6 +1758,7 @@ impl LinkSymbolKind {
         match raw {
             0 => Ok(Self::Func),
             1 => Ok(Self::Region),
+            2 => Ok(Self::Chan),
             _ => Err(RulFormatError::InvalidLinkMetadata(
                 "invalid link symbol kind byte",
             )),
@@ -1828,6 +1992,7 @@ impl RulProgram {
                         | ProofRuleKind::ConstDataInBounds
                         | ProofRuleKind::BrTableSpec
                         | ProofRuleKind::CallTable
+                        | ProofRuleKind::ChanDecl
                 )
             })
     }
@@ -1866,6 +2031,20 @@ impl RulProgram {
     #[must_use]
     pub fn has_any_sys_op(&self) -> bool {
         self.nodes.iter().any(|node| node.opcode.is_sys_op())
+    }
+
+    /// Returns `true` if the program contains any v0.8 channel opcode (`ChanSend..=ChanClose`).
+    #[must_use]
+    pub fn has_any_chan_op(&self) -> bool {
+        self.nodes.iter().any(|node| node.opcode.is_chan_op())
+    }
+
+    /// Returns `true` if the program declares any `ProofRuleKind::ChanDecl` channel slot.
+    #[must_use]
+    pub fn has_any_chan_decl(&self) -> bool {
+        self.proofs
+            .iter()
+            .any(|proof| proof.rule_kind == ProofRuleKind::ChanDecl)
     }
 
     /// Returns `true` if the program contains any opcode requiring the 4096-byte path scratch page (`[r15 + 4096..8192)`).

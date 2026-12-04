@@ -1683,8 +1683,8 @@ fn test_v07_spec_opcode_catalog_consistency() -> Result<(), String> {
     }
     assert_eq!(
         opcodes.len(),
-        91,
-        "expected exactly 91 opcodes in v0.7 ISA (zero new opcodes in slice 4), found {}",
+        97,
+        "expected exactly 97 opcodes in v0.8 ISA (91 v0.7 + 6 channel opcodes), found {}",
         opcodes.len()
     );
 
@@ -1700,8 +1700,8 @@ fn test_v07_spec_opcode_catalog_consistency() -> Result<(), String> {
         "docs/rul_spec_v0.md is missing opcode catalog entries: {missing_ops:?}"
     );
 
-    // 2. Verify all 12 ProofRuleKind variants appear with their discriminant and name.
-    let proof_kinds: [(u16, ProofRuleKind); 12] = [
+    // 2. Verify all 13 ProofRuleKind variants appear with their discriminant and name.
+    let proof_kinds: [(u16, ProofRuleKind); 13] = [
         (1, ProofRuleKind::SliceBounds),
         (2, ProofRuleKind::GatherIndexInBounds),
         (3, ProofRuleKind::BlockSig),
@@ -1714,6 +1714,7 @@ fn test_v07_spec_opcode_catalog_consistency() -> Result<(), String> {
         (10, ProofRuleKind::ConstDataInBounds),
         (11, ProofRuleKind::BrTableSpec),
         (12, ProofRuleKind::CallTable),
+        (13, ProofRuleKind::ChanDecl),
     ];
     for (disc, kind) in proof_kinds {
         assert_eq!(kind as u16, disc);

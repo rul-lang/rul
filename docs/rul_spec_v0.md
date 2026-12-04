@@ -51,7 +51,7 @@ When `const_data_bytes == 0` and `link_meta_bytes == 0`, the binary image and it
 | :--- | :--- | :--- | :--- |
 | `0..8` | `magic` | `[u8; 8]` | Canonical magic bytes: `b"RUL\x00\x01\x00\x00\x00"` |
 | `8..16` | `graph_hash` | `u64` | 64-bit FNV-1a integrity hash over Sections 2–4; when Section 5a or 5b is non-empty, folds domain-separated `const_data_bytes`, `const_data`, `link_meta_bytes`, and `link_meta` |
-| `16..24` | `capability_mask` | `u64` | Hardware & OS capability bitmask (`CAP_NONE = 0x00`: pure compute with zero syscalls and deterministic `StaticCostSummary`; `CAP_NET_RING = 0x01`: hardware NIC ring; `CAP_STORAGE_DMA = 0x02`: StorageDMA; `CAP_GPU_DISPATCH = 0x04`: GpuDispatch; `CAP_DIVERGE = 0x08`: unbounded `Loop` & recursion; `CAP_FS_READ = 0x10`: read-only FS `SysOpenAt`/`SysRead`/`SysStat`/`SysClose`; `CAP_FS_WRITE = 0x20`: mutating FS `SysOpenAt`/`SysWrite`/`SysClose`; `CAP_NET = 0x40`: OS POSIX/BSD sockets & `epoll`, distinct from legacy `CAP_NET_RING = 0x01`; `CAP_CLOCK = 0x80`: `SysClockGettime`; `CAP_STDIO = 0x100`: `stdin`/`stdout`/`stderr`, `SysArgc`/`SysArgv`, and `SysExit`; `CAP_OS_IO_MASK = 0x1F0`) |
+| `16..24` | `capability_mask` | `u64` | Hardware & OS capability bitmask (`CAP_NONE = 0x00`: pure compute with zero syscalls and deterministic `StaticCostSummary`; `CAP_NET_RING = 0x01`: hardware NIC ring; `CAP_STORAGE_DMA = 0x02`: StorageDMA; `CAP_GPU_DISPATCH = 0x04`: GpuDispatch; `CAP_DIVERGE = 0x08`: unbounded `Loop` & recursion; `CAP_FS_READ = 0x10`: read-only FS `SysOpenAt`/`SysRead`/`SysStat`/`SysClose`; `CAP_FS_WRITE = 0x20`: mutating FS `SysOpenAt`/`SysWrite`/`SysClose`; `CAP_NET = 0x40`: OS POSIX/BSD sockets & `epoll`, distinct from legacy `CAP_NET_RING = 0x01`; `CAP_CLOCK = 0x80`: `SysClockGettime`; `CAP_STDIO = 0x100`: `stdin`/`stdout`/`stderr`, `SysArgc`/`SysArgv`, and `SysExit`; `CAP_TASK = 0x200`: bounded MPMC channel primitives; `CAP_OS_IO_MASK = 0x1F0`) |
 | `24..28` | `arena_count` | `u32` | Number of declared columnar `ArenaDescriptor` entries |
 | `28..32` | `proof_count` | `u32` | Number of refinement certificates in the `ProofEntry` sidecar table |
 | `32..36` | `node_count` | `u32` | Number of 128-bit instruction frames in the `NodeFrame` table |
@@ -75,7 +75,7 @@ Every columnar input or mutable memory arena is a homogeneous **Structure-of-Arr
 
 ### 2.3. `ProofEntry` (16 bytes — Sidecar Refinement & Metadata Table)
 
-In columnar data pipelines, over 90% of nodes use `proof_idx = 0` (`TRIVIAL_BY_SHAPE` — bounds-safe by construction because operand columns share an identical `element_count`). The `ProofEntry` sidecar table carries 12 `ProofRuleKind`s (`1..=12`), split between node-referenced proofs (`proof_idx` in `1..=255`) and pre-scanned declarative tables (`FuncSig`, `RegionDecl`, `FuncRegionEffect`, `ConstDataSeg`, `BrTableSpec`, `CallTable`):
+In columnar data pipelines, over 90% of nodes use `proof_idx = 0` (`TRIVIAL_BY_SHAPE` — bounds-safe by construction because operand columns share an identical `element_count`). The `ProofEntry` sidecar table carries 13 `ProofRuleKind`s (`1..=13`), split between node-referenced proofs (`proof_idx` in `1..=255`) and pre-scanned declarative tables (`FuncSig`, `RegionDecl`, `FuncRegionEffect`, `ConstDataSeg`, `BrTableSpec`, `CallTable`, `ChanDecl`):
 
 | `rule_kind` | `target_arena` (`u16`) | `bound_lo` (`u32`) | `bound_hi` (`u32`) | `witness_node` (`u32`) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -91,6 +91,7 @@ In columnar data pipelines, over 90% of nodes use `proof_idx = 0` (`TRIVIAL_BY_S
 | `10 = ConstDataInBounds` | `seg_id` | `0` | `hi <= seg_len` (elides `ConstDataLoad` check) | `0` |
 | `11 = BrTableSpec` | `default_depth` | Byte offset of `u32` target depths in Section 5a | `case_count` (`1..=4096`) | Dense `br_table_id` (`0..B`) |
 | `12 = CallTable` | Dense `table_id` (`0..T`) | Byte offset of `u32` `func_id`s in Section 5a | `entry_count` (`1..=4096`) | `0` |
+| `13 = ChanDecl` | Channel `slot` (`0..63`) | `capacity` (`1..=65_536`) | `region_max_len` (`0` for `Scalar`, `>= 1` for `Region`) | `kind \| (elem << 8)` (`0=Scalar`, `1=Region`) |
 
 **`FuncRegionEffect` (`rule_kind = 8`) & `pre=leased` Semantics**:
 - Each function `f` declares its touched region footprint `dom(f)` via one or more `FuncRegionEffect` entries (or a single empty-footprint sentinel `slot=none` / `0xFFFF`). Omitting all `FuncRegionEffect` entries for `f` defaults `dom(f)` to all declared regions as `Owned -> Owned` (backward-compatible with `v0.5`).
@@ -115,7 +116,7 @@ Byte:  0          1            2            3            4..7 (32-bit)
 Byte:  8..11 (32-bit)                       12..15 (32-bit)
 ```
 
-1. **`opcode (u8)` — 91-Opcode Instruction Set (30 columnar opcodes from `v0.4`, 30 `v0.5` TC Core opcodes across slices `1..3`, 8 `v0.6` ownership, constant-data, and dispatch opcodes, and 23 `v0.7` OS systems I/O, networking/epoll, and columnar region bridge opcodes)**:
+1. **`opcode (u8)` — 97-Opcode Instruction Set (30 columnar opcodes from `v0.4`, 30 `v0.5` TC Core opcodes across slices `1..3`, 8 `v0.6` ownership, constant-data, and dispatch opcodes, 23 `v0.7` OS systems I/O, networking/epoll, and columnar region bridge opcodes, and 6 `v0.8` bounded MPMC channel opcodes)**:
    - **Data, Constants & Locals (`0x01..=0x09`)**:
      - `0x01` `ArenaInput`: Load columnar slice from `ArenaDescriptor[in_a]`.
      - `0x02` `ConstF64`: 64-bit IEEE-754 floating-point constant (`bits = in_a | (in_b << 32)`).
@@ -215,6 +216,13 @@ Byte:  8..11 (32-bit)                       12..15 (32-bit)
      - `0x82` `SysEpollCreate`: Create a Linux `epoll` instance (`in_a = flags_node`, `in_b = 0`, always OR-ing `EPOLL_CLOEXEC`; yields epoll VFD `>= 3` or `-errno`).
      - `0x83` `SysEpollCtl`: Add (`1`), delete (`2`), or modify (`3`) a socket VFD watch on an `epoll` VFD (`in_a = (epfd_node, op_node)`, `in_b = fd_node`, preceded by `CallArg(events_node, token_node)` permitting `EPOLLIN | EPOLLERR | EPOLLHUP`; yields `0` or `-errno`).
      - `0x84` `SysEpollWait`: Wait for ready socket events (`max_events` in `1..=1024`) and unpack canonical `[events_mask, user_token]` `I64` pairs into an `Owned` `I64` region `out_slot[out_off .. out_off + 2 * max_events]` (`in_a = (epfd_node, out_slot)`, `in_b = out_off_node`, preceded by `CallArg(max_events_node, timeout_ms_node)`; yields ready event count or `-errno`).
+   - *Bounded MPMC Channels (`v0.8`, `CAP_TASK = 0x200`; blocking ops also require `CAP_DIVERGE = 0x08`)*:
+     - `0x85` `ChanSend`: Blocking send on channel `in_a` (`in_b = val_node` for `Scalar` or `src_region_slot` `Owned -> Moved` for `Region`; yields `0` or `-32` `-EPIPE`; requires `CAP_TASK | CAP_DIVERGE`).
+     - `0x86` `ChanTrySend`: Non-blocking send on channel `in_a` (`in_b = val_node` for `Scalar` or `src_region_slot` `Owned -> Owned` for `Region`; yields `0`, `-11` `-EAGAIN`, or `-32` `-EPIPE`; requires `CAP_TASK`).
+     - `0x87` `ChanRecv`: Blocking receive on channel `in_a` (`in_b = 0` for `Scalar` storing payload in `[r15 + 2184]` or `dst_region_slot` `Moved -> Owned` for `Region`; yields `1` or `0`; requires `CAP_TASK | CAP_DIVERGE`).
+     - `0x88` `ChanTryRecv`: Non-blocking receive on channel `in_a` (`in_b = 0` for `Scalar` or `dst_region_slot` `Moved -> Owned` for `Region`; yields `1`, `0`, or `-11` `-EAGAIN`; requires `CAP_TASK`).
+     - `0x89` `ChanRecvVal`: Read thread-private last dequeued scalar `I64` payload from `[r15 + 2184]` (`in_a = 0`, `in_b = 0`; yields `I64`; requires `CAP_TASK`).
+     - `0x8A` `ChanClose`: Close channel `in_a` idempotently and wake all waiters (`in_a = chan_slot`, `in_b = 0`; yields `0`; requires `CAP_TASK`).
 2. **`type_lane (u8)`**:
    - High 4 bits (`ElemType`): `0x1 = F64`, `0x2 = I64`, `0x3 = BoolMask`, `0x5 = U8`.
    - Low 4 bits (`SimdWidth`): `0x1 = Scalar`, `0x4 = Lane4 (256-bit AVX2)`, `0x8 = Lane8 (512-bit AVX-512 / 8-way unrolled)`.
@@ -243,9 +251,9 @@ When non-empty, Section 5b encodes module exports and imports for separate verif
 | `0..4` | `magic` | `[u8; 4]` | `b"RLMK"` |
 | `4..6` | `version` | `u16` | `1` |
 | `6..8` | `entry_count` | `u16` | Number of `LinkSymbol` records (`<= 4096`) |
-| `8..` | `entries` | `[LinkSymbol]` | Packed `(direction: u8 [0=Export, 1=Import], kind: u8 [0=Func, 1=Region], local_id: u16, name_len: u16 [1..=128], name_ascii: [u8; name_len])` with charset `[A-Za-z0-9_.:/-]+` |
+| `8..` | `entries` | `[LinkSymbol]` | Packed `(direction: u8 [0=Export, 1=Import], kind: u8 [0=Func, 1=Region, 2=Chan], local_id: u16, name_len: u16 [1..=128], name_ascii: [u8; name_len])` with charset `[A-Za-z0-9_.:/-]+` |
 
-In `.rls`, these correspond losslessly to `export func <name> <fid>`, `import func <name> <fid>`, `export region <name> <slot>`, and `import region <name> <slot>`.
+In `.rls`, these correspond losslessly to `export func <name> <fid>`, `import func <name> <fid>`, `export region <name> <slot>`, `import region <name> <slot>`, `export chan <name> <slot>`, and `import chan <name> <slot>`.
 
 ---
 

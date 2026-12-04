@@ -16,12 +16,12 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::bytecode::{
-    columnar_func_frame_units, func_frame_units, ElemType, FuncSigInfo, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
-    ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ,
-    CAP_FS_WRITE, CAP_NET, CAP_STDIO, COLUMNAR_MATH_TOTAL_SLOTS, MAX_CALL_DEPTH, MAX_REGION_SLOTS,
-    MAX_STACK_UNITS, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC,
-    SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
+    chan_block_bytes, columnar_func_frame_units, func_frame_units, ChanKind, ElemType, FuncSigInfo,
+    Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS,
+    ALLOWED_EPOLL_EVENTS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
+    CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, COLUMNAR_MATH_TOTAL_SLOTS,
+    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_EPOLL_CLOEXEC,
+    SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
 };
 use crate::verifier::{verify_program, ValueShape, VerifiedSummary, VerifyDiagnostic};
 
@@ -617,7 +617,13 @@ pub fn compile_to_elf64_bytes(
             | Opcode::SysRecvFrom
             | Opcode::SysEpollCreate
             | Opcode::SysEpollCtl
-            | Opcode::SysEpollWait => {
+            | Opcode::SysEpollWait
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose => {
                 return Err(AotError::UnsupportedGraph(
                     "structured control-flow or region opcode reached columnar AOT pipeline",
                 ));
@@ -781,7 +787,13 @@ pub fn compile_to_elf64_bytes(
             | Opcode::SysRecvFrom
             | Opcode::SysEpollCreate
             | Opcode::SysEpollCtl
-            | Opcode::SysEpollWait => {}
+            | Opcode::SysEpollWait
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose => {}
         }
     }
 
@@ -1140,6 +1152,7 @@ pub fn run_compiled_executable_with_io(
     }
 }
 
+const SC_SHARED_CONC_OFF: i32 = 2048;
 const SC_SCRATCH_IO_OFF: i32 = 2064;
 const SC_INIT_RSP_OFF: i32 = 2072;
 const SC_R15_SAVE_OFF: i32 = 2080;
@@ -1148,7 +1161,18 @@ const SC_SYS_ARG1_OFF: i32 = 2144;
 const SC_SYS_ARG2_OFF: i32 = 2152;
 const SC_SYS_ARG3_OFF: i32 = 2160;
 const SC_SYS_ARG4_OFF: i32 = 2168;
+const SC_LAST_CHAN_VAL_OFF: i32 = 2184;
 const SC_SYS_STRUCT_OFF: i32 = 2200;
+
+const CHAN_OFF_CLOSED: u8 = 4;
+const CHAN_OFF_HEAD: u8 = 8;
+const CHAN_OFF_TAIL: u8 = 12;
+const CHAN_OFF_COUNT: u8 = 16;
+const CHAN_OFF_CAP: u8 = 20;
+const CHAN_OFF_NOT_EMPTY_SEQ: u8 = 24;
+const CHAN_OFF_NOT_FULL_SEQ: u8 = 28;
+const CHAN_OFF_WAKEUP_FD: u8 = 32;
+const CHAN_OFF_ELEM_BYTES: u8 = 36;
 const SC_NET_SCRATCH_OFF: i32 = 2400;
 const SC_EPOLL_EVENTS_OFF: i32 = 2432;
 const SC_EPOLL_BATCH_MAX: i32 = 64;
@@ -1368,10 +1392,20 @@ struct AotCallTable {
     func_ids: Vec<usize>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AotChanDecl {
+    capacity: u32,
+    kind: ChanKind,
+    elem: ElemType,
+    byte_offset: u64,
+}
+
 struct AotDispatchTables {
     const_segs: Vec<AotConstSeg>,
     br_tables: Vec<AotBrTable>,
     call_tables: Vec<AotCallTable>,
+    chans: [Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    total_chan_bytes: u64,
 }
 
 struct AotPatchLists {
@@ -1384,6 +1418,7 @@ struct AotPatchLists {
 struct ScProgramFlags {
     func_mode: bool,
     has_any_sys_op: bool,
+    has_any_chan_op: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
 }
@@ -1392,6 +1427,7 @@ impl ScProgramFlags {
     fn from_program(program: &RulProgram) -> Self {
         let mut func_mode = false;
         let mut has_any_sys_op = false;
+        let mut has_any_chan_op = false;
         let mut needs_path_scratch = false;
         let mut needs_vfd_table = false;
         for node in &program.nodes {
@@ -1407,6 +1443,9 @@ impl ScProgramFlags {
                     needs_vfd_table = true;
                 }
             }
+            if node.opcode.is_chan_op() {
+                has_any_chan_op = true;
+            }
         }
         if !func_mode {
             func_mode = program
@@ -1417,6 +1456,7 @@ impl ScProgramFlags {
         Self {
             func_mode,
             has_any_sys_op,
+            has_any_chan_op,
             needs_path_scratch,
             needs_vfd_table,
         }
@@ -1425,6 +1465,7 @@ impl ScProgramFlags {
 
 struct ScUnitScratch {
     has_any_sys_op: bool,
+    has_any_chan_op: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
     nodes: Vec<ScNodeInfo>,
@@ -1446,6 +1487,7 @@ impl ScUnitScratch {
     fn new(flags: ScProgramFlags) -> Self {
         Self {
             has_any_sys_op: flags.has_any_sys_op,
+            has_any_chan_op: flags.has_any_chan_op,
             needs_path_scratch: flags.needs_path_scratch,
             needs_vfd_table: flags.needs_vfd_table,
             nodes: Vec::new(),
@@ -4833,6 +4875,429 @@ fn emit_sc_sys_epoll_wait(
     Ok(())
 }
 
+/// Maps the process-shared bounded channel arena (`total_chan_bytes` page-aligned) via `SYS_mmap`,
+/// stores its pointer at `[r15 + SC_SHARED_CONC_OFF]`, and initializes each declared channel's
+/// 64-byte cache-line-aligned header (`cap`, `wakeup_os_fd = -1`, `elem_bytes`).
+fn emit_sc_chan_startup(
+    code: &mut Vec<u8>,
+    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    total_chan_bytes: u64,
+) {
+    if total_chan_bytes == 0 {
+        return;
+    }
+    emit_mov_gpr_imm64(code, REG_RSI, total_chan_bytes);
+    emit_sc_sys_mmap_anon(code);
+    emit_store_r15_reg(code, REG_RAX, SC_SHARED_CONC_OFF);
+    // mov rbx, rax
+    code.extend_from_slice(&[0x48, 0x89, 0xC3]);
+    for decl in chans.iter().flatten() {
+        // mov rcx, rbx
+        code.extend_from_slice(&[0x48, 0x89, 0xD9]);
+        if decl.byte_offset > 0 {
+            emit_mov_gpr_imm64(code, REG_RDX, decl.byte_offset);
+            // add rcx, rdx
+            code.extend_from_slice(&[0x48, 0x01, 0xD1]);
+        }
+        // mov dword ptr [rcx + CHAN_OFF_CAP], decl.capacity
+        code.extend_from_slice(&[0xC7, 0x41, CHAN_OFF_CAP]);
+        code.extend_from_slice(&decl.capacity.to_le_bytes());
+        // mov dword ptr [rcx + CHAN_OFF_WAKEUP_FD], -1
+        code.extend_from_slice(&[0xC7, 0x41, CHAN_OFF_WAKEUP_FD, 0xFF, 0xFF, 0xFF, 0xFF]);
+        // mov dword ptr [rcx + CHAN_OFF_ELEM_BYTES], elem_bytes
+        let eb = u32::try_from(decl.elem.region_elem_bytes()).unwrap_or(8);
+        code.extend_from_slice(&[0xC7, 0x41, CHAN_OFF_ELEM_BYTES]);
+        code.extend_from_slice(&eb.to_le_bytes());
+    }
+}
+
+/// Loads the 64-byte cache-line-aligned channel header address for `chan` into `REG_RBX`.
+fn emit_chan_load_base_rbx(code: &mut Vec<u8>, chan: AotChanDecl) {
+    emit_load_reg_r15(code, REG_RBX, SC_SHARED_CONC_OFF);
+    if chan.byte_offset > 0 {
+        emit_mov_gpr_imm64(code, REG_RAX, chan.byte_offset);
+        // add rbx, rax
+        code.extend_from_slice(&[0x48, 0x01, 0xC3]);
+    }
+}
+
+/// Acquires the per-channel atomic spinlock at `[rbx + 0]` via `xchg` + `pause`.
+fn emit_chan_lock_rbx(code: &mut Vec<u8>) {
+    // .loop:
+    //   mov eax, 1               (5 bytes)
+    //   xchg dword ptr [rbx], eax (2 bytes, implicit LOCK#)
+    //   test eax, eax            (2 bytes)
+    //   jz +4                    (2 bytes -> skips pause + jmp)
+    //   pause                    (2 bytes)
+    //   jmp -15                  (2 bytes -> back to .loop)
+    code.extend_from_slice(&[
+        0xB8, 0x01, 0x00, 0x00, 0x00, 0x87, 0x03, 0x85, 0xC0, 0x74, 0x04, 0xF3, 0x90, 0xEB, 0xF1,
+    ]);
+}
+
+/// Releases the per-channel lock at `[rbx + 0]` with full visibility barrier (`mfence`), preserving `rax`.
+fn emit_chan_unlock_rbx(code: &mut Vec<u8>) {
+    // mov dword ptr [rbx], 0; mfence
+    code.extend_from_slice(&[0xC7, 0x03, 0x00, 0x00, 0x00, 0x00, 0x0F, 0xAE, 0xF0]);
+}
+
+/// Invokes `SYS_futex(rbx + seq_off, FUTEX_WAIT_PRIVATE=128, edx, NULL, 0, 0)`.
+/// Caller must load expected sequence into `edx` BEFORE releasing the lock.
+fn emit_chan_futex_wait_rbx(code: &mut Vec<u8>, seq_off: u8) {
+    // lea rdi, [rbx + seq_off]
+    code.extend_from_slice(&[0x48, 0x8D, 0x7B, seq_off]);
+    // mov esi, 128 (FUTEX_WAIT_PRIVATE)
+    code.extend_from_slice(&[0xBE, 0x80, 0x00, 0x00, 0x00]);
+    // xor r10d, r10d; xor r8d, r8d; xor r9d, r9d
+    code.extend_from_slice(&[0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+    // mov eax, 202 (SYS_futex); syscall
+    code.extend_from_slice(&[0xB8, 0xCA, 0x00, 0x00, 0x00, 0x0F, 0x05]);
+}
+
+/// Invokes `SYS_futex(rbx + seq_off, FUTEX_WAKE_PRIVATE=129, wake_count, 0, 0, 0)`.
+fn emit_chan_futex_wake_rbx(code: &mut Vec<u8>, seq_off: u8, wake_count: u32) {
+    // lea rdi, [rbx + seq_off]
+    code.extend_from_slice(&[0x48, 0x8D, 0x7B, seq_off]);
+    // mov esi, 129 (FUTEX_WAKE_PRIVATE)
+    code.extend_from_slice(&[0xBE, 0x81, 0x00, 0x00, 0x00]);
+    // mov edx, wake_count
+    code.push(0xBA);
+    code.extend_from_slice(&wake_count.to_le_bytes());
+    // xor r10d, r10d; xor r8d, r8d; xor r9d, r9d
+    code.extend_from_slice(&[0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+    // mov eax, 202 (SYS_futex); syscall
+    code.extend_from_slice(&[0xB8, 0xCA, 0x00, 0x00, 0x00, 0x0F, 0x05]);
+}
+
+/// Emits `ChanSend` (`is_blocking = true`) or `ChanTrySend` (`is_blocking = false`) leaving status in `REG_RAX`.
+fn emit_sc_chan_send_or_trysend(
+    code: &mut Vec<u8>,
+    chan: AotChanDecl,
+    is_blocking: bool,
+    val_home: ScHome,
+    src_region_slot: usize,
+    spill_base_slot: u32,
+) -> Result<(), AotError> {
+    emit_sc_save_callee_to_r15(code);
+    if chan.kind == ChanKind::Scalar {
+        emit_load_home_into_gpr(code, REG_R12, val_home, spill_base_slot);
+    }
+    emit_chan_load_base_rbx(code, chan);
+
+    let retry_pos = code.len();
+    emit_chan_lock_rbx(code);
+
+    // if [rbx + CHAN_OFF_CLOSED] != 0 -> closed
+    code.extend_from_slice(&[0x83, 0x7B, CHAN_OFF_CLOSED, 0x00, 0x0F, 0x85, 0, 0, 0, 0]);
+    let closed_patch = code.len() - 4;
+
+    // mov eax, [rbx + CHAN_OFF_COUNT]; cmp eax, [rbx + CHAN_OFF_CAP]; jb has_space
+    code.extend_from_slice(&[
+        0x8B,
+        0x43,
+        CHAN_OFF_COUNT,
+        0x3B,
+        0x43,
+        CHAN_OFF_CAP,
+        0x0F,
+        0x82,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    let has_space_patch = code.len() - 4;
+
+    // Full path:
+    let mut done_patches: Vec<usize> = Vec::new();
+    if is_blocking {
+        // mov edx, [rbx + CHAN_OFF_NOT_FULL_SEQ]
+        code.extend_from_slice(&[0x8B, 0x53, CHAN_OFF_NOT_FULL_SEQ]);
+        emit_chan_unlock_rbx(code);
+        emit_chan_futex_wait_rbx(code, CHAN_OFF_NOT_FULL_SEQ);
+        // jmp retry
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        let retry_patch = code.len() - 4;
+        patch_rel32(code, retry_patch, retry_pos)?;
+    } else {
+        emit_chan_unlock_rbx(code);
+        #[expect(clippy::cast_sign_loss, reason = "-EAGAIN (-11) two's complement")]
+        emit_mov_gpr_imm64(code, REG_RAX, (-11_i64) as u64);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        done_patches.push(code.len() - 4);
+    }
+
+    // has_space:
+    let has_space_pos = code.len();
+    patch_rel32(code, has_space_patch, has_space_pos)?;
+
+    // eax = tail; rdx = tail * 32; rsi = rbx + rdx + 64
+    code.extend_from_slice(&[
+        0x8B,
+        0x43,
+        CHAN_OFF_TAIL,
+        0x48,
+        0x89,
+        0xC2,
+        0x48,
+        0xC1,
+        0xE2,
+        0x05,
+        0x48,
+        0x8D,
+        0x74,
+        0x13,
+        0x40,
+    ]);
+    match chan.kind {
+        ChanKind::Scalar => {
+            // mov [rsi], r12; xor edx, edx; mov [rsi + 8], rdx; mov [rsi + 16], rdx
+            code.extend_from_slice(&[
+                0x4C, 0x89, 0x26, 0x31, 0xD2, 0x48, 0x89, 0x56, 0x08, 0x48, 0x89, 0x56, 0x10,
+            ]);
+        }
+        ChanKind::Region => {
+            let off_base = sc_region_off(src_region_slot, 0);
+            let off_len = sc_region_off(src_region_slot, 8);
+            let off_cap = sc_region_off(src_region_slot, 16);
+            emit_load_reg_r15(code, REG_RCX, off_base);
+            emit_load_reg_r15(code, REG_RDX, off_len);
+            emit_load_reg_r15(code, REG_R8, off_cap);
+            // mov [rsi], rcx; mov [rsi + 8], rdx; mov [rsi + 16], r8
+            code.extend_from_slice(&[
+                0x48, 0x89, 0x0E, 0x48, 0x89, 0x56, 0x08, 0x4C, 0x89, 0x46, 0x10,
+            ]);
+            // Zero src_slot descriptor (`Owned -> Moved` on ChanSend, empty `Owned` on ChanTrySend)
+            code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+            emit_store_r15_reg(code, REG_RCX, off_base);
+            emit_store_r15_reg(code, REG_RCX, off_len);
+            emit_store_r15_reg(code, REG_RCX, off_cap);
+        }
+    }
+    // tail = (tail + 1 == cap) ? 0 : tail + 1; count += 1; not_empty_seq += 1
+    code.extend_from_slice(&[
+        0xFF,
+        0xC0,
+        0x31,
+        0xC9,
+        0x3B,
+        0x43,
+        CHAN_OFF_CAP,
+        0x0F,
+        0x44,
+        0xC1,
+        0x89,
+        0x43,
+        CHAN_OFF_TAIL,
+        0xFF,
+        0x43,
+        CHAN_OFF_COUNT,
+        0xFF,
+        0x43,
+        CHAN_OFF_NOT_EMPTY_SEQ,
+    ]);
+    emit_chan_unlock_rbx(code);
+    emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_EMPTY_SEQ, 1);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (status 0)
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    done_patches.push(code.len() - 4);
+
+    // closed:
+    let closed_pos = code.len();
+    patch_rel32(code, closed_patch, closed_pos)?;
+    emit_chan_unlock_rbx(code);
+    if is_blocking && chan.kind == ChanKind::Region {
+        // Immediately unmap `src_region_slot` so `Owned -> Moved` has zero VMA leak.
+        let off_base = sc_region_off(src_region_slot, 0);
+        let off_len = sc_region_off(src_region_slot, 8);
+        let off_cap = sc_region_off(src_region_slot, 16);
+        emit_load_reg_r15(code, REG_RSI, off_cap);
+        code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test rsi, rsi; jz skip
+        let skip_munmap_patch = code.len() - 4;
+        emit_load_reg_r15(code, REG_RDI, off_base);
+        emit_sc_sys_munmap(code);
+        let skip_munmap_pos = code.len();
+        patch_rel32(code, skip_munmap_patch, skip_munmap_pos)?;
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_store_r15_reg(code, REG_RAX, off_base);
+        emit_store_r15_reg(code, REG_RAX, off_len);
+        emit_store_r15_reg(code, REG_RAX, off_cap);
+    }
+    #[expect(clippy::cast_sign_loss, reason = "-EPIPE (-32) two's complement")]
+    emit_mov_gpr_imm64(code, REG_RAX, (-32_i64) as u64);
+
+    let done_pos = code.len();
+    for p in done_patches {
+        patch_rel32(code, p, done_pos)?;
+    }
+    emit_sc_restore_callee_from_r15(code);
+    Ok(())
+}
+
+/// Emits `ChanRecv` (`is_blocking = true`) or `ChanTryRecv` (`is_blocking = false`) leaving status in `REG_RAX`.
+fn emit_sc_chan_recv_or_tryrecv(
+    code: &mut Vec<u8>,
+    chan: AotChanDecl,
+    is_blocking: bool,
+    dst_region_slot: usize,
+) -> Result<(), AotError> {
+    emit_sc_save_callee_to_r15(code);
+    emit_chan_load_base_rbx(code, chan);
+
+    let retry_pos = code.len();
+    emit_chan_lock_rbx(code);
+
+    // if [rbx + CHAN_OFF_COUNT] != 0 -> has_item
+    code.extend_from_slice(&[0x83, 0x7B, CHAN_OFF_COUNT, 0x00, 0x0F, 0x85, 0, 0, 0, 0]);
+    let has_item_patch = code.len() - 4;
+
+    // Empty path: check closed
+    code.extend_from_slice(&[0x83, 0x7B, CHAN_OFF_CLOSED, 0x00, 0x0F, 0x85, 0, 0, 0, 0]);
+    let closed_empty_patch = code.len() - 4;
+
+    // Open & empty:
+    let mut done_patches: Vec<usize> = Vec::new();
+    if is_blocking {
+        // mov edx, [rbx + CHAN_OFF_NOT_EMPTY_SEQ]
+        code.extend_from_slice(&[0x8B, 0x53, CHAN_OFF_NOT_EMPTY_SEQ]);
+        emit_chan_unlock_rbx(code);
+        emit_chan_futex_wait_rbx(code, CHAN_OFF_NOT_EMPTY_SEQ);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        let retry_patch = code.len() - 4;
+        patch_rel32(code, retry_patch, retry_pos)?;
+    } else {
+        emit_chan_unlock_rbx(code);
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        match chan.kind {
+            ChanKind::Scalar => {
+                emit_store_r15_reg(code, REG_RAX, SC_LAST_CHAN_VAL_OFF);
+            }
+            ChanKind::Region => {
+                emit_store_r15_reg(code, REG_RAX, sc_region_off(dst_region_slot, 0));
+                emit_store_r15_reg(code, REG_RAX, sc_region_off(dst_region_slot, 8));
+                emit_store_r15_reg(code, REG_RAX, sc_region_off(dst_region_slot, 16));
+            }
+        }
+        #[expect(clippy::cast_sign_loss, reason = "-EAGAIN (-11) two's complement")]
+        emit_mov_gpr_imm64(code, REG_RAX, (-11_i64) as u64);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        done_patches.push(code.len() - 4);
+    }
+
+    // closed_empty:
+    let closed_empty_pos = code.len();
+    patch_rel32(code, closed_empty_patch, closed_empty_pos)?;
+    emit_chan_unlock_rbx(code);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (status 0)
+    match chan.kind {
+        ChanKind::Scalar => {
+            emit_store_r15_reg(code, REG_RAX, SC_LAST_CHAN_VAL_OFF);
+        }
+        ChanKind::Region => {
+            emit_store_r15_reg(code, REG_RAX, sc_region_off(dst_region_slot, 0));
+            emit_store_r15_reg(code, REG_RAX, sc_region_off(dst_region_slot, 8));
+            emit_store_r15_reg(code, REG_RAX, sc_region_off(dst_region_slot, 16));
+        }
+    }
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    done_patches.push(code.len() - 4);
+
+    // has_item:
+    let has_item_pos = code.len();
+    patch_rel32(code, has_item_patch, has_item_pos)?;
+
+    // eax = head; rdx = head * 32; rsi = rbx + rdx + 64
+    code.extend_from_slice(&[
+        0x8B,
+        0x43,
+        CHAN_OFF_HEAD,
+        0x48,
+        0x89,
+        0xC2,
+        0x48,
+        0xC1,
+        0xE2,
+        0x05,
+        0x48,
+        0x8D,
+        0x74,
+        0x13,
+        0x40,
+    ]);
+    match chan.kind {
+        ChanKind::Scalar => {
+            // mov rcx, [rsi]
+            code.extend_from_slice(&[0x48, 0x8B, 0x0E]);
+            emit_store_r15_reg(code, REG_RCX, SC_LAST_CHAN_VAL_OFF);
+        }
+        ChanKind::Region => {
+            // mov rcx, [rsi]; mov rdx, [rsi + 8]; mov r8, [rsi + 16]
+            code.extend_from_slice(&[
+                0x48, 0x8B, 0x0E, 0x48, 0x8B, 0x56, 0x08, 0x4C, 0x8B, 0x46, 0x10,
+            ]);
+            emit_store_r15_reg(code, REG_RCX, sc_region_off(dst_region_slot, 0));
+            emit_store_r15_reg(code, REG_RDX, sc_region_off(dst_region_slot, 8));
+            emit_store_r15_reg(code, REG_R8, sc_region_off(dst_region_slot, 16));
+        }
+    }
+    // head = (head + 1 == cap) ? 0 : head + 1; count -= 1; not_full_seq += 1
+    code.extend_from_slice(&[
+        0xFF,
+        0xC0,
+        0x31,
+        0xC9,
+        0x3B,
+        0x43,
+        CHAN_OFF_CAP,
+        0x0F,
+        0x44,
+        0xC1,
+        0x89,
+        0x43,
+        CHAN_OFF_HEAD,
+        0xFF,
+        0x4B,
+        CHAN_OFF_COUNT,
+        0xFF,
+        0x43,
+        CHAN_OFF_NOT_FULL_SEQ,
+    ]);
+    emit_chan_unlock_rbx(code);
+    emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_FULL_SEQ, 1);
+    // mov eax, 1 (status 1)
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]);
+
+    let done_pos = code.len();
+    for p in done_patches {
+        patch_rel32(code, p, done_pos)?;
+    }
+    emit_sc_restore_callee_from_r15(code);
+    Ok(())
+}
+
+/// Emits `ChanClose(chan)` setting `closed = 1` idempotently, waking all waiters, and returning `0` in `REG_RAX`.
+fn emit_sc_chan_close(code: &mut Vec<u8>, chan: AotChanDecl) {
+    emit_sc_save_callee_to_r15(code);
+    emit_chan_load_base_rbx(code, chan);
+    emit_chan_lock_rbx(code);
+    // mov dword ptr [rbx + CHAN_OFF_CLOSED], 1
+    code.extend_from_slice(&[0xC7, 0x43, CHAN_OFF_CLOSED, 0x01, 0x00, 0x00, 0x00]);
+    // inc dword ptr [rbx + CHAN_OFF_NOT_EMPTY_SEQ]; inc dword ptr [rbx + CHAN_OFF_NOT_FULL_SEQ]
+    code.extend_from_slice(&[
+        0xFF,
+        0x43,
+        CHAN_OFF_NOT_EMPTY_SEQ,
+        0xFF,
+        0x43,
+        CHAN_OFF_NOT_FULL_SEQ,
+    ]);
+    emit_chan_unlock_rbx(code);
+    emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_EMPTY_SEQ, i32::MAX as u32);
+    emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_FULL_SEQ, i32::MAX as u32);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (status 0)
+    emit_sc_restore_callee_from_r15(code);
+}
+
 /// Allocates the 4096-byte program-global region table in `r15` (unless already mapped),
 /// maps all `min_len > 0` regions, and reads stdin to EOF into the declared `RegionRole::Input` region if present.
 fn emit_sc_region_startup(
@@ -6527,6 +6992,36 @@ fn sc_analyze_unit(
                 }
                 barriers = barriers.saturating_add(1);
             }
+            Opcode::ChanSend | Opcode::ChanTrySend => {
+                if let Some(cdecl) = tables.chans.get(a_idx).copied().flatten() {
+                    if cdecl.kind == ChanKind::Scalar {
+                        record_use(scratch, b_idx, idx);
+                    }
+                }
+                if let Some(info) = scratch.nodes.get_mut(idx) {
+                    info.set_elem(ElemType::I64);
+                }
+                if !scratch.has_any_barrier {
+                    scratch.has_any_barrier = true;
+                    scratch.call_prefix.resize(len.saturating_add(1), 0);
+                }
+                barriers = barriers.saturating_add(1);
+            }
+            Opcode::ChanRecv | Opcode::ChanTryRecv | Opcode::ChanClose => {
+                if let Some(info) = scratch.nodes.get_mut(idx) {
+                    info.set_elem(ElemType::I64);
+                }
+                if !scratch.has_any_barrier {
+                    scratch.has_any_barrier = true;
+                    scratch.call_prefix.resize(len.saturating_add(1), 0);
+                }
+                barriers = barriers.saturating_add(1);
+            }
+            Opcode::ChanRecvVal => {
+                if let Some(info) = scratch.nodes.get_mut(idx) {
+                    info.set_elem(ElemType::I64);
+                }
+            }
             Opcode::ArenaInput
             | Opcode::ArenaSlice
             | Opcode::ArenaMutate
@@ -7190,7 +7685,10 @@ fn sc_emit_unit(
 
     if !func_mode {
         let has_any_region = regions.iter().any(Option::is_some);
-        let map_r15 = has_any_region || scratch.has_any_sys_op;
+        let map_r15 = has_any_region
+            || scratch.has_any_sys_op
+            || scratch.has_any_chan_op
+            || tables.total_chan_bytes > 0;
         if map_r15 {
             // Preserve original `_start` rsp before stack alignment for SysArgc/SysArgv.
             code.extend_from_slice(&[0x49, 0x89, 0xE5]); // mov r13, rsp
@@ -7205,6 +7703,9 @@ fn sc_emit_unit(
             emit_store_r15_reg(code, REG_R13, SC_INIT_RSP_OFF);
             if has_any_region {
                 emit_sc_region_startup(code, regions, true)?;
+            }
+            if tables.total_chan_bytes > 0 {
+                emit_sc_chan_startup(code, &tables.chans, tables.total_chan_bytes);
             }
         }
     }
@@ -9602,6 +10103,79 @@ fn sc_emit_unit(
                     }
                     continue;
                 }
+                Opcode::ChanSend | Opcode::ChanTrySend => {
+                    let chan = tables.chans.get(a_idx).copied().flatten().ok_or(
+                        AotError::UnsupportedGraph("ChanSend/ChanTrySend unknown channel"),
+                    )?;
+                    let is_blocking = frame.opcode == Opcode::ChanSend;
+                    emit_sc_chan_send_or_trysend(
+                        out,
+                        chan,
+                        is_blocking,
+                        home_b,
+                        b_idx,
+                        spill_base_slot,
+                    )?;
+                    alloc.expire_at(idx, scratch);
+                    if uc > 0 {
+                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                            .unwrap_or_else(|| {
+                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                            });
+                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    }
+                    continue;
+                }
+                Opcode::ChanRecv | Opcode::ChanTryRecv => {
+                    let chan = tables.chans.get(a_idx).copied().flatten().ok_or(
+                        AotError::UnsupportedGraph("ChanRecv/ChanTryRecv unknown channel"),
+                    )?;
+                    let is_blocking = frame.opcode == Opcode::ChanRecv;
+                    emit_sc_chan_recv_or_tryrecv(out, chan, is_blocking, b_idx)?;
+                    alloc.expire_at(idx, scratch);
+                    if uc > 0 {
+                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                            .unwrap_or_else(|| {
+                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                            });
+                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    }
+                    continue;
+                }
+                Opcode::ChanRecvVal => {
+                    alloc.expire_at(idx, scratch);
+                    if uc > 0 {
+                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                            .unwrap_or_else(|| {
+                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                            });
+                        emit_load_reg_r15(out, REG_RAX, SC_LAST_CHAN_VAL_OFF);
+                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    }
+                    continue;
+                }
+                Opcode::ChanClose => {
+                    let chan = tables
+                        .chans
+                        .get(a_idx)
+                        .copied()
+                        .flatten()
+                        .ok_or(AotError::UnsupportedGraph("ChanClose unknown channel"))?;
+                    emit_sc_chan_close(out, chan);
+                    alloc.expire_at(idx, scratch);
+                    if uc > 0 {
+                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                            .unwrap_or_else(|| {
+                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                            });
+                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    }
+                    continue;
+                }
                 Opcode::ArenaInput
                 | Opcode::ArenaSlice
                 | Opcode::ArenaMutate
@@ -9822,6 +10396,8 @@ fn emit_x86_64_scalar_control_flow(
     code.resize(code_offset, 0);
 
     let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
+    let mut raw_chans: [Option<crate::bytecode::ChanDeclInfo>; MAX_CHAN_SLOTS] =
+        [None; MAX_CHAN_SLOTS];
     let mut has_any_region = false;
     let mut output_region_slot: Option<usize> = None;
     let mut func_sigs_raw: Vec<FuncSigInfo> = Vec::new();
@@ -9899,6 +10475,14 @@ fn emit_x86_64_scalar_control_flow(
                 }
                 raw_call_tables.push((usize::from(proof.target_arena), func_ids));
             }
+            ProofRuleKind::ChanDecl => {
+                let info = proof
+                    .decode_chan_decl()
+                    .ok_or(AotError::UnsupportedGraph("invalid ChanDecl proof"))?;
+                if let Some(entry) = raw_chans.get_mut(usize::from(info.slot)) {
+                    *entry = Some(info);
+                }
+            }
             _ => {}
         }
     }
@@ -9954,10 +10538,33 @@ fn emit_x86_64_scalar_control_flow(
             };
         }
     }
+    let mut chans: [Option<AotChanDecl>; MAX_CHAN_SLOTS] = [None; MAX_CHAN_SLOTS];
+    let mut chan_cursor: u64 = 0;
+    for (slot, opt_info) in raw_chans.iter().enumerate() {
+        let Some(info) = *opt_info else {
+            continue;
+        };
+        if let Some(entry) = chans.get_mut(slot) {
+            *entry = Some(AotChanDecl {
+                capacity: info.capacity,
+                kind: info.kind,
+                elem: info.elem,
+                byte_offset: chan_cursor,
+            });
+            chan_cursor = chan_cursor.saturating_add(chan_block_bytes(info.capacity));
+        }
+    }
+    let total_chan_bytes = if chan_cursor == 0 {
+        0
+    } else {
+        align_up_4096(chan_cursor)
+    };
     let tables = AotDispatchTables {
         const_segs,
         br_tables,
         call_tables,
+        chans,
+        total_chan_bytes,
     };
 
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
@@ -9998,6 +10605,9 @@ fn emit_x86_64_scalar_control_flow(
 
         if has_any_region {
             emit_sc_region_startup(&mut code, &regions, true)?;
+        }
+        if tables.total_chan_bytes > 0 {
+            emit_sc_chan_startup(&mut code, &tables.chans, tables.total_chan_bytes);
         }
 
         // 3. Initialize packed remaining depth + stack-unit budget register `r14` AFTER region startup.
@@ -12608,7 +13218,13 @@ fn emit_x86_64_machine_code(
                 | Opcode::SysRecvFrom
                 | Opcode::SysEpollCreate
                 | Opcode::SysEpollCtl
-                | Opcode::SysEpollWait => {}
+                | Opcode::SysEpollWait
+                | Opcode::ChanSend
+                | Opcode::ChanTrySend
+                | Opcode::ChanRecv
+                | Opcode::ChanTryRecv
+                | Opcode::ChanRecvVal
+                | Opcode::ChanClose => {}
             }
         }
         for spec in reductions {
@@ -12990,7 +13606,13 @@ fn emit_x86_64_machine_code(
                 | Opcode::SysRecvFrom
                 | Opcode::SysEpollCreate
                 | Opcode::SysEpollCtl
-                | Opcode::SysEpollWait => {}
+                | Opcode::SysEpollWait
+                | Opcode::ChanSend
+                | Opcode::ChanTrySend
+                | Opcode::ChanRecv
+                | Opcode::ChanTryRecv
+                | Opcode::ChanRecvVal
+                | Opcode::ChanClose => {}
             }
         }
 
@@ -13403,7 +14025,13 @@ fn emit_x86_64_machine_code(
             | Opcode::SysRecvFrom
             | Opcode::SysEpollCreate
             | Opcode::SysEpollCtl
-            | Opcode::SysEpollWait => {}
+            | Opcode::SysEpollWait
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose => {}
         }
     }
 
@@ -14196,8 +14824,8 @@ fn emit_sys_exit(code: &mut Vec<u8>, status: u32) {
     // mov edi, status (5 bytes)
     code.push(0xBF);
     code.extend_from_slice(&status.to_le_bytes());
-    // mov eax, 60 (5 bytes)
-    code.extend_from_slice(&[0xB8, 0x3C, 0x00, 0x00, 0x00]);
+    // mov eax, 231 (SYS_exit_group) (5 bytes)
+    code.extend_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]);
     // syscall (2 bytes) -> 12 bytes total
     code.extend_from_slice(&[0x0F, 0x05]);
 }
@@ -14332,7 +14960,13 @@ fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {
             | Opcode::ConstDataLoad
             | Opcode::BrTable
             | Opcode::CallIndirect
-            | Opcode::SysArgc => {}
+            | Opcode::SysArgc
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose => {}
             Opcode::ArenaSlice
             | Opcode::Abs
             | Opcode::Sqrt

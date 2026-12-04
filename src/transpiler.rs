@@ -9,11 +9,12 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
 use crate::bytecode::{
-    is_valid_link_symbol_name, ArenaDescriptor, ElemType, ExecPolicy, LinkDirection, LinkMetadata,
-    LinkSymbol, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole,
-    RegionState, RulProgram, ScheduleHint, SimdWidth, TokenMode, TokenOp, TypeLane,
+    is_valid_link_symbol_name, ArenaDescriptor, ChanKind, ElemType, ExecPolicy, LinkDirection,
+    LinkMetadata, LinkSymbol, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind,
+    RegionRole, RegionState, RulProgram, ScheduleHint, SimdWidth, TokenMode, TokenOp, TypeLane,
     CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FS_READ, CAP_FS_WRITE, CAP_GPU_DISPATCH,
-    CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_STORAGE_DMA, REGION_FOOTPRINT_NONE,
+    CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_STORAGE_DMA, CAP_TASK, MAX_CHAN_SLOTS,
+    REGION_FOOTPRINT_NONE,
 };
 
 /// Error returned when resolving symbolic labels in [`SymbolicGraphBuilder`].
@@ -534,6 +535,14 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
         } else if frame.opcode == Opcode::SysEpollWait {
             let (epfd, out_slot) = frame.decode_in_a_u16_pair();
             format!("epfd={epfd}, out_slot={out_slot}, out_off={}", frame.in_b)
+        } else if matches!(frame.opcode, Opcode::ChanSend | Opcode::ChanTrySend) {
+            format!("chan={}, val_or_slot={}", frame.in_a, frame.in_b)
+        } else if matches!(frame.opcode, Opcode::ChanRecv | Opcode::ChanTryRecv) {
+            format!("chan={}, dst_slot={}", frame.in_a, frame.in_b)
+        } else if frame.opcode == Opcode::ChanRecvVal {
+            "last_val".to_owned()
+        } else if frame.opcode == Opcode::ChanClose {
+            format!("chan={}", frame.in_a)
         } else if frame.opcode == Opcode::ConstDataLen {
             format!("seg={}", frame.in_a)
         } else if frame.opcode == Opcode::ConstDataLoad {
@@ -642,6 +651,7 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                     let kind_s = match sym.kind {
                         LinkSymbolKind::Func => "func",
                         LinkSymbolKind::Region => "region",
+                        LinkSymbolKind::Chan => "chan",
                     };
                     let _ = writeln!(out, "{dir_s} {kind_s} {} {}", sym.name, sym.local_id);
                 }
@@ -742,6 +752,41 @@ pub fn program_to_rls(program: &RulProgram) -> String {
             }
             continue;
         }
+        if proof.rule_kind == ProofRuleKind::ChanDecl {
+            if let Some(info) = proof.decode_chan_decl() {
+                if info.kind == ChanKind::Scalar
+                    && info.elem == ElemType::I64
+                    && info.region_max_len == 0
+                {
+                    let _ = writeln!(out, "chan {} cap={} kind=i64", info.slot, info.capacity);
+                    continue;
+                }
+                if info.kind == ChanKind::Region {
+                    let elem_s = match info.elem {
+                        ElemType::F64 => "f64",
+                        ElemType::I64 => "i64",
+                        ElemType::BoolMask => "mask",
+                        ElemType::U8 => "u8",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "chan {} cap={} kind=region:{elem_s} max={}",
+                        info.slot, info.capacity, info.region_max_len
+                    );
+                    continue;
+                }
+            }
+            let _ = writeln!(
+                out,
+                "proof {} rule=chan_decl target={} lo={} hi={} witness={}",
+                idx + 1,
+                proof.target_arena,
+                proof.bound_lo,
+                proof.bound_hi,
+                proof.witness_node,
+            );
+            continue;
+        }
         let rule_str = match proof.rule_kind {
             ProofRuleKind::SliceBounds => "slice_bounds",
             ProofRuleKind::GatherIndexInBounds => "gather_bounds",
@@ -755,6 +800,7 @@ pub fn program_to_rls(program: &RulProgram) -> String {
             ProofRuleKind::ConstDataInBounds => "const_data_in_bounds",
             ProofRuleKind::BrTableSpec => "br_table_spec",
             ProofRuleKind::CallTable => "call_table",
+            ProofRuleKind::ChanDecl => "chan_decl",
         };
         let (hi_str, witness_str) = if proof.rule_kind == ProofRuleKind::FuncSig {
             if let Some(sig) = proof.decode_func_sig() {
@@ -805,6 +851,15 @@ pub fn program_to_rls(program: &RulProgram) -> String {
             proof.target_arena,
             proof.bound_lo,
         );
+    }
+
+    let mut chan_is_scalar = [false; MAX_CHAN_SLOTS];
+    for proof in &program.proofs {
+        if let Some(info) = proof.decode_chan_decl() {
+            if let Some(slot_flag) = chan_is_scalar.get_mut(usize::from(info.slot)) {
+                *slot_flag = info.kind == ChanKind::Scalar;
+            }
+        }
     }
 
     let total_nodes = program.nodes.len();
@@ -1236,6 +1291,31 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                 "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={} b={b_ref}",
                 frame.schedule.fusion_group, frame.proof_idx, frame.in_a
             );
+        } else if matches!(frame.opcode, Opcode::ChanSend | Opcode::ChanTrySend) {
+            let is_scalar = chan_is_scalar
+                .get(frame.in_a as usize)
+                .copied()
+                .unwrap_or(false);
+            if is_scalar {
+                let b_ref = format_node_ref(
+                    current_func_start,
+                    total_nodes,
+                    frame.opcode,
+                    false,
+                    frame.in_b,
+                );
+                let _ = writeln!(
+                    out,
+                    "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={} b={b_ref}",
+                    frame.schedule.fusion_group, frame.proof_idx, frame.in_a
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={} b={}",
+                    frame.schedule.fusion_group, frame.proof_idx, frame.in_a, frame.in_b
+                );
+            }
         } else if matches!(
             frame.opcode,
             Opcode::LocalGet
@@ -1251,6 +1331,10 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                 | Opcode::RegionDrop
                 | Opcode::Func
                 | Opcode::SysArgc
+                | Opcode::ChanRecv
+                | Opcode::ChanTryRecv
+                | Opcode::ChanRecvVal
+                | Opcode::ChanClose
         ) {
             let _ = writeln!(
                 out,
@@ -1428,6 +1512,10 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
             }
             "call_table" => {
                 let proof = parse_call_table_line(line_no, parts, &mut const_data)?;
+                proofs.push(proof);
+            }
+            "chan" => {
+                let proof = parse_chan_line(line_no, parts)?;
                 proofs.push(proof);
             }
             "proof" => {
@@ -1653,6 +1741,7 @@ fn parse_proof_line<'a>(
                     }
                     "br_table_spec" | "BrTableSpec" | "11" => ProofRuleKind::BrTableSpec,
                     "call_table" | "CallTable" | "12" => ProofRuleKind::CallTable,
+                    "chan_decl" | "ChanDecl" | "13" => ProofRuleKind::ChanDecl,
                     _ => {
                         return Err(RlsError::LineParse {
                             line: line_no,
@@ -2174,6 +2263,12 @@ fn parse_node_line<'a>(
                     | Opcode::Func
                     | Opcode::Call
                     | Opcode::SysArgc
+                    | Opcode::ChanSend
+                    | Opcode::ChanTrySend
+                    | Opcode::ChanRecv
+                    | Opcode::ChanTryRecv
+                    | Opcode::ChanRecvVal
+                    | Opcode::ChanClose
             ) {
                 a_str.parse::<u32>().map_err(|_e| RlsError::LineParse {
                     line: line_no,
@@ -2408,6 +2503,10 @@ fn parse_node_line<'a>(
                     | Opcode::SysClockGettime
                     | Opcode::SysExit
                     | Opcode::SysEpollCreate
+                    | Opcode::ChanRecv
+                    | Opcode::ChanTryRecv
+                    | Opcode::ChanRecvVal
+                    | Opcode::ChanClose
             ) {
                 b_str.parse::<u32>().map_err(|_e| RlsError::LineParse {
                     line: line_no,
@@ -2564,6 +2663,7 @@ fn parse_cap_mask(raw: &str) -> Option<u64> {
             "net" | "NET" | "CAP_NET" => CAP_NET,
             "clock" | "CLOCK" | "CAP_CLOCK" => CAP_CLOCK,
             "stdio" | "STDIO" | "CAP_STDIO" => CAP_STDIO,
+            "task" | "TASK" | "CAP_TASK" => CAP_TASK,
             other => parse_u64_auto(other)?,
         };
         mask |= bit;
@@ -2726,6 +2826,12 @@ fn format_opcode(op: Opcode) -> &'static str {
         Opcode::SysEpollCreate => "SysEpollCreate",
         Opcode::SysEpollCtl => "SysEpollCtl",
         Opcode::SysEpollWait => "SysEpollWait",
+        Opcode::ChanSend => "ChanSend",
+        Opcode::ChanTrySend => "ChanTrySend",
+        Opcode::ChanRecv => "ChanRecv",
+        Opcode::ChanTryRecv => "ChanTryRecv",
+        Opcode::ChanRecvVal => "ChanRecvVal",
+        Opcode::ChanClose => "ChanClose",
     }
 }
 
@@ -2844,6 +2950,12 @@ fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RlsError> {
         "SysEpollCreate" => Opcode::SysEpollCreate,
         "SysEpollCtl" => Opcode::SysEpollCtl,
         "SysEpollWait" => Opcode::SysEpollWait,
+        "ChanSend" => Opcode::ChanSend,
+        "ChanTrySend" => Opcode::ChanTrySend,
+        "ChanRecv" => Opcode::ChanRecv,
+        "ChanTryRecv" => Opcode::ChanTryRecv,
+        "ChanRecvVal" => Opcode::ChanRecvVal,
+        "ChanClose" => Opcode::ChanClose,
         _ => {
             return Err(RlsError::LineParse {
                 line: line_no,
@@ -3462,16 +3574,17 @@ fn parse_link_symbol_line<'a>(
     };
     let kind_tok = parts.next().ok_or_else(|| RlsError::LineParse {
         line: line_no,
-        message: format!("{dir_label} requires kind ('func' or 'region')"),
+        message: format!("{dir_label} requires kind ('func', 'region', or 'chan')"),
     })?;
     let kind = match kind_tok {
         "func" => LinkSymbolKind::Func,
         "region" => LinkSymbolKind::Region,
+        "chan" => LinkSymbolKind::Chan,
         other => {
             return Err(RlsError::LineParse {
                 line: line_no,
                 message: format!(
-                    "invalid {dir_label} kind '{other}' (expected 'func' or 'region')"
+                    "invalid {dir_label} kind '{other}' (expected 'func', 'region', or 'chan')"
                 ),
             });
         }
@@ -3508,4 +3621,92 @@ fn parse_link_symbol_line<'a>(
         local_id,
         name: name.to_owned(),
     })
+}
+
+fn parse_chan_line<'a>(
+    line_no: usize,
+    mut parts: impl Iterator<Item = &'a str>,
+) -> Result<ProofEntry, RlsError> {
+    let slot_tok = parts.next().ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "chan directive requires <slot>".to_owned(),
+    })?;
+    let slot = slot_tok.parse::<u16>().map_err(|_e| RlsError::LineParse {
+        line: line_no,
+        message: format!("invalid chan slot '{slot_tok}'"),
+    })?;
+
+    let mut capacity: Option<u32> = None;
+    let mut kind_elem: Option<(ChanKind, ElemType)> = None;
+    let mut max_len: Option<u32> = None;
+
+    for kv in parts {
+        let Some((k, v)) = kv.split_once('=') else {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("expected key=value in chan directive, got '{kv}'"),
+            });
+        };
+        match k {
+            "cap" => {
+                let parsed = parse_u64_auto(v)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid chan capacity '{v}'"),
+                    })?;
+                capacity = Some(parsed);
+            }
+            "kind" => {
+                if matches!(v, "i64" | "I64" | "scalar" | "scalar:i64") {
+                    kind_elem = Some((ChanKind::Scalar, ElemType::I64));
+                } else if let Some(elem_raw) = v
+                    .strip_prefix("region:")
+                    .or_else(|| v.strip_prefix("Region:"))
+                {
+                    let elem = parse_elem_short(line_no, elem_raw)?;
+                    kind_elem = Some((ChanKind::Region, elem));
+                } else {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!(
+                            "invalid chan kind '{v}' (expected 'i64' or 'region:<f64|i64|mask|u8>')"
+                        ),
+                    });
+                }
+            }
+            "max" => {
+                let parsed = parse_u64_auto(v)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid chan max_len '{v}'"),
+                    })?;
+                max_len = Some(parsed);
+            }
+            _ => {
+                return Err(RlsError::LineParse {
+                    line: line_no,
+                    message: format!("unknown chan attribute '{k}'"),
+                });
+            }
+        }
+    }
+
+    let cap = capacity.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "chan directive requires cap=<1..65536>".to_owned(),
+    })?;
+    let (kind, elem) = kind_elem.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "chan directive requires kind=<i64|region:<f64|i64|mask|u8>>".to_owned(),
+    })?;
+    let region_max_len = match kind {
+        ChanKind::Scalar => max_len.unwrap_or(0),
+        ChanKind::Region => max_len.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "region chan directive requires max=<bound_hi>".to_owned(),
+        })?,
+    };
+    Ok(ProofEntry::chan_decl(slot, cap, kind, elem, region_max_len))
 }

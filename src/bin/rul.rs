@@ -33,7 +33,7 @@ use rul::aot::{
 };
 use rul::bytecode::{
     ElemType, RulProgram, CAP_CLOCK, CAP_DIVERGE, CAP_FS_READ, CAP_FS_WRITE, CAP_GPU_DISPATCH,
-    CAP_NET, CAP_NET_RING, CAP_NONE, CAP_OS_IO_MASK, CAP_STDIO, CAP_STORAGE_DMA,
+    CAP_NET, CAP_NET_RING, CAP_NONE, CAP_OS_IO_MASK, CAP_STDIO, CAP_STORAGE_DMA, CAP_TASK,
 };
 use rul::engine::{
     autotune_schedule, execute_tier0_interpreter, execute_tier0_interpreter_with_input,
@@ -373,6 +373,7 @@ fn parse_cap_flag(raw: &str) -> Result<u64, String> {
             "net" | "NET" | "CAP_NET" => CAP_NET,
             "clock" | "CLOCK" | "CAP_CLOCK" => CAP_CLOCK,
             "stdio" | "STDIO" | "CAP_STDIO" => CAP_STDIO,
+            "task" | "TASK" | "CAP_TASK" => CAP_TASK,
             other => {
                 if let Some(hex) = other
                     .strip_prefix("0x")
