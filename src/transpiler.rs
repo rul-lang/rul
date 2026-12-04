@@ -404,6 +404,19 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
         } else if frame.opcode == Opcode::RegionStore {
             let (idx_node, val_node) = frame.decode_u16_pair();
             format!("slot={}, idx={idx_node}, val={val_node}", frame.in_a)
+        } else if frame.opcode == Opcode::RegionColumn {
+            if frame.in_b == u32::from(CALL_ARG_SENTINEL) {
+                format!("slot={}, len=region_len", frame.in_a)
+            } else {
+                format!("slot={}, len={}", frame.in_a, frame.in_b)
+            }
+        } else if frame.opcode == Opcode::RegionColumnStore {
+            let (slot, len_raw) = frame.decode_in_a_u16_pair();
+            if len_raw == u32::from(CALL_ARG_SENTINEL) {
+                format!("slot={slot}, len=region_len, val={}", frame.in_b)
+            } else {
+                format!("slot={slot}, len={len_raw}, val={}", frame.in_b)
+            }
         } else if frame.opcode == Opcode::RegionMove {
             format!("src={}, dst={}", frame.in_a, frame.in_b)
         } else if matches!(
@@ -861,6 +874,48 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                 out,
                 "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={} b={b_ref} c={c_ref}",
                 frame.schedule.fusion_group, frame.proof_idx, frame.in_a
+            );
+        } else if frame.opcode == Opcode::RegionColumn {
+            let b_ref = if frame.in_b == u32::from(CALL_ARG_SENTINEL) {
+                "none".to_owned()
+            } else {
+                format_node_ref(
+                    current_func_start,
+                    total_nodes,
+                    frame.opcode,
+                    false,
+                    frame.in_b,
+                )
+            };
+            let _ = writeln!(
+                out,
+                "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={} b={b_ref}",
+                frame.schedule.fusion_group, frame.proof_idx, frame.in_a
+            );
+        } else if frame.opcode == Opcode::RegionColumnStore {
+            let (slot, len_raw) = frame.decode_in_a_u16_pair();
+            let b_ref = if len_raw == u32::from(CALL_ARG_SENTINEL) {
+                "none".to_owned()
+            } else {
+                format_node_ref(
+                    current_func_start,
+                    total_nodes,
+                    frame.opcode,
+                    false,
+                    len_raw,
+                )
+            };
+            let c_ref = format_node_ref(
+                current_func_start,
+                total_nodes,
+                frame.opcode,
+                false,
+                frame.in_b,
+            );
+            let _ = writeln!(
+                out,
+                "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={slot} b={b_ref} c={c_ref}",
+                frame.schedule.fusion_group, frame.proof_idx
             );
         } else if frame.opcode == Opcode::Call {
             let (arg0, arg1) = frame.decode_u16_pair();
@@ -1723,6 +1778,7 @@ fn parse_proof_line<'a>(
             let elem = match elem_str {
                 "f64" | "F64" => ElemType::F64,
                 "i64" | "I64" => ElemType::I64,
+                "bool" | "BoolMask" | "mask" => ElemType::BoolMask,
                 "u8" | "U8" => ElemType::U8,
                 _ => {
                     return Err(RlsError::LineParse {
@@ -2061,6 +2117,28 @@ fn parse_node_line<'a>(
                 })?
             };
             NodeFrame::encode_u16_pair(a16, opt_slot16)
+        } else if opcode == Opcode::RegionColumnStore {
+            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: "RegionColumnStore requires a=, b=, and c=".to_owned(),
+            })?;
+            let slot16 = a_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
+                line: line_no,
+                message: format!("expected numeric region slot for a=, got '{a_str}'"),
+            })?;
+            let len16 = match raw_b {
+                None | Some("none") => CALL_ARG_SENTINEL,
+                Some(b_str) => {
+                    let b_idx = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
+                    u16::try_from(b_idx).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: b_str.to_owned(),
+                            node_idx: b_idx,
+                        })
+                    })?
+                }
+            };
+            NodeFrame::encode_u16_pair(slot16, len16)
         } else if let Some(a_str) = raw_a {
             if matches!(opcode, Opcode::ConstDataLen | Opcode::ConstDataLoad) {
                 if let Some(&seg_id) = seg_symbols.get(a_str) {
@@ -2092,6 +2170,7 @@ fn parse_node_line<'a>(
                     | Opcode::RegionEndLease
                     | Opcode::RegionMove
                     | Opcode::RegionDrop
+                    | Opcode::RegionColumn
                     | Opcode::Func
                     | Opcode::Call
                     | Opcode::SysArgc
@@ -2139,6 +2218,17 @@ fn parse_node_line<'a>(
                 })
             })?;
             NodeFrame::encode_u16_pair(b16, c16)
+        } else if opcode == Opcode::RegionColumn {
+            match raw_b {
+                None | Some("none") => u32::from(CALL_ARG_SENTINEL),
+                Some(b_str) => resolve_sym_or_u32(line_no, b_str, active_symbols)?,
+            }
+        } else if opcode == Opcode::RegionColumnStore {
+            let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: "RegionColumnStore requires a=, b=, and c=".to_owned(),
+            })?;
+            resolve_sym_or_u32(line_no, c_str, active_symbols)?
         } else if matches!(opcode, Opcode::Call | Opcode::CallIndirect) {
             let arg0 = match raw_b {
                 None | Some("none") => CALL_ARG_SENTINEL,
@@ -2309,6 +2399,7 @@ fn parse_node_line<'a>(
                     | Opcode::RegionEndLease
                     | Opcode::RegionMove
                     | Opcode::RegionDrop
+                    | Opcode::RegionColumn
                     | Opcode::Func
                     | Opcode::Return
                     | Opcode::SysArgc
@@ -2606,6 +2697,8 @@ fn format_opcode(op: Opcode) -> &'static str {
         Opcode::RegionEndLease => "RegionEndLease",
         Opcode::RegionMove => "RegionMove",
         Opcode::RegionDrop => "RegionDrop",
+        Opcode::RegionColumn => "RegionColumn",
+        Opcode::RegionColumnStore => "RegionColumnStore",
         Opcode::Func => "Func",
         Opcode::Return => "Return",
         Opcode::Call => "Call",
@@ -2722,6 +2815,8 @@ fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RlsError> {
         "RegionEndLease" => Opcode::RegionEndLease,
         "RegionMove" => Opcode::RegionMove,
         "RegionDrop" => Opcode::RegionDrop,
+        "RegionColumn" => Opcode::RegionColumn,
+        "RegionColumnStore" => Opcode::RegionColumnStore,
         "Func" => Opcode::Func,
         "Return" => Opcode::Return,
         "Call" => Opcode::Call,

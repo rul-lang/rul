@@ -37,8 +37,8 @@ use rul::bytecode::{
 };
 use rul::engine::{
     autotune_schedule, execute_tier0_interpreter, execute_tier0_interpreter_with_input,
-    execute_tier0_with_io, execute_tier2_fused, format_trace_table, trace_program, RuntimeValue,
-    Tier0IoEnv,
+    execute_tier0_with_io, execute_tier2_fused, format_trace_table, scalars_equivalent_f64,
+    trace_program, RuntimeValue, Tier0IoEnv,
 };
 use rul::linker::{link_modules, LinkOptions};
 use rul::mcp::escape_json_string;
@@ -635,27 +635,10 @@ fn prepare_aot_arena_file(
     Ok(combined_path)
 }
 
-fn scalars_equivalent(expected: f64, actual: f64) -> bool {
-    if expected.is_nan() && actual.is_nan() {
-        return true;
-    }
-    if expected.is_nan() || actual.is_nan() {
-        return false;
-    }
-    if expected.is_infinite() || actual.is_infinite() {
-        return expected.is_infinite()
-            && actual.is_infinite()
-            && expected.is_sign_positive() == actual.is_sign_positive();
-    }
-    let diff = (expected - actual).abs();
-    let scale = expected.abs().max(actual.abs()).max(1.0);
-    diff <= 1e-9 * scale
-}
-
 fn scalar_outputs_equivalent(output_elem: ElemType, expected_bits: u64, actual_bits: u64) -> bool {
     match output_elem {
         ElemType::F64 => {
-            scalars_equivalent(f64::from_bits(expected_bits), f64::from_bits(actual_bits))
+            scalars_equivalent_f64(f64::from_bits(expected_bits), f64::from_bits(actual_bits))
         }
         ElemType::I64 | ElemType::U8 | ElemType::BoolMask => expected_bits == actual_bits,
     }
@@ -1045,7 +1028,8 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
         RuntimeValue::ColumnMask(ref m) => m.iter().filter(|&&b| b).count() as f64,
     };
 
-    if !scalars_equivalent(tier0_scalar, tier2_scalar) || !scalars_equivalent(tier0_scalar, aot_val)
+    if !scalars_equivalent_f64(tier0_scalar, tier2_scalar)
+        || !scalars_equivalent_f64(tier0_scalar, aot_val)
     {
         return Err(format!(
             "[RUL RUN ERROR] differential equivalence failed: Tier0 Oracle={tier0_scalar:.6}, Tier2={tier2_scalar:.6}, Native ELF64={aot_val:.6}"
@@ -1267,15 +1251,15 @@ mod tests {
 
     #[test]
     fn test_scalars_equivalent_ieee754_and_tolerance() {
-        assert!(scalars_equivalent(f64::NAN, f64::NAN));
-        assert!(!scalars_equivalent(f64::NAN, 0.0));
-        assert!(!scalars_equivalent(0.0, f64::NAN));
-        assert!(scalars_equivalent(f64::INFINITY, f64::INFINITY));
-        assert!(scalars_equivalent(f64::NEG_INFINITY, f64::NEG_INFINITY));
-        assert!(!scalars_equivalent(f64::INFINITY, f64::NEG_INFINITY));
-        assert!(!scalars_equivalent(f64::INFINITY, 1.0));
-        assert!(scalars_equivalent(1000.0, 1000.0 + 1e-7));
-        assert!(!scalars_equivalent(0.874_586, 20_726_104.0));
+        assert!(scalars_equivalent_f64(f64::NAN, f64::NAN));
+        assert!(!scalars_equivalent_f64(f64::NAN, 0.0));
+        assert!(!scalars_equivalent_f64(0.0, f64::NAN));
+        assert!(scalars_equivalent_f64(f64::INFINITY, f64::INFINITY));
+        assert!(scalars_equivalent_f64(f64::NEG_INFINITY, f64::NEG_INFINITY));
+        assert!(!scalars_equivalent_f64(f64::INFINITY, f64::NEG_INFINITY));
+        assert!(!scalars_equivalent_f64(f64::INFINITY, 1.0));
+        assert!(scalars_equivalent_f64(1000.0, 1000.0 + 1e-7));
+        assert!(!scalars_equivalent_f64(0.874_586, 20_726_104.0));
     }
 
     #[test]

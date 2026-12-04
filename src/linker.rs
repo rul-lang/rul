@@ -1369,13 +1369,27 @@ pub fn link_modules(
                 | Opcode::RegionFree
                 | Opcode::RegionLease
                 | Opcode::RegionEndLease
-                | Opcode::RegionDrop => {
+                | Opcode::RegionDrop
+                | Opcode::RegionColumn => {
                     let new_slot = rmap.get(frame.in_a as usize).and_then(|s| *s).ok_or(
                         LinkError::ResourceLimitExceeded {
                             reason: "Region opcode slot missing from relocation map",
                         },
                     )?;
                     frame.in_a = u32::from(new_slot);
+                }
+                Opcode::RegionColumnStore => {
+                    let (orig_slot, len_raw) = frame.decode_in_a_u16_pair();
+                    let new_slot = rmap.get(orig_slot as usize).and_then(|s| *s).ok_or(
+                        LinkError::ResourceLimitExceeded {
+                            reason: "RegionColumnStore region slot missing from relocation map",
+                        },
+                    )?;
+                    let len_u16 =
+                        u16::try_from(len_raw).map_err(|_e| LinkError::ResourceLimitExceeded {
+                            reason: "RegionColumnStore len operand exceeds u16::MAX",
+                        })?;
+                    frame.in_a = NodeFrame::encode_u16_pair(new_slot, len_u16);
                 }
                 Opcode::RegionMove => {
                     let new_src = rmap.get(frame.in_a as usize).and_then(|s| *s).ok_or(

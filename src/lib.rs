@@ -38,6 +38,8 @@ mod v06_ownership_tests;
 #[cfg(test)]
 mod v06_stdlib_tests;
 #[cfg(test)]
+mod v07_columnar_bridge_tests;
+#[cfg(test)]
 mod v07_fs_clock_args_tests;
 #[cfg(test)]
 mod v07_net_epoll_tests;
@@ -4743,10 +4745,10 @@ proof 1 rule=region_decl target=0 lo=0 hi=33554433 witness=i64:plain
 node $out = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
 output $out
 ",
-            // unsupported element type (BoolMask = 3)
+            // unsupported element type (tag 4 is not a valid ElemType)
             "\
 cap NONE
-proof 1 rule=region_decl target=0 lo=0 hi=16 witness=3
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=4
 node $out = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
 output $out
 ",
