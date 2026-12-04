@@ -40,6 +40,8 @@ mod v06_stdlib_tests;
 #[cfg(test)]
 mod v07_columnar_bridge_tests;
 #[cfg(test)]
+mod v07_exit_tests;
+#[cfg(test)]
 mod v07_fs_clock_args_tests;
 #[cfg(test)]
 mod v07_net_epoll_tests;

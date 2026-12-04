@@ -1,0 +1,52 @@
+# Rul v0.7 Exit Program 4a: Pure Columnar AVX2 SIMD Kernel Module (csv_kernel)
+# CapabilityMask = 0x0 (CAP_NONE — pure sandboxed compute, zero syscalls).
+# Exports SoA columns (csv.price, csv.qty, csv.flag, csv.rev) and 256-bit AVX2 kernels
+# using RegionColumn, RegionColumnStore, Mul, SelectZero, ReduceSum, ReduceMin, and ReduceMax.
+cap NONE
+export region csv.price 0
+export region csv.qty 1
+export region csv.flag 2
+export region csv.rev 3
+export func csv::active_rev 0
+export func csv::min_price 1
+export func csv::max_price 2
+proof 1 rule=region_decl target=0 lo=0 hi=16777216 witness=f64:plain
+proof 2 rule=region_decl target=1 lo=0 hi=16777216 witness=f64:plain
+proof 3 rule=region_decl target=2 lo=0 hi=16777216 witness=bool:plain
+proof 4 rule=region_decl target=3 lo=0 hi=16777216 witness=f64:plain
+proof 5 rule=func_sig target=0 lo=1 hi=i64 witness=f64
+proof 6 rule=func_sig target=1 lo=1 hi=i64 witness=f64
+proof 7 rule=func_sig target=2 lo=1 hi=i64 witness=f64
+proof 8 rule=func_region_effect func=0 slot=0 pre=leased post=leased
+proof 9 rule=func_region_effect func=0 slot=1 pre=leased post=leased
+proof 10 rule=func_region_effect func=0 slot=2 pre=leased post=leased
+proof 11 rule=func_region_effect func=0 slot=3 pre=owned post=owned
+proof 12 rule=func_region_effect func=1 slot=0 pre=leased post=leased
+proof 13 rule=func_region_effect func=2 slot=0 pre=leased post=leased
+# csv::active_rev(n) -> f64 (AVX2 Mul + SelectZero + RegionColumnStore + ReduceSum)
+node $fn_0 = Func f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_0_0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $k0_p = RegionColumn f64x4 fg=1 pol=simd proof=0 tok=pure a=0 b=$lg_0_0
+node $k0_q = RegionColumn f64x4 fg=1 pol=simd proof=0 tok=pure a=1 b=$lg_0_0
+node $k0_f = RegionColumn maskx4 fg=1 pol=simd proof=0 tok=pure a=2 b=$lg_0_0
+node $k0_prod = Mul f64x4 fg=1 pol=simd proof=0 tok=pure a=$k0_p b=$k0_q
+node $k0_act = SelectZero f64x4 fg=1 pol=simd proof=0 tok=pure a=$k0_f b=$k0_prod
+node $k0_st = RegionColumnStore f64x4 fg=1 pol=simd proof=0 tok=pure a=3 b=$lg_0_0 c=$k0_act
+node $k0_sum = ReduceSum f64x1 fg=1 pol=simd proof=0 tok=pure a=$k0_act b=0
+node $ret_0_1 = Return f64x1 fg=0 pol=l1 proof=0 tok=pure a=$k0_sum b=0
+node $end_0_2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+# csv::min_price(n) -> f64 (AVX2 ReduceMin)
+node $fn_1 = Func f64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $lg_1_0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $k1_p = RegionColumn f64x4 fg=1 pol=simd proof=0 tok=pure a=0 b=$lg_1_0
+node $k1_min = ReduceMin f64x1 fg=1 pol=simd proof=0 tok=pure a=$k1_p b=0
+node $ret_1_1 = Return f64x1 fg=0 pol=l1 proof=0 tok=pure a=$k1_min b=0
+node $end_1_2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+# csv::max_price(n) -> f64 (AVX2 ReduceMax)
+node $fn_2 = Func f64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $lg_2_0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $k2_p = RegionColumn f64x4 fg=1 pol=simd proof=0 tok=pure a=0 b=$lg_2_0
+node $k2_max = ReduceMax f64x1 fg=1 pol=simd proof=0 tok=pure a=$k2_p b=0
+node $ret_2_1 = Return f64x1 fg=0 pol=l1 proof=0 tok=pure a=$k2_max b=0
+node $end_2_2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+output $fn_2

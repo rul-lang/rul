@@ -2,6 +2,44 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and `ELF64` AOT compiler are documented in this file.
 
+## [0.7.0] — 2026-12-04
+
+Milestone 3 (**Capability-Gated Linux Systems I/O & Columnar Bridge**: `v0-7-fs-clock-args-1` through `v0-7-cli-csv-exit-4`) — completing the 91-opcode `v0.7` ISA with zero binary container layout changes and zero new opcodes or proof rules in the final exit-program slice.
+
+### Added (`v0-7-cli-csv-exit-4` — Standalone Native `cat`, `wc`, `grep`, Columnar SIMD `csv_agg` & Performance Gate)
+- **Streaming stdio library & four least-privilege linked CLI exit programs (`stdlib/io.rls`, `perf/v0_7_exit/`, `src/v07_exit_tests.rs`, `tests/cli_exit_v07.rs`)**:
+  - Added `stdlib/io.rls` (`cap 0x108 = CAP_STDIO | CAP_DIVERGE`, plain `U8` buffers without declarative `u8:input`/`u8:output` roles) providing partial-write retry loops (`io::write_all_buf` with `Leased` `io.buf`, `io::write_all_out`), decimal/integer-cent formatters (`io::fmt_u64_out`, `io::fmt_cents_out` handling negative cents such as `-0.05`), and `io::finish_errno_stderr`.
+  - Shipped four standalone exit programs linked under least-privilege `CapabilityMask = 0x118` (`CAP_STDIO | CAP_FS_READ | CAP_DIVERGE` — zero `CAP_FS_WRITE`, zero `CAP_NET`, zero `CAP_CLOCK`) paired with safe `std`-only Rust references (`perf/v0_7_exit/{cat,wc,grep,csv_agg}.rs`), passing independent output/exit-code specs and `rul run --diff-ro` (`Tier 0 == ELF64 AOT == rustc -O`):
+    - `cat.{rls,rs}`: streams `stdin` or arbitrary file operands through a fixed `64 KiB` buffer with partial-write retry, binary `0x00`/`0xFF` preservation, and `cat: <path>: errno <POS_ERRNO>` continuation on error.
+    - `wc.{rls,rs}`: streams `stdin` or file operands through a fixed `64 KiB` buffer preserving cross-chunk POSIX `"C"` whitespace word state, single-space unpadded counts, and multi-file `total` line.
+    - `grep.{rls,rs}`: fixed-substring `grep -F` with single-pass 4x-unrolled chunk scanning, `64 KiB` buffered `stdout`, growable carry-over buffer handling `> 64 KiB` (`150 KiB`) multi-chunk lines, `<path>:` multi-file prefixing, empty-pattern semantics, and POSIX `0`/`1`/`2` exit-code precedence.
+    - `csv_agg.{rls,rs}` + `csv_kernel.rls` (`cap 0x0`): single-pass leaf `id,flag,price,qty` parser (`\n`/`\r\n`, upfront `SysStat` `RegionNew` pre-allocation into exact integer-cent `F64`/`BoolMask` columns with `RegionGrow` fallback) dispatching active revenue and min/max price to linked 256-bit AVX2 `RegionColumn`/`RegionColumnStore`/`SelectZero`/`Mul`/`ReduceSum`/`ReduceMin`/`ReduceMax` kernels (`AotCompileReport.avx2_vectorized == true`).
+  - **Measured `v0.7` Performance Gate (`x86_64`, release build, min of 5 alternating single-threaded runs, `>= 100 ms` `rustc -O` baseline, byte-identical output; exact ratios vary with host CPU frequency/load)**:
+    - `cat` (`320.00 MiB`): `182.45 ms` vs `rustc -O` `169.54 ms` (**`1.08x`** `<= 2.0x`, `8,207 B` ELF64, `72.35 us` codegen)
+    - `wc` (`198.36 MiB`, 3.2M lines): `310.76 ms` vs `rustc -O` `293.32 ms` (**`1.06x`** `<= 2.0x`, `12,308 B` ELF64, `105.94 us` codegen)
+    - `grep` (`198.36 MiB`, 3.2M lines): `265.09 ms` vs `rustc -O` `340.49 ms` (**`0.78x`** `<= 2.0x`, `20,517 B` ELF64, `297.32 us` codegen)
+    - `csv_agg` (`100.91 MiB`, 5.5M rows, AVX2 `csv_kernel`): `410.69 ms` vs `rustc -O` `360.86 ms` (**`1.14x`** `<= 2.0x`, `16,570 B` ELF64, `164.23 us` codegen; back-to-back rerun: `480.04 ms` vs `451.60 ms` = **`1.06x`**)
+  - **Measured `v0.7` Linearity Gate (`x86_64`, release build, 2-module 6,000-node vs 60,000-node stress inputs mixing `Sys*` and Columnar Kernel `Func`s + 4 exit programs)**:
+    - `stress_6k` (6,000 nodes): verify `372.23 us`, link `856.19 us`, AOT codegen `257.67 us` (`42.95 ns/node`)
+    - `stress_60k` (60,000 nodes): verify `3.87 ms` (**`10.38x`** `<= 15.0x`), link `8.88 ms` (**`10.37x`** `<= 15.0x`), AOT codegen `2.70 ms` (**`45.03 ns/node`** `<= 50 ns/node`, **`10.49x`** `<= 15.0x`)
+    - Linked exit programs: `cat` (630 nodes: `50.07 us` verify / `113.80 us` link / `51.81 us` codegen), `wc` (1,017 nodes: `79.43 us` / `177.34 us` / `81.05 us`), `grep` (2,894 nodes: `247.84 us` / `542.03 us` / `210.50 us`), `csv_agg` (1,477 nodes: `118.00 us` / `281.33 us` / `132.81 us`).
+  - **Specification, Roadmap & Consistency Test**: Finalized `docs/rul_spec_v0.md` to the full 91-opcode / 12-`ProofRuleKind` `v0.7` specification without removing any `v0.4`–`v0.6` normative rules, updated `ROADMAP.md` Milestone 3, and added automated spec-vs-ISA consistency verification (`test_v07_spec_opcode_catalog_consistency`).
+
+### Added (`v0-7-columnar-bridge-3` — 91-Opcode ISA: `RegionColumn` & `RegionColumnStore` AVX2 SIMD Bridge)
+- Added `RegionColumn = 0x6A` and `RegionColumnStore = 0x6B` enabling pure Columnar Kernel `Func`s compiled directly through the 256-bit AVX2 `YMM` + SSE2 scalar-tail backend (`AotCompileReport.avx2_vectorized == true`) with canonical 8-lane `acc[k & 7]` `ReduceSum` bit-for-bit `Tier 0 == ELF64 AOT` parity, `columnar_func_frame_units` stack-budget accounting, and Stage 8 linker slot relocation (`src/v07_columnar_bridge_tests.rs`).
+- **Measured `v0.7` AVX2 Bridge Gate (`N = 8,000,000` `f64` = `128 MiB`, 20 iterations, 7 runs)**: bridged steady-state `16.447 ms` vs standalone `.rl` AVX2 binary `31.657 ms` (**`0.52x`** `<= 1.15x`, `avx2_vectorized == true`).
+
+### Added (`v0-7-net-epoll-2` — 89-Opcode ISA: IPv4/IPv6 TCP/UDP Sockets & Portable `epoll` Multiplexing)
+- Added 12 `CAP_NET` (`0x40`)-gated socket & `epoll` opcodes (`SysSocket = 0x79`, `SysSetsockopt = 0x7A`, `SysBind = 0x7B`, `SysListen = 0x7C`, `SysAccept = 0x7D`, `SysConnect = 0x7E`, `SysGetsockname = 0x7F`, `SysSendTo = 0x80`, `SysRecvFrom = 0x81`, `SysEpollCreate = 0x82`, `SysEpollCtl = 0x83`, `SysEpollWait = 0x84`) with `MSG_NOSIGNAL`, non-blocking `EINPROGRESS`, `SOCK_CLOEXEC`/`EPOLL_CLOEXEC`, portable `[events_mask, user_token]` `I64` pairs, and `Tier 0 == ELF64 AOT` parity (`src/v07_net_epoll_tests.rs`).
+
+### Added (`v0-7-fs-clock-args-1` — 77-Opcode ISA: Fine-Grained OS Capabilities, Process Arguments, `SysExit` & FS/Clock Syscalls)
+- Added fine-grained `CapabilityMask` bits (`CAP_FS_READ = 0x10`, `CAP_FS_WRITE = 0x20`, `CAP_NET = 0x40`, `CAP_CLOCK = 0x80`, `CAP_STDIO = 0x100`), 9 region-safe syscalls (`SysArgc = 0x70`, `SysArgv = 0x71`, `SysOpenAt = 0x72`, `SysRead = 0x73`, `SysWrite = 0x74`, `SysClose = 0x75`, `SysStat = 0x76`, `SysClockGettime = 0x77`, `SysExit = 0x78` clamped to `0..=63`), 4-tier `r15` sizing (`0`/`4096`/`8192`/`16384` bytes) with a program-owned 1024-entry Virtual FD Table (`[r15 + 8192..16384)`), Stage 8 linker relocation, and `rul run [--tier0 | --diff-ro] [file] [-- <args...>]` (`src/v07_fs_clock_args_tests.rs`, `tests/cli_fs_v07.rs`).
+
+### Changed (CLI)
+- `rul run <file> -- <args...>` now requires an explicit `--` separator before forwarding guest CLI arguments to the executed Rul program, and OS I/O programs run natively once by default (use `--tier0` for interpreter-only or `--diff-ro` for read-only/stdio differential `Tier 0 == ELF64 AOT` checks).
+
+---
+
 ## [0.6.0] — 2026-11-26
 
 Milestone 2 (**Ownership Across Joins, Linking & Rul Standard Library**: `v0-6-ownership-1` through `v0-6-stdlib-exit-4`) — completing the 68-opcode ISA with zero new opcodes added for the standard library or exit programs.
