@@ -1630,8 +1630,8 @@ node $e_fd_neg = SysEpollCtl i64x1 a=$ep b=$one c=$neg1
 node $ca10 = CallArg i64x1 a=$one b=$tok
 node $e_fd_99 = SysEpollCtl i64x1 a=$ep b=$one c=$fd99
 
-# Unsupported event bits: EPOLLOUT(4) -> -22, EPOLLET(0x80000000) -> -22, invalid op=99 -> -22
-node $ca11 = CallArg i64x1 a=$four b=$tok
+# Unsupported event bits: EPOLLPRI(2) -> -22, EPOLLET(0x80000000) -> -22, invalid op=99 -> -22
+node $ca11 = CallArg i64x1 a=$two b=$tok
 node $e_ev_out = SysEpollCtl i64x1 a=$ep b=$one c=$sock
 node $ca12 = CallArg i64x1 a=$epollet b=$tok
 node $e_ev_et = SysEpollCtl i64x1 a=$ep b=$one c=$sock

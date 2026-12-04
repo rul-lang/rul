@@ -587,7 +587,7 @@ fn order_functions_deterministic(
 
         for frame in body_nodes {
             match frame.opcode {
-                Opcode::Call => {
+                Opcode::Call | Opcode::TaskSpawn => {
                     if let Some(&callee_def) = f2d.get(frame.in_a as usize) {
                         if seen_callees.insert(callee_def) {
                             if let Some(list) = adj.get_mut(callee_def) {
@@ -1486,10 +1486,10 @@ pub fn link_modules(
                         frame.in_a = NodeFrame::encode_u16_pair(new_addr_slot, off_u16);
                     }
                 }
-                Opcode::Call => {
+                Opcode::Call | Opcode::TaskSpawn => {
                     let new_fid = fmap.get(frame.in_a as usize).copied().ok_or(
                         LinkError::ResourceLimitExceeded {
-                            reason: "Call target func_id missing from relocation map",
+                            reason: "Call/TaskSpawn target func_id missing from relocation map",
                         },
                     )?;
                     frame.in_a = u32::from(new_fid);
@@ -1664,10 +1664,10 @@ pub fn link_modules(
                         }
                     }
                 }
-                Opcode::ChanClose => {
+                Opcode::ChanClose | Opcode::ChanBindEventfd => {
                     let new_chan = cmap.get(frame.in_a as usize).and_then(|s| *s).ok_or(
                         LinkError::ResourceLimitExceeded {
-                            reason: "ChanClose slot missing from channel relocation map",
+                            reason: "ChanClose/ChanBindEventfd slot missing from channel relocation map",
                         },
                     )?;
                     frame.in_a = u32::from(new_chan);

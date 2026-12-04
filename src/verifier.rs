@@ -872,6 +872,8 @@ struct VerifierState {
     node_visible: Vec<bool>,
     control_stack: Vec<ControlFrame>,
     regions: [Option<RegionDeclInfo>; MAX_REGION_SLOTS],
+    io_region_mask: u64,
+    nonzero_min_mask: u64,
     chans: [Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     region_owned: u64,
     region_leased: u64,
@@ -1217,8 +1219,7 @@ fn compute_max_region_bytes(
     program: &RulProgram,
     regions: &[Option<RegionDeclInfo>; MAX_REGION_SLOTS],
     chans: &[Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
-    has_any_sys_op: bool,
-    has_any_chan_op: bool,
+    needs_r15_meta: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
 ) -> u64 {
@@ -1231,7 +1232,7 @@ fn compute_max_region_bytes(
         total = total.saturating_add(align_up_4096(raw_bytes));
     }
     let shared_chan_bytes = shared_chan_arena_bytes(chans);
-    if has_any_region || has_any_sys_op || has_any_chan_op || shared_chan_bytes > 0 {
+    if has_any_region || needs_r15_meta || shared_chan_bytes > 0 {
         let r15_bytes: u64 = if needs_vfd_table {
             16384
         } else if needs_path_scratch {
@@ -2022,6 +2023,18 @@ fn verify_program_core(
     // One linear pre-scan of the proof table and Section 5b link metadata to index declared regions,
     // function signatures, module imports/exports, region contracts, and constant-data tables.
     let regions = scan_region_decls(program)?;
+    let mut io_region_mask: u64 = 0;
+    let mut nonzero_min_mask: u64 = 0;
+    for (slot_idx, decl_opt) in regions.iter().enumerate() {
+        if let Some(decl) = decl_opt {
+            if decl.role != RegionRole::Plain {
+                io_region_mask |= 1u64 << slot_idx;
+            }
+            if decl.min_len != 0 {
+                nonzero_min_mask |= 1u64 << slot_idx;
+            }
+        }
+    }
     let chans = scan_chan_decls(program)?;
     let declared_mask = declared_region_mask(&regions);
     let func_sigs = scan_func_sigs(program)?;
@@ -2053,6 +2066,8 @@ fn verify_program_core(
         node_visible: Vec::with_capacity(node_count),
         control_stack: Vec::new(),
         regions,
+        io_region_mask,
+        nonzero_min_mask,
         chans,
         region_owned: if has_func_mode { 0 } else { declared_mask },
         region_leased: 0,
@@ -2081,6 +2096,7 @@ fn verify_program_core(
     let mut has_gather = false;
     let mut has_any_sys_op = false;
     let mut has_any_chan_op = false;
+    let mut has_any_task_op = false;
     let mut needs_path_scratch = false;
     let mut needs_vfd_table = false;
 
@@ -2098,12 +2114,16 @@ fn verify_program_core(
         if frame.opcode.is_chan_op() {
             has_any_chan_op = true;
         }
+        if frame.opcode.is_task_op() {
+            has_any_task_op = true;
+        }
 
         if let Some(pending) = state.pending_call_arg {
             if !matches!(
                 frame.opcode,
                 Opcode::Call
                     | Opcode::CallIndirect
+                    | Opcode::TaskSpawn
                     | Opcode::SysOpenAt
                     | Opcode::SysStat
                     | Opcode::SysSendTo
@@ -2114,7 +2134,7 @@ fn verify_program_core(
                 return Err(VerifyDiagnostic {
                     node_idx: pending.node_idx(),
                     kind: VerifyErrorKind::InvalidControlFlow(
-                        "CallArg must immediately precede Call, CallIndirect, SysOpenAt, SysStat, SysSendTo, SysRecvFrom, SysEpollCtl, or SysEpollWait",
+                        "CallArg must immediately precede Call, CallIndirect, TaskSpawn, SysOpenAt, SysStat, SysSendTo, SysRecvFrom, SysEpollCtl, or SysEpollWait",
                     ),
                 });
             }
@@ -2235,8 +2255,7 @@ fn verify_program_core(
             program,
             &state.regions,
             &state.chans,
-            has_any_sys_op,
-            has_any_chan_op,
+            has_any_sys_op || has_any_chan_op || has_any_task_op,
             needs_path_scratch,
             needs_vfd_table,
         )
@@ -3119,7 +3138,8 @@ fn check_active_func_frame(
             | Opcode::Gather
             | Opcode::RingEnqueue
     ) || opcode.is_sys_op()
-        || opcode.is_chan_op();
+        || opcode.is_chan_op()
+        || opcode.is_task_op();
     if is_forbidden_in_columnar_kernel {
         if active.is_columnar_kernel {
             return Err(VerifyDiagnostic {
@@ -6184,7 +6204,7 @@ fn verify_node_semantics(
                     });
                     Ok(NodeMeta::VOID)
                 }
-                Some(Opcode::Call | Opcode::CallIndirect) => {
+                Some(Opcode::Call | Opcode::CallIndirect | Opcode::TaskSpawn) => {
                     if state.current_func.is_none() {
                         return Err(VerifyDiagnostic {
                             node_idx,
@@ -6244,7 +6264,7 @@ fn verify_node_semantics(
                 _ => Err(VerifyDiagnostic {
                     node_idx,
                     kind: VerifyErrorKind::InvalidControlFlow(
-                        "CallArg must immediately precede Call, CallIndirect, SysOpenAt, SysStat, SysSendTo, SysRecvFrom, SysEpollCtl, or SysEpollWait",
+                        "CallArg must immediately precede Call, CallIndirect, TaskSpawn, SysOpenAt, SysStat, SysSendTo, SysRecvFrom, SysEpollCtl, or SysEpollWait",
                     ),
                 }),
             }
@@ -8609,6 +8629,423 @@ fn verify_node_semantics(
                     node_idx,
                     kind: VerifyErrorKind::UnknownChannel(frame.in_a),
                 })?;
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::SysEventfd => {
+            if (program.capability_mask & CAP_NET) != CAP_NET {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_NET,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow("SysEventfd requires proof_idx == 0"),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            for op_node in [frame.in_a, frame.in_b] {
+                let m = get_prior_meta(node_idx, op_node, metas, state)?;
+                if m.elem != ElemType::I64 {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ElementTypeMismatch {
+                            expected: ElemType::I64,
+                            actual: m.elem,
+                        },
+                    });
+                }
+                if m.shape != ValueShape::Scalar {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ShapeMismatch {
+                            left: ValueShape::Scalar,
+                            right: m.shape,
+                        },
+                    });
+                }
+            }
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::ChanBindEventfd => {
+            let required = CAP_TASK | CAP_NET;
+            if (program.capability_mask & required) != required {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "ChanBindEventfd requires proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let _chan = usize::try_from(frame.in_a)
+                .ok()
+                .and_then(|s| state.chans.get(s))
+                .and_then(|c| *c)
+                .ok_or(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::UnknownChannel(frame.in_a),
+                })?;
+            let evfd_meta = get_prior_meta(node_idx, frame.in_b, metas, state)?;
+            if evfd_meta.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: evfd_meta.elem,
+                    },
+                });
+            }
+            if evfd_meta.shape != ValueShape::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: evfd_meta.shape,
+                    },
+                });
+            }
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::TaskSpawn => {
+            let required = CAP_TASK | CAP_DIVERGE;
+            if (program.capability_mask & required) != required {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow("TaskSpawn requires proof_idx == 0"),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let target_id = frame.in_a;
+            let callee_sig =
+                state
+                    .func_sigs
+                    .get(target_id as usize)
+                    .copied()
+                    .ok_or(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::UnknownFunction(target_id),
+                    })?;
+            if let Some(ret_el) = callee_sig.ret_elem {
+                if ret_el != ElemType::I64 {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ElementTypeMismatch {
+                            expected: ElemType::I64,
+                            actual: ret_el,
+                        },
+                    });
+                }
+            }
+            for i in 0..usize::from(callee_sig.arity) {
+                if let Some(&param_el) = callee_sig.params.get(i) {
+                    if param_el != ElemType::I64 {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ElementTypeMismatch {
+                                expected: ElemType::I64,
+                                actual: param_el,
+                            },
+                        });
+                    }
+                }
+            }
+
+            let pending = state.pending_call_arg.take();
+            let (arg0_raw, arg1_raw) = frame.decode_u16_pair();
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let mut arg_elems: [Option<ElemType>; 4] = [None; 4];
+
+            if arg0_raw != sentinel {
+                let meta0 = get_prior_meta(node_idx, arg0_raw, metas, state)?;
+                if meta0.shape != ValueShape::Scalar {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ShapeMismatch {
+                            left: ValueShape::Scalar,
+                            right: meta0.shape,
+                        },
+                    });
+                }
+                arg_elems[0] = Some(meta0.elem);
+            }
+            if arg1_raw != sentinel {
+                if arg_elems[0].is_none() {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "TaskSpawn arg1 provided without arg0",
+                        ),
+                    });
+                }
+                let meta1 = get_prior_meta(node_idx, arg1_raw, metas, state)?;
+                if meta1.shape != ValueShape::Scalar {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ShapeMismatch {
+                            left: ValueShape::Scalar,
+                            right: meta1.shape,
+                        },
+                    });
+                }
+                arg_elems[1] = Some(meta1.elem);
+            }
+            if let Some(p) = pending {
+                let PendingCallArg::Call {
+                    arg2_elem,
+                    arg3_elem,
+                    ..
+                } = p
+                else {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "incompatible CallArg preceding TaskSpawn",
+                        ),
+                    });
+                };
+                if arg_elems[0].is_none() || arg_elems[1].is_none() {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "CallArg provided when TaskSpawn has fewer than 2 arguments",
+                        ),
+                    });
+                }
+                arg_elems[2] = Some(arg2_elem);
+                arg_elems[3] = arg3_elem;
+            }
+
+            let provided_arity = arg_elems.iter().take_while(|e| e.is_some()).count();
+            if provided_arity != usize::from(callee_sig.arity) {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "TaskSpawn argument count does not match worker FuncSig arity",
+                    ),
+                });
+            }
+            for i in 0..usize::from(callee_sig.arity) {
+                if let (Some(&expected), Some(Some(actual))) =
+                    (callee_sig.params.get(i), arg_elems.get(i))
+                {
+                    if *actual != expected {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ElementTypeMismatch {
+                                expected,
+                                actual: *actual,
+                            },
+                        });
+                    }
+                }
+            }
+
+            // O(1) transitive share-nothing region isolation check:
+            // Because `CalleeFootprintExceedsCaller` enforces dom(callee) <= dom(caller) across
+            // all direct and indirect calls, forbidding Input/Output regions anywhere in
+            // `dom(worker)`, forbidding `pre_leased != 0`, and forbidding `pre_owned` on
+            // `min_len > 0` regions proves transitively that the worker starts cleanly from
+            // zeroed `[worker_r15 + 0..2048)` while allowing Plain `min_len > 0` regions in
+            // `dom(worker)` when `pre == Moved` (allocated locally via `RegionNew`).
+            let worker_contract = state
+                .func_contracts
+                .get(target_id as usize)
+                .copied()
+                .unwrap_or(FuncRegionContract {
+                    dom_mask: 0,
+                    pre_owned: 0,
+                    pre_leased: 0,
+                    post_owned: 0,
+                    post_leased: 0,
+                });
+            if (worker_contract.dom_mask & state.io_region_mask) != 0
+                || worker_contract.pre_leased != 0
+                || (worker_contract.pre_owned & state.nonzero_min_mask) != 0
+            {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidRegionEffect {
+                        func_id: callee_sig.func_id,
+                        reason: "TaskSpawn worker function must not access Input/Output regions, have pre_leased!=0, or require pre_owned on min_len>0 regions",
+                    },
+                });
+            }
+
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::TaskJoin => {
+            let required = CAP_TASK | CAP_DIVERGE;
+            if (program.capability_mask & required) != required {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.in_b != 0 || frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "TaskJoin requires in_b == 0 and proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let handle_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
+            if handle_meta.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: handle_meta.elem,
+                    },
+                });
+            }
+            if handle_meta.shape != ValueShape::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: handle_meta.shape,
+                    },
+                });
+            }
+            Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::TaskSelf | Opcode::SysCpuCount => {
+            if (program.capability_mask & CAP_TASK) != CAP_TASK {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_TASK,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.in_a != 0 || frame.in_b != 0 || frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow(
+                        "TaskSelf/SysCpuCount requires in_a == 0, in_b == 0, and proof_idx == 0",
+                    ),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
             Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
         }
     }

@@ -1683,8 +1683,8 @@ fn test_v07_spec_opcode_catalog_consistency() -> Result<(), String> {
     }
     assert_eq!(
         opcodes.len(),
-        97,
-        "expected exactly 97 opcodes in v0.8 ISA (91 v0.7 + 6 channel opcodes), found {}",
+        103,
+        "expected exactly 103 opcodes in v0.8 ISA (91 v0.7 + 6 channel + 6 task/eventfd opcodes), found {}",
         opcodes.len()
     );
 
