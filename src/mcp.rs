@@ -14,12 +14,14 @@ use crate::aot::{
 };
 use crate::bytecode::{ElemType, RulProgram};
 use crate::cas::builtin_intrinsics;
+pub use crate::diagnostics::escape_json_string;
+use crate::diagnostics::{diagnose_rls_error, diagnose_verify_error, StructuredDiagnostic};
 use crate::engine::{
     autotune_schedule, execute_tier0_interpreter, execute_tier1_stencil,
     execute_tier2_with_zonemap, format_trace_table, trace_program, ArenaZoneMap, RuntimeValue,
 };
 use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
-use crate::verifier::verify_program;
+use crate::verifier::{verify_module, verify_program, StaticCostSummary, VerifiedSummary};
 
 /// Maximum accepted JSON-RPC line length (1 MiB) to enforce bounded memory.
 pub const MAX_MCP_LINE_BYTES: usize = 1_048_576;
@@ -86,39 +88,94 @@ pub fn handle_mcp_request(json_line: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpVerifyMode {
+    Executable,
+    Module,
+}
+
+impl McpVerifyMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Executable => "executable",
+            Self::Module => "module",
+        }
+    }
+
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None | Some("executable") => Ok(Self::Executable),
+            Some("module") => Ok(Self::Module),
+            Some(other) => Err(format!(
+                "Invalid 'mode' argument '{other}' (expected 'executable' or 'module')"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpOutputFormat {
+    Text,
+    Json,
+}
+
+impl McpOutputFormat {
+    fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw {
+            None | Some("text") => Ok(Self::Text),
+            Some("json") => Ok(Self::Json),
+            Some(other) => Err(format!(
+                "Invalid 'format' argument '{other}' (expected 'text' or 'json')"
+            )),
+        }
+    }
+}
+
 fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String> {
+    let args_slice = extract_arguments_slice(raw_json).unwrap_or(raw_json);
     match tool_name {
         "rul_assemble_and_verify" => {
-            let rls = extract_json_string_field(raw_json, "rls_source")
+            let rls = extract_json_string_field(args_slice, "rls_source")
                 .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
-            tool_assemble_and_verify(&rls)
+            let mode_raw = extract_json_string_field(args_slice, "mode");
+            let format_raw = extract_json_string_field(args_slice, "format");
+            let mode = McpVerifyMode::parse(mode_raw.as_deref())?;
+            let format = McpOutputFormat::parse(format_raw.as_deref())?;
+            tool_assemble_and_verify(&rls, mode, format)
+        }
+        "rul_diagnose_and_repair_hint" => {
+            let rls = extract_json_string_field(args_slice, "rls_source")
+                .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
+            let mode_raw = extract_json_string_field(args_slice, "mode");
+            let mode = McpVerifyMode::parse(mode_raw.as_deref())?;
+            Ok(tool_diagnose_and_repair_hint(&rls, mode))
         }
         "rul_test_differential" => {
-            let rls = extract_json_string_field(raw_json, "rls_source")
+            let rls = extract_json_string_field(args_slice, "rls_source")
                 .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
-            let sample_size =
-                extract_json_u64_field(raw_json, "sample_size").and_then(|v| u32::try_from(v).ok());
+            let sample_size = extract_json_u64_field(args_slice, "sample_size")
+                .and_then(|v| u32::try_from(v).ok());
             tool_test_differential(&rls, sample_size)
         }
         "rul_autotune_schedule" => {
-            let rls = extract_json_string_field(raw_json, "rls_source")
+            let rls = extract_json_string_field(args_slice, "rls_source")
                 .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
-            let sample_size =
-                extract_json_u64_field(raw_json, "sample_size").and_then(|v| u32::try_from(v).ok());
+            let sample_size = extract_json_u64_field(args_slice, "sample_size")
+                .and_then(|v| u32::try_from(v).ok());
             tool_autotune_schedule(&rls, sample_size)
         }
         "rul_compile_standalone" => {
-            let rls = extract_json_string_field(raw_json, "rls_source")
+            let rls = extract_json_string_field(args_slice, "rls_source")
                 .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
-            let out_path = extract_json_string_field(raw_json, "output_path")
+            let out_path = extract_json_string_field(args_slice, "output_path")
                 .unwrap_or_else(|| "/tmp/rul_mcp_standalone.elf".to_string());
             tool_compile_standalone(&rls, Path::new(&out_path))
         }
         "rul_trace" => {
-            let rls = extract_json_string_field(raw_json, "rls_source")
+            let rls = extract_json_string_field(args_slice, "rls_source")
                 .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
-            let sample_size =
-                extract_json_u64_field(raw_json, "sample_size").and_then(|v| u32::try_from(v).ok());
+            let sample_size = extract_json_u64_field(args_slice, "sample_size")
+                .and_then(|v| u32::try_from(v).ok());
             tool_trace(&rls, sample_size)
         }
         "rul_cas_intrinsics" => Ok(tool_cas_intrinsics()),
@@ -126,20 +183,122 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
     }
 }
 
-fn tool_assemble_and_verify(rls_source: &str) -> Result<String, String> {
+fn format_mcp_static_cost_json(static_cost: Option<StaticCostSummary>) -> String {
+    match static_cost {
+        Some(c) => format!(
+            "{{\"worst_case_steps\":{},\"max_call_depth\":{},\"max_stack_units\":{},\"max_stack_bytes\":{},\"max_region_bytes\":{}}}",
+            c.worst_case_steps,
+            c.max_call_depth,
+            c.max_stack_units,
+            c.max_stack_bytes,
+            c.max_region_bytes
+        ),
+        None => "null".to_owned(),
+    }
+}
+
+fn format_mcp_verify_ok_json(
+    mode: McpVerifyMode,
+    rl_binary_bytes: usize,
+    assemble_ns: u64,
+    verify_ns: u64,
+    summary: &VerifiedSummary,
+    ffi_import_count: usize,
+    include_null_diagnostic: bool,
+) -> String {
+    let shape_esc = escape_json_string(&format!("{:?}", summary.output_shape));
+    let elem_esc = escape_json_string(&format!("{:?}", summary.output_elem));
+    let cost_json = format_mcp_static_cost_json(summary.static_cost);
+    let diag_suffix = if include_null_diagnostic {
+        r#","diagnostic":null"#
+    } else {
+        ""
+    };
+    format!(
+        "{{\"status\":\"VERIFIED_OK\",\"mode\":\"{}\",\"rl_binary_bytes\":{rl_binary_bytes},\"assemble_ns\":{assemble_ns},\"verify_ns\":{verify_ns},\"node_count\":{},\"fusion_groups\":{},\"output_shape\":\"{shape_esc}\",\"output_elem\":\"{elem_esc}\",\"zero_runtime_bounds_checks\":{},\"ffi_import_count\":{ffi_import_count},\"static_cost\":{cost_json}{diag_suffix}}}",
+        mode.as_str(),
+        summary.node_count,
+        summary.fusion_groups,
+        summary.zero_runtime_bounds_checks
+    )
+}
+
+fn format_mcp_verify_err_json(
+    mode: McpVerifyMode,
+    error_message: &str,
+    diagnostic: &StructuredDiagnostic,
+) -> String {
+    let err_esc = escape_json_string(error_message);
+    let diag_json = diagnostic.to_json();
+    format!(
+        "{{\"status\":\"error\",\"mode\":\"{}\",\"error\":\"{err_esc}\",\"diagnostic\":{diag_json}}}",
+        mode.as_str()
+    )
+}
+
+fn tool_assemble_and_verify(
+    rls_source: &str,
+    mode: McpVerifyMode,
+    format: McpOutputFormat,
+) -> Result<String, String> {
     let t0 = Instant::now();
-    let program = assemble_rls(rls_source).map_err(|e| format!("RLS_ASSEMBLE_ERROR: {e:?}"))?;
+    let program = match assemble_rls(rls_source) {
+        Ok(p) => p,
+        Err(e) => {
+            let sdiag = diagnose_rls_error(&e);
+            return match format {
+                McpOutputFormat::Json => {
+                    Err(format_mcp_verify_err_json(mode, &e.to_string(), &sdiag))
+                }
+                McpOutputFormat::Text => Err(format!(
+                    "RLS_ASSEMBLE_ERROR: {e:?}\n[{}] HINT: {}\nFIX: {}",
+                    sdiag.code, sdiag.repair_hint, sdiag.example_fix
+                )),
+            };
+        }
+    };
     let assemble_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
     let t_ver = Instant::now();
-    let summary = verify_program(&program).map_err(|diag| format!("VERIFY_REJECTED: {diag:?}"))?;
+    let verify_res = match mode {
+        McpVerifyMode::Executable => verify_program(&program),
+        McpVerifyMode::Module => verify_module(&program),
+    };
+    let summary = match verify_res {
+        Ok(s) => s,
+        Err(diag) => {
+            let sdiag = diagnose_verify_error(&program, &diag);
+            return match format {
+                McpOutputFormat::Json => {
+                    Err(format_mcp_verify_err_json(mode, &diag.to_string(), &sdiag))
+                }
+                McpOutputFormat::Text => Err(format!(
+                    "VERIFY_REJECTED: {diag:?}\n[{}] HINT: {}\nFIX: {}",
+                    sdiag.code, sdiag.repair_hint, sdiag.example_fix
+                )),
+            };
+        }
+    };
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
     let rl_bytes = program.to_rl_bytes();
-    let audit = disassemble_rl(&program);
+    let ffi_import_count = program.decode_ffi_meta().map_or(0, |m| m.imports.len());
+    if format == McpOutputFormat::Json {
+        return Ok(format_mcp_verify_ok_json(
+            mode,
+            rl_bytes.len(),
+            assemble_ns,
+            verify_ns,
+            &summary,
+            ffi_import_count,
+            false,
+        ));
+    }
 
+    let audit = disassemble_rl(&program);
     let mut out = String::with_capacity(512 + audit.len());
     let _ = writeln!(out, "STATUS: VERIFIED_OK");
+    let _ = writeln!(out, "MODE: {}", mode.as_str());
     let _ = writeln!(out, "RL_BINARY_BYTES: {}", rl_bytes.len());
     let _ = writeln!(out, "ASSEMBLE_NS: {assemble_ns}");
     let _ = writeln!(out, "VERIFY_NS: {verify_ns}");
@@ -154,6 +313,44 @@ fn tool_assemble_and_verify(rls_source: &str) -> Result<String, String> {
     let _ = writeln!(out, "--- AUDIT ---");
     out.push_str(&audit);
     Ok(out)
+}
+
+fn tool_diagnose_and_repair_hint(rls_source: &str, mode: McpVerifyMode) -> String {
+    let t0 = Instant::now();
+    let program = match assemble_rls(rls_source) {
+        Ok(p) => p,
+        Err(e) => {
+            let sdiag = diagnose_rls_error(&e);
+            return format_mcp_verify_err_json(mode, &e.to_string(), &sdiag);
+        }
+    };
+    let assemble_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+    let t_ver = Instant::now();
+    let verify_res = match mode {
+        McpVerifyMode::Executable => verify_program(&program),
+        McpVerifyMode::Module => verify_module(&program),
+    };
+    let summary = match verify_res {
+        Ok(s) => s,
+        Err(diag) => {
+            let sdiag = diagnose_verify_error(&program, &diag);
+            return format_mcp_verify_err_json(mode, &diag.to_string(), &sdiag);
+        }
+    };
+    let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+    let rl_bytes = program.to_rl_bytes();
+    let ffi_import_count = program.decode_ffi_meta().map_or(0, |m| m.imports.len());
+    format_mcp_verify_ok_json(
+        mode,
+        rl_bytes.len(),
+        assemble_ns,
+        verify_ns,
+        &summary,
+        ffi_import_count,
+        true,
+    )
 }
 
 fn prepare_program_and_arenas(
@@ -443,7 +640,8 @@ fn tool_cas_intrinsics() -> String {
 fn tools_list_json() -> &'static str {
     concat!(
         r#"{"tools":["#,
-        r#"{"name":"rul_assemble_and_verify","description":"Assemble flat symbolic .rls IR into a 128-bit .rl binary program and run the O(N) linear verifier (< 0.1 ms).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"}},"required":["rls_source"]}},"#,
+        r#"{"name":"rul_assemble_and_verify","description":"Assemble flat symbolic .rls IR into a 128-bit .rl binary program and run the O(N) linear verifier (< 0.1 ms). Supports optional 'mode' ('executable' | 'module') and 'format' ('text' | 'json').","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"mode":{"type":"string","enum":["executable","module"],"description":"Optional verification mode: 'executable' (default) or 'module' for linkable libraries"},"format":{"type":"string","enum":["text","json"],"description":"Optional output format: 'text' (default) or 'json' for structured diagnostics"}},"required":["rls_source"]}},"#,
+        r#"{"name":"rul_diagnose_and_repair_hint","description":"Assemble and statically verify a .rls program or library module and return a deterministic JSON diagnostic with stable RUL-E* code, expected/actual context, actionable repair_hint, and concrete .rls example_fix.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"mode":{"type":"string","enum":["executable","module"],"description":"Optional verification mode: 'executable' (default) or 'module'"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_test_differential","description":"Run differential execution comparing Tier 0 Interpreter, Tier 1 Stencil, and Tier 2 Fused L1-Tile Engine on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"sample_size":{"type":"integer","description":"Optional element count override for sample arenas"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_autotune_schedule","description":"Sweep ScheduleHint policies (AutoL1Tile, SimdStream, MultiCore) on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), pick the highest hardware reward score, and return the tuned .rls program.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"sample_size":{"type":"integer","description":"Optional element count override for autotuning"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_compile_standalone","description":"Compile a .rls program directly into a zero-runtime standalone Linux x86_64 ELF64 native executable in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"output_path":{"type":"string","description":"Output filesystem path for the standalone ELF64 binary"}},"required":["rls_source"]}},"#,
@@ -470,47 +668,11 @@ fn json_rpc_error(req_id: &str, code: i32, message: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{req_id},"error":{{"code":{code},"message":"{escaped}"}}}}"#)
 }
 
-/// Escapes a string for safe inclusion inside a JSON string literal.
-#[must_use]
-pub fn escape_json_string(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn extract_json_id(json: &str) -> Option<String> {
-    let pat = "\"id\"";
-    let pos = json.find(pat)?;
-    let after = json.get(pos + pat.len()..)?.trim_start();
-    let rest = after.strip_prefix(':')?.trim_start();
+    let rest = find_json_field_value_start(json, "id")?;
     if let Some(stripped) = rest.strip_prefix('"') {
-        let mut s = String::new();
-        let mut escaped = false;
-        for ch in stripped.chars() {
-            if escaped {
-                s.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                return Some(format!("\"{}\"", escape_json_string(&s)));
-            } else {
-                s.push(ch);
-            }
-        }
-        None
+        let parsed = parse_escaped_json_string(stripped)?;
+        Some(format!("\"{}\"", escape_json_string(&parsed)))
     } else {
         let token_end = rest
             .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
@@ -524,26 +686,113 @@ fn extract_json_id(json: &str) -> Option<String> {
     }
 }
 
+fn slice_json_object(start: &str) -> Option<&str> {
+    let bytes = start.as_bytes();
+    if bytes.first().copied() != Some(b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return start.get(..=idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn extract_tool_call_name(json: &str) -> Option<String> {
-    let params_pos = json.find("\"params\"")?;
-    let params_slice = json.get(params_pos..)?;
-    extract_json_string_field(params_slice, "name")
+    let params_start = find_json_field_value_start(json, "params")?;
+    let params_obj = slice_json_object(params_start).unwrap_or(params_start);
+    extract_json_string_field(params_obj, "name")
+}
+
+fn extract_arguments_slice(json: &str) -> Option<&str> {
+    let params_start = find_json_field_value_start(json, "params").unwrap_or(json);
+    let params_obj = slice_json_object(params_start).unwrap_or(params_start);
+    let args_start = find_json_field_value_start(params_obj, "arguments")?;
+    slice_json_object(args_start).or(Some(args_start))
+}
+
+/// Scans a JSON object at top-level depth (depth 1) to locate `"key": <value>`, skipping over
+/// string literal contents and nested objects/arrays so embedded keys inside string values or
+/// nested objects cannot shadow direct fields.
+fn find_json_field_value_start<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let trimmed = json.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes.get(i).copied()?;
+        match b {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let str_start = i + 1;
+                let mut j = str_start;
+                let mut escaped = false;
+                while j < bytes.len() {
+                    let c = bytes.get(j).copied()?;
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        escaped = true;
+                    } else if c == b'"' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                if depth == 1 {
+                    let raw_key = trimmed.get(str_start..j)?;
+                    let after_quote = trimmed.get(j + 1..)?.trim_start();
+                    if raw_key == key {
+                        if let Some(after_colon) = after_quote.strip_prefix(':') {
+                            return Some(after_colon.trim_start());
+                        }
+                    }
+                }
+                i = j + 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let mut search_slice = json;
-    while let Some(pos) = search_slice.find(&pat) {
-        let after = search_slice.get(pos + pat.len()..)?.trim_start();
-        if let Some(after_colon) = after.strip_prefix(':') {
-            let val_start = after_colon.trim_start();
-            if let Some(in_quotes) = val_start.strip_prefix('"') {
-                return parse_escaped_json_string(in_quotes);
-            }
-        }
-        search_slice = after;
-    }
-    None
+    let val_start = find_json_field_value_start(json, key)?;
+    let in_quotes = val_start.strip_prefix('"')?;
+    parse_escaped_json_string(in_quotes)
 }
 
 fn parse_escaped_json_string(in_quotes: &str) -> Option<String> {
@@ -556,9 +805,20 @@ fn parse_escaped_json_string(in_quotes: &str) -> Option<String> {
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
                 '/' => out.push('/'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    let decoded = char::from_u32(code).unwrap_or('\u{FFFD}');
+                    out.push(decoded);
+                }
                 other => out.push(other),
             }
         } else if ch == '"' {
@@ -571,10 +831,7 @@ fn parse_escaped_json_string(in_quotes: &str) -> Option<String> {
 }
 
 fn extract_json_u64_field(json: &str, key: &str) -> Option<u64> {
-    let pat = format!("\"{key}\"");
-    let pos = json.find(&pat)?;
-    let after = json.get(pos + pat.len()..)?.trim_start();
-    let rest = after.strip_prefix(':')?.trim_start();
+    let rest = find_json_field_value_start(json, key)?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());

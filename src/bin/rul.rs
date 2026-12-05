@@ -36,16 +36,19 @@ use rul::bytecode::{
     CAP_GPU_DISPATCH, CAP_NET, CAP_NET_RING, CAP_NONE, CAP_OS_IO_MASK, CAP_STDIO, CAP_STORAGE_DMA,
     CAP_TASK,
 };
+use rul::diagnostics::{
+    diagnose_format_error, diagnose_link_error_with_modules, diagnose_rls_error,
+    diagnose_verify_error, escape_json_string, StructuredDiagnostic,
+};
 use rul::engine::{
     autotune_schedule, execute_tier0_interpreter, execute_tier0_interpreter_with_input,
     execute_tier0_with_io, execute_tier2_fused, format_trace_table, scalars_equivalent_f64,
     trace_program, RuntimeValue, Tier0IoEnv,
 };
-use rul::linker::{link_modules, LinkOptions};
-use rul::mcp::escape_json_string;
-use rul::suite10::{load_rl_file, save_rl_file, MAX_RL_FILE_BYTES};
+use rul::linker::{link_modules, LinkError, LinkOptions, LinkReport};
+use rul::suite10::{load_rl_file, save_rl_file, SuiteError, MAX_RL_FILE_BYTES};
 use rul::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
-use rul::verifier::{verify_program, StaticCostSummary, VerifiedSummary};
+use rul::verifier::{verify_module, verify_program, StaticCostSummary, VerifiedSummary};
 
 const RUL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -77,8 +80,9 @@ USAGE:
 
 COMMANDS:
     new <dir>             Create a new pure Rul project (rul.toml, src/main.rls, data/arena_0.bin)
-    check [--json] [file] Run the single-pass O(N) static verifier (defaults to src/main.rls)
-    link <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
+    check [--module] [--json] [file]
+                          Run the single-pass O(N) static verifier (defaults to src/main.rls)
+    link [--json] <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
                           Verify and link modular .rl/.rls files into a single verified .rl executable
     build [file]        Pack .rls -> build/*.rl and compile standalone x86_64 AVX2 ELF64 binary
     run [--tier0 | --diff-ro] [file] [-- <args...>]
@@ -154,20 +158,32 @@ fn resolve_entry_path(arg: Option<&str>) -> Result<PathBuf, String> {
     )
 }
 
-fn load_program(path: &Path) -> Result<RulProgram, String> {
+fn load_program_with_diag(
+    path: &Path,
+) -> Result<RulProgram, (String, Option<Box<StructuredDiagnostic>>)> {
     let is_rls = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rls"));
     if is_rls {
-        let text = read_bounded_utf8(path)?;
-        assemble_rls(&text).map_err(|e| e.to_string())
+        let text = read_bounded_utf8(path).map_err(|e| (e, None))?;
+        assemble_rls(&text).map_err(|e| (e.to_string(), Some(Box::new(diagnose_rls_error(&e)))))
     } else {
         let path_str = path
             .to_str()
-            .ok_or_else(|| format!("non-UTF8 path: {}", path.display()))?;
-        load_rl_file(path_str).map_err(|e| e.to_string())
+            .ok_or_else(|| (format!("non-UTF8 path: {}", path.display()), None))?;
+        load_rl_file(path_str).map_err(|e| {
+            let diag = match &e {
+                SuiteError::Format(fe) => Some(Box::new(diagnose_format_error(fe))),
+                _ => None,
+            };
+            (e.to_string(), diag)
+        })
     }
+}
+
+fn load_program(path: &Path) -> Result<RulProgram, String> {
+    load_program_with_diag(path).map_err(|(msg, _)| msg)
 }
 
 fn cmd_new(project_arg: &str) -> Result<(), String> {
@@ -239,16 +255,8 @@ fn format_static_cost_inline(static_cost: Option<StaticCostSummary>) -> String {
     }
 }
 
-fn format_check_json_ok(
-    entry: &Path,
-    capability_mask: u64,
-    summary: &VerifiedSummary,
-    verify_ns: u128,
-) -> String {
-    let file_esc = escape_json_string(&entry.display().to_string());
-    let shape_esc = escape_json_string(&format!("{:?}", summary.output_shape));
-    let elem_esc = escape_json_string(&format!("{:?}", summary.output_elem));
-    let cost_json = match summary.static_cost {
+fn format_static_cost_json(static_cost: Option<StaticCostSummary>) -> String {
+    match static_cost {
         Some(c) => format!(
             "{{\"worst_case_steps\":{},\"max_call_depth\":{},\"max_stack_units\":{},\"max_stack_bytes\":{},\"max_region_bytes\":{}}}",
             c.worst_case_steps,
@@ -258,28 +266,85 @@ fn format_check_json_ok(
             c.max_region_bytes
         ),
         None => "null".to_owned(),
-    };
+    }
+}
+
+fn format_check_json_ok(
+    entry: &Path,
+    capability_mask: u64,
+    summary: &VerifiedSummary,
+    verify_ns: u128,
+    ffi_import_count: usize,
+) -> String {
+    let file_esc = escape_json_string(&entry.display().to_string());
+    let shape_esc = escape_json_string(&format!("{:?}", summary.output_shape));
+    let elem_esc = escape_json_string(&format!("{:?}", summary.output_elem));
+    let cost_json = format_static_cost_json(summary.static_cost);
     format!(
-        "{{\"status\":\"ok\",\"file\":\"{file_esc}\",\"capability_mask\":\"{capability_mask:#x}\",\"node_count\":{},\"fusion_groups\":{},\"output_shape\":\"{shape_esc}\",\"output_elem\":\"{elem_esc}\",\"zero_runtime_bounds_checks\":{},\"verify_ns\":{verify_ns},\"static_cost\":{cost_json}}}",
+        "{{\"status\":\"ok\",\"file\":\"{file_esc}\",\"capability_mask\":\"{capability_mask:#x}\",\"node_count\":{},\"fusion_groups\":{},\"output_shape\":\"{shape_esc}\",\"output_elem\":\"{elem_esc}\",\"zero_runtime_bounds_checks\":{},\"verify_ns\":{verify_ns},\"static_cost\":{cost_json},\"ffi_import_count\":{ffi_import_count}}}",
         summary.node_count,
         summary.fusion_groups,
         summary.zero_runtime_bounds_checks
     )
 }
 
-fn format_check_json_err(entry_label: &str, message: &str) -> String {
-    let file_esc = escape_json_string(entry_label);
-    let err_esc = escape_json_string(message);
-    format!("{{\"status\":\"error\",\"file\":\"{file_esc}\",\"error\":\"{err_esc}\"}}")
+fn format_link_json_ok(
+    out_file: &Path,
+    report: &LinkReport,
+    out_bytes: usize,
+    verify_ns: u128,
+    ffi_import_count: usize,
+) -> String {
+    let file_esc = escape_json_string(&out_file.display().to_string());
+    let shape_esc = escape_json_string(&format!("{:?}", report.summary.output_shape));
+    let elem_esc = escape_json_string(&format!("{:?}", report.summary.output_elem));
+    let cost_json = format_static_cost_json(report.summary.static_cost);
+    format!(
+        "{{\"status\":\"ok\",\"file\":\"{file_esc}\",\"capability_mask\":\"{:#x}\",\"node_count\":{},\"fusion_groups\":{},\"output_shape\":\"{shape_esc}\",\"output_elem\":\"{elem_esc}\",\"zero_runtime_bounds_checks\":{},\"verify_ns\":{verify_ns},\"static_cost\":{cost_json},\"ffi_import_count\":{ffi_import_count},\"module_count\":{},\"func_count\":{},\"region_count\":{},\"const_data_bytes\":{},\"output_bytes\":{out_bytes}}}",
+        report.capability_mask,
+        report.summary.node_count,
+        report.summary.fusion_groups,
+        report.summary.zero_runtime_bounds_checks,
+        report.module_count,
+        report.func_count,
+        report.region_count,
+        report.const_data_bytes,
+    )
 }
 
-fn parse_check_args(args: &[String]) -> Result<(bool, Option<&str>), String> {
+fn format_check_json_err(
+    entry_label: &str,
+    message: &str,
+    diagnostic: Option<&StructuredDiagnostic>,
+) -> String {
+    let file_esc = escape_json_string(entry_label);
+    let err_esc = escape_json_string(message);
+    let diag_json = diagnostic.map_or_else(|| "null".to_owned(), StructuredDiagnostic::to_json);
+    format!(
+        "{{\"status\":\"error\",\"file\":\"{file_esc}\",\"error\":\"{err_esc}\",\"diagnostic\":{diag_json}}}"
+    )
+}
+
+fn format_text_err_with_diag(message: &str, diagnostic: Option<&StructuredDiagnostic>) -> String {
+    match diagnostic {
+        Some(d) => format!(
+            "{message}\n  [{}] hint: {}\n  fix: {}",
+            d.code, d.repair_hint, d.example_fix
+        ),
+        None => message.to_owned(),
+    }
+}
+
+fn parse_check_args(args: &[String]) -> Result<(bool, bool, Option<&str>), String> {
     let mut json_mode = false;
+    let mut module_mode = false;
     let mut file_arg: Option<&str> = None;
     for raw in args {
         let a = raw.as_str();
         if a == "--json" {
             json_mode = true;
+        } else if a == "--module" {
+            module_mode = true;
         } else if a.starts_with('-') {
             return Err(format!("unknown flag `{a}` for `rul check`"));
         } else if file_arg.is_none() {
@@ -288,16 +353,16 @@ fn parse_check_args(args: &[String]) -> Result<(bool, Option<&str>), String> {
             return Err(format!("unexpected extra argument `{a}` for `rul check`"));
         }
     }
-    Ok((json_mode, file_arg))
+    Ok((json_mode, module_mode, file_arg))
 }
 
 fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     let json_hint = args.iter().any(|a| a == "--json");
-    let (json_mode, file_arg) = match parse_check_args(args) {
+    let (json_mode, module_mode, file_arg) = match parse_check_args(args) {
         Ok(parsed) => parsed,
         Err(e) => {
             if json_hint {
-                println!("{}", format_check_json_err("", &e));
+                println!("{}", format_check_json_err("", &e, None));
                 return Ok(ExitCode::FAILURE);
             }
             return Err(e);
@@ -307,7 +372,10 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
         Ok(p) => p,
         Err(e) => {
             if json_mode {
-                println!("{}", format_check_json_err(file_arg.unwrap_or(""), &e));
+                println!(
+                    "{}",
+                    format_check_json_err(file_arg.unwrap_or(""), &e, None)
+                );
                 return Ok(ExitCode::FAILURE);
             }
             return Err(e);
@@ -315,37 +383,57 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     };
     let entry_label = entry.display().to_string();
     let t0 = Instant::now();
-    let prog = match load_program(&entry) {
+    let prog = match load_program_with_diag(&entry) {
         Ok(p) => p,
-        Err(e) => {
+        Err((msg, diag)) => {
             if json_mode {
-                println!("{}", format_check_json_err(&entry_label, &e));
+                println!(
+                    "{}",
+                    format_check_json_err(&entry_label, &msg, diag.as_deref())
+                );
                 return Ok(ExitCode::FAILURE);
             }
-            return Err(e);
+            return Err(format_text_err_with_diag(&msg, diag.as_deref()));
         }
     };
-    let summary = match verify_program(&prog) {
+    let verify_res = if module_mode {
+        verify_module(&prog)
+    } else {
+        verify_program(&prog)
+    };
+    let summary = match verify_res {
         Ok(s) => s,
         Err(e) => {
             let msg = e.to_string();
+            let sdiag = diagnose_verify_error(&prog, &e);
             if json_mode {
-                println!("{}", format_check_json_err(&entry_label, &msg));
+                println!(
+                    "{}",
+                    format_check_json_err(&entry_label, &msg, Some(&sdiag))
+                );
                 return Ok(ExitCode::FAILURE);
             }
-            return Err(msg);
+            return Err(format_text_err_with_diag(&msg, Some(&sdiag)));
         }
     };
     let elapsed_ns = t0.elapsed().as_nanos();
+    let ffi_import_count = prog.decode_ffi_meta().map_or(0, |m| m.imports.len());
     if json_mode {
         println!(
             "{}",
-            format_check_json_ok(&entry, prog.capability_mask, &summary, elapsed_ns)
+            format_check_json_ok(
+                &entry,
+                prog.capability_mask,
+                &summary,
+                elapsed_ns,
+                ffi_import_count
+            )
         );
     } else {
         let cost_inline = format_static_cost_inline(summary.static_cost);
+        let mode_suffix = if module_mode { " | Mode=module" } else { "" };
         println!(
-            "[RUL CHECK OK] {} | Nodes={} | FusionGroups={} | OutputShape={:?} | ZeroBoundsChecks={} | {cost_inline} | Time={elapsed_ns} ns",
+            "[RUL CHECK OK] {} | Nodes={} | FusionGroups={} | OutputShape={:?} | ZeroBoundsChecks={} | {cost_inline}{mode_suffix} | Time={elapsed_ns} ns",
             entry.display(),
             summary.node_count,
             summary.fusion_groups,
@@ -400,7 +488,16 @@ fn parse_cap_flag(raw: &str) -> Result<u64, String> {
     Ok(mask)
 }
 
-fn cmd_link(args: &[String]) -> Result<(), String> {
+struct ParsedLinkArgs {
+    json_mode: bool,
+    input_paths: Vec<PathBuf>,
+    out_path: PathBuf,
+    entry_export: Option<String>,
+    capability_mask: Option<u64>,
+}
+
+fn parse_link_args(args: &[String]) -> Result<ParsedLinkArgs, String> {
+    let mut json_mode = false;
     let mut input_paths: Vec<PathBuf> = Vec::new();
     let mut out_path: Option<PathBuf> = None;
     let mut entry_export: Option<String> = None;
@@ -412,6 +509,9 @@ fn cmd_link(args: &[String]) -> Result<(), String> {
             break;
         };
         match tok {
+            "--json" => {
+                json_mode = true;
+            }
             "-o" | "--output" => {
                 if out_path.is_some() {
                     return Err("duplicate `-o` output path for `rul link`".to_owned());
@@ -454,50 +554,164 @@ fn cmd_link(args: &[String]) -> Result<(), String> {
 
     if input_paths.is_empty() {
         return Err(
-            "usage: rul link <mod1> <mod2> ... -o <out.rl> [--entry <name>] [--cap <hex>]"
+            "usage: rul link [--json] <mod1> <mod2> ... -o <out.rl> [--entry <name>] [--cap <hex>]"
                 .to_owned(),
         );
     }
     let out_file = out_path.ok_or_else(|| {
-        "missing required `-o <out.rl>` output path (usage: rul link <mod1> <mod2> ... -o <out.rl> [--entry <name>] [--cap <hex>])"
+        "missing required `-o <out.rl>` output path (usage: rul link [--json] <mod1> <mod2> ... -o <out.rl> [--entry <name>] [--cap <hex>])"
             .to_owned()
     })?;
 
+    Ok(ParsedLinkArgs {
+        json_mode,
+        input_paths,
+        out_path: out_file,
+        entry_export,
+        capability_mask,
+    })
+}
+
+fn link_error_module_index(err: &LinkError) -> Option<usize> {
+    match err {
+        LinkError::ModuleVerifyFailed { module_index, .. }
+        | LinkError::InvalidLinkMetadata { module_index, .. }
+        | LinkError::InvalidFfiMetadata { module_index, .. }
+        | LinkError::UnsupportedColumnarModule { module_index }
+        | LinkError::UnsupportedNonFunctionModule { module_index }
+        | LinkError::CapabilityEscalation { module_index, .. }
+        | LinkError::UnresolvedSymbol { module_index, .. } => Some(*module_index),
+        LinkError::DuplicateExport { second_module, .. }
+        | LinkError::ConflictingFfiImport { second_module, .. } => Some(*second_module),
+        LinkError::FuncSigMismatch {
+            importer_module, ..
+        }
+        | LinkError::FuncRegionEffectMismatch {
+            importer_module, ..
+        }
+        | LinkError::RegionDeclMismatch {
+            importer_module, ..
+        }
+        | LinkError::ChanDeclMismatch {
+            importer_module, ..
+        } => Some(*importer_module),
+        _ => None,
+    }
+}
+
+fn cmd_link(args: &[String]) -> Result<ExitCode, String> {
+    let json_hint = args.iter().any(|a| a == "--json");
+    let parsed = match parse_link_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            if json_hint {
+                println!("{}", format_check_json_err("", &e, None));
+                return Ok(ExitCode::FAILURE);
+            }
+            return Err(e);
+        }
+    };
+    let json_mode = parsed.json_mode;
+    let out_file = parsed.out_path;
+    let out_label = out_file.display().to_string();
+
     let t0 = Instant::now();
-    let mut modules = Vec::with_capacity(input_paths.len());
-    for path in &input_paths {
-        let prog = load_program(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        modules.push(prog);
+    let mut modules = Vec::with_capacity(parsed.input_paths.len());
+    for path in &parsed.input_paths {
+        match load_program_with_diag(path) {
+            Ok(prog) => modules.push(prog),
+            Err((msg, diag)) => {
+                let path_label = path.display().to_string();
+                if json_mode {
+                    println!(
+                        "{}",
+                        format_check_json_err(&path_label, &msg, diag.as_deref())
+                    );
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Err(format!(
+                    "{path_label}: {}",
+                    format_text_err_with_diag(&msg, diag.as_deref())
+                ));
+            }
+        }
     }
 
     let options = LinkOptions {
-        entry_export,
-        capability_mask,
+        entry_export: parsed.entry_export,
+        capability_mask: parsed.capability_mask,
     };
-    let report = link_modules(&modules, &options).map_err(|e| e.to_string())?;
+    let report = match link_modules(&modules, &options) {
+        Ok(r) => r,
+        Err(link_err) => {
+            let msg = link_err.to_string();
+            let sdiag = diagnose_link_error_with_modules(&modules, &link_err);
+            let file_label = link_error_module_index(&link_err)
+                .and_then(|idx| parsed.input_paths.get(idx))
+                .map_or_else(|| out_label.clone(), |p| p.display().to_string());
+            if json_mode {
+                println!("{}", format_check_json_err(&file_label, &msg, Some(&sdiag)));
+                return Ok(ExitCode::FAILURE);
+            }
+            return Err(format_text_err_with_diag(&msg, Some(&sdiag)));
+        }
+    };
 
     if let Some(parent) = out_file.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            if let Err(e) = fs::create_dir_all(parent) {
+                let msg = format!("failed to create {}: {e}", parent.display());
+                if json_mode {
+                    println!("{}", format_check_json_err(&out_label, &msg, None));
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Err(msg);
+            }
         }
     }
-    let out_str = out_file
-        .to_str()
-        .ok_or_else(|| format!("non-UTF8 output path: {}", out_file.display()))?;
-    let out_bytes = save_rl_file(out_str, &report.program).map_err(|e| e.to_string())?;
-    let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+    let Some(out_str) = out_file.to_str() else {
+        let msg = format!("non-UTF8 output path: {}", out_file.display());
+        if json_mode {
+            println!("{}", format_check_json_err(&out_label, &msg, None));
+            return Ok(ExitCode::FAILURE);
+        }
+        return Err(msg);
+    };
+    let out_bytes = match save_rl_file(out_str, &report.program) {
+        Ok(n) => n,
+        Err(e) => {
+            let msg = e.to_string();
+            if json_mode {
+                println!("{}", format_check_json_err(&out_label, &msg, None));
+                return Ok(ExitCode::FAILURE);
+            }
+            return Err(msg);
+        }
+    };
+    let elapsed_ns = t0.elapsed().as_nanos();
+    let ffi_import_count = report
+        .program
+        .decode_ffi_meta()
+        .map_or(0, |m| m.imports.len());
 
-    println!(
-        "[RUL LINK OK] -> {} ({out_bytes} B) | Cap={:#x} | Modules={} | Funcs={} | Regions={} | ConstData={} B | Time={elapsed_us:.1} us",
-        out_file.display(),
-        report.capability_mask,
-        report.module_count,
-        report.func_count,
-        report.region_count,
-        report.const_data_bytes,
-    );
-    Ok(())
+    if json_mode {
+        println!(
+            "{}",
+            format_link_json_ok(&out_file, &report, out_bytes, elapsed_ns, ffi_import_count)
+        );
+    } else {
+        let elapsed_us = (elapsed_ns as f64) / 1e3;
+        println!(
+            "[RUL LINK OK] -> {} ({out_bytes} B) | Cap={:#x} | Modules={} | Funcs={} | Regions={} | ConstData={} B | Time={elapsed_us:.1} us",
+            out_file.display(),
+            report.capability_mask,
+            report.module_count,
+            report.func_count,
+            report.region_count,
+            report.const_data_bytes,
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_build(arg: Option<&str>) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
@@ -1134,7 +1348,7 @@ fn main() -> ExitCode {
             dir.and_then(cmd_new).map(|()| ExitCode::SUCCESS)
         }
         "check" | "verify" => cmd_check(args.get(2..).unwrap_or(&[])),
-        "link" => cmd_link(args.get(2..).unwrap_or(&[])).map(|()| ExitCode::SUCCESS),
+        "link" => cmd_link(args.get(2..).unwrap_or(&[])),
         "build" | "compile" => {
             cmd_build(args.get(2).map(String::as_str)).map(|_| ExitCode::SUCCESS)
         }
