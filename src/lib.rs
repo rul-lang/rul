@@ -17,6 +17,7 @@
 pub mod aot;
 pub mod bytecode;
 pub mod cas;
+pub mod diagnostics;
 pub mod engine;
 pub mod ffi;
 pub mod linker;
@@ -53,6 +54,8 @@ mod v08_exit_tests;
 mod v08_stdlib_http_tests;
 #[cfg(test)]
 mod v08_task_epoll_tests;
+#[cfg(test)]
+mod v09_diagnostics_tests;
 #[cfg(test)]
 mod v09_ffi_aot_tier0_tests;
 #[cfg(test)]
