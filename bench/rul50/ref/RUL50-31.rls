@@ -1,0 +1,17 @@
+cap STDIO
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $n2 = ConstI64 i64x1 const_i64=2
+node $c48 = ConstI64 i64x1 const_i64=48
+node $nl = ConstI64 i64x1 const_i64=10
+node $rn = RegionNew u8x1 a=0 b=$n2
+node $ac = SysArgc i64x1 a=0 b=0
+node $dig = Add i64x1 a=$ac b=$c48
+node $db = Cast u8x1 a=$dig b=0
+node $nlb = Cast u8x1 a=$nl b=0
+node $st0 = RegionStore u8x1 a=0 b=$z c=$db
+node $st1 = RegionStore u8x1 a=0 b=$one c=$nlb
+node $w = SysWrite i64x1 a=$one b=0 c=$z d=$n2
+node $ex = SysExit i64x1 a=$z b=0
+output $z

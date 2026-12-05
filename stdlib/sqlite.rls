@@ -1,0 +1,413 @@
+# Rul v0.9 Standard Library: CAP_FFI SQLite3 Parameterized Wrapper
+# Capability: cap FFI|DIVERGE (0x408), zero new opcodes, Plain min_len==0 regions.
+cap FFI|DIVERGE
+export region sqlite.handles 0
+export region sqlite.sql 1
+export region sqlite.key 2
+export region sqlite.val 3
+export region sqlite.hex 4
+export region sqlite.null 5
+export func sqlite::init 1
+export func sqlite::open 2
+export func sqlite::ledger_init 3
+export func sqlite::ledger_put 4
+export func sqlite::ledger_get 5
+export func sqlite::ledger_del 6
+export func sqlite::ledger_stats 7
+export func sqlite::close 8
+data seg 0 hex "435245415445205441424c45204946204e4f5420455849535453206c656467657220286b2054455854205052494d415259204b45592c207620424c4f42204e4f54204e554c4c2c207368613235365f6865782054455854204e4f54204e554c4c2c20627974655f6c656e20494e5445474552204e4f54204e554c4c29494e5345525420494e544f206c6564676572286b2c20762c207368613235365f6865782c20627974655f6c656e292056414c554553283f2c203f2c203f2c203f29204f4e20434f4e464c494354286b2920444f205550444154452053455420763d6578636c756465642e762c207368613235365f6865783d6578636c756465642e7368613235365f6865782c20627974655f6c656e3d6578636c756465642e627974655f6c656e53454c45435420762046524f4d206c6564676572205748455245206b203d203f44454c4554452046524f4d206c6564676572205748455245206b203d203f53454c45435420434f554e54282a292c20434f414c455343452853554d28627974655f6c656e292c2030292046524f4d206c6564676572"
+ffi 0 lib="libsqlite3.so.0" sym="sqlite3_open_v2" params=ptr_nul,ptr_mut,i64,ptr_ro ret=i64
+ffi 1 lib="libsqlite3.so.0" sym="sqlite3_prepare_v2" params=i64,ptr_ro,i64,ptr_mut,ptr_mut ret=i64
+ffi 2 lib="libsqlite3.so.0" sym="sqlite3_bind_text" params=i64,i64,ptr_ro,i64,i64 ret=i64
+ffi 3 lib="libsqlite3.so.0" sym="sqlite3_bind_blob" params=i64,i64,ptr_ro,i64,i64 ret=i64
+ffi 4 lib="libsqlite3.so.0" sym="sqlite3_bind_int64" params=i64,i64,i64 ret=i64
+ffi 5 lib="libsqlite3.so.0" sym="sqlite3_step" params=i64 ret=i64
+ffi 6 lib="libsqlite3.so.0" sym="sqlite3_reset" params=i64 ret=i64
+ffi 7 lib="libsqlite3.so.0" sym="sqlite3_clear_bindings" params=i64 ret=i64
+ffi 8 lib="libsqlite3.so.0" sym="sqlite3_column_bytes" params=i64,i64 ret=i64
+ffi 9 lib="libsqlite3.so.0" sym="sqlite3_column_blob" params=i64,i64 ret=i64
+ffi 10 lib="libsqlite3.so.0" sym="sqlite3_column_int64" params=i64,i64 ret=i64
+ffi 11 lib="libsqlite3.so.0" sym="sqlite3_changes" params=i64 ret=i64
+ffi 12 lib="libsqlite3.so.0" sym="sqlite3_finalize" params=i64 ret=i64
+ffi 13 lib="libsqlite3.so.0" sym="sqlite3_close_v2" params=i64 ret=i64
+ffi 14 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64
+ffi 15 lib="libsqlite3.so.0" sym="sqlite3_busy_timeout" params=i64,i64 ret=i64
+proof 2 rule=region_decl target=0 lo=0 hi=16 witness=i64:plain
+proof 3 rule=region_decl target=1 lo=0 hi=512 witness=u8:plain
+proof 4 rule=region_decl target=2 lo=0 hi=512 witness=u8:plain
+proof 5 rule=region_decl target=3 lo=0 hi=65536 witness=u8:plain
+proof 6 rule=region_decl target=4 lo=0 hi=128 witness=u8:plain
+proof 7 rule=region_decl target=5 lo=0 hi=16 witness=u8:plain
+proof 8 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof 9 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 10 rule=func_sig target=2 lo=1 hi=i64 witness=i64
+proof 11 rule=func_sig target=3 lo=0 hi=0 witness=i64
+proof 12 rule=func_sig target=4 lo=2 hi=i64,i64 witness=i64
+proof 13 rule=func_sig target=5 lo=1 hi=i64 witness=i64
+proof 14 rule=func_sig target=6 lo=1 hi=i64 witness=i64
+proof 15 rule=func_sig target=7 lo=0 hi=0 witness=i64
+proof 16 rule=func_sig target=8 lo=0 hi=0 witness=i64
+proof 17 rule=func_region_effect func=0 slot=0 pre=owned post=owned
+proof 18 rule=func_region_effect func=0 slot=1 pre=owned post=owned
+proof 19 rule=func_region_effect func=0 slot=5 pre=owned post=owned
+proof 20 rule=func_region_effect func=1 slot=0 pre=owned post=owned
+proof 21 rule=func_region_effect func=1 slot=1 pre=owned post=owned
+proof 22 rule=func_region_effect func=1 slot=2 pre=owned post=owned
+proof 23 rule=func_region_effect func=1 slot=3 pre=owned post=owned
+proof 24 rule=func_region_effect func=1 slot=4 pre=owned post=owned
+proof 25 rule=func_region_effect func=1 slot=5 pre=owned post=owned
+proof 26 rule=func_region_effect func=2 slot=0 pre=owned post=owned
+proof 27 rule=func_region_effect func=2 slot=1 pre=owned post=owned
+proof 28 rule=func_region_effect func=2 slot=5 pre=owned post=owned
+proof 29 rule=func_region_effect func=3 slot=0 pre=owned post=owned
+proof 30 rule=func_region_effect func=3 slot=1 pre=owned post=owned
+proof 31 rule=func_region_effect func=3 slot=5 pre=owned post=owned
+proof 32 rule=func_region_effect func=4 slot=0 pre=owned post=owned
+proof 33 rule=func_region_effect func=4 slot=2 pre=owned post=owned
+proof 34 rule=func_region_effect func=4 slot=3 pre=owned post=owned
+proof 35 rule=func_region_effect func=4 slot=4 pre=owned post=owned
+proof 36 rule=func_region_effect func=5 slot=0 pre=owned post=owned
+proof 37 rule=func_region_effect func=5 slot=2 pre=owned post=owned
+proof 38 rule=func_region_effect func=5 slot=3 pre=owned post=owned
+proof 39 rule=func_region_effect func=6 slot=0 pre=owned post=owned
+proof 40 rule=func_region_effect func=6 slot=2 pre=owned post=owned
+proof 41 rule=func_region_effect func=7 slot=0 pre=owned post=owned
+proof 42 rule=func_region_effect func=8 slot=0 pre=owned post=owned
+# internal prep_stmt(seg_id, handle_idx) -> rc
+node $fn_0 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_0_id = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_0_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_0_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_0_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $ci_0_3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $ci_0_4 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=4
+node $ci_0_len0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=124
+node $ls_0_base0 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_0_0
+node $ls_0_len0 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_0_len0
+node $cmp_0_1 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_0_id b=$ci_0_1
+node $if_0_1 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_0_1 b=0
+node $ci_0_len1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=167
+node $ls_0_base1 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_0_len0
+node $ls_0_len1 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_0_len1
+node $end_0_1 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $cmp_0_2 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_0_id b=$ci_0_2
+node $if_0_2 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_0_2 b=0
+node $ci_0_off2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=291
+node $ci_0_len2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=32
+node $ls_0_base2 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_0_off2
+node $ls_0_len2 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_0_len2
+node $end_0_2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $cmp_0_3 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_0_id b=$ci_0_3
+node $if_0_3 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_0_3 b=0
+node $ci_0_off3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=323
+node $ci_0_len3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=30
+node $ls_0_base3 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_0_off3
+node $ls_0_len3 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_0_len3
+node $end_0_3 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $cmp_0_4 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_0_id b=$ci_0_4
+node $if_0_4 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_0_4 b=0
+node $ci_0_off4 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=353
+node $ci_0_len4 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=55
+node $ls_0_base4 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_0_off4
+node $ls_0_len4 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_0_len4
+node $end_0_4 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_0_base = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $lg_0_len = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $ls_0_i0 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$ci_0_0
+node $blk_0_cp = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_0_cp = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_0_i = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $cmp_0_cp = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_0_i b=$lg_0_len
+node $not_0_cp = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_0_cp b=0
+node $bri_0_cp = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_0_cp b=1
+node $op_0_src = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_0_base b=$lg_0_i
+node $cld_0_cp = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$op_0_src
+node $rst_0_cp = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_0_i c=$cld_0_cp
+node $op_0_inc = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_0_i b=$ci_0_1
+node $ls_0_inc = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$op_0_inc
+node $br_0_cp = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_0_lp = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_0_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $rld_0_118 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_0_0
+node $lg_0_120 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_0_122 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $rl_0_124 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $fb_0_125 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=ptr_ro c=$ci_0_0 d=$lg_0_len
+node $fb_0_126 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=ptr_mut c=$lg_0_120 d=$ci_0_1
+node $fb_0_127 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=ptr_mut c=$ci_0_122 d=$ci_0_0
+node $ca_0_128 = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$fb_0_126 b=$fb_0_127 c=none
+node $fc_0_129 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$rld_0_118 c=$fb_0_125 d=$lg_0_len
+node $re_0_130 = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_0_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_0_129 b=1
+# sqlite::init() -> 0
+node $fn_1 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_1_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=16
+node $rn_1_1 = RegionNew i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_1_0
+node $ci_1_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=512
+node $rn_1_3 = RegionNew u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_1_2
+node $ci_1_4 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=512
+node $rn_1_5 = RegionNew u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_1_4
+node $ci_1_6 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $rn_1_7 = RegionNew u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_1_6
+node $ci_1_8 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=128
+node $rn_1_9 = RegionNew u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$ci_1_8
+node $ci_1_10 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rn_1_11 = RegionNew u8x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$ci_1_10
+node $ci_1_12 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $end_1_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_1_12 b=1
+# sqlite::open(path_len) -> rc
+node $fn_2 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $lg_2_0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_2_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_2_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_2_3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $ci_2_4 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=6
+node $cast_2_5 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_2_1 b=0
+node $rst_2_6 = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_2_0 c=$cast_2_5
+node $op_2_7 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_2_0 b=$ci_2_2
+node $rl_2_8 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $rl_2_9 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $fb_2_10 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=ptr_nul c=$ci_2_1 d=$op_2_7
+node $fb_2_11 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=ptr_mut c=$ci_2_1 d=$ci_2_2
+node $fb_2_12 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=ptr_ro c=$ci_2_3 d=$ci_2_1
+node $ca_2_13 = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$fb_2_12 b=none c=none
+node $fc_2_14 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$fb_2_10 c=$fb_2_11 d=$ci_2_4
+node $re_2_15 = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $re_2_16 = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ls_2_17 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$fc_2_14
+node $cmp_2_18 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_2_14 b=$ci_2_1
+node $if_2_19 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_2_18 b=0
+node $rld_2_20 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_2_1
+node $ci_2_21 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=5000
+node $fc_2_22 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=$rld_2_20 c=$ci_2_21 d=none
+node $ls_2_23 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$fc_2_22
+node $end_2_24 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_2_25 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_2_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_2_25 b=1
+# sqlite::ledger_init() -> 0
+node $fn_3 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $ci_3_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_3_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=5
+node $call_3_2 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_3_0 c=$ci_3_1
+node $ci_3_3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $cmp_3_4 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$call_3_2 b=$ci_3_3
+node $not_3_5 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_3_4 b=0
+node $if_3_6 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_3_5 b=0
+node $ret_3_7 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$call_3_2 b=0
+node $end_3_8 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_3_9 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=5
+node $rld_3_10 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_3_9
+node $fc_3_11 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$rld_3_10 c=none d=none
+node $fc_3_12 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$rld_3_10 c=none d=none
+node $ci_3_13 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=5
+node $ci_3_14 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rst_3_15 = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_3_13 c=$ci_3_14
+node $ci_3_16 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=101
+node $cmp_3_17 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_3_11 b=$ci_3_16
+node $not_3_18 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_3_17 b=0
+node $if_3_19 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_3_18 b=0
+node $ret_3_20 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_3_11 b=0
+node $end_3_21 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_3_22 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $cmp_3_23 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_3_12 b=$ci_3_22
+node $not_3_24 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_3_23 b=0
+node $if_3_25 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_3_24 b=0
+node $ret_3_26 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_3_12 b=0
+node $end_3_27 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_3_28 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ls_3_i0 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_3_28
+node $blk_3_p = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_3_p = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_3_i = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $cmp_3_i = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_3_i b=$ci_3_1
+node $not_3_i = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_3_i b=0
+node $bri_3_i = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_3_i b=1
+node $call_3_p = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_3_i c=$lg_3_i
+node $cmp_3_p = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$call_3_p b=$ci_3_0
+node $not_3_p = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_3_p b=0
+node $if_3_p = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_3_p b=0
+node $ret_3_p = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$call_3_p b=0
+node $end_3_p = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_3_inc = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_3_i b=$ci_3_28
+node $ls_3_inc = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$op_3_inc
+node $br_3_p = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_3_lp = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_3_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_3_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_3_0 b=1
+# sqlite::ledger_put(key_len, val_len) -> 0 on success
+node $fn_4 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $lg_4_0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_4_1 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_4_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_4_3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_4_4 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $ci_4_5 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $ci_4_6 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=4
+node $ci_4_7 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=64
+node $ci_4_8 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $rld_4_9 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_4_3
+node $fc_4_10 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$rld_4_9 c=none d=none
+node $fc_4_11 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$rld_4_9 c=none d=none
+node $rl_4_12 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $rl_4_13 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $rl_4_14 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $fb_4_15 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=ptr_ro c=$ci_4_2 d=$lg_4_0
+node $ca_4_16 = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$lg_4_0 b=$ci_4_8 c=none
+node $fc_4_17 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$rld_4_9 c=$ci_4_3 d=$fb_4_15
+node $fb_4_18 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=ptr_ro c=$ci_4_2 d=$lg_4_1
+node $ca_4_19 = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$lg_4_1 b=$ci_4_8 c=none
+node $fc_4_20 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$rld_4_9 c=$ci_4_4 d=$fb_4_18
+node $fb_4_21 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=ptr_ro c=$ci_4_2 d=$ci_4_7
+node $ca_4_22 = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$ci_4_7 b=$ci_4_8 c=none
+node $fc_4_23 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$rld_4_9 c=$ci_4_5 d=$fb_4_21
+node $fc_4_24 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$rld_4_9 c=$ci_4_6 d=$lg_4_1
+node $fc_4_25 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$rld_4_9 c=none d=none
+node $fc_4_26 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$rld_4_9 c=none d=none
+node $re_4_27 = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $re_4_28 = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $re_4_29 = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $ci_4_30 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=101
+node $cmp_4_31 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_4_25 b=$ci_4_30
+node $ls_4_32 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$fc_4_25
+node $if_4_33 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_4_31 b=0
+node $ci_4_34 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ls_4_35 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_4_34
+node $end_4_36 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_4_37 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_4_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_4_37 b=1
+# sqlite::ledger_get(key_len) -> 1=found, 0=missing, -1=err
+node $fn_5 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $lg_5_0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_5_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_5_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_5_3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=2
+node $ci_5_4 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $rld_5_5 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_5_3
+node $fc_5_6 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$rld_5_5 c=none d=none
+node $fc_5_7 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$rld_5_5 c=none d=none
+node $rl_5_8 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $fb_5_9 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=ptr_ro c=$ci_5_1 d=$lg_5_0
+node $ca_5_10 = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$lg_5_0 b=$ci_5_4 c=none
+node $fc_5_11 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$rld_5_5 c=$ci_5_2 d=$fb_5_9
+node $re_5_12 = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $fc_5_13 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$rld_5_5 c=none d=none
+node $ci_5_14 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $ls_5_15 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_5_14
+node $ci_5_16 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=100
+node $cmp_5_17 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_5_13 b=$ci_5_16
+node $if_5_18 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_5_17 b=0
+node $fc_5_19 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$rld_5_5 c=$ci_5_1 d=none
+node $fc_5_20 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$rld_5_5 c=$ci_5_1 d=none
+node $ci_5_21 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=8
+node $rst_5_22 = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_5_21 c=$fc_5_19
+node $cmp_5_23 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_5_19 b=$ci_5_1
+node $cmp_5_24 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_5_20 b=$ci_5_1
+node $not_5_25 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_5_24 b=0
+node $mand_5_26 = MaskAnd maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_5_23 b=$not_5_25
+node $if_5_27 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$mand_5_26 b=0
+node $fb_5_28 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=ptr_mut c=$ci_5_1 d=$fc_5_19
+node $fc_5_29 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=$fb_5_28 c=$fc_5_20 d=$fc_5_19
+node $end_5_30 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ls_5_31 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_5_2
+node $el_5_32 = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_5_33 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=101
+node $cmp_5_34 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_5_13 b=$ci_5_33
+node $if_5_35 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_5_34 b=0
+node $ls_5_36 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_5_1
+node $end_5_37 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_5_38 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $fc_5_39 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$rld_5_5 c=none d=none
+node $lg_5_40 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_5_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_40 b=1
+# sqlite::ledger_del(key_len) -> 1=deleted, 0=missing, -1=err
+node $fn_6 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $lg_6_0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_6_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_6_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_6_3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=3
+node $ci_6_4 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $rld_6_5 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_6_1
+node $rld_6_6 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_6_3
+node $fc_6_7 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$rld_6_6 c=none d=none
+node $fc_6_8 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$rld_6_6 c=none d=none
+node $rl_6_9 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $fb_6_10 = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=ptr_ro c=$ci_6_1 d=$lg_6_0
+node $ca_6_11 = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$lg_6_0 b=$ci_6_4 c=none
+node $fc_6_12 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$rld_6_6 c=$ci_6_2 d=$fb_6_10
+node $re_6_13 = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $fc_6_14 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$rld_6_6 c=none d=none
+node $fc_6_15 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$rld_6_6 c=none d=none
+node $ci_6_16 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $ls_6_17 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_6_16
+node $ci_6_18 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=101
+node $cmp_6_19 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_6_14 b=$ci_6_18
+node $if_6_20 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_6_19 b=0
+node $fc_6_21 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$rld_6_5 c=none d=none
+node $ls_6_22 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_6_1
+node $cmp_6_23 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_6_21 b=$ci_6_1
+node $if_6_24 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_6_23 b=0
+node $ls_6_25 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_6_2
+node $end_6_26 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_6_27 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_6_28 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_6_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_6_28 b=1
+# sqlite::ledger_stats() -> 0 on success
+node $fn_7 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $ci_7_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_7_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_7_2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=4
+node $rld_7_3 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_7_2
+node $fc_7_4 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$rld_7_3 c=none d=none
+node $fc_7_5 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$rld_7_3 c=none d=none
+node $ci_7_6 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $ls_7_7 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_7_6
+node $ci_7_8 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=100
+node $cmp_7_9 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_7_5 b=$ci_7_8
+node $if_7_10 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_7_9 b=0
+node $fc_7_11 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$rld_7_3 c=$ci_7_0 d=none
+node $fc_7_12 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$rld_7_3 c=$ci_7_1 d=none
+node $ci_7_13 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=6
+node $rst_7_14 = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_7_13 c=$fc_7_11
+node $ci_7_15 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=7
+node $rst_7_16 = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_7_15 c=$fc_7_12
+node $ls_7_17 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_7_0
+node $end_7_18 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $fc_7_19 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$rld_7_3 c=none d=none
+node $lg_7_20 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_7_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_7_20 b=1
+# sqlite::close() -> rc
+node $fn_8 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $ci_8_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_8_5 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=5
+node $ls_8_i0 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_8_1
+node $blk_8_f = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_8_f = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_i = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $cmp_8_i = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_i b=$ci_8_5
+node $not_8_i = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_8_i b=0
+node $bri_8_i = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_8_i b=1
+node $rld_8_2 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_8_i
+node $cmp_8_3 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_2 b=$ci_8_0
+node $not_8_4 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_8_3 b=0
+node $if_8_5 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_8_4 b=0
+node $fc_8_6 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$rld_8_2 c=none d=none
+node $rst_8_7 = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_8_i c=$ci_8_0
+node $end_8_8 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_8_inc = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_i b=$ci_8_1
+node $ls_8_inc = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$op_8_inc
+node $br_8_f = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_lp = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $rld_8_33 = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_0
+node $ls_8_34 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_0
+node $cmp_8_35 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_8_33 b=$ci_8_0
+node $not_8_36 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_8_35 b=0
+node $if_8_37 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_8_36 b=0
+node $fc_8_38 = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$rld_8_33 c=none d=none
+node $rst_8_39 = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_8_0 c=$ci_8_0
+node $ls_8_40 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$fc_8_38
+node $end_8_41 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_42 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_8_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_8_42 b=1
+output $fn_1

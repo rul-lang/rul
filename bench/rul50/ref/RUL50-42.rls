@@ -1,0 +1,47 @@
+cap TASK|DIVERGE
+proof 1 rule=region_decl target=0 lo=0 hi=256 witness=u8:input
+proof 2 rule=region_decl target=1 lo=0 hi=256 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=0 hi=256 witness=u8:plain
+chan 0 cap=4 kind=region:u8 max=256
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $n = RegionLen i64x1 a=0 b=0
+node $rn = RegionNew u8x1 a=1 b=$n
+node $s0 = LocalSet i64x1 a=0 b=$z
+node $b1 = Block i64x1 a=0 b=0
+node $l1 = Loop i64x1 a=0 b=0
+node $i = LocalGet i64x1 a=0 b=0
+node $lt = CmpLt maskx1 a=$i b=$n
+node $dn = MaskNot maskx1 a=$lt b=0
+node $ex = BrIf i64x1 a=$dn b=1
+node $by = RegionLoad u8x1 a=0 b=$i
+node $st = RegionStore u8x1 a=1 b=$i c=$by
+node $i2 = Add i64x1 a=$i b=$one
+node $si = LocalSet i64x1 a=0 b=$i2
+node $br1 = Br i64x1 a=0 b=0
+node $e1 = End i64x1 a=0 b=0
+node $e2 = End i64x1 a=0 b=0
+node $dr = RegionDrop u8x1 a=2 b=0
+node $cs = ChanSend i64x1 a=0 b=1
+node $cr = ChanRecv i64x1 a=0 b=2
+node $len2 = RegionLen i64x1 a=2 b=0
+node $s1 = LocalSet i64x1 a=0 b=$z
+node $s2 = LocalSet i64x1 a=1 b=$z
+node $b2 = Block i64x1 a=0 b=0
+node $l2 = Loop i64x1 a=0 b=0
+node $j = LocalGet i64x1 a=0 b=0
+node $lt2 = CmpLt maskx1 a=$j b=$len2
+node $dn2 = MaskNot maskx1 a=$lt2 b=0
+node $ex2 = BrIf i64x1 a=$dn2 b=1
+node $by2 = RegionLoad u8x1 a=2 b=$j
+node $bi = Cast i64x1 a=$by2 b=0
+node $acc = LocalGet i64x1 a=1 b=0
+node $acc2 = Add i64x1 a=$acc b=$bi
+node $sa = LocalSet i64x1 a=1 b=$acc2
+node $j2 = Add i64x1 a=$j b=$one
+node $sj = LocalSet i64x1 a=0 b=$j2
+node $br2 = Br i64x1 a=0 b=0
+node $e3 = End i64x1 a=0 b=0
+node $e4 = End i64x1 a=0 b=0
+node $res = LocalGet i64x1 a=1 b=0
+output $res

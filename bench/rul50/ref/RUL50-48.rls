@@ -1,0 +1,13 @@
+cap FFI
+proof 1 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input
+proof 2 rule=region_decl target=1 lo=32 hi=32 witness=u8:output
+ffi 0 lib="libcrypto.so.3" sym="SHA256" params=ptr_ro,i64,ptr_mut ret=void
+node $z = ConstI64 i64x1 const_i64=0
+node $n32 = ConstI64 i64x1 const_i64=32
+node $len = RegionLen i64x1 a=0 b=0
+node $ls = RegionLease u8x1 a=0 b=0
+node $bin = FfiBuf i64x1 a=0 b=ptr_ro c=$z d=$len
+node $bout = FfiBuf i64x1 a=1 b=ptr_mut c=$z d=$n32
+node $rc = FfiCall i64x1 a=0 b=$bin c=$len d=$bout
+node $el = RegionEndLease u8x1 a=0 b=0
+output $rc

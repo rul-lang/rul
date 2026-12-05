@@ -1,0 +1,25 @@
+cap DIVERGE
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
+proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 3 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 4 rule=func_region_effect func=0 slot=none pre=owned post=owned
+proof 5 rule=func_region_effect func=1 slot=0 pre=owned post=owned
+node $f0 = Func i64x1 a=0 b=0
+node $n = LocalGet i64x1 a=0 b=0
+node $one = ConstI64 i64x1 const_i64=1
+node $le1 = CmpGt maskx1 a=$n b=$one
+node $is_base = MaskNot maskx1 a=$le1 b=0
+node $if = If i64x1 a=$is_base b=0
+node $r1 = Return i64x1 a=$one b=0
+node $eif = End i64x1 a=0 b=0
+node $nm1 = Sub i64x1 a=$n b=$one
+node $sub = Call i64x1 a=0 b=$nm1 c=none
+node $prod = Mul i64x1 a=$n b=$sub
+node $ef0 = End i64x1 a=$prod b=1
+node $f1 = Func i64x1 a=1 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $nb = RegionLoad u8x1 a=0 b=$z
+node $ni = Cast i64x1 a=$nb b=0
+node $ans = Call i64x1 a=0 b=$ni c=none
+node $ef1 = End i64x1 a=$ans b=1
+output $f1

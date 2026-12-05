@@ -1,0 +1,12 @@
+cap 0x0
+arena 0 len=8 lane=f64x8
+node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
+node $lo = ConstF64 f64x1 fg=1 pol=simd const=0.0
+node $hi = ConstF64 f64x1 fg=1 pol=simd const=50.0
+node $m1 = CmpGt maskx8 fg=1 pol=simd a=$x b=$lo
+node $m2 = CmpLt maskx8 fg=1 pol=simd a=$x b=$hi
+node $m = MaskAnd maskx8 fg=1 pol=simd a=$m1 b=$m2
+node $sel = SelectZero f64x8 fg=1 pol=simd a=$m b=$x
+node $s = ReduceSum f64x1 fg=1 pol=simd a=$sel b=0
+node $o = AssertContract f64x1 fg=1 pol=simd a=$s b=0
+output $o

@@ -2,6 +2,34 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and `ELF64` AOT compiler are documented in this file.
 
+## [0.9.0] — 2026-12-05
+
+Milestone 5 (**C ABI Ecosystem FFI & AI Synthesis `pass@1`**: `v0-9-ffi-format-verifier-1` through `v0-9-sqlite-rul50-exit-4`) — completing the 105-opcode `v0.9` ISA (`0x01..=0x92`), Section 5c (`RLFF` v1) foreign-function import table, zero-LLVM dynamic `ELF64` AOT + zero-unsafe out-of-process `Tier 0` FFI bridge, structured `RUL-E*` JSON repair diagnostics, standalone `CAP_FFI` `SQLite` + `SHA-256` HTTP/1.1 ledger service, and the **Rul-50** LLM synthesis benchmark with zero external crates in root `Cargo.toml`.
+
+### Added (`v0-9-sqlite-rul50-exit-4` — `CAP_FFI` `SQLite` + `SHA-256` HTTP Service, `Rul-50` Benchmark & `v0.9` Spec)
+- **Reusable `CAP_FFI` SQLite3 stdlib & persistent HTTP/1.1 ledger service (`stdlib/sqlite.rls`, `perf/v0_9_exit/sqlite_service.rls`, `perf/v0_9_exit/sqlite_service.rs`, `src/v09_exit_tests.rs`, `tests/cli_exit_v09.rs`)**:
+  - Added `stdlib/sqlite.rls` (`cap FFI|DIVERGE = 0x408`, zero new opcodes, 6 `RegionRole::Plain` `min_len == 0` regions, 8 exported parameterized `libsqlite3.so.0` + `libc.so.6` `memcpy` functions, configuring `sqlite3_busy_timeout(db, 5000)` on open).
+  - Shipped `perf/v0_9_exit/sqlite_service.rls` linked with `stdlib/{io,http,sqlite}.rls` under least-privilege `CapabilityMask = 0x548` (`CAP_FFI | CAP_STDIO | CAP_NET | CAP_DIVERGE` — zero `CAP_FS_READ`, zero `CAP_FS_WRITE`, zero `CAP_CLOCK`, zero `CAP_TASK`; `6,957` nodes, **`61,768 B`** dynamic `ELF64` `<= 64 KiB`, 32-slot concurrent `epoll` connection table), serving HTTP/1.1 `keep-alive` + pipelined `GET /health`, `PUT/GET/DELETE /kv/<key>` (0..64 KiB payloads hashed via `libcrypto.so.3` `SHA256`, checking SQLite open/prepare/step/close return codes and emitting `503 Service Unavailable` `db busy` on DB errors), `GET /stats`, and clean `POST /shutdown` (`sqlite3_close_v2 == 0`), with RFC 9112 §9.6 close-window RX rejection and `EPOLLOUT`-only backpressure flow control (`0.00 ticks/s` when a client stops reading).
+  - Verified byte-for-byte HTTP wire equivalence across `Tier 0 == ELF64 AOT == safe-Rust reference` (`perf/v0_9_exit/sqlite_service.rs`, `#![forbid(unsafe_code)]` via persistent `python3` stdlib `sqlite3`+`hashlib` helper) on CRUD, overwrites, 0B/binary/64KiB blobs, SQL-injection-shaped payloads, SQLite `SHARED`/`EXCLUSIVE` lock contention (`503 Service Unavailable` `db busy` and post-unlock recovery), `400`/`404`/`405`/`413`/`503`, and database persistence across process restarts, plus `ELF64 AOT == safe-Rust reference` on high-water `SO_RCVBUF` backpressure/pipelining resume, close-window late-write & in-band pipelined-write rejection (`Connection: close`, `400`, `413`, `POST /shutdown`), and zero-busy-spin stalled-client flow control.
+- **Rul-50 LLM Synthesis Benchmark (`bench/rul50/`, `src/v09_rul50_tests.rs`, `docs/RUL_50_BENCHMARK_V0_9.md`)**:
+  - Added compact `.rls` ISA reference card (`bench/rul50/isa_card.md`) and 50 stratified synthesis tasks (`RUL50-01`..`RUL50-50`, 10 per tier across `v0.4` Columnar SIMD through `v0.9` `CAP_FFI` `SQLite`/`libcrypto`) with 50 ground-truth reference solutions (`bench/rul50/ref/`), `>= 3` deterministic test vectors per task, and 50/50 negative-mutation oracle integrity checks running offline in `cargo test` (`0.65s`).
+  - Measured live LLM synthesis (`claude -p --tools "" --no-session-persistence --model sonnet`, 8 workers): zero-shot **`pass@1 = 48/50` (`96.0%` `>= 70.0%`)** (`10/10` Tier A, `10/10` Tier B, `10/10` Tier C, `9/10` Tier D, `9/10` Tier E) and 1-turn `RUL-E*` JSON `repair_hint` **`pass@2 = 49/50` (`98.0%` `>= 86.0%`)** (repairing `RUL50-50` `FfiAliasingViolation` in 1 turn to `10/10` Tier E).
+- **Measured `v0.9` Linearity & Dynamic `ELF64` Scaling (`x86_64`, release build, 2-module `stress_6k` vs `stress_60k` mixing `FfiBuf`/`FfiCall`, `TaskSpawn`, `Chan*`, `Sys*`, and Columnar Kernel `Func`s + linked `sqlite_service`)**:
+  - `sqlite_service` (`6,957` nodes, 4 linked modules, `49` funcs, `cap 0x548`): **`61,768 B`** dynamic `ELF64` (`<= 65,536 B` / `64 KiB`), **`877.44 us`** (`< 1.0 ms`) warm AOT codegen.
+  - `stress_60k` vs `stress_6k` (`59,998` vs `5,998` nodes): **`10.41x` verify**, **`10.27x` link**, **`9.60x` AOT codegen** (all `<= 15.0x`), and **`43.38 ns/node`** (`<= 50.0 ns/node`) on `stress_60k`.
+- **Specification, Roadmap & Consistency Gate**: Finalized `docs/rul_spec_v0.md` to `v0.9.0` (105 opcodes `0x01..=0x92`, 13 `ProofRuleKind`s, `Section 5c` `RLFF` v1, `CAP_FFI = 0x400`, structured `RUL-E*` JSON diagnostics, `stdlib/sqlite.rls`, `sqlite_service`, `Rul-50`) preserving all `v0.4`–`v0.8` normative sections, updated `ROADMAP.md` Milestone 5, and added `test_v09_spec_opcode_catalog_consistency`.
+
+### Added (`v0-9-json-repair-diagnostics-3` — Exhaustive `RUL-E*` JSON Verifier Diagnostics & MCP Repair Loop)
+- Added `src/diagnostics.rs` (`RUL-E001..RUL-E088` structured diagnostics with `repair_hint` & `example_fix`), `rul check [--module] --json`, `rul link --json`, and MCP `rul_diagnose_and_repair_hint` (`src/v09_diagnostics_tests.rs`, `tests/cli_diagnostics_v09.rs`).
+
+### Added (`v0-9-ffi-aot-tier0-2` — Zero-LLVM Dynamic `ELF64` AOT Backend & Out-of-Process `Tier 0` FFI Bridge)
+- Added dynamic `ELF64` emission (`PT_INTERP`, `PT_DYNAMIC`, `DT_NEEDED`, `.dynsym`, `.dynstr`, `.rela.dyn` `R_X86_64_GLOB_DAT`) preserving 100% static `ET_EXEC` when `ffi_meta` is empty, plus zero-unsafe out-of-process `Tier 0` worker FFI bridge verified across `libc.so.6`, `libm.so.6`, `libcrypto.so.3`, and `libsqlite3.so.0` (`src/v09_ffi_aot_tier0_tests.rs`).
+
+### Added (`v0-9-ffi-format-verifier-1` — 105-Opcode ISA: `CAP_FFI`, Section 5c `RLFF` v1, `FfiBuf` & `FfiCall`)
+- Added `CAP_FFI = 0x400`, Section 5c (`RLFF` v1, `RulHeader[48..52]`), `FfiBuf = 0x91`, `FfiCall = 0x92` (`CallArg proof=1` for 4–6 args), single-pass $O(N)$ FFI verification, and multi-module `link_modules` SONAME/import deduplication (`src/v09_ffi_format_tests.rs`).
+
+---
+
 ## [0.8.0] — 2026-12-05
 
 Milestone 4 (**Thread-Per-Core Concurrency & Network Servers**: `v0-8-chan-ownership-1` through `v0-8-http-kv-exit-4`) — completing the 103-opcode `v0.8` ISA with zero binary container layout changes, zero external crates in root `Cargo.toml`, and zero new opcodes in the HTTP stdlib or exit server.

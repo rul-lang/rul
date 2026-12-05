@@ -1,0 +1,38 @@
+cap 0x0
+proof 1 rule=loop_bound target=0 lo=0 hi=16 witness=0
+proof 2 rule=region_decl target=0 lo=0 hi=256 witness=u8:input
+data seg 0 "RUL:"
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $plen = ConstDataLen i64x1 a=0 b=0
+node $ilen = RegionLen i64x1 a=0 b=0
+node $s_ok = LocalSet i64x1 a=0 b=$one
+node $short = CmpLt maskx1 a=$ilen b=$plen
+node $if0 = If i64x1 a=$short b=0
+node $s_no0 = LocalSet i64x1 a=0 b=$z
+node $el0 = Else i64x1 a=0 b=0
+node $s_i = LocalSet i64x1 a=1 b=$z
+node $blk = Block i64x1 a=0 b=0
+node $lp = Loop i64x1 proof=1 a=0 b=0
+node $i = LocalGet i64x1 a=1 b=0
+node $lt = CmpLt maskx1 a=$i b=$plen
+node $done = MaskNot maskx1 a=$lt b=0
+node $ex = BrIf i64x1 a=$done b=1
+node $a = RegionLoad u8x1 a=0 b=$i
+node $b = ConstDataLoad u8x1 a=0 b=$i
+node $ai = Cast i64x1 a=$a b=0
+node $bi = Cast i64x1 a=$b b=0
+node $eq = CmpEq maskx1 a=$ai b=$bi
+node $ne = MaskNot maskx1 a=$eq b=0
+node $if1 = If i64x1 a=$ne b=0
+node $s_no1 = LocalSet i64x1 a=0 b=$z
+node $br_out = Br i64x1 a=2 b=0
+node $eif1 = End i64x1 a=0 b=0
+node $i2 = Add i64x1 a=$i b=$one
+node $si2 = LocalSet i64x1 a=1 b=$i2
+node $br = Br i64x1 a=0 b=0
+node $e1 = End i64x1 a=0 b=0
+node $e2 = End i64x1 a=0 b=0
+node $eif0 = End i64x1 a=0 b=0
+node $res = LocalGet i64x1 a=0 b=0
+output $res

@@ -1,0 +1,79 @@
+cap FFI
+proof 1 rule=loop_bound target=0 lo=0 hi=64 witness=0
+proof 2 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
+proof 3 rule=region_decl target=1 lo=2 hi=4 witness=i64:plain
+proof 4 rule=region_decl target=2 lo=64 hi=64 witness=u8:plain
+proof 5 rule=region_decl target=3 lo=0 hi=4 witness=u8:plain
+data seg 0 hex "3a6d656d6f72793a00"
+data seg 1 "SELECT ?1 * ?2 + 5"
+ffi 0 lib="libsqlite3.so.0" sym="sqlite3_open_v2" params=ptr_nul,ptr_mut,i64,ptr_ro ret=i64
+ffi 1 lib="libsqlite3.so.0" sym="sqlite3_prepare_v2" params=i64,ptr_ro,i64,ptr_mut,ptr_mut ret=i64
+ffi 2 lib="libsqlite3.so.0" sym="sqlite3_bind_int64" params=i64,i64,i64 ret=i64
+ffi 3 lib="libsqlite3.so.0" sym="sqlite3_step" params=i64 ret=i64
+ffi 4 lib="libsqlite3.so.0" sym="sqlite3_column_int64" params=i64,i64 ret=i64
+ffi 5 lib="libsqlite3.so.0" sym="sqlite3_finalize" params=i64 ret=i64
+ffi 6 lib="libsqlite3.so.0" sym="sqlite3_close_v2" params=i64 ret=i64
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $n2 = ConstI64 i64x1 const_i64=2
+node $neg1 = ConstI64 i64x1 const_i64=-1
+node $flags = ConstI64 i64x1 const_i64=6
+node $ab = RegionLoad u8x1 a=0 b=$z
+node $bb = RegionLoad u8x1 a=0 b=$one
+node $ai = Cast i64x1 a=$ab b=0
+node $bi = Cast i64x1 a=$bb b=0
+node $plen = ConstDataLen i64x1 a=0 b=0
+node $s0 = LocalSet i64x1 a=0 b=$z
+node $b0 = Block i64x1 a=0 b=0
+node $l0 = Loop i64x1 proof=1 a=0 b=0
+node $i = LocalGet i64x1 a=0 b=0
+node $lt = CmpLt maskx1 a=$i b=$plen
+node $dn = MaskNot maskx1 a=$lt b=0
+node $ex = BrIf i64x1 a=$dn b=1
+node $c = ConstDataLoad u8x1 a=0 b=$i
+node $st = RegionStore u8x1 a=2 b=$i c=$c
+node $i2 = Add i64x1 a=$i b=$one
+node $si = LocalSet i64x1 a=0 b=$i2
+node $br0 = Br i64x1 a=0 b=0
+node $e0 = End i64x1 a=0 b=0
+node $e1 = End i64x1 a=0 b=0
+node $ls2 = RegionLease u8x1 a=2 b=0
+node $ls3 = RegionLease u8x1 a=3 b=0
+node $bp = FfiBuf i64x1 a=2 b=ptr_nul c=$z d=$plen
+node $bdb = FfiBuf i64x1 a=1 b=ptr_mut c=$z d=$one
+node $bvfs = FfiBuf i64x1 a=3 b=ptr_ro c=$neg1 d=$z
+node $ca0 = CallArg i64x1 proof=1 a=$bvfs b=none c=none
+node $rc0 = FfiCall i64x1 a=0 b=$bp c=$bdb d=$flags
+node $el3 = RegionEndLease u8x1 a=3 b=0
+node $el2 = RegionEndLease u8x1 a=2 b=0
+node $db = RegionLoad i64x1 a=1 b=$z
+node $slen = ConstDataLen i64x1 a=1 b=0
+node $s1 = LocalSet i64x1 a=0 b=$z
+node $b1 = Block i64x1 a=0 b=0
+node $l1 = Loop i64x1 proof=1 a=0 b=0
+node $j = LocalGet i64x1 a=0 b=0
+node $lt1 = CmpLt maskx1 a=$j b=$slen
+node $dn1 = MaskNot maskx1 a=$lt1 b=0
+node $ex1 = BrIf i64x1 a=$dn1 b=1
+node $cs = ConstDataLoad u8x1 a=1 b=$j
+node $sts = RegionStore u8x1 a=2 b=$j c=$cs
+node $j2 = Add i64x1 a=$j b=$one
+node $sj = LocalSet i64x1 a=0 b=$j2
+node $br1 = Br i64x1 a=0 b=0
+node $e2 = End i64x1 a=0 b=0
+node $e3 = End i64x1 a=0 b=0
+node $ls2b = RegionLease u8x1 a=2 b=0
+node $bsql = FfiBuf i64x1 a=2 b=ptr_ro c=$z d=$slen
+node $bst = FfiBuf i64x1 a=1 b=ptr_mut c=$one d=$one
+node $bnul = FfiBuf i64x1 a=3 b=ptr_mut c=$neg1 d=$z
+node $ca1 = CallArg i64x1 proof=1 a=$bst b=$bnul c=none
+node $rc1 = FfiCall i64x1 a=1 b=$db c=$bsql d=$slen
+node $el2b = RegionEndLease u8x1 a=2 b=0
+node $stmt = RegionLoad i64x1 a=1 b=$one
+node $rb1 = FfiCall i64x1 a=2 b=$stmt c=$one d=$ai
+node $rb2 = FfiCall i64x1 a=2 b=$stmt c=$n2 d=$bi
+node $rs = FfiCall i64x1 a=3 b=$stmt c=none d=none
+node $ans = FfiCall i64x1 a=4 b=$stmt c=$z d=none
+node $rf = FfiCall i64x1 a=5 b=$stmt c=none d=none
+node $rc_c = FfiCall i64x1 a=6 b=$db c=none d=none
+output $ans

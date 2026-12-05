@@ -1,0 +1,9 @@
+cap 0x0
+arena 0 len=8 lane=f64x8
+arena 1 len=8 lane=f64x8
+node $a = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
+node $b = ArenaInput f64x8 fg=1 pol=simd tok=read(1,1) a=1 b=0
+node $p = Mul f64x8 fg=1 pol=simd a=$a b=$b
+node $s = ReduceSum f64x1 fg=1 pol=simd a=$p b=0
+node $o = AssertContract f64x1 fg=1 pol=simd a=$s b=0
+output $o

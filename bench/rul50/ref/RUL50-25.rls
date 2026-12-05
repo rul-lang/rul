@@ -1,0 +1,46 @@
+cap 0x0
+proof 1 rule=loop_bound target=0 lo=0 hi=64 witness=0
+proof 2 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
+proof 3 rule=region_decl target=1 lo=0 hi=64 witness=i64:plain
+proof 4 rule=region_decl target=2 lo=0 hi=64 witness=i64:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $nb = RegionLoad u8x1 a=0 b=$z
+node $n = Cast i64x1 a=$nb b=0
+node $rn = RegionNew i64x1 a=1 b=$n
+node $s0 = LocalSet i64x1 a=0 b=$z
+node $b1 = Block i64x1 a=0 b=0
+node $l1 = Loop i64x1 proof=1 a=0 b=0
+node $i = LocalGet i64x1 a=0 b=0
+node $lt = CmpLt maskx1 a=$i b=$n
+node $done = MaskNot maskx1 a=$lt b=0
+node $ex = BrIf i64x1 a=$done b=1
+node $sq = Mul i64x1 a=$i b=$i
+node $st = RegionStore i64x1 a=1 b=$i c=$sq
+node $i2 = Add i64x1 a=$i b=$one
+node $si = LocalSet i64x1 a=0 b=$i2
+node $br1 = Br i64x1 a=0 b=0
+node $e1 = End i64x1 a=0 b=0
+node $e2 = End i64x1 a=0 b=0
+node $dr = RegionDrop i64x1 a=2 b=0
+node $mv = RegionMove i64x1 a=1 b=2
+node $len2 = RegionLen i64x1 a=2 b=0
+node $s1 = LocalSet i64x1 a=0 b=$z
+node $s2 = LocalSet i64x1 a=1 b=$z
+node $b2 = Block i64x1 a=0 b=0
+node $l2 = Loop i64x1 proof=1 a=0 b=0
+node $j = LocalGet i64x1 a=0 b=0
+node $lt2 = CmpLt maskx1 a=$j b=$len2
+node $d2 = MaskNot maskx1 a=$lt2 b=0
+node $ex2 = BrIf i64x1 a=$d2 b=1
+node $v = RegionLoad i64x1 a=2 b=$j
+node $acc = LocalGet i64x1 a=1 b=0
+node $acc2 = Add i64x1 a=$acc b=$v
+node $sa = LocalSet i64x1 a=1 b=$acc2
+node $j2 = Add i64x1 a=$j b=$one
+node $sj = LocalSet i64x1 a=0 b=$j2
+node $br2 = Br i64x1 a=0 b=0
+node $e3 = End i64x1 a=0 b=0
+node $e4 = End i64x1 a=0 b=0
+node $res = LocalGet i64x1 a=1 b=0
+output $res

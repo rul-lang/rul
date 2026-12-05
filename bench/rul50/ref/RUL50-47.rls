@@ -1,0 +1,13 @@
+cap FFI
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
+ffi 0 lib="libm.so.6" sym="hypot" params=f64,f64 ret=f64
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $ab = RegionLoad u8x1 a=0 b=$z
+node $bb = RegionLoad u8x1 a=0 b=$one
+node $ai = Cast i64x1 a=$ab b=0
+node $bi = Cast i64x1 a=$bb b=0
+node $af = Cast f64x1 a=$ai b=0
+node $bf = Cast f64x1 a=$bi b=0
+node $res = FfiCall f64x1 a=0 b=$af c=$bf d=none
+output $res

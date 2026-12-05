@@ -1,0 +1,75 @@
+cap STDIO|FS_READ|DIVERGE
+proof 1 rule=region_decl target=0 lo=0 hi=512 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=16 witness=i64:plain
+proof 3 rule=region_decl target=2 lo=0 hi=64 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $ten = ConstI64 i64x1 const_i64=10
+node $c48 = ConstI64 i64x1 const_i64=48
+node $at = ConstI64 i64x1 const_i64=-100
+node $n512 = ConstI64 i64x1 const_i64=512
+node $n16 = ConstI64 i64x1 const_i64=16
+node $n64 = ConstI64 i64x1 const_i64=64
+node $rn0 = RegionNew u8x1 a=0 b=$n512
+node $rn1 = RegionNew i64x1 a=1 b=$n16
+node $rn2 = RegionNew u8x1 a=2 b=$n64
+node $plen = SysArgv i64x1 a=$z b=0 c=$z d=$n512
+node $ca = CallArg i64x1 a=$z b=$plen c=$z
+node $rc = SysStat i64x1 a=$at b=0 c=1 d=$z
+node $sz = RegionLoad i64x1 a=1 b=$z
+node $sv = LocalSet i64x1 a=0 b=$sz
+node $sn = LocalSet i64x1 a=1 b=$z
+node $isz = CmpEq maskx1 a=$sz b=$z
+node $if0 = If i64x1 a=$isz b=0
+node $zch = Cast u8x1 a=$c48 b=0
+node $st0 = RegionStore u8x1 a=2 b=$z c=$zch
+node $sn1 = LocalSet i64x1 a=1 b=$one
+node $el0 = Else i64x1 a=0 b=0
+node $b1 = Block i64x1 a=0 b=0
+node $l1 = Loop i64x1 a=0 b=0
+node $v = LocalGet i64x1 a=0 b=0
+node $gt = CmpGt maskx1 a=$v b=$z
+node $dn = MaskNot maskx1 a=$gt b=0
+node $ex1 = BrIf i64x1 a=$dn b=1
+node $q = Div i64x1 a=$v b=$ten
+node $r = Rem i64x1 a=$v b=$ten
+node $d = Add i64x1 a=$r b=$c48
+node $db = Cast u8x1 a=$d b=0
+node $pos = LocalGet i64x1 a=1 b=0
+node $std = RegionStore u8x1 a=2 b=$pos c=$db
+node $pos2 = Add i64x1 a=$pos b=$one
+node $sp = LocalSet i64x1 a=1 b=$pos2
+node $sq = LocalSet i64x1 a=0 b=$q
+node $br1 = Br i64x1 a=0 b=0
+node $e1 = End i64x1 a=0 b=0
+node $e2 = End i64x1 a=0 b=0
+node $len = LocalGet i64x1 a=1 b=0
+node $s_lo = LocalSet i64x1 a=2 b=$z
+node $lm1 = Sub i64x1 a=$len b=$one
+node $s_hi = LocalSet i64x1 a=3 b=$lm1
+node $b2 = Block i64x1 a=0 b=0
+node $l2 = Loop i64x1 a=0 b=0
+node $lo = LocalGet i64x1 a=2 b=0
+node $hi = LocalGet i64x1 a=3 b=0
+node $lt2 = CmpLt maskx1 a=$lo b=$hi
+node $dn2 = MaskNot maskx1 a=$lt2 b=0
+node $ex2 = BrIf i64x1 a=$dn2 b=1
+node $ba = RegionLoad u8x1 a=2 b=$lo
+node $bb = RegionLoad u8x1 a=2 b=$hi
+node $sta = RegionStore u8x1 a=2 b=$lo c=$bb
+node $stb = RegionStore u8x1 a=2 b=$hi c=$ba
+node $lo2 = Add i64x1 a=$lo b=$one
+node $hi2 = Sub i64x1 a=$hi b=$one
+node $slo = LocalSet i64x1 a=2 b=$lo2
+node $shi = LocalSet i64x1 a=3 b=$hi2
+node $br2 = Br i64x1 a=0 b=0
+node $e3 = End i64x1 a=0 b=0
+node $e4 = End i64x1 a=0 b=0
+node $eif0 = End i64x1 a=0 b=0
+node $flen = LocalGet i64x1 a=1 b=0
+node $nlb = Cast u8x1 a=$ten b=0
+node $stnl = RegionStore u8x1 a=2 b=$flen c=$nlb
+node $tot = Add i64x1 a=$flen b=$one
+node $w = SysWrite i64x1 a=$one b=2 c=$z d=$tot
+node $exit = SysExit i64x1 a=$z b=0
+output $z

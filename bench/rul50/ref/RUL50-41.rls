@@ -1,0 +1,37 @@
+cap TASK
+proof 1 rule=loop_bound target=0 lo=0 hi=16 witness=0
+proof 2 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
+chan 0 cap=16 kind=i64
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $nb = RegionLoad u8x1 a=0 b=$z
+node $n = Cast i64x1 a=$nb b=0
+node $s0 = LocalSet i64x1 a=0 b=$one
+node $b1 = Block i64x1 a=0 b=0
+node $l1 = Loop i64x1 proof=1 a=0 b=0
+node $i = LocalGet i64x1 a=0 b=0
+node $gt = CmpGt maskx1 a=$i b=$n
+node $ex1 = BrIf i64x1 a=$gt b=1
+node $ts = ChanTrySend i64x1 a=0 b=$i
+node $i2 = Add i64x1 a=$i b=$one
+node $si = LocalSet i64x1 a=0 b=$i2
+node $br1 = Br i64x1 a=0 b=0
+node $e1 = End i64x1 a=0 b=0
+node $e2 = End i64x1 a=0 b=0
+node $cc = ChanClose i64x1 a=0 b=0
+node $s1 = LocalSet i64x1 a=1 b=$z
+node $b2 = Block i64x1 a=0 b=0
+node $l2 = Loop i64x1 proof=1 a=0 b=0
+node $tr = ChanTryRecv i64x1 a=0 b=0
+node $got = CmpEq maskx1 a=$tr b=$one
+node $dn = MaskNot maskx1 a=$got b=0
+node $ex2 = BrIf i64x1 a=$dn b=1
+node $v = ChanRecvVal i64x1 a=0 b=0
+node $acc = LocalGet i64x1 a=1 b=0
+node $acc2 = Add i64x1 a=$acc b=$v
+node $sa = LocalSet i64x1 a=1 b=$acc2
+node $br2 = Br i64x1 a=0 b=0
+node $e3 = End i64x1 a=0 b=0
+node $e4 = End i64x1 a=0 b=0
+node $res = LocalGet i64x1 a=1 b=0
+output $res

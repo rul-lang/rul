@@ -1,0 +1,31 @@
+cap TASK|DIVERGE
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
+proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 3 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 4 rule=func_region_effect func=0 slot=none pre=owned post=owned
+proof 5 rule=func_region_effect func=1 slot=0 pre=owned post=owned
+chan 0 cap=4 kind=i64
+node $f0 = Func i64x1 a=0 b=0
+node $x = LocalGet i64x1 a=0 b=0
+node $c10 = ConstI64 i64x1 const_i64=10
+node $v = Mul i64x1 a=$x b=$c10
+node $cs = ChanSend i64x1 a=0 b=$v
+node $ef0 = End i64x1 a=$cs b=1
+node $f1 = Func i64x1 a=1 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $ab = RegionLoad u8x1 a=0 b=$z
+node $bb = RegionLoad u8x1 a=0 b=$one
+node $ai = Cast i64x1 a=$ab b=0
+node $bi = Cast i64x1 a=$bb b=0
+node $t1 = TaskSpawn i64x1 a=0 b=$ai c=none
+node $t2 = TaskSpawn i64x1 a=0 b=$bi c=none
+node $r1 = ChanRecv i64x1 a=0 b=0
+node $v1 = ChanRecvVal i64x1 a=0 b=0
+node $r2 = ChanRecv i64x1 a=0 b=0
+node $v2 = ChanRecvVal i64x1 a=0 b=0
+node $j1 = TaskJoin i64x1 a=$t1 b=0
+node $j2 = TaskJoin i64x1 a=$t2 b=0
+node $sum = Add i64x1 a=$v1 b=$v2
+node $ef1 = End i64x1 a=$sum b=1
+output $f1

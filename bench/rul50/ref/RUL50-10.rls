@@ -1,0 +1,8 @@
+cap 0x0
+arena 0 len=8 lane=f64x8
+proof 1 rule=slice_bounds target=0 lo=2 hi=6 witness=0
+node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
+node $sl = ArenaSlice f64x8 fg=1 pol=simd proof=1 a=$x b=0
+node $s = ReduceSum f64x1 fg=1 pol=simd a=$sl b=0
+node $o = AssertContract f64x1 fg=1 pol=simd a=$s b=0
+output $o
