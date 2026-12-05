@@ -54,6 +54,8 @@ mod v08_stdlib_http_tests;
 #[cfg(test)]
 mod v08_task_epoll_tests;
 #[cfg(test)]
+mod v09_ffi_aot_tier0_tests;
+#[cfg(test)]
 mod v09_ffi_format_tests;
 
 #[cfg(test)]

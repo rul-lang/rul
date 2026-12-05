@@ -2,7 +2,7 @@
 //! Bounds- & Typestate-Checked FFI Opcodes (`FfiBuf = 0x91`, `FfiCall = 0x92`),
 //! Single-Pass $O(N)$ Verifier Trust-Boundary Enforcement, and Multi-Module Linking.
 
-use crate::aot::{compile_to_elf64_bytes, AotError};
+use crate::aot::compile_to_elf64_bytes;
 use crate::bytecode::{
     FfiBufMode, FfiImport, FfiMetadata, FfiParamKind, FfiRetKind, NodeFrame, Opcode,
     RulFormatError, RulProgram, CAP_DIVERGE, CAP_FFI, CAP_NONE, CAP_OS_IO_MASK, CAP_TASK,
@@ -508,16 +508,14 @@ output $main
     let p_ok = assemble_rls(valid_main_plus_pure_worker).map_err(|e| format!("assemble: {e}"))?;
     verify_program(&p_ok).map_err(|e| format!("verify valid_main_plus_pure_worker: {e}"))?;
 
-    // Slice 1 execution stubs must fail closed with UnsupportedOpcode / UnsupportedGraph.
+    // Milestone 5b: AOT compiles to dynamic ELF64, and Tier 0 fails closed on the
+    // empty region's out-of-bounds FfiBuf slice before entering any foreign C symbol.
+    let (elf_ok, _report) =
+        compile_to_elf64_bytes(&p_ok).map_err(|e| format!("AOT compile p_ok: {e}"))?;
+    assert!(elf_ok.len() > 120);
     assert!(matches!(
         execute_tier0_interpreter(&p_ok, &[]),
-        Err(ExecError::UnsupportedOpcode(
-            Opcode::FfiBuf | Opcode::FfiCall
-        ))
-    ));
-    assert!(matches!(
-        compile_to_elf64_bytes(&p_ok),
-        Err(AotError::UnsupportedGraph(_))
+        Err(ExecError::RegionBoundsOutOfRange { .. })
     ));
 
     // 5. TaskSpawn worker FFI isolation: direct, transitive 2-hop, and via CallIndirect CallTable.
