@@ -2149,14 +2149,26 @@ output $out
     // Spawn ELF64 AOT binary with inherited raw host os_fd=3 open!
     let exe_path = test_exe_path("inherited_net_fd3");
     compile_rl_to_executable(&iso_prog, &exe_path).map_err(|e| format!("compile iso: {e}"))?;
-    let out = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg("exec 3<>\"$1\" && exec \"$2\"")
-        .arg("_")
-        .arg(OsStr::from_bytes(host_file.as_os_str().as_bytes()))
-        .arg(OsStr::from_bytes(exe_path.as_os_str().as_bytes()))
-        .output()
-        .map_err(|e| format!("spawn sh failed: {e}"))?;
+    let mut sh_attempt = 0u32;
+    let out = loop {
+        let res = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec 3<>\"$1\" && exec \"$2\"")
+            .arg("_")
+            .arg(OsStr::from_bytes(host_file.as_os_str().as_bytes()))
+            .arg(OsStr::from_bytes(exe_path.as_os_str().as_bytes()))
+            .output()
+            .map_err(|e| format!("spawn sh failed: {e}"))?;
+        if res.status.code() == Some(126)
+            && String::from_utf8_lossy(&res.stderr).contains("Text file busy")
+            && sh_attempt < 200
+        {
+            sh_attempt += 1;
+            std::thread::sleep(std::time::Duration::from_micros(250));
+            continue;
+        }
+        break res;
+    };
     let _ = std::fs::remove_file(&exe_path);
     assert_eq!(out.status.code(), Some(0), "stderr: {:?}", out.stderr);
     assert_eq!(out.stdout.len(), 8);

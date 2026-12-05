@@ -10,32 +10,35 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{
     Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket,
 };
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::aot::compile_ffi_bridge_worker_elf64;
 use crate::bytecode::{
-    columnar_func_frame_units, func_frame_units, ChanKind, ElemType, ExecPolicy, FuncSigInfo,
-    NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, ScheduleHint,
-    ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS,
-    ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET,
-    CAP_STDIO, MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
-    SYS_AF_INET, SYS_AF_INET6, SYS_AT_FDCWD, SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC,
-    SYS_CLOCK_REALTIME, SYS_EFD_NONBLOCK, SYS_EPOLLERR, SYS_EPOLLHUP, SYS_EPOLLIN, SYS_EPOLLOUT,
-    SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS,
-    SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_NONBLOCK,
-    SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC, SYS_O_WRONLY, SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN,
-    SYS_SOCKOPT_REUSEADDR, SYS_SOCKOPT_REUSEPORT, SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM,
-    SYS_SOCK_NONBLOCK, SYS_SOCK_STREAM,
+    columnar_func_frame_units, func_frame_units, ChanKind, ElemType, ExecPolicy, FfiBufMode,
+    FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, NodeFrame, Opcode, ProofEntry,
+    ProofRuleKind, RegionRole, RulProgram, ScheduleHint, ALLOWED_EPOLL_CREATE_FLAGS,
+    ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
+    ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
+    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_AF_INET,
+    SYS_AF_INET6, SYS_AT_FDCWD, SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME,
+    SYS_EFD_NONBLOCK, SYS_EPOLLERR, SYS_EPOLLHUP, SYS_EPOLLIN, SYS_EPOLLOUT, SYS_EPOLL_CTL_ADD,
+    SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS, SYS_MAX_PATH_BYTES, SYS_O_APPEND,
+    SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_NONBLOCK, SYS_O_RDONLY, SYS_O_RDWR,
+    SYS_O_TRUNC, SYS_O_WRONLY, SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN, SYS_SOCKOPT_REUSEADDR,
+    SYS_SOCKOPT_REUSEPORT, SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK,
+    SYS_SOCK_STREAM,
 };
 use crate::verifier::{verify_program, VerifyDiagnostic};
 
@@ -196,6 +199,14 @@ impl RuntimeValue {
 }
 
 /// Internal zero-copy evaluation value used by Tier 0 and Tier 1.
+#[derive(Debug, Clone, Copy)]
+struct Tier0FfiBuf {
+    slot: usize,
+    mode: FfiBufMode,
+    /// `None` represents the explicit C `NULL` sentinel (`off == -1 && len == 0` for `PtrRo`/`PtrMut`).
+    slice: Option<(usize, usize)>,
+}
+
 #[derive(Debug, Clone)]
 enum EvalValue<'a> {
     Unused,
@@ -203,6 +214,7 @@ enum EvalValue<'a> {
     ScalarI64(i64),
     ScalarU8(u8),
     ScalarMask(bool),
+    FfiBuf(Tier0FfiBuf),
     ColumnF64(Cow<'a, [f64]>),
     ColumnMask(Vec<bool>),
 }
@@ -215,6 +227,7 @@ impl EvalValue<'_> {
             Self::ScalarI64(v) => EvalValue::ScalarI64(v),
             Self::ScalarU8(v) => EvalValue::ScalarU8(v),
             Self::ScalarMask(v) => EvalValue::ScalarMask(v),
+            Self::FfiBuf(b) => EvalValue::FfiBuf(b),
             Self::ColumnF64(c) => EvalValue::ColumnF64(Cow::Owned(c.into_owned())),
             Self::ColumnMask(m) => EvalValue::ColumnMask(m),
         }
@@ -228,7 +241,7 @@ impl EvalValue<'_> {
             Self::ScalarMask(b) => Ok(RuntimeValue::TypedScalar(TypedScalar::bool_mask(b))),
             Self::ColumnF64(cow) => Ok(RuntimeValue::ColumnF64(cow.into_owned())),
             Self::ColumnMask(m) => Ok(RuntimeValue::ColumnMask(m)),
-            Self::Unused => Err(ExecError::InvalidOperandState(node_idx)),
+            Self::Unused | Self::FfiBuf(_) => Err(ExecError::InvalidOperandState(node_idx)),
         }
     }
 }
@@ -361,6 +374,8 @@ pub enum ExecError {
     },
     /// Opcode is verified by the static verifier but not yet implemented in this execution tier.
     UnsupportedOpcode(Opcode),
+    /// Out-of-process `Tier 0` FFI bridge worker failed to spawn, link, or complete a foreign call.
+    FfiBridgeFailed(String),
 }
 
 impl fmt::Display for ExecError {
@@ -444,6 +459,7 @@ impl fmt::Display for ExecError {
             Self::UnsupportedOpcode(op) => {
                 write!(f, "opcode {op:?} is not yet supported in this execution tier")
             }
+            Self::FfiBridgeFailed(msg) => write!(f, "Tier 0 FFI bridge failure: {msg}"),
         }
     }
 }
@@ -3791,13 +3807,554 @@ impl Tier0TaskSlot {
     }
 }
 
+static TIER0_FFI_WORKER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Out-of-process dynamically linked `ELF64` FFI bridge worker owned by a single `Tier 0` run.
+///
+/// Isolates foreign C state/crashes outside the zero-unsafe Rust host while preserving stateful C
+/// handles (`sqlite3*`, `sqlite3_stmt*`, etc.) across sequential `FfiCall` invocations.
+struct Tier0FfiBridge {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: ChildStdout,
+    exe_path: PathBuf,
+}
+
+type FfiWritebackBuffers = [Option<Vec<u8>>; 6];
+
+impl Tier0FfiBridge {
+    fn spawn(ffi_meta: &FfiMetadata) -> Result<Self, ExecError> {
+        let elf_bytes = compile_ffi_bridge_worker_elf64(ffi_meta)
+            .map_err(|e| ExecError::FfiBridgeFailed(format!("worker ELF64 build failed: {e}")))?;
+        let seq = TIER0_FFI_WORKER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp_dir = std::env::temp_dir();
+        let tmp_path = tmp_dir.join(format!("rul_ffi_worker_{pid}_{seq}_{ts}.tmp"));
+        let exe_path = tmp_dir.join(format!("rul_ffi_worker_{pid}_{seq}_{ts}.elf"));
+
+        {
+            let mut f = File::create(&tmp_path).map_err(|e| {
+                ExecError::FfiBridgeFailed(format!("create worker temp binary failed: {e}"))
+            })?;
+            f.write_all(&elf_bytes).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                ExecError::FfiBridgeFailed(format!("write worker temp binary failed: {e}"))
+            })?;
+            f.flush().map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                ExecError::FfiBridgeFailed(format!("flush worker temp binary failed: {e}"))
+            })?;
+        }
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            ExecError::FfiBridgeFailed(format!("chmod 0700 worker temp binary failed: {e}"))
+        })?;
+        fs::rename(&tmp_path, &exe_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            ExecError::FfiBridgeFailed(format!("rename worker temp binary failed: {e}"))
+        })?;
+
+        let mut attempt = 0u32;
+        let mut child = loop {
+            match Command::new(&exe_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_micros(250));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&exe_path);
+                    return Err(ExecError::FfiBridgeFailed(format!(
+                        "spawn FFI bridge worker failed: {e}"
+                    )));
+                }
+            }
+        };
+        // Unlink immediately after successful execve so no temp binary can survive a host crash.
+        let _ = fs::remove_file(&exe_path);
+
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ExecError::FfiBridgeFailed(
+                "FFI bridge worker missing stdin pipe".to_owned(),
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ExecError::FfiBridgeFailed(
+                "FFI bridge worker missing stdout pipe".to_owned(),
+            ));
+        };
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            exe_path,
+        })
+    }
+
+    fn invoke(
+        &mut self,
+        ffi_id: u16,
+        arg_kinds: &[u8; 6],
+        arg_vals: &[u64; 6],
+        payloads: &FfiWritebackBuffers,
+    ) -> Result<(u64, FfiWritebackBuffers), ExecError> {
+        let mut hdr = [0u8; 64];
+        if let Some(dst) = hdr.get_mut(0..2) {
+            dst.copy_from_slice(&ffi_id.to_le_bytes());
+        }
+        if let Some(dst) = hdr.get_mut(2..8) {
+            dst.copy_from_slice(arg_kinds);
+        }
+        for (i, &val) in arg_vals.iter().enumerate() {
+            let off = 8 + i * 8;
+            if let Some(dst) = hdr.get_mut(off..off + 8) {
+                dst.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| ExecError::FfiBridgeFailed("worker stdin already closed".to_owned()))?;
+        stdin.write_all(&hdr).map_err(|e| {
+            ExecError::FfiBridgeFailed(format!("write FFI request header failed: {e}"))
+        })?;
+        for (i, &kind) in arg_kinds.iter().enumerate() {
+            if kind == 2 || kind == 3 {
+                if let Some(Some(bytes)) = payloads.get(i) {
+                    stdin.write_all(bytes).map_err(|e| {
+                        ExecError::FfiBridgeFailed(format!(
+                            "write FFI request payload arg#{i} failed: {e}"
+                        ))
+                    })?;
+                }
+            }
+        }
+        stdin.flush().map_err(|e| {
+            ExecError::FfiBridgeFailed(format!("flush FFI request pipe failed: {e}"))
+        })?;
+
+        let mut ret_buf = [0u8; 8];
+        if let Err(e) = self.stdout.read_exact(&mut ret_buf) {
+            let stderr_note = self.collect_stderr_note();
+            return Err(ExecError::FfiBridgeFailed(format!(
+                "read FFI response return value failed: {e}{stderr_note}"
+            )));
+        }
+        let raw_ret = u64::from_le_bytes(ret_buf);
+
+        let mut updated: [Option<Vec<u8>>; 6] = [None, None, None, None, None, None];
+        for (i, &kind) in arg_kinds.iter().enumerate() {
+            if kind == 3 {
+                let byte_len =
+                    usize::try_from(arg_vals.get(i).copied().unwrap_or(0)).map_err(|_e| {
+                        ExecError::FfiBridgeFailed("PtrMut response length overflow".to_owned())
+                    })?;
+                let mut buf = vec![0u8; byte_len];
+                if let Err(e) = self.stdout.read_exact(&mut buf) {
+                    let stderr_note = self.collect_stderr_note();
+                    return Err(ExecError::FfiBridgeFailed(format!(
+                        "read FFI PtrMut writeback arg#{i} failed: {e}{stderr_note}"
+                    )));
+                }
+                if let Some(slot) = updated.get_mut(i) {
+                    *slot = Some(buf);
+                }
+            }
+        }
+        Ok((raw_ret, updated))
+    }
+
+    fn collect_stderr_note(&mut self) -> String {
+        let mut msg = String::new();
+        if let Some(mut err_pipe) = self.child.stderr.take() {
+            let mut s = String::new();
+            let _ = err_pipe.read_to_string(&mut s);
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                msg.push_str(" (worker stderr: ");
+                msg.push_str(trimmed);
+                msg.push(')');
+            }
+        }
+        msg
+    }
+}
+
+impl Drop for Tier0FfiBridge {
+    fn drop(&mut self) {
+        // Close stdin first to signal clean EOF exit to the worker loop.
+        let _ = self.stdin.take();
+        let mut exited = false;
+        for _ in 0..40 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_micros(250)),
+                Err(_) => break,
+            }
+        }
+        if !exited {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = fs::remove_file(&self.exe_path);
+    }
+}
+
+fn eval_ffi_buf_tier0(
+    frame: &NodeFrame,
+    node_idx: u32,
+    values: &[EvalValue<'_>],
+    regions: &[Option<Tier0Region>],
+) -> Result<EvalValue<'static>, ExecError> {
+    let (slot_raw, mode_raw) = frame.decode_in_a_u16_pair();
+    let (off_node, len_node) = frame.decode_u16_pair();
+    let mode = u16::try_from(mode_raw)
+        .ok()
+        .and_then(FfiBufMode::from_u16)
+        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+    let slot = slot_raw as usize;
+    let region = regions
+        .get(slot)
+        .and_then(Option::as_ref)
+        .ok_or(ExecError::RegionAllocationFailed { slot: slot_raw })?;
+    let EvalValue::ScalarI64(off) = values
+        .get(off_node as usize)
+        .ok_or(ExecError::InvalidOperandState(node_idx))?
+    else {
+        return Err(ExecError::InvalidOperandState(node_idx));
+    };
+    let EvalValue::ScalarI64(len) = values
+        .get(len_node as usize)
+        .ok_or(ExecError::InvalidOperandState(node_idx))?
+    else {
+        return Err(ExecError::InvalidOperandState(node_idx));
+    };
+    let region_len = region.storage.len();
+
+    // Explicit C NULL slice sentinel (`off == -1 && len == 0`) for `PtrRo` and `PtrMut`.
+    if mode != FfiBufMode::PtrNul && *off == -1 && *len == 0 {
+        return Ok(EvalValue::FfiBuf(Tier0FfiBuf {
+            slot,
+            mode,
+            slice: None,
+        }));
+    }
+
+    let oob = |index: i64| ExecError::RegionBoundsOutOfRange {
+        node_idx,
+        slot: slot_raw,
+        index,
+        len: region_len,
+    };
+    if *off < 0 {
+        return Err(oob(*off));
+    }
+    if *len < 0 {
+        return Err(oob(*len));
+    }
+    let off_u = usize::try_from(*off).map_err(|_e| oob(*off))?;
+    let len_u = usize::try_from(*len).map_err(|_e| oob(*len))?;
+    let end_u = off_u.checked_add(len_u).ok_or_else(|| oob(*off))?;
+    if end_u > region_len {
+        return Err(oob(*off));
+    }
+
+    if mode == FfiBufMode::PtrNul {
+        if len_u == 0 {
+            return Err(oob(0));
+        }
+        let RegionStorage::U8(bytes) = &region.storage else {
+            return Err(ExecError::InvalidOperandState(node_idx));
+        };
+        let slice = bytes.get(off_u..end_u).ok_or_else(|| oob(*off))?;
+        if slice.last() != Some(&0) {
+            return Err(oob(off.saturating_add(len.saturating_sub(1))));
+        }
+        let prefix = slice
+            .get(..len_u.saturating_sub(1))
+            .ok_or_else(|| oob(*off))?;
+        if let Some(pos) = prefix.iter().position(|&b| b == 0) {
+            return Err(oob(off.saturating_add(i64::try_from(pos).unwrap_or(0))));
+        }
+    }
+
+    Ok(EvalValue::FfiBuf(Tier0FfiBuf {
+        slot,
+        mode,
+        slice: Some((off_u, len_u)),
+    }))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "marshals all 0..=6 typed FFI arguments and PtrMut writebacks across out-of-process Tier 0 bridge"
+)]
+fn eval_ffi_call_tier0(
+    frame: &NodeFrame,
+    node_idx: u32,
+    values: &[EvalValue<'_>],
+    regions: &mut [Option<Tier0Region>],
+    pending_call_args: &mut Option<(u32, u32)>,
+    shared_runtime: &Arc<Tier0SharedRuntime>,
+) -> Result<EvalValue<'static>, ExecError> {
+    let (ffi_id_raw, arg0_raw) = frame.decode_in_a_u16_pair();
+    let (arg1_raw, arg2_raw) = frame.decode_u16_pair();
+    let ffi_id =
+        u16::try_from(ffi_id_raw).map_err(|_e| ExecError::InvalidOperandState(node_idx))?;
+    let imp = shared_runtime
+        .ffi_meta
+        .imports
+        .get(ffi_id_raw as usize)
+        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+
+    let sentinel = u32::from(CALL_ARG_SENTINEL);
+    let mut arg_nodes: [Option<usize>; 6] = [None; 6];
+    if arg0_raw != sentinel {
+        arg_nodes[0] = Some(arg0_raw as usize);
+    }
+    if arg1_raw != sentinel {
+        arg_nodes[1] = Some(arg1_raw as usize);
+    }
+    if arg2_raw != sentinel {
+        arg_nodes[2] = Some(arg2_raw as usize);
+    }
+    if let Some((raw_a, raw_b)) = pending_call_args.take() {
+        let arg3_raw = raw_a & 0xFFFF;
+        let arg4_raw = raw_a >> 16;
+        let arg5_raw = raw_b & 0xFFFF;
+        if arg3_raw != sentinel {
+            arg_nodes[3] = Some(arg3_raw as usize);
+        }
+        if arg4_raw != sentinel {
+            arg_nodes[4] = Some(arg4_raw as usize);
+        }
+        if arg5_raw != sentinel {
+            arg_nodes[5] = Some(arg5_raw as usize);
+        }
+    }
+
+    let mut arg_kinds = [0u8; 6];
+    let mut arg_vals = [0u64; 6];
+    let mut payloads: [Option<Vec<u8>>; 6] = [None, None, None, None, None, None];
+    let mut mut_targets: [Option<(usize, usize, usize)>; 6] = [None; 6];
+
+    let arity = usize::from(imp.arity);
+    for i in 0..arity {
+        let param = imp
+            .params
+            .get(i)
+            .copied()
+            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+        let arg_node = arg_nodes
+            .get(i)
+            .copied()
+            .flatten()
+            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+        let val = values
+            .get(arg_node)
+            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+        match param {
+            FfiParamKind::I64 => {
+                let EvalValue::ScalarI64(v) = *val else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                if let Some(k) = arg_kinds.get_mut(i) {
+                    *k = 0;
+                }
+                if let Some(dst) = arg_vals.get_mut(i) {
+                    #[expect(
+                        clippy::cast_sign_loss,
+                        reason = "exact two's-complement 64-bit ABI bit pattern"
+                    )]
+                    {
+                        *dst = v as u64;
+                    }
+                }
+            }
+            FfiParamKind::F64 => {
+                let EvalValue::Scalar(v) = *val else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                if let Some(k) = arg_kinds.get_mut(i) {
+                    *k = 0;
+                }
+                if let Some(dst) = arg_vals.get_mut(i) {
+                    *dst = v.to_bits();
+                }
+            }
+            FfiParamKind::PtrRo | FfiParamKind::PtrNul | FfiParamKind::PtrMut => {
+                let EvalValue::FfiBuf(buf_desc) = *val else {
+                    return Err(ExecError::InvalidOperandState(node_idx));
+                };
+                let Some((off, len)) = buf_desc.slice else {
+                    // Explicit C NULL pointer (`off == -1 && len == 0`).
+                    if let Some(k) = arg_kinds.get_mut(i) {
+                        *k = 0;
+                    }
+                    if let Some(dst) = arg_vals.get_mut(i) {
+                        *dst = 0;
+                    }
+                    continue;
+                };
+                if len == 0 {
+                    // Valid non-NULL empty slice.
+                    if let Some(k) = arg_kinds.get_mut(i) {
+                        *k = 1;
+                    }
+                    if let Some(dst) = arg_vals.get_mut(i) {
+                        *dst = 0;
+                    }
+                    continue;
+                }
+                let reg = regions.get(buf_desc.slot).and_then(Option::as_ref).ok_or(
+                    ExecError::RegionAllocationFailed {
+                        slot: u32::try_from(buf_desc.slot).unwrap_or(u32::MAX),
+                    },
+                )?;
+                let end = off
+                    .checked_add(len)
+                    .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                let raw_bytes: Vec<u8> = match &reg.storage {
+                    RegionStorage::U8(bytes) => bytes
+                        .get(off..end)
+                        .ok_or(ExecError::InvalidOperandState(node_idx))?
+                        .to_vec(),
+                    RegionStorage::I64(elems) => {
+                        let slice = elems
+                            .get(off..end)
+                            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                        let mut out = Vec::with_capacity(len.saturating_mul(8));
+                        for &e in slice {
+                            out.extend_from_slice(&e.to_le_bytes());
+                        }
+                        out
+                    }
+                    RegionStorage::F64(_) | RegionStorage::BoolMask(_) => {
+                        return Err(ExecError::InvalidOperandState(node_idx));
+                    }
+                };
+                let kind = if buf_desc.mode == FfiBufMode::PtrMut {
+                    if let Some(mt) = mut_targets.get_mut(i) {
+                        *mt = Some((buf_desc.slot, off, len));
+                    }
+                    3u8
+                } else {
+                    2u8
+                };
+                let byte_len = u64::try_from(raw_bytes.len())
+                    .map_err(|_e| ExecError::InvalidOperandState(node_idx))?;
+                if let Some(k) = arg_kinds.get_mut(i) {
+                    *k = kind;
+                }
+                if let Some(dst) = arg_vals.get_mut(i) {
+                    *dst = byte_len;
+                }
+                if let Some(p) = payloads.get_mut(i) {
+                    *p = Some(raw_bytes);
+                }
+            }
+        }
+    }
+
+    let (raw_ret, updated) = {
+        let mut guard = shared_runtime
+            .ffi_bridge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(Tier0FfiBridge::spawn(&shared_runtime.ffi_meta)?);
+        }
+        let bridge = guard
+            .as_mut()
+            .ok_or_else(|| ExecError::FfiBridgeFailed("missing FFI bridge instance".to_owned()))?;
+        bridge.invoke(ffi_id, &arg_kinds, &arg_vals, &payloads)?
+    };
+
+    for i in 0..arity {
+        let (Some((slot, off, len)), Some(bytes)) = (
+            mut_targets.get(i).copied().flatten(),
+            updated.get(i).and_then(Option::as_ref),
+        ) else {
+            continue;
+        };
+        let reg = regions.get_mut(slot).and_then(Option::as_mut).ok_or(
+            ExecError::RegionAllocationFailed {
+                slot: u32::try_from(slot).unwrap_or(u32::MAX),
+            },
+        )?;
+        let end = off
+            .checked_add(len)
+            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+        match &mut reg.storage {
+            RegionStorage::U8(dst_bytes) => {
+                let slice = dst_bytes
+                    .get_mut(off..end)
+                    .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                if slice.len() != bytes.len() {
+                    return Err(ExecError::FfiBridgeFailed(
+                        "PtrMut U8 writeback length mismatch".to_owned(),
+                    ));
+                }
+                slice.copy_from_slice(bytes);
+            }
+            RegionStorage::I64(dst_elems) => {
+                let slice = dst_elems
+                    .get_mut(off..end)
+                    .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                if slice.len().saturating_mul(8) != bytes.len() {
+                    return Err(ExecError::FfiBridgeFailed(
+                        "PtrMut I64 writeback length mismatch".to_owned(),
+                    ));
+                }
+                for (dst, chunk) in slice.iter_mut().zip(bytes.as_chunks::<8>().0.iter()) {
+                    *dst = i64::from_le_bytes(*chunk);
+                }
+            }
+            RegionStorage::F64(_) | RegionStorage::BoolMask(_) => {
+                return Err(ExecError::InvalidOperandState(node_idx));
+            }
+        }
+    }
+
+    match imp.ret {
+        FfiRetKind::Void => Ok(EvalValue::ScalarI64(0)),
+        FfiRetKind::I64 =>
+        {
+            #[expect(
+                clippy::cast_possible_wrap,
+                reason = "exact two's-complement 64-bit ABI return bit pattern"
+            )]
+            Ok(EvalValue::ScalarI64(raw_ret as i64))
+        }
+        FfiRetKind::F64 => Ok(EvalValue::Scalar(f64::from_bits(raw_ret))),
+    }
+}
+
 /// Process-shared Tier 0 concurrency runtime backing bounded MPMC channels (`0..64`),
-/// thread-per-core worker tasks (`1..=64`), shared Virtual FD table, and cross-thread
-/// `SysExit`/trap termination without deadlocks.
+/// thread-per-core worker tasks (`1..=64`), shared Virtual FD table, out-of-process FFI bridge,
+/// and cross-thread `SysExit`/trap termination without deadlocks.
 pub(crate) struct Tier0SharedRuntime {
     channels: [Option<Tier0Chan>; MAX_CHAN_SLOTS],
     tasks: [Tier0TaskSlot; MAX_LIVE_TASKS],
     fd_table: Arc<Tier0FdTable>,
+    ffi_meta: FfiMetadata,
+    ffi_bridge: Mutex<Option<Tier0FfiBridge>>,
     terminated: AtomicBool,
     termination: Mutex<Option<Tier0Termination>>,
 }
@@ -3824,10 +4381,13 @@ impl Tier0SharedRuntime {
                 }
             }
         }
+        let ffi_meta = program.decode_ffi_meta().unwrap_or_default();
         Self {
             channels,
             tasks: std::array::from_fn(|_| Tier0TaskSlot::new()),
             fd_table,
+            ffi_meta,
+            ffi_bridge: Mutex::new(None),
             terminated: AtomicBool::new(false),
             termination: Mutex::new(None),
         }
@@ -5778,8 +6338,32 @@ fn run_tier0_func_thread(
                         SysEvalOutcome::Terminated => FuncStepAction::Terminated,
                     }
                 }
-                Opcode::FfiBuf | Opcode::FfiCall => {
-                    return Err(ExecError::UnsupportedOpcode(frame.opcode));
+                Opcode::FfiBuf => {
+                    let val = eval_ffi_buf_tier0(frame, node_idx, &act.values, regions)?;
+                    let slot = act
+                        .values
+                        .get_mut(rel_pc)
+                        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                    *slot = val;
+                    act.pc += 1;
+                    FuncStepAction::Continue
+                }
+                Opcode::FfiCall => {
+                    let val = eval_ffi_call_tier0(
+                        frame,
+                        node_idx,
+                        &act.values,
+                        regions,
+                        &mut act.pending_call_args,
+                        shared_runtime,
+                    )?;
+                    let slot = act
+                        .values
+                        .get_mut(rel_pc)
+                        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                    *slot = val;
+                    act.pc += 1;
+                    FuncStepAction::Continue
                 }
                 Opcode::ChanSend
                 | Opcode::ChanTrySend
@@ -6674,8 +7258,28 @@ fn eval_structured_tier0_with_io<'a>(
                     }
                 }
             }
-            Opcode::FfiBuf | Opcode::FfiCall => {
-                return Err(ExecError::UnsupportedOpcode(frame.opcode));
+            Opcode::FfiBuf => {
+                let val = eval_ffi_buf_tier0(frame, node_idx, &values, &regions)?;
+                let slot = values
+                    .get_mut(pc)
+                    .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                *slot = val;
+                pc += 1;
+            }
+            Opcode::FfiCall => {
+                let val = eval_ffi_call_tier0(
+                    frame,
+                    node_idx,
+                    &values,
+                    &mut regions,
+                    &mut pending_call_args,
+                    &shared_runtime,
+                )?;
+                let slot = values
+                    .get_mut(pc)
+                    .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                *slot = val;
+                pc += 1;
             }
             Opcode::ChanSend
             | Opcode::ChanTrySend
@@ -9270,6 +9874,21 @@ fn summarize_eval_value(
                 sum_or_true_count: trues as f64,
                 nan_or_inf_count: 0,
                 sample_head,
+            }
+        }
+        EvalValue::FfiBuf(buf) => {
+            let elem_count = buf.slice.map_or(0, |(_off, len)| len);
+            NodeTraceEntry {
+                node_idx,
+                opcode,
+                is_live,
+                value_kind: "FfiBuf",
+                element_count: elem_count,
+                min_val: 0.0,
+                max_val: 0.0,
+                sum_or_true_count: 0.0,
+                nan_or_inf_count: 0,
+                sample_head: Vec::new(),
             }
         }
         EvalValue::Unused => NodeTraceEntry {

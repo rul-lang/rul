@@ -16,13 +16,14 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::bytecode::{
-    chan_block_bytes, columnar_func_frame_units, func_frame_units, ChanKind, ElemType, FuncSigInfo,
-    Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS,
-    ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
-    ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
-    COLUMNAR_MATH_TOTAL_SLOTS, MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_LIVE_TASKS, MAX_REGION_SLOTS,
-    MAX_STACK_UNITS, SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND,
-    SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
+    chan_block_bytes, columnar_func_frame_units, func_frame_units, ChanKind, ElemType, FfiBufMode,
+    FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, Opcode, ProofEntry, ProofRuleKind,
+    RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
+    ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
+    CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, COLUMNAR_MATH_TOTAL_SLOTS,
+    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
+    SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC,
+    SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
 };
 use crate::verifier::{verify_program, ValueShape, VerifiedSummary, VerifyDiagnostic};
 
@@ -196,12 +197,6 @@ pub fn compile_to_elf64_bytes(
     let t_ver = Instant::now();
     let summary = verify_program(program).map_err(AotError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
-
-    if program.has_any_ffi_op() || !program.ffi_meta.is_empty() {
-        return Err(AotError::UnsupportedGraph(
-            "FFI opcodes (FfiBuf/FfiCall) and Section 5c ffi_meta are not yet supported in AOT codegen",
-        ));
-    }
 
     let t_cg = Instant::now();
     if program.uses_structured_control_or_locals() {
@@ -902,7 +897,7 @@ pub fn compile_rl_to_executable(
     {
         let mut file = File::create(&tmp_path).map_err(AotError::Io)?;
         file.write_all(&elf_bytes).map_err(AotError::Io)?;
-        file.sync_all().map_err(AotError::Io)?;
+        file.flush().map_err(AotError::Io)?;
     }
     let perms = fs::Permissions::from_mode(0o755);
     fs::set_permissions(&tmp_path, perms).map_err(AotError::Io)?;
@@ -947,7 +942,7 @@ pub fn run_compiled_executable(
     let output = loop {
         match Command::new(exe_ref).arg(data_ref).output() {
             Ok(out) => break out,
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 32 => {
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }
@@ -1001,7 +996,7 @@ pub fn run_compiled_structured_executable(
             .spawn()
         {
             Ok(child) => break child,
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 32 => {
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }
@@ -1123,7 +1118,7 @@ pub fn run_compiled_executable_with_io(
 
         match cmd.spawn() {
             Ok(child) => break child,
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 64 => {
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }
@@ -1450,6 +1445,7 @@ struct AotDispatchTables {
     task_table_offset: u64,
     has_task_table: bool,
     total_chan_bytes: u64,
+    ffi_meta: FfiMetadata,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1479,6 +1475,7 @@ struct AotPatchLists {
     rodata_patches: Vec<(usize, u32)>,
     worker_trampoline_patches: Vec<usize>,
     stub_patches: Vec<(usize, RuntimeStubKind)>,
+    got_patches: Vec<(usize, u16)>,
 }
 
 fn emit_call_runtime_stub(out: &mut Vec<u8>, patches: &mut AotPatchLists, kind: RuntimeStubKind) {
@@ -1494,6 +1491,7 @@ struct ScProgramFlags {
     has_chan_bind_eventfd: bool,
     has_any_task_op: bool,
     has_task_spawn_or_join: bool,
+    has_any_ffi_op: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
 }
@@ -1511,6 +1509,7 @@ impl ScProgramFlags {
         let mut has_chan_bind_eventfd = false;
         let mut has_any_task_op = false;
         let mut has_task_spawn_or_join = false;
+        let mut has_any_ffi_op = !program.ffi_meta.is_empty();
         let mut needs_path_scratch = false;
         let mut needs_vfd_table = false;
 
@@ -1571,6 +1570,9 @@ impl ScProgramFlags {
                     has_task_spawn_or_join = true;
                 }
             }
+            if op.is_ffi_op() {
+                has_any_ffi_op = true;
+            }
         }
         if func_mode && depth != 0 {
             return Err(AotError::UnsupportedGraph("unclosed Func scope in AOT"));
@@ -1589,6 +1591,7 @@ impl ScProgramFlags {
                 has_chan_bind_eventfd,
                 has_any_task_op,
                 has_task_spawn_or_join,
+                has_any_ffi_op,
                 needs_path_scratch,
                 needs_vfd_table,
             },
@@ -1602,6 +1605,7 @@ struct ScUnitScratch {
     has_any_chan_op: bool,
     has_chan_bind_eventfd: bool,
     has_any_task_op: bool,
+    has_any_ffi_op: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
     nodes: Vec<ScNodeInfo>,
@@ -1625,6 +1629,7 @@ impl ScUnitScratch {
             has_any_chan_op: flags.has_any_chan_op,
             has_chan_bind_eventfd: flags.has_chan_bind_eventfd,
             has_any_task_op: flags.has_any_task_op,
+            has_any_ffi_op: flags.has_any_ffi_op,
             needs_path_scratch: flags.needs_path_scratch,
             needs_vfd_table: flags.needs_vfd_table,
             nodes: Vec::new(),
@@ -1647,6 +1652,7 @@ impl ScUnitScratch {
         self.has_any_chan_op = flags.has_any_chan_op;
         self.has_chan_bind_eventfd = flags.has_chan_bind_eventfd;
         self.has_any_task_op = flags.has_any_task_op;
+        self.has_any_ffi_op = flags.has_any_ffi_op;
         self.needs_path_scratch = flags.needs_path_scratch;
         self.needs_vfd_table = flags.needs_vfd_table;
     }
@@ -1805,6 +1811,7 @@ struct ScalarElfLayout {
     code_offset: usize,
     text_end_offset: usize,
     rodata_segment: Option<(u64, u64)>,
+    headers_written: bool,
     avx2_vectorized: bool,
 }
 
@@ -1840,19 +1847,22 @@ fn compile_structured_to_elf64_bytes(
         code_offset,
         text_end_offset,
         rodata_segment,
+        headers_written,
         avx2_vectorized,
     } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans)?;
     let total_elf_size = elf.len();
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
-    let mut hdr = Vec::with_capacity(code_offset);
-    write_elf64_headers_ex(
-        &mut hdr,
-        code_offset,
-        text_end_offset as u64,
-        rodata_segment,
-    );
-    if let Some(dst) = elf.get_mut(..code_offset) {
-        dst.copy_from_slice(&hdr);
+    if !headers_written {
+        let mut hdr = Vec::with_capacity(code_offset);
+        write_elf64_headers_ex(
+            &mut hdr,
+            code_offset,
+            text_end_offset as u64,
+            rodata_segment,
+        );
+        if let Some(dst) = elf.get_mut(..code_offset) {
+            dst.copy_from_slice(&hdr);
+        }
     }
 
     let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -8627,7 +8637,47 @@ fn sc_analyze_unit(
                     scratch,
                 );
             }
-            Opcode::FfiBuf | Opcode::FfiCall => {}
+            Opcode::FfiBuf => {
+                let (off_node, len_node) = frame.decode_u16_pair();
+                record_use(scratch, off_node as usize, idx);
+                record_use(scratch, len_node as usize, idx);
+                if let Some(info) = scratch.nodes.get_mut(idx) {
+                    info.set_elem(ElemType::I64);
+                }
+                scratch.barrier_positions.push(idx_u32);
+            }
+            Opcode::FfiCall => {
+                let (_ffi_id_raw, arg0_raw) = frame.decode_in_a_u16_pair();
+                let (arg1_raw, arg2_raw) = frame.decode_u16_pair();
+                let sentinel = u32::from(CALL_ARG_SENTINEL);
+                if arg0_raw != sentinel {
+                    record_use(scratch, arg0_raw as usize, idx);
+                }
+                if arg1_raw != sentinel {
+                    record_use(scratch, arg1_raw as usize, idx);
+                }
+                if arg2_raw != sentinel {
+                    record_use(scratch, arg2_raw as usize, idx);
+                }
+                if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                    let arg3_raw = raw_a & 0xFFFF;
+                    let arg4_raw = raw_a >> 16;
+                    let arg5_raw = raw_b & 0xFFFF;
+                    if arg3_raw != sentinel {
+                        record_use(scratch, arg3_raw as usize, idx);
+                    }
+                    if arg4_raw != sentinel {
+                        record_use(scratch, arg4_raw as usize, idx);
+                    }
+                    if arg5_raw != sentinel {
+                        record_use(scratch, arg5_raw as usize, idx);
+                    }
+                }
+                if let Some(info) = scratch.nodes.get_mut(idx) {
+                    info.set_elem(frame.type_lane.elem);
+                }
+                scratch.barrier_positions.push(idx_u32);
+            }
             Opcode::ArenaInput
             | Opcode::ArenaSlice
             | Opcode::ArenaMutate
@@ -10172,6 +10222,7 @@ fn sc_emit_unit(
             || scratch.has_any_sys_op
             || scratch.has_any_chan_op
             || scratch.has_any_task_op
+            || scratch.has_any_ffi_op
             || tables.total_chan_bytes > 0;
         if map_r15 {
             // Preserve original `_start` rsp before stack alignment for SysArgc/SysArgv.
@@ -10210,6 +10261,7 @@ fn sc_emit_unit(
     let body_rodata_patch_start = patches.rodata_patches.len();
     let body_worker_trampoline_patch_start = patches.worker_trampoline_patches.len();
     let body_stub_patch_start = patches.stub_patches.len();
+    let body_got_patch_start = patches.got_patches.len();
     let mut pending_call_args: Option<(u32, u32)> = None;
 
     {
@@ -12233,10 +12285,98 @@ fn sc_emit_unit(
                     )?;
                     continue;
                 }
-                Opcode::FfiBuf | Opcode::FfiCall => {
-                    return Err(AotError::UnsupportedGraph(
-                        "FFI opcodes (FfiBuf/FfiCall) are not yet supported in AOT codegen",
-                    ));
+                Opcode::FfiBuf => {
+                    let (slot_raw, mode_raw) = frame.decode_in_a_u16_pair();
+                    let (off_node, len_node) = frame.decode_u16_pair();
+                    let mode = u16::try_from(mode_raw)
+                        .ok()
+                        .and_then(FfiBufMode::from_u16)
+                        .ok_or(AotError::UnsupportedGraph("invalid FfiBuf mode in AOT"))?;
+                    let slot = slot_raw as usize;
+                    let decl = regions
+                        .get(slot)
+                        .and_then(|d| *d)
+                        .ok_or(AotError::UnsupportedGraph("undeclared FfiBuf region slot"))?;
+                    let off_home = scratch.get_home(off_node as usize, unit_nodes);
+                    let len_home = scratch.get_home(len_node as usize, unit_nodes);
+                    emit_sc_ffi_buf(
+                        out,
+                        slot,
+                        decl.elem,
+                        mode,
+                        off_home,
+                        len_home,
+                        spill_base_slot,
+                    )?;
+                    alloc.expire_at(idx, scratch);
+                    if uc > 0 {
+                        let dst = alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch);
+                        emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    }
+                    continue;
+                }
+                Opcode::FfiCall => {
+                    let (ffi_id_raw, arg0_raw) = frame.decode_in_a_u16_pair();
+                    let (arg1_raw, arg2_raw) = frame.decode_u16_pair();
+                    let imp = tables
+                        .ffi_meta
+                        .imports
+                        .get(ffi_id_raw as usize)
+                        .ok_or(AotError::UnsupportedGraph("unknown FfiCall import id"))?;
+                    let sentinel = u32::from(CALL_ARG_SENTINEL);
+                    let mut arg_homes: [Option<ScHome>; 6] = [None; 6];
+                    if arg0_raw != sentinel {
+                        arg_homes[0] = Some(scratch.get_home(arg0_raw as usize, unit_nodes));
+                    }
+                    if arg1_raw != sentinel {
+                        arg_homes[1] = Some(scratch.get_home(arg1_raw as usize, unit_nodes));
+                    }
+                    if arg2_raw != sentinel {
+                        arg_homes[2] = Some(scratch.get_home(arg2_raw as usize, unit_nodes));
+                    }
+                    if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                        let arg3_raw = raw_a & 0xFFFF;
+                        let arg4_raw = raw_a >> 16;
+                        let arg5_raw = raw_b & 0xFFFF;
+                        if arg3_raw != sentinel {
+                            arg_homes[3] = Some(scratch.get_home(arg3_raw as usize, unit_nodes));
+                        }
+                        if arg4_raw != sentinel {
+                            arg_homes[4] = Some(scratch.get_home(arg4_raw as usize, unit_nodes));
+                        }
+                        if arg5_raw != sentinel {
+                            arg_homes[5] = Some(scratch.get_home(arg5_raw as usize, unit_nodes));
+                        }
+                    }
+                    let ffi_id_u16 = u16::try_from(ffi_id_raw)
+                        .map_err(|_e| AotError::UnsupportedGraph("FfiCall id exceeds u16"))?;
+                    emit_sc_ffi_call(out, ffi_id_u16, imp, &arg_homes, spill_base_slot, patches)?;
+                    alloc.expire_at(idx, scratch);
+                    if uc > 0 {
+                        let ret_elem = match imp.ret {
+                            FfiRetKind::Void | FfiRetKind::I64 => ElemType::I64,
+                            FfiRetKind::F64 => ElemType::F64,
+                        };
+                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                            .unwrap_or_else(|| {
+                                alloc.alloc_home(idx, ret_elem, eff_lu, spans_bar, scratch)
+                            });
+                        match imp.ret {
+                            FfiRetKind::Void => {
+                                out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+                                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                            }
+                            FfiRetKind::I64 => {
+                                emit_store_gpr_into_home(out, dst, REG_RAX, spill_base_slot);
+                            }
+                            FfiRetKind::F64 => {
+                                emit_store_xmm_into_home(out, dst, 0, spill_base_slot);
+                            }
+                        }
+                        scratch.set_home(idx, dst)?;
+                    }
+                    continue;
                 }
                 Opcode::ArenaInput
                 | Opcode::ArenaSlice
@@ -12420,6 +12560,11 @@ fn sc_emit_unit(
                 *patch_pos = patch_pos.saturating_add(body_base);
             }
         }
+        if let Some(slice) = patches.got_patches.get_mut(body_got_patch_start..) {
+            for (patch_pos, _) in slice {
+                *patch_pos = patch_pos.saturating_add(body_base);
+            }
+        }
         scratch.fn_body = fn_body_buf;
     } else {
         scratch.fn_body = fn_body_buf;
@@ -12463,13 +12608,27 @@ fn emit_x86_64_scalar_control_flow(
     let node_count = program.nodes.len();
     let func_mode = flags.func_mode;
     let has_const_data = !program.const_data.is_empty();
-    let code_offset = if has_const_data {
+    let ffi_meta = program
+        .decode_ffi_meta()
+        .map_err(|_e| AotError::UnsupportedGraph("invalid Section 5c ffi_meta"))?;
+    let dyn_prep = if program.ffi_meta.is_empty() {
+        None
+    } else {
+        Some(prepare_dynamic_elf64_prefix(&ffi_meta, has_const_data)?)
+    };
+    let code_offset = if let Some(ref prep) = dyn_prep {
+        prep.code_offset
+    } else if has_const_data {
         ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
     } else {
         ELF_CODE_OFFSET
     };
     let mut code: Vec<u8> = Vec::with_capacity(code_offset + 512 + node_count.saturating_mul(8));
-    code.resize(code_offset, 0);
+    if let Some(ref prep) = dyn_prep {
+        code.extend_from_slice(&prep.prefix_bytes);
+    } else {
+        code.resize(code_offset, 0);
+    }
 
     let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
     let mut raw_chans: [Option<crate::bytecode::ChanDeclInfo>; MAX_CHAN_SLOTS] =
@@ -12650,6 +12809,7 @@ fn emit_x86_64_scalar_control_flow(
         task_table_offset,
         has_task_table,
         total_chan_bytes,
+        ffi_meta,
     };
 
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
@@ -12659,6 +12819,7 @@ fn emit_x86_64_scalar_control_flow(
         rodata_patches: Vec::new(),
         worker_trampoline_patches: Vec::new(),
         stub_patches: Vec::new(),
+        got_patches: Vec::new(),
     };
     thread_local! {
         static SC_SCRATCH_TLS: std::cell::RefCell<Option<ScUnitScratch>> =
@@ -13038,11 +13199,25 @@ fn emit_x86_64_scalar_control_flow(
         None
     };
 
+    let headers_written = if let Some(ref prep) = dyn_prep {
+        finalize_dynamic_elf64(
+            &mut code,
+            prep,
+            text_end_offset,
+            rodata_segment,
+            &patches.got_patches,
+        )?;
+        true
+    } else {
+        false
+    };
+
     Ok(ScalarElfLayout {
         elf: code,
         code_offset,
         text_end_offset,
         rodata_segment,
+        headers_written,
         avx2_vectorized: any_avx2_vectorized,
     })
 }
@@ -17171,6 +17346,897 @@ fn write_elf64_headers_ex(
         buf.extend_from_slice(&rodata_len.to_le_bytes()); // p_memsz
         buf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align = 4096
     }
+}
+
+const ELF_INTERP_PATH: &[u8] = b"/lib64/ld-linux-x86-64.so.2\0";
+const SYSV_INT_ARG_GPRS: [u8; 6] = [REG_RDI, REG_RSI, REG_RDX, REG_RCX, REG_R8, REG_R9];
+
+struct DynamicElfPrep {
+    phnum: u16,
+    interp_off: usize,
+    hash_off: usize,
+    dynsym_off: usize,
+    dynstr_off: usize,
+    dynstr_sz: usize,
+    rela_off: usize,
+    rela_count: usize,
+    code_offset: usize,
+    lib_str_offs: Vec<u64>,
+    prefix_bytes: Vec<u8>,
+}
+
+struct Elf64PhdrSpec {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+fn push_elf64_phdr(buf: &mut Vec<u8>, spec: Elf64PhdrSpec) {
+    buf.extend_from_slice(&spec.p_type.to_le_bytes());
+    buf.extend_from_slice(&spec.p_flags.to_le_bytes());
+    buf.extend_from_slice(&spec.p_offset.to_le_bytes());
+    buf.extend_from_slice(&spec.p_vaddr.to_le_bytes());
+    buf.extend_from_slice(&spec.p_vaddr.to_le_bytes());
+    buf.extend_from_slice(&spec.p_filesz.to_le_bytes());
+    buf.extend_from_slice(&spec.p_memsz.to_le_bytes());
+    buf.extend_from_slice(&spec.p_align.to_le_bytes());
+}
+
+fn push_elf64_dyn(buf: &mut Vec<u8>, tag: u64, val: u64) {
+    buf.extend_from_slice(&tag.to_le_bytes());
+    buf.extend_from_slice(&val.to_le_bytes());
+}
+
+/// Builds the read-only dynamic ELF64 prefix (`Ehdr` + `Phdrs` placeholder + `.interp` + SysV `.hash`
+/// + `.dynsym` + `.dynstr` + `.rela.dyn` placeholder) padded to a 16-byte-aligned `code_offset`.
+fn prepare_dynamic_elf64_prefix(
+    ffi_meta: &FfiMetadata,
+    has_const_data: bool,
+) -> Result<DynamicElfPrep, AotError> {
+    // Phdrs: PT_PHDR, PT_INTERP, PT_LOAD(RX), [PT_LOAD(R rodata)], PT_LOAD(RW dyn+got), PT_DYNAMIC, PT_GNU_STACK
+    let phnum: u16 = if has_const_data { 7 } else { 6 };
+    let hdr_bytes = ELF_EHDR_SIZE.saturating_add(usize::from(phnum).saturating_mul(ELF_PHDR_SIZE));
+    let mut prefix = vec![0u8; hdr_bytes];
+
+    // 1. `.interp`
+    let interp_off = prefix.len();
+    prefix.extend_from_slice(ELF_INTERP_PATH);
+
+    // 2. SysV `.hash` (4-byte aligned): nbucket=1, nchain=M+1, bucket[0]=0, chain[0..M+1]=0.
+    while (prefix.len() & 3) != 0 {
+        prefix.push(0);
+    }
+    let hash_off = prefix.len();
+    let import_count = ffi_meta.imports.len();
+    let nchain = u32::try_from(import_count.saturating_add(1))
+        .map_err(|_e| AotError::UnsupportedGraph("FFI import count exceeds u32"))?;
+    prefix.extend_from_slice(&1u32.to_le_bytes()); // nbucket = 1
+    prefix.extend_from_slice(&nchain.to_le_bytes()); // nchain = M + 1
+    prefix.extend_from_slice(&0u32.to_le_bytes()); // bucket[0] = 0
+    for _ in 0..nchain {
+        prefix.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    // 3. Build `.dynstr` in memory first to collect string offsets for `.dynsym` and `DT_NEEDED`.
+    let mut dynstr: Vec<u8> = Vec::with_capacity(256);
+    dynstr.push(0); // mandatory empty string at offset 0
+    let mut lib_str_offs = Vec::with_capacity(ffi_meta.libs.len());
+    for lib in &ffi_meta.libs {
+        let off = u64::try_from(dynstr.len())
+            .map_err(|_e| AotError::UnsupportedGraph(".dynstr overflow"))?;
+        lib_str_offs.push(off);
+        dynstr.extend_from_slice(lib.as_bytes());
+        dynstr.push(0);
+    }
+    let mut sym_str_offs = Vec::with_capacity(import_count);
+    for imp in &ffi_meta.imports {
+        let off = u32::try_from(dynstr.len())
+            .map_err(|_e| AotError::UnsupportedGraph(".dynstr overflow"))?;
+        sym_str_offs.push(off);
+        dynstr.extend_from_slice(imp.sym.as_bytes());
+        dynstr.push(0);
+    }
+
+    // 4. `.dynsym` (8-byte aligned): Elf64_Sym[0] (null) + Elf64_Sym[1..=M] (STB_GLOBAL|STT_FUNC, SHN_UNDEF).
+    while (prefix.len() & 7) != 0 {
+        prefix.push(0);
+    }
+    let dynsym_off = prefix.len();
+    prefix.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+    for &st_name in &sym_str_offs {
+        prefix.extend_from_slice(&st_name.to_le_bytes()); // st_name (u32)
+        prefix.push(0x12); // st_info = (STB_GLOBAL=1 << 4) | STT_FUNC=2
+        prefix.push(0x00); // st_other = STV_DEFAULT
+        prefix.extend_from_slice(&0u16.to_le_bytes()); // st_shndx = SHN_UNDEF
+        prefix.extend_from_slice(&0u64.to_le_bytes()); // st_value = 0
+        prefix.extend_from_slice(&0u64.to_le_bytes()); // st_size = 0
+    }
+
+    // 5. `.dynstr`
+    let dynstr_off = prefix.len();
+    let dynstr_sz = dynstr.len();
+    prefix.extend_from_slice(&dynstr);
+
+    // 6. `.rela.dyn` (8-byte aligned): M x Elf64_Rela with R_X86_64_GLOB_DAT (6); r_offset patched on finalize.
+    while (prefix.len() & 7) != 0 {
+        prefix.push(0);
+    }
+    let rela_off = prefix.len();
+    for k in 0..import_count {
+        let sym_idx = u64::try_from(k.saturating_add(1))
+            .map_err(|_e| AotError::UnsupportedGraph("FFI symbol index overflow"))?;
+        let r_info = (sym_idx << 32) | 6u64; // R_X86_64_GLOB_DAT = 6
+        prefix.extend_from_slice(&0u64.to_le_bytes()); // r_offset (patched on finalize)
+        prefix.extend_from_slice(&r_info.to_le_bytes()); // r_info
+        prefix.extend_from_slice(&0i64.to_le_bytes()); // r_addend = 0
+    }
+
+    // 7. Pad to 16-byte-aligned `_start` entry point (`code_offset`).
+    while (prefix.len() & 15) != 0 {
+        prefix.push(0);
+    }
+    let code_offset = prefix.len();
+
+    Ok(DynamicElfPrep {
+        phnum,
+        interp_off,
+        hash_off,
+        dynsym_off,
+        dynstr_off,
+        dynstr_sz,
+        rela_off,
+        rela_count: import_count,
+        code_offset,
+        lib_str_offs,
+        prefix_bytes: prefix,
+    })
+}
+
+/// Appends the page-aligned RW `.dynamic` + `.got` segment, patches `.rela.dyn` GOT offsets and
+/// `.text` `call [rip + got_disp32]` sites, and writes `Elf64_Ehdr` + dynamic `Elf64_Phdr`s.
+fn finalize_dynamic_elf64(
+    elf: &mut Vec<u8>,
+    prep: &DynamicElfPrep,
+    text_end_offset: usize,
+    rodata_segment: Option<(u64, u64)>,
+    got_patches: &[(usize, u16)],
+) -> Result<(), AotError> {
+    let rw_file_offset = usize::try_from(align_up_4096(elf.len() as u64))
+        .map_err(|_e| AotError::UnsupportedGraph("dynamic RW segment offset overflow"))?;
+    elf.resize(rw_file_offset, 0);
+    let rw_vaddr = ELF_BASE_VADDR.saturating_add(rw_file_offset as u64);
+
+    // 1. `.dynamic` table
+    let dyn_start = elf.len();
+    for &lib_off in &prep.lib_str_offs {
+        push_elf64_dyn(elf, 1, lib_off); // DT_NEEDED = 1
+    }
+    push_elf64_dyn(elf, 4, ELF_BASE_VADDR.saturating_add(prep.hash_off as u64)); // DT_HASH = 4
+    push_elf64_dyn(
+        elf,
+        5,
+        ELF_BASE_VADDR.saturating_add(prep.dynstr_off as u64),
+    ); // DT_STRTAB = 5
+    push_elf64_dyn(
+        elf,
+        6,
+        ELF_BASE_VADDR.saturating_add(prep.dynsym_off as u64),
+    ); // DT_SYMTAB = 6
+    push_elf64_dyn(elf, 10, prep.dynstr_sz as u64); // DT_STRSZ = 10
+    push_elf64_dyn(elf, 11, 24); // DT_SYMENT = 11
+    if prep.rela_count > 0 {
+        push_elf64_dyn(elf, 7, ELF_BASE_VADDR.saturating_add(prep.rela_off as u64)); // DT_RELA = 7
+        push_elf64_dyn(elf, 8, (prep.rela_count.saturating_mul(24)) as u64); // DT_RELASZ = 8
+        push_elf64_dyn(elf, 9, 24); // DT_RELAENT = 9
+    }
+    push_elf64_dyn(elf, 0, 0); // DT_NULL = 0
+    let dyn_bytes = elf.len().saturating_sub(dyn_start);
+
+    // 2. `.got` (`M * 8` zeroed bytes; populated by `ld-linux-x86-64.so.2` via `R_X86_64_GLOB_DAT`)
+    let got_file_offset = elf.len();
+    let got_vaddr = ELF_BASE_VADDR.saturating_add(got_file_offset as u64);
+    elf.resize(
+        got_file_offset.saturating_add(prep.rela_count.saturating_mul(8)),
+        0,
+    );
+    let rw_total_bytes = elf.len().saturating_sub(rw_file_offset);
+
+    // 3. Patch `.rela.dyn` `r_offset` entries to point to each `.got` slot's virtual address.
+    for k in 0..prep.rela_count {
+        let entry_off = prep.rela_off.saturating_add(k.saturating_mul(24));
+        let slot_vaddr = got_vaddr.saturating_add((k.saturating_mul(8)) as u64);
+        let dst = elf
+            .get_mut(entry_off..entry_off.saturating_add(8))
+            .ok_or(AotError::UnsupportedGraph(".rela.dyn patch out of bounds"))?;
+        dst.copy_from_slice(&slot_vaddr.to_le_bytes());
+    }
+
+    // 4. Patch all `call qword ptr [rip + disp32]` sites in `.text` to their `.got[ffi_id]` slot.
+    for &(patch_pos, ffi_id) in got_patches {
+        let idx = usize::from(ffi_id);
+        if idx >= prep.rela_count {
+            return Err(AotError::UnsupportedGraph("GOT patch ffi_id out of range"));
+        }
+        let target_pos = got_file_offset.saturating_add(idx.saturating_mul(8));
+        patch_rel32(elf, patch_pos, target_pos)?;
+    }
+
+    // 5. Write `Elf64_Ehdr` + dynamic `Elf64_Phdr`s into `elf[..hdr_len]`.
+    let hdr_len =
+        ELF_EHDR_SIZE.saturating_add(usize::from(prep.phnum).saturating_mul(ELF_PHDR_SIZE));
+    let mut hdr = Vec::with_capacity(hdr_len);
+    let entry_vaddr = ELF_BASE_VADDR.saturating_add(prep.code_offset as u64);
+    hdr.extend_from_slice(&[
+        0x7F, b'E', b'L', b'F', // Magic
+        2,    // EI_CLASS = ELFCLASS64
+        1,    // EI_DATA = ELFDATA2LSB
+        1,    // EI_VERSION = EV_CURRENT
+        0,    // EI_OSABI = ELFOSABI_NONE
+        0, 0, 0, 0, 0, 0, 0, 0, // EI_PAD
+    ]);
+    hdr.extend_from_slice(&2u16.to_le_bytes()); // e_type = ET_EXEC (2)
+    hdr.extend_from_slice(&0x3Eu16.to_le_bytes()); // e_machine = EM_X86_64 (62)
+    hdr.extend_from_slice(&1u32.to_le_bytes()); // e_version = EV_CURRENT (1)
+    hdr.extend_from_slice(&entry_vaddr.to_le_bytes()); // e_entry
+    hdr.extend_from_slice(&(ELF_EHDR_SIZE as u64).to_le_bytes()); // e_phoff = 64
+    hdr.extend_from_slice(&0u64.to_le_bytes()); // e_shoff = 0
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // e_flags = 0
+    hdr.extend_from_slice(&(ELF_EHDR_SIZE as u16).to_le_bytes()); // e_ehsize = 64
+    hdr.extend_from_slice(&(ELF_PHDR_SIZE as u16).to_le_bytes()); // e_phentsize = 56
+    hdr.extend_from_slice(&prep.phnum.to_le_bytes()); // e_phnum
+    hdr.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize = 0
+    hdr.extend_from_slice(&0u16.to_le_bytes()); // e_shnum = 0
+    hdr.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx = 0
+
+    let phdr_table_bytes = (usize::from(prep.phnum).saturating_mul(ELF_PHDR_SIZE)) as u64;
+    // Phdr 0: PT_PHDR (6)
+    push_elf64_phdr(
+        &mut hdr,
+        Elf64PhdrSpec {
+            p_type: 6,
+            p_flags: 4,
+            p_offset: ELF_EHDR_SIZE as u64,
+            p_vaddr: ELF_BASE_VADDR.saturating_add(ELF_EHDR_SIZE as u64),
+            p_filesz: phdr_table_bytes,
+            p_memsz: phdr_table_bytes,
+            p_align: 8,
+        },
+    );
+    // Phdr 1: PT_INTERP (3)
+    push_elf64_phdr(
+        &mut hdr,
+        Elf64PhdrSpec {
+            p_type: 3,
+            p_flags: 4,
+            p_offset: prep.interp_off as u64,
+            p_vaddr: ELF_BASE_VADDR.saturating_add(prep.interp_off as u64),
+            p_filesz: ELF_INTERP_PATH.len() as u64,
+            p_memsz: ELF_INTERP_PATH.len() as u64,
+            p_align: 1,
+        },
+    );
+    // Phdr 2: PT_LOAD RX (headers + .interp + dynamic tables + .text)
+    push_elf64_phdr(
+        &mut hdr,
+        Elf64PhdrSpec {
+            p_type: 1,
+            p_flags: 5,
+            p_offset: 0,
+            p_vaddr: ELF_BASE_VADDR,
+            p_filesz: text_end_offset as u64,
+            p_memsz: text_end_offset as u64,
+            p_align: 0x1000,
+        },
+    );
+    // Optional Phdr 3: PT_LOAD R (const_data)
+    if let Some((rodata_offset, rodata_len)) = rodata_segment {
+        push_elf64_phdr(
+            &mut hdr,
+            Elf64PhdrSpec {
+                p_type: 1,
+                p_flags: 4,
+                p_offset: rodata_offset,
+                p_vaddr: ELF_BASE_VADDR.saturating_add(rodata_offset),
+                p_filesz: rodata_len,
+                p_memsz: rodata_len,
+                p_align: 0x1000,
+            },
+        );
+    }
+    // PT_LOAD RW (.dynamic + .got)
+    push_elf64_phdr(
+        &mut hdr,
+        Elf64PhdrSpec {
+            p_type: 1,
+            p_flags: 6,
+            p_offset: rw_file_offset as u64,
+            p_vaddr: rw_vaddr,
+            p_filesz: rw_total_bytes as u64,
+            p_memsz: rw_total_bytes as u64,
+            p_align: 0x1000,
+        },
+    );
+    // PT_DYNAMIC (2)
+    push_elf64_phdr(
+        &mut hdr,
+        Elf64PhdrSpec {
+            p_type: 2,
+            p_flags: 6,
+            p_offset: rw_file_offset as u64,
+            p_vaddr: rw_vaddr,
+            p_filesz: dyn_bytes as u64,
+            p_memsz: dyn_bytes as u64,
+            p_align: 8,
+        },
+    );
+    // PT_GNU_STACK (0x6474_E551), non-executable RW stack
+    push_elf64_phdr(
+        &mut hdr,
+        Elf64PhdrSpec {
+            p_type: 0x6474_E551,
+            p_flags: 6,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: 0,
+            p_memsz: 0,
+            p_align: 16,
+        },
+    );
+
+    let dst = elf
+        .get_mut(..hdr_len)
+        .ok_or(AotError::UnsupportedGraph("dynamic ELF header slice OOB"))?;
+    dst.copy_from_slice(&hdr);
+    Ok(())
+}
+
+/// Emits bounds- and NUL-checked `FfiBuf` lowering into `REG_RAX` (the raw C pointer or `0` for
+/// the explicit `off == -1 && len == 0` `NULL` sentinel on `PtrRo`/`PtrMut`).
+///
+/// Only clobbers caller-saved registers (`rax, rdi, rsi, rdx, rcx, r11`); preserves all Rul
+/// callee-saved registers (`rbx, rbp, r12, r13, r14, r15, r8, r9, r10`).
+fn emit_sc_ffi_buf(
+    out: &mut Vec<u8>,
+    slot: usize,
+    elem: ElemType,
+    mode: FfiBufMode,
+    off_home: ScHome,
+    len_home: ScHome,
+    spill_base_slot: u32,
+) -> Result<(), AotError> {
+    // Stage `off` into `[r15 + SC_SYS_ARG0_OFF]`, then load `len` -> `rsi` and `off` -> `rdi`
+    // so arbitrary source homes (`Gpr(RSI)`/`Gpr(RDI)`/etc.) never alias.
+    emit_load_home_into_gpr(out, REG_RAX, off_home, spill_base_slot);
+    emit_store_r15_reg(out, REG_RAX, SC_SYS_ARG0_OFF);
+    emit_load_home_into_gpr(out, REG_RSI, len_home, spill_base_slot);
+    emit_load_reg_r15(out, REG_RDI, SC_SYS_ARG0_OFF);
+
+    let mut trap_patches: Vec<usize> = Vec::new();
+    let mut done_patches: Vec<usize> = Vec::new();
+
+    if mode != FfiBufMode::PtrNul {
+        // Explicit C NULL sentinel: `off == -1 && len == 0` -> `rax = 0`.
+        out.extend_from_slice(&[0x48, 0x83, 0xFF, 0xFF]); // cmp rdi, -1
+        out.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne not_null
+        let not_null_patch = out.len() - 4;
+        out.extend_from_slice(&[0x48, 0x85, 0xF6]); // test rsi, rsi
+        out.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne trap_71
+        trap_patches.push(out.len() - 4);
+        out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        out.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp done
+        done_patches.push(out.len() - 4);
+        let not_null_pos = out.len();
+        patch_rel32(out, not_null_patch, not_null_pos)?;
+    }
+
+    // Require `off >= 0` and `len >= 0`.
+    out.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x88, 0, 0, 0, 0]); // test rdi, rdi; js trap_71
+    trap_patches.push(out.len() - 4);
+    out.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x88, 0, 0, 0, 0]); // test rsi, rsi; js trap_71
+    trap_patches.push(out.len() - 4);
+
+    // Load `rcx = region.base`, `rdx = region.len` (element count).
+    let off_base = sc_region_off(slot, 0);
+    let off_len = sc_region_off(slot, 8);
+    emit_load_reg_r15(out, REG_RCX, off_base);
+    emit_load_reg_r15(out, REG_RDX, off_len);
+
+    // Check `off + len` does not overflow u64 and `off + len <= region.len`.
+    emit_mov_gpr_gpr(out, REG_R11, REG_RDI);
+    emit_alu64_rr(out, 0x03, REG_R11, REG_RSI); // add r11, rsi
+    out.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jc trap_71
+    trap_patches.push(out.len() - 4);
+    emit_alu64_rr(out, 0x3B, REG_R11, REG_RDX); // cmp r11, rdx
+    out.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja trap_71
+    trap_patches.push(out.len() - 4);
+
+    if mode == FfiBufMode::PtrNul {
+        // PtrNul requires `len >= 1`, `region[off + len - 1] == 0`, and no interior NUL in `region[off .. off + len - 1]`.
+        out.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test rsi, rsi; jz trap_71
+        trap_patches.push(out.len() - 4);
+        // rdx = base + off (slice start)
+        emit_mov_gpr_gpr(out, REG_RDX, REG_RCX);
+        emit_alu64_rr(out, 0x03, REG_RDX, REG_RDI);
+        // r11 = len - 1
+        emit_lea_reg_disp(out, REG_R11, REG_RSI, -1);
+        // cmp byte ptr [rdx + r11], 0; jne trap_71
+        out.extend_from_slice(&[0x42, 0x80, 0x3C, 0x1A, 0x00, 0x0F, 0x85, 0, 0, 0, 0]);
+        trap_patches.push(out.len() - 4);
+        // Check interior bytes [rdx + 0 .. r11) != 0
+        out.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+        let loop_pos = out.len();
+        emit_alu64_rr(out, 0x3B, REG_RCX, REG_R11); // cmp rcx, r11
+        out.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae ptr_nul_ok
+        let ok_patch = out.len() - 4;
+        // cmp byte ptr [rdx + rcx], 0; je trap_71
+        out.extend_from_slice(&[0x80, 0x3C, 0x0A, 0x00, 0x0F, 0x84, 0, 0, 0, 0]);
+        trap_patches.push(out.len() - 4);
+        out.extend_from_slice(&[0x48, 0xFF, 0xC1, 0xE9, 0, 0, 0, 0]); // inc rcx; jmp loop_pos
+        let back_patch = out.len() - 4;
+        patch_rel32(out, back_patch, loop_pos)?;
+        let ok_pos = out.len();
+        patch_rel32(out, ok_patch, ok_pos)?;
+        emit_mov_gpr_gpr(out, REG_RAX, REG_RDX);
+        out.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp done
+        done_patches.push(out.len() - 4);
+    } else {
+        // Non-NULL slice for PtrRo / PtrMut. If base == 0 (only possible when len == 0 && region.len == 0),
+        // return a valid mapped non-NULL 8-byte-aligned address (`r15 + SC_SCRATCH_IO_OFF`) so C never sees NULL.
+        out.extend_from_slice(&[0x48, 0x85, 0xC9, 0x0F, 0x85, 0, 0, 0, 0]); // test rcx, rcx; jnz has_base
+        let has_base_patch = out.len() - 4;
+        emit_lea_r15_disp(out, REG_RAX, SC_SCRATCH_IO_OFF);
+        out.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp done
+        done_patches.push(out.len() - 4);
+
+        let has_base_pos = out.len();
+        patch_rel32(out, has_base_patch, has_base_pos)?;
+        if elem.region_elem_bytes() == 8 {
+            emit_shift64_ri(out, 4, REG_RDI, 3); // shl rdi, 3
+        }
+        emit_mov_gpr_gpr(out, REG_RAX, REG_RCX);
+        emit_alu64_rr(out, 0x03, REG_RAX, REG_RDI); // rax = base + off * elem_bytes
+        out.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp done
+        done_patches.push(out.len() - 4);
+    }
+
+    let trap_pos = out.len();
+    for p in trap_patches {
+        patch_rel32(out, p, trap_pos)?;
+    }
+    emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+
+    let done_pos = out.len();
+    for p in done_patches {
+        patch_rel32(out, p, done_pos)?;
+    }
+    Ok(())
+}
+
+/// Emits a System V AMD64 C ABI indirect GOT call (`call qword ptr [rip + got_disp32]`) for `FfiCall`,
+/// preserving Rul's `r8`/`r9`/`r10` (caller-saved in SysV C ABI, callee-saved in Rul), aligning `rsp` to
+/// 16 bytes prior to `call`, and setting `eax` to the number of `xmm` float arguments for variadic C functions.
+fn emit_sc_ffi_call(
+    out: &mut Vec<u8>,
+    ffi_id: u16,
+    imp: &crate::bytecode::FfiImport,
+    arg_homes: &[Option<ScHome>; 6],
+    spill_base_slot: u32,
+    patches: &mut AotPatchLists,
+) -> Result<(), AotError> {
+    // 1. Preserve Rul callee-saved GPRs that are caller-saved under System V AMD64 (`r8, r9, r10`).
+    //    (`rbx, rbp, r12, r13, r14, r15` are already callee-saved under System V AMD64!)
+    emit_store_r15_reg(out, REG_R8, SC_R15_SAVE_OFF + 24);
+    emit_store_r15_reg(out, REG_R9, SC_R15_SAVE_OFF + 32);
+    emit_store_r15_reg(out, REG_R10, SC_R15_SAVE_OFF + 40);
+
+    // 2. Stage all 0..arity argument bit patterns into `[r15 + SC_SYS_ARG0_OFF + i*8]`.
+    let arity = usize::from(imp.arity);
+    for i in 0..arity {
+        let h = arg_homes
+            .get(i)
+            .copied()
+            .flatten()
+            .ok_or(AotError::UnsupportedGraph("FfiCall missing argument home"))?;
+        let slot_off =
+            SC_SYS_ARG0_OFF.saturating_add(i32::try_from(i).unwrap_or(0).saturating_mul(8));
+        emit_load_home_into_gpr(out, REG_RAX, h, spill_base_slot);
+        emit_store_r15_reg(out, REG_RAX, slot_off);
+    }
+
+    // 3. Populate System V AMD64 integer (`rdi..r9`) and SSE (`xmm0..xmm5`) argument registers.
+    let mut int_idx = 0usize;
+    let mut fp_idx = 0u8;
+    for i in 0..arity {
+        let param = imp
+            .params
+            .get(i)
+            .copied()
+            .ok_or(AotError::UnsupportedGraph(
+                "FfiCall param index out of bounds",
+            ))?;
+        let slot_off =
+            SC_SYS_ARG0_OFF.saturating_add(i32::try_from(i).unwrap_or(0).saturating_mul(8));
+        if param == FfiParamKind::F64 {
+            emit_load_reg_r15(out, REG_RAX, slot_off);
+            emit_movq_xmm_gpr(out, fp_idx, REG_RAX);
+            fp_idx = fp_idx.saturating_add(1);
+        } else {
+            let dst_reg = SYSV_INT_ARG_GPRS
+                .get(int_idx)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("FfiCall integer arg overflow"))?;
+            emit_load_reg_r15(out, dst_reg, slot_off);
+            int_idx = int_idx.saturating_add(1);
+        }
+    }
+
+    // 4. System V AMD64 variadic ABI: `al` holds the count of vector (`xmm`) arguments passed.
+    if fp_idx == 0 {
+        out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    } else {
+        out.extend_from_slice(&[0xB8, fp_idx, 0x00, 0x00, 0x00]); // mov eax, fp_idx
+    }
+
+    // 5. Align `rsp` to 16 bytes before `call`, saving original `rsp` at `[rsp]`, then restore via `pop rsp`.
+    emit_mov_gpr_gpr(out, REG_R11, REG_RSP);
+    out.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    out.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    emit_push_gpr(out, REG_R11); // rsp % 16 == 0, [rsp] = orig_rsp
+    out.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call qword ptr [rip + got_disp32]
+    patches.got_patches.push((out.len() - 4, ffi_id));
+    out.push(0x5C); // pop rsp (restores exact original rsp without modifying rax/xmm0)
+
+    // 6. Restore Rul's `r8, r9, r10` without modifying `rax` or `xmm0`.
+    emit_load_reg_r15(out, REG_R8, SC_R15_SAVE_OFF + 24);
+    emit_load_reg_r15(out, REG_R9, SC_R15_SAVE_OFF + 32);
+    emit_load_reg_r15(out, REG_R10, SC_R15_SAVE_OFF + 40);
+    Ok(())
+}
+
+/// Compiles a standalone dynamically linked `x86_64` `ELF64` FFI bridge worker executable for `Tier 0`
+/// from `ffi_meta`.
+///
+/// The worker communicates over `stdin` (`fd 0`) -> `stdout` (`fd 1`) using a framed binary protocol:
+/// - Request: 64-byte header `[ffi_id: u16][arg_kinds: [u8; 6]][arg_vals: [u64; 6]][reserved: u64]`
+///   followed by `arg_vals[i]` raw bytes for each arg with `arg_kinds[i] in {2 (PtrRo/PtrNul), 3 (PtrMut)}`.
+///   `arg_kinds[i] == 0` passes `arg_vals[i]` directly (scalar or `0` for explicit `NULL`);
+///   `arg_kinds[i] == 1` passes a valid 8-byte-aligned non-NULL dummy address for empty slices (`len == 0`).
+///   Clean EOF at header byte 0 or `ffi_id == 0xFFFF` exits cleanly with status `0`.
+/// - Response: `[raw_ret_bits: u64]` followed by `arg_vals[i]` updated bytes for each arg with `arg_kinds[i] == 3`.
+///
+/// # Errors
+/// Returns [`AotError`] if `ffi_meta` exceeds ELF64 encoding limits.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained x86_64 ELF64 FFI bridge worker with framed pipe I/O and GOT dispatch"
+)]
+pub(crate) fn compile_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<u8>, AotError> {
+    let prep = prepare_dynamic_elf64_prefix(ffi_meta, false)?;
+    let mut code = Vec::with_capacity(prep.code_offset + 1024 + ffi_meta.imports.len() * 64);
+    code.extend_from_slice(&prep.prefix_bytes);
+
+    let import_count = ffi_meta.imports.len();
+    let mut read_exact_calls: Vec<usize> = Vec::new();
+    let mut write_all_calls: Vec<usize> = Vec::new();
+    let mut err_exit_patches: Vec<usize> = Vec::new();
+    let mut got_patches: Vec<(usize, u16)> = Vec::new();
+
+    // _start: align rsp to 16 bytes, map 4096-byte state page into r15.
+    code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
+    emit_sc_sys_mmap_anon(&mut code);
+    code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
+
+    // main_loop:
+    let main_loop_pos = code.len();
+    // 1. Read 64-byte request header into [r15 + 0..64].
+    emit_mov_gpr_gpr(&mut code, REG_RDI, REG_R15);
+    code.extend_from_slice(&[0xBE, 64, 0x00, 0x00, 0x00]); // mov esi, 64
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call read_exact
+    read_exact_calls.push(code.len() - 4);
+    // If rax == 0 (clean EOF at frame boundary) -> exit(0).
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz got_hdr
+    let got_hdr_patch = code.len() - 4;
+    emit_sys_exit(&mut code, 0);
+
+    let got_hdr_pos = code.len();
+    patch_rel32(&mut code, got_hdr_patch, got_hdr_pos)?;
+
+    // 2. Decode r12 = u16 [r15 + 0] (ffi_id).
+    code.extend_from_slice(&[0x41, 0x0F, 0xB7, 0x07]); // movzx eax, word ptr [r15]
+    emit_mov_gpr_gpr(&mut code, REG_R12, REG_RAX);
+    // If ffi_id == 0xFFFF -> clean shutdown exit(0).
+    code.extend_from_slice(&[0x49, 0x81, 0xFC, 0xFF, 0xFF, 0x00, 0x00]); // cmp r12, 0xFFFF
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne not_shutdown
+    let not_shutdown_patch = code.len() - 4;
+    emit_sys_exit(&mut code, 0);
+    let not_shutdown_pos = code.len();
+    patch_rel32(&mut code, not_shutdown_patch, not_shutdown_pos)?;
+
+    // Check r12 < import_count, else exit(79).
+    let import_count_u64 = u64::try_from(import_count).unwrap_or(0);
+    emit_mov_gpr_imm64(&mut code, REG_RAX, import_count_u64);
+    emit_alu64_rr(&mut code, 0x3B, REG_R12, REG_RAX); // cmp r12, import_count
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae err_exit
+    err_exit_patches.push(code.len() - 4);
+
+    // 3. Prepare 6 arguments (`r13 = 0..6`): resolve scalars/NULL, empty ptr, or read payloads into cached mmap buffers.
+    code.extend_from_slice(&[0x45, 0x31, 0xED]); // xor r13d, r13d
+    let arg_loop_pos = code.len();
+    code.extend_from_slice(&[0x49, 0x83, 0xFD, 6, 0x0F, 0x83, 0, 0, 0, 0]); // cmp r13, 6; jae arg_loop_done
+    let arg_loop_done_patch = code.len() - 4;
+
+    // eax = arg_kinds[r13] = byte [r15 + r13 + 2]; rbx = arg_vals[r13] = qword [r15 + r13*8 + 8].
+    code.extend_from_slice(&[0x43, 0x0F, 0xB6, 0x44, 0x2F, 0x02]);
+    code.extend_from_slice(&[0x4B, 0x8B, 0x5C, 0xEF, 0x08]);
+
+    // Case 0: scalar or NULL -> resolved_args[r13] = rbx
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz not_kind0
+    let not_kind0_patch = code.len() - 4;
+    code.extend_from_slice(&[0x4B, 0x89, 0x5C, 0xEF, 0x40]); // mov [r15 + r13*8 + 64], rbx
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp next_arg
+    let next_arg_patch0 = code.len() - 4;
+
+    // Case 1: non-NULL empty slice -> resolved_args[r13] = r15 + 216 (&dummy_empty)
+    let not_kind0_pos = code.len();
+    patch_rel32(&mut code, not_kind0_patch, not_kind0_pos)?;
+    code.extend_from_slice(&[0x83, 0xF8, 1, 0x0F, 0x85, 0, 0, 0, 0]); // cmp eax, 1; jne kind_buf
+    let kind_buf_patch = code.len() - 4;
+    emit_lea_r15_disp(&mut code, REG_RAX, 216);
+    code.extend_from_slice(&[0x4B, 0x89, 0x44, 0xEF, 0x40]); // mov [r15 + r13*8 + 64], rax
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp next_arg
+    let next_arg_patch1 = code.len() - 4;
+
+    // Case 2 or 3: buffer payload of `rbx` bytes -> ensure cached mmap slot `buf_slots[r13]` has cap >= rbx.
+    let kind_buf_pos = code.len();
+    patch_rel32(&mut code, kind_buf_patch, kind_buf_pos)?;
+    // r14 = r15 + 112 + r13 * 16
+    emit_mov_gpr_gpr(&mut code, REG_R14, REG_R13);
+    emit_shift64_ri(&mut code, 4, REG_R14, 4); // shl r14, 4
+    emit_alu64_rr(&mut code, 0x03, REG_R14, REG_R15); // add r14, r15
+    emit_alu64_ri(&mut code, 0, REG_R14, 112); // add r14, 112
+                                               // rdi = [r14 + 0] (base), rsi = [r14 + 8] (cap)
+    code.extend_from_slice(&[0x49, 0x8B, 0x3E]); // mov rdi, [r14]
+    code.extend_from_slice(&[0x49, 0x8B, 0x76, 0x08]); // mov rsi, [r14 + 8]
+                                                       // if rbx <= rsi -> reuse existing buffer
+    emit_alu64_rr(&mut code, 0x3B, REG_RBX, REG_RSI); // cmp rbx, rsi
+    code.extend_from_slice(&[0x0F, 0x86, 0, 0, 0, 0]); // jbe reuse_buf
+    let reuse_buf_patch = code.len() - 4;
+
+    // If old cap != 0 -> munmap(rdi, rsi)
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test rsi, rsi; jz skip_unmap
+    let skip_unmap_patch = code.len() - 4;
+    emit_sc_sys_munmap(&mut code);
+    let skip_unmap_pos = code.len();
+    patch_rel32(&mut code, skip_unmap_patch, skip_unmap_pos)?;
+
+    // new_cap = (rbx + 4095) & !4095
+    emit_mov_gpr_gpr(&mut code, REG_RSI, REG_RBX);
+    code.extend_from_slice(&[0x48, 0x81, 0xC6, 0xFF, 0x0F, 0x00, 0x00]); // add rsi, 4095
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jc err_exit
+    err_exit_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x81, 0xE6, 0x00, 0xF0, 0xFF, 0xFF]); // and rsi, -4096
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test rsi, rsi; jz err_exit
+    err_exit_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x49, 0x89, 0x76, 0x08]); // mov [r14 + 8], rsi (persist new_cap)
+    emit_sc_sys_mmap_anon(&mut code); // rax = new_base
+    code.extend_from_slice(&[0x49, 0x89, 0x06]); // mov [r14], rax
+    emit_mov_gpr_gpr(&mut code, REG_RDI, REG_RAX);
+
+    let reuse_buf_pos = code.len();
+    patch_rel32(&mut code, reuse_buf_patch, reuse_buf_pos)?;
+    // resolved_args[r13] = rdi (base), then read `rbx` bytes from stdin into `rdi`.
+    code.extend_from_slice(&[0x4B, 0x89, 0x7C, 0xEF, 0x40]); // mov [r15 + r13*8 + 64], rdi
+    emit_mov_gpr_gpr(&mut code, REG_RSI, REG_RBX);
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call read_exact
+    read_exact_calls.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz err_exit
+    err_exit_patches.push(code.len() - 4);
+
+    let next_arg_pos = code.len();
+    patch_rel32(&mut code, next_arg_patch0, next_arg_pos)?;
+    patch_rel32(&mut code, next_arg_patch1, next_arg_pos)?;
+    code.extend_from_slice(&[0x49, 0xFF, 0xC5, 0xE9, 0, 0, 0, 0]); // inc r13; jmp arg_loop_pos
+    let arg_back_patch = code.len() - 4;
+    patch_rel32(&mut code, arg_back_patch, arg_loop_pos)?;
+
+    let arg_loop_done_pos = code.len();
+    patch_rel32(&mut code, arg_loop_done_patch, arg_loop_done_pos)?;
+
+    // 4. Dispatch C call via PC-relative stub table (`r12 = ffi_id`).
+    code.extend_from_slice(&[0x48, 0x8D, 0x0D, 0, 0, 0, 0]); // lea rcx, [rip + dispatch_table]
+    let table_lea_patch = code.len() - 4;
+    code.extend_from_slice(&[0x4A, 0x63, 0x14, 0xA1]); // movsxd rdx, dword ptr [rcx + r12*4]
+    emit_alu64_rr(&mut code, 0x03, REG_RCX, REG_RDX); // add rcx, rdx
+    code.extend_from_slice(&[0xFF, 0xD1]); // call rcx (rsp % 16 == 0 before call)
+
+    // 5. Write 8-byte response return value at [r15 + 208].
+    emit_store_r15_reg(&mut code, REG_RAX, 208);
+    emit_lea_r15_disp(&mut code, REG_RDI, 208);
+    code.extend_from_slice(&[0xBE, 8, 0x00, 0x00, 0x00]); // mov esi, 8
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call write_all
+    write_all_calls.push(code.len() - 4);
+
+    // 6. Write back updated bytes for every arg with `arg_kinds[r13] == 3` (non-empty PtrMut).
+    code.extend_from_slice(&[0x45, 0x31, 0xED]); // xor r13d, r13d
+    let wb_loop_pos = code.len();
+    code.extend_from_slice(&[0x49, 0x83, 0xFD, 6, 0x0F, 0x83, 0, 0, 0, 0]); // cmp r13, 6; jae wb_done
+    let wb_done_patch = code.len() - 4;
+    code.extend_from_slice(&[0x43, 0x0F, 0xB6, 0x44, 0x2F, 0x02]); // movzx eax, byte [r15 + r13 + 2]
+    code.extend_from_slice(&[0x83, 0xF8, 3, 0x0F, 0x85, 0, 0, 0, 0]); // cmp eax, 3; jne wb_next
+    let wb_next_patch = code.len() - 4;
+    code.extend_from_slice(&[0x4B, 0x8B, 0x7C, 0xEF, 0x40]); // mov rdi, [r15 + r13*8 + 64] (base)
+    code.extend_from_slice(&[0x4B, 0x8B, 0x74, 0xEF, 0x08]); // mov rsi, [r15 + r13*8 + 8] (byte_len)
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call write_all
+    write_all_calls.push(code.len() - 4);
+    let wb_next_pos = code.len();
+    patch_rel32(&mut code, wb_next_patch, wb_next_pos)?;
+    code.extend_from_slice(&[0x49, 0xFF, 0xC5, 0xE9, 0, 0, 0, 0]); // inc r13; jmp wb_loop_pos
+    let wb_back_patch = code.len() - 4;
+    patch_rel32(&mut code, wb_back_patch, wb_loop_pos)?;
+
+    let wb_done_pos = code.len();
+    patch_rel32(&mut code, wb_done_patch, wb_done_pos)?;
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp main_loop_pos
+    let main_back_patch = code.len() - 4;
+    patch_rel32(&mut code, main_back_patch, main_loop_pos)?;
+
+    // Shared error exit (79).
+    let err_exit_pos = code.len();
+    for p in err_exit_patches {
+        patch_rel32(&mut code, p, err_exit_pos)?;
+    }
+    emit_sys_exit(&mut code, 79);
+
+    // Helper: read_exact(rdi=buf, rsi=len) -> rax (0 = clean EOF at byte 0, 1 = full read).
+    while (code.len() & 15) != 0 {
+        code.push(0x90);
+    }
+    let read_exact_pos = code.len();
+    emit_mov_gpr_gpr(&mut code, REG_R8, REG_RDI);
+    emit_mov_gpr_gpr(&mut code, REG_R9, REG_RSI);
+    code.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+    let re_loop = code.len();
+    code.extend_from_slice(&[0x4D, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test r9, r9; jz re_done
+    let re_done_patch = code.len() - 4;
+    code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi (stdin = 0)
+    emit_mov_gpr_gpr(&mut code, REG_RSI, REG_R8);
+    emit_mov_gpr_gpr(&mut code, REG_RDX, REG_R9);
+    code.extend_from_slice(&[0x31, 0xC0, 0x0F, 0x05]); // xor eax, eax; syscall (SYS_read)
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0, 0, 0, 0]); // cmp rax, -4; je re_loop
+    let re_eintr_patch = code.len() - 4;
+    patch_rel32(&mut code, re_eintr_patch, re_loop)?;
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x8F, 0, 0, 0, 0]); // test rax, rax; jg re_got
+    let re_got_patch = code.len() - 4;
+    code.extend_from_slice(&[0x0F, 0x88, 0, 0, 0, 0]); // js err_exit
+    let re_err1 = code.len() - 4;
+    patch_rel32(&mut code, re_err1, err_exit_pos)?;
+    // rax == 0 (EOF): allowed only if r10 == 0
+    code.extend_from_slice(&[0x4D, 0x85, 0xD2, 0x0F, 0x85, 0, 0, 0, 0]); // test r10, r10; jnz err_exit
+    let re_err2 = code.len() - 4;
+    patch_rel32(&mut code, re_err2, err_exit_pos)?;
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
+    let re_got_pos = code.len();
+    patch_rel32(&mut code, re_got_patch, re_got_pos)?;
+    emit_alu64_rr(&mut code, 0x03, REG_R8, REG_RAX);
+    emit_alu64_rr(&mut code, 0x03, REG_R10, REG_RAX);
+    emit_alu64_rr(&mut code, 0x2B, REG_R9, REG_RAX);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp re_loop
+    let re_back_patch = code.len() - 4;
+    patch_rel32(&mut code, re_back_patch, re_loop)?;
+    let re_done_pos = code.len();
+    patch_rel32(&mut code, re_done_patch, re_done_pos)?;
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
+
+    // Helper: write_all(rdi=buf, rsi=len).
+    while (code.len() & 15) != 0 {
+        code.push(0x90);
+    }
+    let write_all_pos = code.len();
+    emit_mov_gpr_gpr(&mut code, REG_R8, REG_RDI);
+    emit_mov_gpr_gpr(&mut code, REG_R9, REG_RSI);
+    let wa_loop = code.len();
+    code.extend_from_slice(&[0x4D, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test r9, r9; jz wa_done
+    let wa_done_patch = code.len() - 4;
+    code.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1 (stdout = 1)
+    emit_mov_gpr_gpr(&mut code, REG_RSI, REG_R8);
+    emit_mov_gpr_gpr(&mut code, REG_RDX, REG_R9);
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 1; syscall (SYS_write)
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0, 0, 0, 0]); // cmp rax, -4; je wa_loop
+    let wa_eintr_patch = code.len() - 4;
+    patch_rel32(&mut code, wa_eintr_patch, wa_loop)?;
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // test rax, rax; jle err_exit
+    let wa_err = code.len() - 4;
+    patch_rel32(&mut code, wa_err, err_exit_pos)?;
+    emit_alu64_rr(&mut code, 0x03, REG_R8, REG_RAX);
+    emit_alu64_rr(&mut code, 0x2B, REG_R9, REG_RAX);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp wa_loop
+    let wa_back_patch = code.len() - 4;
+    patch_rel32(&mut code, wa_back_patch, wa_loop)?;
+    let wa_done_pos = code.len();
+    patch_rel32(&mut code, wa_done_patch, wa_done_pos)?;
+    code.push(0xC3); // ret
+
+    for p in read_exact_calls {
+        patch_rel32(&mut code, p, read_exact_pos)?;
+    }
+    for p in write_all_calls {
+        patch_rel32(&mut code, p, write_all_pos)?;
+    }
+
+    // Per-import SysV ABI call stubs (`0..M`).
+    let mut stub_offsets: Vec<usize> = Vec::with_capacity(import_count);
+    for (k, imp) in ffi_meta.imports.iter().enumerate() {
+        while (code.len() & 15) != 0 {
+            code.push(0x90);
+        }
+        stub_offsets.push(code.len());
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8 -> rsp % 16 == 0
+        let arity = usize::from(imp.arity);
+        let mut int_idx = 0usize;
+        let mut fp_idx = 0u8;
+        for i in 0..arity {
+            let param = imp
+                .params
+                .get(i)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("worker FFI param OOB"))?;
+            let slot_off = 64i32.saturating_add(i32::try_from(i).unwrap_or(0).saturating_mul(8));
+            if param == FfiParamKind::F64 {
+                emit_load_reg_r15(&mut code, REG_RAX, slot_off);
+                emit_movq_xmm_gpr(&mut code, fp_idx, REG_RAX);
+                fp_idx = fp_idx.saturating_add(1);
+            } else {
+                let dst_reg = SYSV_INT_ARG_GPRS
+                    .get(int_idx)
+                    .copied()
+                    .ok_or(AotError::UnsupportedGraph("worker FFI int arg overflow"))?;
+                emit_load_reg_r15(&mut code, dst_reg, slot_off);
+                int_idx = int_idx.saturating_add(1);
+            }
+        }
+        if fp_idx == 0 {
+            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        } else {
+            code.extend_from_slice(&[0xB8, fp_idx, 0x00, 0x00, 0x00]); // mov eax, fp_idx
+        }
+        code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call qword ptr [rip + got_disp32]
+        let ffi_id = u16::try_from(k)
+            .map_err(|_e| AotError::UnsupportedGraph("worker FFI import id exceeds u16"))?;
+        got_patches.push((code.len() - 4, ffi_id));
+        match imp.ret {
+            FfiRetKind::Void => {
+                code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+            }
+            FfiRetKind::I64 => {}
+            FfiRetKind::F64 => {
+                emit_movq_gpr_xmm(&mut code, REG_RAX, 0);
+            }
+        }
+        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08, 0xC3]); // add rsp, 8; ret
+    }
+
+    // PC-relative dispatch table (`M x i32`).
+    while (code.len() & 3) != 0 {
+        code.push(0);
+    }
+    let table_base = code.len();
+    patch_rel32(&mut code, table_lea_patch, table_base)?;
+    for target_off in stub_offsets {
+        let rel = i32::try_from(
+            i64::try_from(target_off).unwrap_or(0) - i64::try_from(table_base).unwrap_or(0),
+        )
+        .map_err(|_e| AotError::UnsupportedGraph("worker dispatch displacement overflow"))?;
+        code.extend_from_slice(&rel.to_le_bytes());
+    }
+
+    let text_end_offset = code.len();
+    finalize_dynamic_elf64(&mut code, &prep, text_end_offset, None, &got_patches)?;
+    Ok(code)
 }
 
 fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {

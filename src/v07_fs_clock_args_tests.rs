@@ -1274,8 +1274,16 @@ fn spawn_with_sh_output(
             cmd.current_dir(dir);
         }
         match cmd.output() {
+            Ok(out)
+                if out.status.code() == Some(126)
+                    && String::from_utf8_lossy(&out.stderr).contains("Text file busy")
+                    && attempt < 200 =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
             Ok(out) => return Ok(out),
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 64 => {
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }

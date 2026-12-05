@@ -122,14 +122,31 @@ fn run_aot_scalar_under_ulimit_v(
     let exe_path = test_exe_path(tag);
     compile_rl_to_executable(prog, &exe_path)
         .map_err(|e| format!("{tag}: AOT compile failed: {e}"))?;
-    let output_res = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(format!("ulimit -v {ulimit_v_kb} && exec \"$1\""))
-        .arg("rul_ulimit_v")
-        .arg(&exe_path)
-        .output();
+    let mut sh_attempt = 0u32;
+    let output = loop {
+        let output_res = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("ulimit -v {ulimit_v_kb} && exec \"$1\""))
+            .arg("rul_ulimit_v")
+            .arg(&exe_path)
+            .output();
+        match output_res {
+            Ok(out)
+                if out.status.code() == Some(126)
+                    && String::from_utf8_lossy(&out.stderr).contains("Text file busy")
+                    && sh_attempt < 200 =>
+            {
+                sh_attempt += 1;
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            Ok(out) => break out,
+            Err(e) => {
+                let _ = std::fs::remove_file(&exe_path);
+                return Err(format!("{tag}: spawn under ulimit -v failed: {e}"));
+            }
+        }
+    };
     let _ = std::fs::remove_file(&exe_path);
-    let output = output_res.map_err(|e| format!("{tag}: spawn under ulimit -v failed: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "{tag}: AOT binary failed under ulimit -v {ulimit_v_kb} kB with status {:?}, stderr={:?}",
@@ -150,10 +167,20 @@ fn compile_and_run_aot_exit(prog: &RulProgram, tag: &str) -> Result<i32, String>
     let exe_path = test_exe_path(tag);
     compile_rl_to_executable(prog, &exe_path)
         .map_err(|e| format!("{tag}: AOT compile failed: {e}"))?;
-    let status = std::process::Command::new(&exe_path)
-        .output()
-        .map_err(|e| format!("{tag}: spawn ELF64 failed: {e}"))?
-        .status;
+    let mut attempt = 0u32;
+    let status = loop {
+        match std::process::Command::new(&exe_path).output() {
+            Ok(out) => break out.status,
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&exe_path);
+                return Err(format!("{tag}: spawn ELF64 failed: {e}"));
+            }
+        }
+    };
     let _ = std::fs::remove_file(&exe_path);
     status
         .code()
