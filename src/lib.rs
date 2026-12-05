@@ -15,6 +15,7 @@
 #![deny(clippy::indexing_slicing)]
 
 pub mod aot;
+mod aot_aarch64;
 pub mod bytecode;
 pub mod cas;
 pub mod diagnostics;
@@ -25,6 +26,8 @@ pub mod mcp;
 pub mod suite10;
 pub mod transpiler;
 pub mod verifier;
+
+pub use crate::aot::AotTarget;
 
 #[cfg(test)]
 mod tc_core3_tests;
@@ -64,6 +67,8 @@ mod v09_ffi_aot_tier0_tests;
 mod v09_ffi_format_tests;
 #[cfg(test)]
 mod v09_rul50_tests;
+#[cfg(test)]
+mod v10_aarch64_tests;
 
 #[cfg(test)]
 mod tests {
