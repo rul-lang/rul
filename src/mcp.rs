@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::aot::{
-    compile_rl_to_executable, run_compiled_scalar_executable, run_compiled_structured_executable,
+    compile_rl_to_executable, compile_rl_to_executable_for_target, run_compiled_scalar_executable,
+    run_compiled_structured_executable, AotTarget,
 };
 use crate::bytecode::{ElemType, RulProgram};
 use crate::cas::builtin_intrinsics;
@@ -169,7 +170,11 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
                 .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
             let out_path = extract_json_string_field(args_slice, "output_path")
                 .unwrap_or_else(|| "/tmp/rul_mcp_standalone.elf".to_string());
-            tool_compile_standalone(&rls, Path::new(&out_path))
+            let target = match extract_json_string_field(args_slice, "target") {
+                Some(raw) => AotTarget::parse(&raw)?,
+                None => AotTarget::host(),
+            };
+            tool_compile_standalone(&rls, Path::new(&out_path), target)
         }
         "rul_trace" => {
             let rls = extract_json_string_field(args_slice, "rls_source")
@@ -595,16 +600,22 @@ fn tool_autotune_schedule(
     Ok(out)
 }
 
-fn tool_compile_standalone(rls_source: &str, output_path: &Path) -> Result<String, String> {
+fn tool_compile_standalone(
+    rls_source: &str,
+    output_path: &Path,
+    target: AotTarget,
+) -> Result<String, String> {
     let program = assemble_rls(rls_source).map_err(|e| format!("RLS_ASSEMBLE_ERROR: {e:?}"))?;
-    let report = compile_rl_to_executable(&program, output_path)
+    let report = compile_rl_to_executable_for_target(&program, output_path, target)
         .map_err(|e| format!("AOT_COMPILE_ERROR: {e:?}"))?;
 
     let mut out = String::with_capacity(256);
     let _ = writeln!(out, "STATUS: AOT_ELF64_COMPILED");
+    let _ = writeln!(out, "TARGET: {}", report.target);
     let _ = writeln!(out, "EXECUTABLE_PATH: {}", output_path.display());
     let _ = writeln!(out, "ELF_BYTES: {}", report.elf_bytes);
     let _ = writeln!(out, "MACHINE_CODE_BYTES: {}", report.machine_code_bytes);
+    let _ = writeln!(out, "SIMD_VECTORIZED: {}", report.simd_vectorized);
     let _ = writeln!(out, "VERIFY_NS: {}", report.verify_ns);
     let _ = writeln!(out, "CODEGEN_NS: {}", report.codegen_ns);
     let _ = writeln!(out, "TOTAL_COMPILE_NS: {}", report.total_compile_ns);
@@ -644,7 +655,7 @@ fn tools_list_json() -> &'static str {
         r#"{"name":"rul_diagnose_and_repair_hint","description":"Assemble and statically verify a .rls program or library module and return a deterministic JSON diagnostic with stable RUL-E* code, expected/actual context, actionable repair_hint, and concrete .rls example_fix.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"mode":{"type":"string","enum":["executable","module"],"description":"Optional verification mode: 'executable' (default) or 'module'"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_test_differential","description":"Run differential execution comparing Tier 0 Interpreter, Tier 1 Stencil, and Tier 2 Fused L1-Tile Engine on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"sample_size":{"type":"integer","description":"Optional element count override for sample arenas"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_autotune_schedule","description":"Sweep ScheduleHint policies (AutoL1Tile, SimdStream, MultiCore) on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), pick the highest hardware reward score, and return the tuned .rls program.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"sample_size":{"type":"integer","description":"Optional element count override for autotuning"}},"required":["rls_source"]}},"#,
-        r#"{"name":"rul_compile_standalone","description":"Compile a .rls program directly into a zero-runtime standalone Linux x86_64 ELF64 native executable in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"output_path":{"type":"string","description":"Output filesystem path for the standalone ELF64 binary"}},"required":["rls_source"]}},"#,
+        r#"{"name":"rul_compile_standalone","description":"Compile a .rls program directly into a zero-runtime standalone Linux ELF64 native executable (x86_64 or aarch64) in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"output_path":{"type":"string","description":"Output filesystem path for the standalone ELF64 binary"},"target":{"type":"string","enum":["x86_64","aarch64"],"description":"Optional target architecture ('x86_64' | 'amd64' | 'aarch64' | 'arm64'; defaults to host CPU)"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_trace","description":"Execute a .rls program in White-Box Trace mode on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), returning deterministic per-node statistics (min, max, sum/trues, NaN/Inf count, sample values) for every SSA node.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"sample_size":{"type":"integer","description":"Optional element count override for sample arenas"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_cas_intrinsics","description":"List content-addressed 64-bit verified intrinsics (I64 Sort, HashJoin, GroupBy, U8 SIMD Scan) in rul-cas.","inputSchema":{"type":"object","properties":{}}}"#,
         r#"]}"#

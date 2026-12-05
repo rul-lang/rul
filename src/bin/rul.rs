@@ -28,8 +28,9 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use rul::aot::{
-    compile_rl_to_executable, run_compiled_executable, run_compiled_executable_with_io,
+    compile_rl_to_executable_for_target, run_compiled_executable, run_compiled_executable_with_io,
     run_compiled_scalar_executable, run_compiled_structured_executable, write_arena_data_file,
+    AotTarget,
 };
 use rul::bytecode::{
     ElemType, RulProgram, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE,
@@ -84,7 +85,8 @@ COMMANDS:
                           Run the single-pass O(N) static verifier (defaults to src/main.rls)
     link [--json] <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
                           Verify and link modular .rl/.rls files into a single verified .rl executable
-    build [file]        Pack .rls -> build/*.rl and compile standalone x86_64 AVX2 ELF64 binary
+    build [--target x86_64|aarch64] [file]
+                        Pack .rls -> build/*.rl and compile standalone Linux ELF64 binary (defaults to host CPU)
     run [--tier0 | --diff-ro] [file] [-- <args...>]
                         Verify and execute (.rl/.rls); defaults to dual Tier 0 == AOT for pure compute or single native AOT for OS I/O
     autotune [file]     Autotune hardware ScheduleHint (AutoL1Tile, SimdStream, MultiCore)
@@ -714,12 +716,54 @@ fn cmd_link(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_build(arg: Option<&str>) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
-    build_program(arg, false)
+fn parse_build_args(args: &[String]) -> Result<(Option<&str>, AotTarget), String> {
+    let mut file_arg: Option<&str> = None;
+    let mut target = AotTarget::host();
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(arg) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        if arg == "--target" {
+            let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+                "missing value after `--target` (expected `x86_64` or `aarch64`)".to_owned()
+            })?;
+            target = AotTarget::parse(val)?;
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--target=") {
+            target = AotTarget::parse(val)?;
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "unknown flag `{arg}` for `rul build` (supported: `--target x86_64|aarch64`)"
+            ));
+        } else if file_arg.is_none() {
+            file_arg = Some(arg);
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--target x86_64|aarch64] [file]`)"
+            ));
+        }
+    }
+    Ok((file_arg, target))
+}
+
+fn cmd_build(args: &[String]) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
+    let (file_arg, target) = parse_build_args(args)?;
+    build_program_for_target(file_arg, target, false)
 }
 
 fn build_program(
     arg: Option<&str>,
+    status_to_stderr: bool,
+) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
+    build_program_for_target(arg, AotTarget::host(), status_to_stderr)
+}
+
+fn build_program_for_target(
+    arg: Option<&str>,
+    target: AotTarget,
     status_to_stderr: bool,
 ) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
     let entry = resolve_entry_path(arg)?;
@@ -740,16 +784,19 @@ fn build_program(
         .to_str()
         .ok_or_else(|| "invalid UTF-8 output path".to_owned())?;
     let rl_bytes = save_rl_file(rl_out_str, &prog).map_err(|e| e.to_string())?;
-    let aot_rep = compile_rl_to_executable(&prog, &exe_out).map_err(|e| e.to_string())?;
+    let aot_rep =
+        compile_rl_to_executable_for_target(&prog, &exe_out, target).map_err(|e| e.to_string())?;
     let total_us = t0.elapsed().as_secs_f64() * 1e6;
 
     if status_to_stderr {
         eprintln!(
-            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B ELF64, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B ELF64 {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
             entry.display(),
             rl_out.display(),
             exe_out.display(),
             aot_rep.elf_bytes,
+            aot_rep.target,
+            aot_rep.simd_vectorized,
             aot_rep.avx2_vectorized,
             summary.node_count,
             aot_rep.verify_ns,
@@ -757,11 +804,13 @@ fn build_program(
         );
     } else {
         println!(
-            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B ELF64, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B ELF64 {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
             entry.display(),
             rl_out.display(),
             exe_out.display(),
             aot_rep.elf_bytes,
+            aot_rep.target,
+            aot_rep.simd_vectorized,
             aot_rep.avx2_vectorized,
             summary.node_count,
             aot_rep.verify_ns,
@@ -1349,9 +1398,7 @@ fn main() -> ExitCode {
         }
         "check" | "verify" => cmd_check(args.get(2..).unwrap_or(&[])),
         "link" => cmd_link(args.get(2..).unwrap_or(&[])),
-        "build" | "compile" => {
-            cmd_build(args.get(2).map(String::as_str)).map(|_| ExitCode::SUCCESS)
-        }
+        "build" | "compile" => cmd_build(args.get(2..).unwrap_or(&[])).map(|_| ExitCode::SUCCESS),
         "run" => cmd_run(args.get(2..).unwrap_or(&[])),
         "autotune" => cmd_autotune(args.get(2).map(String::as_str)).map(|()| ExitCode::SUCCESS),
         "trace" => cmd_trace(args.get(2).map(String::as_str)).map(|()| ExitCode::SUCCESS),

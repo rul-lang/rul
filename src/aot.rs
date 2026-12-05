@@ -27,14 +27,78 @@ use crate::bytecode::{
 };
 use crate::verifier::{verify_program, ValueShape, VerifiedSummary, VerifyDiagnostic};
 
-/// Base virtual address for the standalone `x86_64` `ELF64` executable.
-const ELF_BASE_VADDR: u64 = 0x0040_0000;
+/// Base virtual address for standalone Linux `ELF64` executables.
+pub(crate) const ELF_BASE_VADDR: u64 = 0x0040_0000;
 /// Size of the 64-bit ELF file header (`Elf64_Ehdr`).
-const ELF_EHDR_SIZE: usize = 64;
+pub(crate) const ELF_EHDR_SIZE: usize = 64;
 /// Size of a single 64-bit ELF program header (`Elf64_Phdr`).
-const ELF_PHDR_SIZE: usize = 56;
-/// Offset where machine code entry `_start` begins (`64 + 56 = 120`).
-const ELF_CODE_OFFSET: usize = ELF_EHDR_SIZE + ELF_PHDR_SIZE;
+pub(crate) const ELF_PHDR_SIZE: usize = 56;
+/// Offset where machine code entry `_start` begins for a 1-PHDR static binary (`64 + 56 = 120`).
+pub(crate) const ELF_CODE_OFFSET: usize = ELF_EHDR_SIZE + ELF_PHDR_SIZE;
+
+/// Target architecture/OS ABI for standalone native `ELF64` AOT compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AotTarget {
+    /// Linux `x86_64` (`EM_X86_64 = 62`) with AVX2 `YMM` + SSE2 `XMM` codegen.
+    X86_64Linux,
+    /// Linux `AArch64` (`EM_AARCH64 = 183`) with 128-bit `NEON` `v*.2d` + scalar `d` codegen.
+    AArch64Linux,
+}
+
+impl AotTarget {
+    /// Returns the native AOT target matching the host compilation architecture.
+    #[must_use]
+    pub const fn host() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::AArch64Linux
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::X86_64Linux
+        }
+    }
+
+    /// Parses a CLI/MCP target name (`x86_64`, `amd64`, `aarch64`, `arm64`, case-insensitive).
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic when `raw` does not name a supported target.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.eq_ignore_ascii_case("x86_64") || raw.eq_ignore_ascii_case("amd64") {
+            Ok(Self::X86_64Linux)
+        } else if raw.eq_ignore_ascii_case("aarch64") || raw.eq_ignore_ascii_case("arm64") {
+            Ok(Self::AArch64Linux)
+        } else {
+            Err(format!(
+                "unknown target `{raw}` (expected `x86_64`/`amd64` or `aarch64`/`arm64`)"
+            ))
+        }
+    }
+
+    /// Returns the canonical lowercase target identifier (`"x86_64"` or `"aarch64"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64Linux => "x86_64",
+            Self::AArch64Linux => "aarch64",
+        }
+    }
+
+    /// Returns the ELF64 `e_machine` constant (`EM_X86_64 = 62`, `EM_AARCH64 = 183`).
+    #[must_use]
+    pub const fn elf_machine(self) -> u16 {
+        match self {
+            Self::X86_64Linux => 0x3E,
+            Self::AArch64Linux => 0xB7,
+        }
+    }
+}
+
+impl fmt::Display for AotTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Exit status code emitted by the standalone ELF binary when `AssertContract` fails (`NaN`/`Inf`) or a bounded loop exceeds `LoopBound`.
 pub const AOT_EXIT_CONTRACT_FAILED: i32 = 70;
@@ -54,11 +118,15 @@ pub const AOT_EXIT_INDIRECT_CALL_OOB: i32 = 76;
 /// Report returned after compiling a `.rl` program into a standalone native executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AotCompileReport {
+    /// Target architecture/OS ABI that was emitted.
+    pub target: AotTarget,
     /// Total size of the standalone `ELF64` executable in bytes.
     pub elf_bytes: usize,
-    /// Number of `x86_64` machine code bytes emitted in the `.text` segment.
+    /// Number of native machine code bytes emitted in the `.text` segment.
     pub machine_code_bytes: usize,
-    /// `true` if 256-bit AVX2 `YMM` vector stencils were emitted for the primary loop.
+    /// `true` if SIMD vector stencils (`x86_64` AVX2 `YMM` or `AArch64` NEON `v*.2d`) were emitted for a columnar loop.
+    pub simd_vectorized: bool,
+    /// `true` if `x86_64` 256-bit AVX2 `YMM` vector stencils were emitted for the primary loop.
     pub avx2_vectorized: bool,
     /// Time spent in $O(N)$ verification in nanoseconds.
     pub verify_ns: u64,
@@ -151,14 +219,14 @@ impl fmt::Display for AotError {
 impl std::error::Error for AotError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AotReduction {
+pub(crate) enum AotReduction {
     Sum,
     Max,
     Min,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AotNodePhase {
+pub(crate) enum AotNodePhase {
     Dead,
     Const,
     Column,
@@ -167,41 +235,123 @@ enum AotNodePhase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AotReductionSpec {
-    reduce_idx: usize,
-    reduce_input_idx: usize,
-    reduction: AotReduction,
+pub(crate) struct AotReductionSpec {
+    pub(crate) reduce_idx: usize,
+    pub(crate) reduce_input_idx: usize,
+    pub(crate) reduction: AotReduction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AotColMeta {
-    origin_arena: Option<usize>,
-    slice_offset: u64,
-    col_len: u64,
+pub(crate) struct AotColMeta {
+    pub(crate) origin_arena: Option<usize>,
+    pub(crate) slice_offset: u64,
+    pub(crate) col_len: u64,
+}
+
+pub(crate) struct ColumnarAnalysis {
+    pub(crate) live: Vec<bool>,
+    pub(crate) phases: Vec<AotNodePhase>,
+    pub(crate) col_metas: Vec<AotColMeta>,
+    pub(crate) eval_in_loop: Vec<bool>,
+    pub(crate) reductions: Vec<AotReductionSpec>,
+    pub(crate) post_reduce_nodes: Vec<usize>,
+    pub(crate) filter_mask_node: Option<usize>,
+    pub(crate) has_gather: bool,
+    pub(crate) arena_byte_offsets: Vec<u64>,
+    pub(crate) total_arena_bytes: u64,
+    pub(crate) domain_start: u64,
+    pub(crate) final_domain_end: u64,
 }
 
 /// Compiles a verified [`RulProgram`] into an in-memory Linux `x86_64` `ELF64` executable image.
 ///
-/// The resulting binary has **zero runtime dependencies** (`statically linked`, no `libc`, no VM)
-/// and executes directly on the OS kernel.
+/// Defaults to [`AotTarget::X86_64Linux`] in Slice 1; use [`compile_to_elf64_bytes_for_target`]
+/// to target Linux `AArch64` (`EM_AARCH64 = 183`) explicitly.
 ///
 /// # Errors
 /// Returns [`AotError`] if $O(N)$ verification fails or the graph structure is unsupported.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single-pass O(N) phase classifier and ELF64 assembler"
-)]
 pub fn compile_to_elf64_bytes(
     program: &RulProgram,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    compile_to_elf64_bytes_for_target(program, AotTarget::X86_64Linux)
+}
+
+/// Compiles a verified [`RulProgram`] into an in-memory Linux `ELF64` executable image for `target`.
+///
+/// The resulting binary has **zero runtime dependencies** (no `libc`, no VM for static targets)
+/// and executes directly on the OS kernel.
+///
+/// # Errors
+/// Returns [`AotError`] if $O(N)$ verification fails or the graph structure is unsupported on `target`.
+pub fn compile_to_elf64_bytes_for_target(
+    program: &RulProgram,
+    target: AotTarget,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     let t_ver = Instant::now();
     let summary = verify_program(program).map_err(AotError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
     let t_cg = Instant::now();
-    if program.uses_structured_control_or_locals() {
-        return compile_structured_to_elf64_bytes(program, &summary, verify_ns, t_cg);
+    match target {
+        AotTarget::X86_64Linux => {
+            if program.uses_structured_control_or_locals() {
+                return compile_structured_to_elf64_bytes(program, &summary, verify_ns, t_cg);
+            }
+            let analysis = analyze_columnar_program(program)?;
+            let avx2_vectorized = !analysis.has_gather
+                && analysis.filter_mask_node.is_none()
+                && analysis
+                    .final_domain_end
+                    .saturating_sub(analysis.domain_start)
+                    >= 4;
+
+            let code = emit_x86_64_machine_code(
+                program,
+                &analysis.live,
+                &analysis.phases,
+                &analysis.col_metas,
+                &analysis.eval_in_loop,
+                &analysis.reductions,
+                &analysis.post_reduce_nodes,
+                analysis.domain_start,
+                analysis.final_domain_end,
+                analysis.filter_mask_node,
+                avx2_vectorized,
+                &analysis.arena_byte_offsets,
+                analysis.total_arena_bytes,
+            )?;
+
+            let machine_code_bytes = code.len();
+            let total_elf_size = ELF_CODE_OFFSET + machine_code_bytes;
+            let mut elf = Vec::with_capacity(total_elf_size);
+            write_elf64_headers(&mut elf, total_elf_size as u64);
+            elf.extend_from_slice(&code);
+
+            let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let report = AotCompileReport {
+                target: AotTarget::X86_64Linux,
+                elf_bytes: elf.len(),
+                machine_code_bytes,
+                simd_vectorized: avx2_vectorized,
+                avx2_vectorized,
+                verify_ns,
+                codegen_ns,
+                total_compile_ns: verify_ns.saturating_add(codegen_ns),
+            };
+
+            Ok((elf, report))
+        }
+        AotTarget::AArch64Linux => {
+            crate::aot_aarch64::compile_aarch64_to_elf64_bytes(program, &summary, verify_ns, t_cg)
+        }
     }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass O(N) columnar phase classifier shared by x86_64 and AArch64 AOT backends"
+)]
+pub(crate) fn analyze_columnar_program(program: &RulProgram) -> Result<ColumnarAnalysis, AotError> {
     let live = compute_live_nodes(program);
 
     let out_idx = program.output_node as usize;
@@ -842,46 +992,27 @@ pub fn compile_to_elf64_bytes(
     }
     let domain_start: u64 = 0;
     let final_domain_end: u64 = loop_col_len.unwrap_or(1);
-    let avx2_vectorized = !has_gather
-        && filter_mask_node.is_none()
-        && final_domain_end.saturating_sub(domain_start) >= 4;
 
-    let code = emit_x86_64_machine_code(
-        program,
-        &live,
-        &phases,
-        &col_metas,
-        &eval_in_loop,
-        &reductions,
-        &post_reduce_nodes,
+    Ok(ColumnarAnalysis {
+        live,
+        phases,
+        col_metas,
+        eval_in_loop,
+        reductions,
+        post_reduce_nodes,
+        filter_mask_node,
+        has_gather,
+        arena_byte_offsets,
+        total_arena_bytes,
         domain_start,
         final_domain_end,
-        filter_mask_node,
-        avx2_vectorized,
-        &arena_byte_offsets,
-        total_arena_bytes,
-    )?;
-
-    let machine_code_bytes = code.len();
-    let total_elf_size = ELF_CODE_OFFSET + machine_code_bytes;
-    let mut elf = Vec::with_capacity(total_elf_size);
-    write_elf64_headers(&mut elf, total_elf_size as u64);
-    elf.extend_from_slice(&code);
-
-    let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let report = AotCompileReport {
-        elf_bytes: elf.len(),
-        machine_code_bytes,
-        avx2_vectorized,
-        verify_ns,
-        codegen_ns,
-        total_compile_ns: verify_ns.saturating_add(codegen_ns),
-    };
-
-    Ok((elf, report))
+    })
 }
 
 /// Compiles a `.rl` program and writes the standalone executable (`chmod 0755`) to `output_path`.
+///
+/// Defaults to [`AotTarget::X86_64Linux`] in Slice 1; use [`compile_rl_to_executable_for_target`]
+/// to target Linux `AArch64` (`EM_AARCH64 = 183`) explicitly.
 ///
 /// # Errors
 /// Returns [`AotError`] if verification, codegen, or file writing fails.
@@ -889,7 +1020,19 @@ pub fn compile_rl_to_executable(
     program: &RulProgram,
     output_path: impl AsRef<Path>,
 ) -> Result<AotCompileReport, AotError> {
-    let (elf_bytes, report) = compile_to_elf64_bytes(program)?;
+    compile_rl_to_executable_for_target(program, output_path, AotTarget::X86_64Linux)
+}
+
+/// Compiles a `.rl` program for `target` and writes the standalone executable (`chmod 0755`) to `output_path`.
+///
+/// # Errors
+/// Returns [`AotError`] if verification, codegen, or file writing fails.
+pub fn compile_rl_to_executable_for_target(
+    program: &RulProgram,
+    output_path: impl AsRef<Path>,
+    target: AotTarget,
+) -> Result<AotCompileReport, AotError> {
+    let (elf_bytes, report) = compile_to_elf64_bytes_for_target(program, target)?;
     let path = output_path.as_ref();
 
     // Write to a temporary sibling file first and atomically rename to avoid `ETXTBSY` on Linux.
@@ -1172,9 +1315,9 @@ pub fn run_compiled_executable_with_io(
 
 const SC_SHARED_CONC_OFF: i32 = 2048;
 const SC_VFD_BASE_OFF: i32 = 2056;
-const SC_SCRATCH_IO_OFF: i32 = 2064;
-const SC_INIT_RSP_OFF: i32 = 2072;
-const SC_R15_SAVE_OFF: i32 = 2080;
+pub(crate) const SC_SCRATCH_IO_OFF: i32 = 2064;
+pub(crate) const SC_INIT_RSP_OFF: i32 = 2072;
+pub(crate) const SC_R15_SAVE_OFF: i32 = 2080;
 const SC_SYS_ARG0_OFF: i32 = 2136;
 const SC_SYS_ARG1_OFF: i32 = 2144;
 const SC_SYS_ARG2_OFF: i32 = 2152;
@@ -1263,7 +1406,7 @@ const HOME_CONST_I64: u8 = 6;
 const HOME_CONST_U8: u8 = 7;
 const HOME_CONST_F64: u8 = 8;
 
-const FLAG_SCOPE_HAS_RESULT: u8 = 0x10;
+pub(crate) const FLAG_SCOPE_HAS_RESULT: u8 = 0x10;
 const FLAG_BRANCH_FUSE_DIRECT: u8 = 0x20;
 const FLAG_BRANCH_FUSE_INV: u8 = 0x40;
 const FLAG_FUSED_BY_NEXT1: u8 = 0x80;
@@ -1291,17 +1434,17 @@ const fn decode_elem(elem_flags: u8) -> ElemType {
 
 /// Compact 16-byte per-node analysis and allocation record (4 records per 64-byte cache line).
 #[derive(Clone, Copy)]
-struct ScNodeInfo {
-    last_use: u32,
-    outer_loop_header: u32,
+pub(crate) struct ScNodeInfo {
+    pub(crate) last_use: u32,
+    pub(crate) outer_loop_header: u32,
     /// `scope_end` for `Block`/`Loop`/`If`, or `next_local_set` (and intrusive list link during scan) for `LocalGet`.
-    aux: u32,
+    pub(crate) aux: u32,
     /// Holds `def_loop_depth` during `sc_analyze_unit`, and `home_reg` / `spill_slot` during `sc_emit_unit`.
-    home_data: u16,
+    pub(crate) home_data: u16,
     /// Low 4 bits = `home_tag` (`0..=8`), bits 4..6 = saturated use count (`0`, `1`, `2+`).
-    home_tag_uc: u8,
+    pub(crate) home_tag_uc: u8,
     /// Low 3 bits = `ElemType`, bits 3..7 = scope/fusion flags.
-    elem_flags: u8,
+    pub(crate) elem_flags: u8,
 }
 
 impl ScNodeInfo {
@@ -1315,7 +1458,7 @@ impl ScNodeInfo {
     };
 
     #[inline]
-    const fn elem(self) -> ElemType {
+    pub(crate) const fn elem(self) -> ElemType {
         decode_elem(self.elem_flags)
     }
 
@@ -1330,7 +1473,7 @@ impl ScNodeInfo {
     }
 
     #[inline]
-    const fn use_count(self) -> u8 {
+    pub(crate) const fn use_count(self) -> u8 {
         self.home_tag_uc >> 4
     }
 
@@ -1349,7 +1492,7 @@ impl ScNodeInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScHome {
+pub(crate) enum ScHome {
     None,
     Gpr(u8),
     AliasGpr(u8),
@@ -1363,7 +1506,7 @@ enum ScHome {
 
 impl ScHome {
     #[inline]
-    const fn gpr_reg(self) -> Option<u8> {
+    pub(crate) const fn gpr_reg(self) -> Option<u8> {
         match self {
             Self::Gpr(r) | Self::AliasGpr(r) => Some(r),
             _ => None,
@@ -1371,7 +1514,7 @@ impl ScHome {
     }
 
     #[inline]
-    const fn xmm_reg(self) -> Option<u8> {
+    pub(crate) const fn xmm_reg(self) -> Option<u8> {
         match self {
             Self::Xmm(x) | Self::AliasXmm(x) => Some(x),
             _ => None,
@@ -1380,7 +1523,7 @@ impl ScHome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScLocalHome {
+pub(crate) enum ScLocalHome {
     Unused,
     Gpr(u8),
     Xmm(u8),
@@ -1412,40 +1555,40 @@ struct AotCtrlFrame {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AotConstSeg {
-    offset: u32,
-    len: u32,
+pub(crate) struct AotConstSeg {
+    pub(crate) offset: u32,
+    pub(crate) len: u32,
 }
 
 #[derive(Debug, Clone)]
-struct AotBrTable {
-    default_depth: usize,
-    case_depths: Vec<usize>,
+pub(crate) struct AotBrTable {
+    pub(crate) default_depth: usize,
+    pub(crate) case_depths: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
-struct AotCallTable {
-    sig: FuncSigInfo,
-    func_ids: Vec<usize>,
+pub(crate) struct AotCallTable {
+    pub(crate) sig: FuncSigInfo,
+    pub(crate) func_ids: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AotChanDecl {
-    capacity: u32,
-    kind: ChanKind,
-    elem: ElemType,
-    byte_offset: u64,
+pub(crate) struct AotChanDecl {
+    pub(crate) capacity: u32,
+    pub(crate) kind: ChanKind,
+    pub(crate) elem: ElemType,
+    pub(crate) byte_offset: u64,
 }
 
-struct AotDispatchTables {
-    const_segs: Vec<AotConstSeg>,
-    br_tables: Vec<AotBrTable>,
-    call_tables: Vec<AotCallTable>,
-    chans: [Option<AotChanDecl>; MAX_CHAN_SLOTS],
-    task_table_offset: u64,
-    has_task_table: bool,
-    total_chan_bytes: u64,
-    ffi_meta: FfiMetadata,
+pub(crate) struct AotDispatchTables {
+    pub(crate) const_segs: Vec<AotConstSeg>,
+    pub(crate) br_tables: Vec<AotBrTable>,
+    pub(crate) call_tables: Vec<AotCallTable>,
+    pub(crate) chans: [Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    pub(crate) task_table_offset: u64,
+    pub(crate) has_task_table: bool,
+    pub(crate) total_chan_bytes: u64,
+    pub(crate) ffi_meta: FfiMetadata,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1484,25 +1627,25 @@ fn emit_call_runtime_stub(out: &mut Vec<u8>, patches: &mut AotPatchLists, kind: 
 }
 
 #[derive(Clone, Copy)]
-struct ScProgramFlags {
-    func_mode: bool,
-    has_any_sys_op: bool,
-    has_any_chan_op: bool,
-    has_chan_bind_eventfd: bool,
-    has_any_task_op: bool,
-    has_task_spawn_or_join: bool,
-    has_any_ffi_op: bool,
-    needs_path_scratch: bool,
-    needs_vfd_table: bool,
+pub(crate) struct ScProgramFlags {
+    pub(crate) func_mode: bool,
+    pub(crate) has_any_sys_op: bool,
+    pub(crate) has_any_chan_op: bool,
+    pub(crate) has_chan_bind_eventfd: bool,
+    pub(crate) has_any_task_op: bool,
+    pub(crate) has_task_spawn_or_join: bool,
+    pub(crate) has_any_ffi_op: bool,
+    pub(crate) needs_path_scratch: bool,
+    pub(crate) needs_vfd_table: bool,
 }
 
-struct ScProgramScan {
-    flags: ScProgramFlags,
-    func_spans: Vec<(usize, usize, usize, bool)>,
+pub(crate) struct ScProgramScan {
+    pub(crate) flags: ScProgramFlags,
+    pub(crate) func_spans: Vec<(usize, usize, usize, bool)>,
 }
 
 impl ScProgramFlags {
-    fn scan_program(program: &RulProgram) -> Result<ScProgramScan, AotError> {
+    pub(crate) fn scan_program(program: &RulProgram) -> Result<ScProgramScan, AotError> {
         let mut func_mode = false;
         let mut has_any_sys_op = false;
         let mut has_any_chan_op = false;
@@ -1600,7 +1743,7 @@ impl ScProgramFlags {
     }
 }
 
-struct ScUnitScratch {
+pub(crate) struct ScUnitScratch {
     has_any_sys_op: bool,
     has_any_chan_op: bool,
     has_chan_bind_eventfd: bool,
@@ -1608,22 +1751,22 @@ struct ScUnitScratch {
     has_any_ffi_op: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
-    nodes: Vec<ScNodeInfo>,
-    barrier_positions: Vec<u32>,
-    has_any_loop: bool,
+    pub(crate) nodes: Vec<ScNodeInfo>,
+    pub(crate) barrier_positions: Vec<u32>,
+    pub(crate) has_any_loop: bool,
     local_get_head: [u32; 64],
     loop_stack: Vec<u32>,
     ctrl_scan: Vec<(Opcode, u32)>,
-    spill_expire_head: Vec<u32>,
-    spill_entries: Vec<(u32, u32)>,
-    free_spill_slots: Vec<u32>,
+    pub(crate) spill_expire_head: Vec<u32>,
+    pub(crate) spill_entries: Vec<(u32, u32)>,
+    pub(crate) free_spill_slots: Vec<u32>,
     ctrl_stack: Vec<AotCtrlFrame>,
     epilogue_patches: Vec<usize>,
     fn_body: Vec<u8>,
 }
 
 impl ScUnitScratch {
-    fn new(flags: ScProgramFlags) -> Self {
+    pub(crate) fn new(flags: ScProgramFlags) -> Self {
         Self {
             has_any_sys_op: flags.has_any_sys_op,
             has_any_chan_op: flags.has_any_chan_op,
@@ -1673,7 +1816,7 @@ impl ScUnitScratch {
     }
 
     #[inline]
-    fn get_home(&self, v: usize, unit_nodes: &[crate::bytecode::NodeFrame]) -> ScHome {
+    pub(crate) fn get_home(&self, v: usize, unit_nodes: &[crate::bytecode::NodeFrame]) -> ScHome {
         let Some(info) = self.nodes.get(v) else {
             return ScHome::None;
         };
@@ -1695,7 +1838,7 @@ impl ScUnitScratch {
     }
 
     #[inline]
-    fn set_home(&mut self, v: usize, home: ScHome) -> Result<(), AotError> {
+    pub(crate) fn set_home(&mut self, v: usize, home: ScHome) -> Result<(), AotError> {
         let Some(info) = self.nodes.get_mut(v) else {
             return Ok(());
         };
@@ -1740,12 +1883,12 @@ impl ScUnitScratch {
     }
 
     #[inline]
-    fn node_elem(&self, v: usize) -> ElemType {
+    pub(crate) fn node_elem(&self, v: usize) -> ElemType {
         self.nodes.get(v).map_or(ElemType::I64, |n| n.elem())
     }
 
     #[inline]
-    fn eff_last_use(&self, v: usize) -> usize {
+    pub(crate) fn eff_last_use(&self, v: usize) -> usize {
         let Some(info) = self.nodes.get(v) else {
             return 0;
         };
@@ -1762,7 +1905,7 @@ impl ScUnitScratch {
     }
 
     #[inline]
-    fn spans_barrier(&self, start_idx: usize, end_idx: usize) -> bool {
+    pub(crate) fn spans_barrier(&self, start_idx: usize, end_idx: usize) -> bool {
         if self.barrier_positions.is_empty() || end_idx <= start_idx.saturating_add(1) {
             return false;
         }
@@ -1773,7 +1916,7 @@ impl ScUnitScratch {
     }
 
     #[inline]
-    fn is_branch_fused(&self, branch_idx: usize) -> Option<(usize, bool)> {
+    pub(crate) fn is_branch_fused(&self, branch_idx: usize) -> Option<(usize, bool)> {
         let flags = self.nodes.get(branch_idx)?.elem_flags;
         if (flags & FLAG_BRANCH_FUSE_DIRECT) != 0 {
             let c = branch_idx.checked_sub(1)?;
@@ -1792,7 +1935,7 @@ impl ScUnitScratch {
     }
 
     #[inline]
-    fn is_node_fused_out(&self, idx: usize) -> bool {
+    pub(crate) fn is_node_fused_out(&self, idx: usize) -> bool {
         let Some(info) = self.nodes.get(idx) else {
             return false;
         };
@@ -1867,8 +2010,10 @@ fn compile_structured_to_elf64_bytes(
 
     let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let report = AotCompileReport {
+        target: AotTarget::X86_64Linux,
         elf_bytes: total_elf_size,
         machine_code_bytes,
+        simd_vectorized: avx2_vectorized,
         avx2_vectorized,
         verify_ns,
         codegen_ns,
@@ -2492,18 +2637,18 @@ fn emit_loop_backedge_jump(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AotRegionDecl {
-    min_len: u64,
-    max_len: u64,
-    elem: ElemType,
-    role: RegionRole,
+pub(crate) struct AotRegionDecl {
+    pub(crate) min_len: u64,
+    pub(crate) max_len: u64,
+    pub(crate) elem: ElemType,
+    pub(crate) role: RegionRole,
 }
 
-const fn align_up_4096(bytes: u64) -> u64 {
+pub(crate) const fn align_up_4096(bytes: u64) -> u64 {
     bytes.div_ceil(4096).saturating_mul(4096)
 }
 
-fn sc_region_off(slot: usize, field_off: i32) -> i32 {
+pub(crate) fn sc_region_off(slot: usize, field_off: i32) -> i32 {
     let slot_i32 = i32::try_from(slot).unwrap_or(0);
     slot_i32.saturating_mul(32).saturating_add(field_off)
 }
@@ -7847,11 +7992,11 @@ fn emit_sc_shift(
     emit_store_gpr_into_home(code, dst_home, REG_RAX, spill_base_slot);
 }
 
-struct ScUnitMeta {
-    local_elem: [ElemType; 64],
-    local_used: [bool; 64],
-    local_score: [u64; 64],
-    has_x87: bool,
+pub(crate) struct ScUnitMeta {
+    pub(crate) local_elem: [ElemType; 64],
+    pub(crate) local_used: [bool; 64],
+    pub(crate) local_score: [u64; 64],
+    pub(crate) has_x87: bool,
 }
 
 #[inline]
@@ -8138,7 +8283,7 @@ fn sc_analyze_sys_chan_task_op(
     clippy::too_many_lines,
     reason = "single-pass O(N) liveness, loop-extension, local-scoring, and branch-fusion pre-scan"
 )]
-fn sc_analyze_unit(
+pub(crate) fn sc_analyze_unit(
     unit_nodes: &[crate::bytecode::NodeFrame],
     regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
     func_sigs: &[Option<FuncSigInfo>],
@@ -16914,45 +17059,45 @@ fn emit_vex_vpsllq_ymm(code: &mut Vec<u8>, dst: u8, src: u8, imm8: u8) {
 
 const MATH_SCRATCH_YMM2: usize = 0;
 const MATH_SCRATCH_YMM3: usize = 1;
-const MATH_ZERO: usize = 2;
-const MATH_ONE: usize = 3;
-const MATH_EXP_MASK: usize = 4;
-const MATH_MANT_MASK: usize = 5;
-const MATH_HALF_EXP: usize = 6;
-const MATH_SQRT_HALF: usize = 7;
-const MATH_TWO52_BITS: usize = 8;
-const MATH_TWO52_PLUS_1022: usize = 9;
-const MATH_TWO52_PLUS_1023: usize = 10;
-const MATH_LN2_HI: usize = 11;
-const MATH_LN2_LO: usize = 12;
-const MATH_LOG2_E: usize = 13;
-const MATH_NEG_INF: usize = 14;
-const MATH_QNAN: usize = 15;
-const MATH_LG1: usize = 16;
-const MATH_LG2: usize = 17;
-const MATH_LG3: usize = 18;
-const MATH_LG4: usize = 19;
-const MATH_LG5: usize = 20;
-const MATH_LG6: usize = 21;
-const MATH_LG7: usize = 22;
-const MATH_EXP_CLAMP_LO: usize = 23;
-const MATH_EXP_CLAMP_HI: usize = 24;
-const MATH_EXP_C3: usize = 25;
-const MATH_EXP_C4: usize = 26;
-const MATH_EXP_C5: usize = 27;
-const MATH_EXP_C6: usize = 28;
-const MATH_EXP_C7: usize = 29;
-const MATH_EXP_C8: usize = 30;
-const MATH_EXP_C9: usize = 31;
-const MATH_EXP_C10: usize = 32;
-const MATH_EXP_C11: usize = 33;
-const MATH_EXP_C12: usize = 34;
-const MATH_DBL_MIN: usize = 35;
-const MATH_TWO54: usize = 36;
-const MATH_FIFTY_FOUR: usize = 37;
+pub(crate) const MATH_ZERO: usize = 2;
+pub(crate) const MATH_ONE: usize = 3;
+pub(crate) const MATH_EXP_MASK: usize = 4;
+pub(crate) const MATH_MANT_MASK: usize = 5;
+pub(crate) const MATH_HALF_EXP: usize = 6;
+pub(crate) const MATH_SQRT_HALF: usize = 7;
+pub(crate) const MATH_TWO52_BITS: usize = 8;
+pub(crate) const MATH_TWO52_PLUS_1022: usize = 9;
+pub(crate) const MATH_TWO52_PLUS_1023: usize = 10;
+pub(crate) const MATH_LN2_HI: usize = 11;
+pub(crate) const MATH_LN2_LO: usize = 12;
+pub(crate) const MATH_LOG2_E: usize = 13;
+pub(crate) const MATH_NEG_INF: usize = 14;
+pub(crate) const MATH_QNAN: usize = 15;
+pub(crate) const MATH_LG1: usize = 16;
+pub(crate) const MATH_LG2: usize = 17;
+pub(crate) const MATH_LG3: usize = 18;
+pub(crate) const MATH_LG4: usize = 19;
+pub(crate) const MATH_LG5: usize = 20;
+pub(crate) const MATH_LG6: usize = 21;
+pub(crate) const MATH_LG7: usize = 22;
+pub(crate) const MATH_EXP_CLAMP_LO: usize = 23;
+pub(crate) const MATH_EXP_CLAMP_HI: usize = 24;
+pub(crate) const MATH_EXP_C3: usize = 25;
+pub(crate) const MATH_EXP_C4: usize = 26;
+pub(crate) const MATH_EXP_C5: usize = 27;
+pub(crate) const MATH_EXP_C6: usize = 28;
+pub(crate) const MATH_EXP_C7: usize = 29;
+pub(crate) const MATH_EXP_C8: usize = 30;
+pub(crate) const MATH_EXP_C9: usize = 31;
+pub(crate) const MATH_EXP_C10: usize = 32;
+pub(crate) const MATH_EXP_C11: usize = 33;
+pub(crate) const MATH_EXP_C12: usize = 34;
+pub(crate) const MATH_DBL_MIN: usize = 35;
+pub(crate) const MATH_TWO54: usize = 36;
+pub(crate) const MATH_FIFTY_FOUR: usize = 37;
 const MATH_TOTAL_SLOTS: usize = COLUMNAR_MATH_TOTAL_SLOTS;
 
-const MATH_CONST_TABLE: &[(usize, u64)] = &[
+pub(crate) const MATH_CONST_TABLE: &[(usize, u64)] = &[
     (MATH_ZERO, 0x0000_0000_0000_0000),
     (MATH_ONE, 0x3FF0_0000_0000_0000),
     (MATH_EXP_MASK, 0x7FF0_0000_0000_0000),

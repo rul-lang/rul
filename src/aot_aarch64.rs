@@ -1,0 +1,7885 @@
+//! Zero-LLVM Standalone Native Linux `AArch64` (`EM_AARCH64 = 183`) `ELF64` AOT Backend.
+//!
+//! Compiles verified `.rl` binary instruction graphs directly into standalone,
+//! statically-linked Linux `AArch64` `ELF64` executables in a single linear pass —
+//! requiring **zero LLVM**, **zero `libc`**, and **zero Rul runtime** at execution time.
+//!
+//! Milestone 6a (Slice 1) covers all 70 pure/structured/bridged opcodes:
+//! - `v0.4` Columnar Dataflow (30 opcodes): 128-bit `NEON` `v*.2d` SIMD + `fmla` + vectorized `Ln`/`Exp`
+//!   + canonical 8-lane `acc[k & 7]` `ReduceSum`.
+//! - `v0.5` Turing-Complete Core (30 opcodes): single-pass linear-scan GPR + `NEON` scalar `d`
+//!   register allocation, 16-byte stack alignment, private guarded `mmap` stack, packed `x27`
+//!   call-depth/stack-unit guard, and exact trap exit codes `70..=76`.
+//! - `v0.6` Ownership, W^X `PF_R` `const_data`, `BrTable`, and `CallIndirect` (8 opcodes).
+//! - `v0.7` `RegionColumn` / `RegionColumnStore` bridged `NEON` SIMD kernels (2 opcodes).
+
+use std::time::Instant;
+
+use crate::aot::{
+    align_up_4096, analyze_columnar_program, sc_analyze_unit, sc_region_off, AotBrTable,
+    AotCallTable, AotColMeta, AotCompileReport, AotConstSeg, AotDispatchTables, AotError,
+    AotNodePhase, AotReduction, AotRegionDecl, AotTarget, ColumnarAnalysis, ScHome, ScLocalHome,
+    ScProgramFlags, ScUnitMeta, ScUnitScratch, AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED,
+    AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM,
+    AOT_EXIT_STACK_OVERFLOW, ELF_BASE_VADDR, ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE,
+    FLAG_SCOPE_HAS_RESULT, MATH_CONST_TABLE, MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11,
+    MATH_EXP_C12, MATH_EXP_C3, MATH_EXP_C4, MATH_EXP_C5, MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8,
+    MATH_EXP_C9, MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO, MATH_EXP_MASK, MATH_FIFTY_FOUR,
+    MATH_HALF_EXP, MATH_LG1, MATH_LG2, MATH_LG3, MATH_LG4, MATH_LG5, MATH_LG6, MATH_LG7,
+    MATH_LN2_HI, MATH_LN2_LO, MATH_LOG2_E, MATH_MANT_MASK, MATH_NEG_INF, MATH_ONE, MATH_QNAN,
+    MATH_SQRT_HALF, MATH_TWO52_BITS, MATH_TWO52_PLUS_1022, MATH_TWO52_PLUS_1023, MATH_TWO54,
+    MATH_ZERO, SC_INIT_RSP_OFF, SC_R15_SAVE_OFF, SC_SCRATCH_IO_OFF,
+};
+use crate::bytecode::{
+    columnar_func_frame_units, func_frame_units, ElemType, FfiMetadata, FuncSigInfo, NodeFrame,
+    Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, CALL_ARG_SENTINEL, MAX_CALL_DEPTH,
+    MAX_CHAN_SLOTS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
+};
+use crate::verifier::{ValueShape, VerifiedSummary};
+
+// =========================================================================
+// Linux AArch64 Syscall Numbers (`asm-generic/unistd.h`)
+// =========================================================================
+const SYS_OPENAT: u64 = 56;
+const SYS_CLOSE: u64 = 57;
+const SYS_READ: u64 = 63;
+const SYS_WRITE: u64 = 64;
+const SYS_NEWFSTATAT: u64 = 79;
+const SYS_EXIT_GROUP: u64 = 94;
+const SYS_MUNMAP: u64 = 215;
+const SYS_MREMAP: u64 = 216;
+const SYS_MMAP: u64 = 222;
+const SYS_MPROTECT: u64 = 226;
+
+const AT_FDCWD_U64: u64 = (-100_i64).cast_unsigned();
+const AT_EMPTY_PATH: u64 = 0x1000;
+const AARCH64_STAT_SIZE: u32 = 128;
+const AARCH64_STAT_ST_SIZE_OFF: u32 = 48;
+
+// =========================================================================
+// AArch64 Register Constants & Structured ABI Contract
+// =========================================================================
+const X0: u8 = 0;
+const X1: u8 = 1;
+const X2: u8 = 2;
+const X3: u8 = 3;
+const X4: u8 = 4;
+const X5: u8 = 5;
+const X8: u8 = 8;
+const X9: u8 = 9;
+const X10: u8 = 10;
+const X11: u8 = 11;
+const X12: u8 = 12;
+const X14: u8 = 14;
+const X15: u8 = 15;
+const X16: u8 = 16;
+const X17: u8 = 17;
+const X19: u8 = 19;
+const X20: u8 = 20;
+const X21: u8 = 21;
+const X22: u8 = 22;
+const X23: u8 = 23;
+const X24: u8 = 24;
+const X25: u8 = 25;
+const X26: u8 = 26;
+/// Packed remaining call-depth (`bits 22..63`) and stack-unit (`bits 0..20`) budget in `func_mode`.
+const X27_BUDGET: u8 = 27;
+/// Per-program global metadata / 64-slot region descriptor table base (`4096` bytes).
+const X28_META: u8 = 28;
+const X29_FP: u8 = 29;
+const X30_LR: u8 = 30;
+const XZR: u8 = 31;
+const SP: u8 = 31;
+
+/// Function argument GPRs (`arg0..arg3`), matching AAPCS64.
+const A64_ARG_GPRS: [u8; 4] = [X0, X1, X2, X3];
+/// Callee-saved allocatable GPR pool (8 registers: `x19..=x26`).
+const A64_CALLEE_SAVED_GPRS: [u8; 8] = [X19, X20, X21, X22, X23, X24, X25, X26];
+/// All allocatable GPRs in preference order (caller-saved first for leaf functions, then callee-saved).
+const A64_ALL_GPRS_ORDER: [u8; 16] = [
+    X0, X1, X2, X3, X9, X10, X11, X12, X19, X20, X21, X22, X23, X24, X25, X26,
+];
+const A64_CALLER_SAVED_MASK: u32 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+const A64_CALLEE_SAVED_MASK: u32 =
+    (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26);
+const A64_ALLOC_GPR_MASK: u32 = A64_CALLER_SAVED_MASK | A64_CALLEE_SAVED_MASK;
+/// Allocatable scalar `d` / vector `v` register pool (`d4..=d27`, 24 registers; `d0..=d3` scratch).
+const A64_ALLOC_FP_MASK: u32 = 0x0FFF_FFF0;
+
+/// Condition codes for AArch64 `B.cond`, `CSEL`, `CSET`, `CSETM`, `FCSEL`.
+const CC_EQ: u8 = 0x0;
+const CC_NE: u8 = 0x1;
+const CC_HS: u8 = 0x2; // unsigned >= (CS)
+const CC_LO: u8 = 0x3; // unsigned <  (CC)
+const CC_MI: u8 = 0x4; // N == 1 (negative / FP ordered <)
+const CC_HI: u8 = 0x8; // unsigned >
+const CC_LS: u8 = 0x9; // unsigned <=
+const CC_GE: u8 = 0xA; // signed >= (or FP ordered >=)
+const CC_LT: u8 = 0xB; // signed <  (or FP < or NaN)
+const CC_GT: u8 = 0xC; // signed >  (or FP ordered >)
+
+// =========================================================================
+// Compact AArch64 Machine Code Emitter (`Arm64Asm`)
+// =========================================================================
+
+struct Arm64Asm {
+    code: Vec<u8>,
+}
+
+impl Arm64Asm {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            code: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn pos(&self) -> usize {
+        self.code.len()
+    }
+
+    #[inline]
+    fn emit(&mut self, word: u32) {
+        self.code.extend_from_slice(&word.to_le_bytes());
+    }
+
+    #[inline]
+    fn nop(&mut self) {
+        self.emit(0xD503_201F);
+    }
+
+    #[inline]
+    fn ret(&mut self) {
+        self.emit(0xD65F_03C0);
+    }
+
+    #[inline]
+    fn svc0(&mut self) {
+        self.emit(0xD400_0001);
+    }
+
+    #[inline]
+    fn br(&mut self, rn: u8) {
+        self.emit(0xD61F_0000 | (u32::from(rn & 31) << 5));
+    }
+
+    #[inline]
+    fn blr(&mut self, rn: u8) {
+        self.emit(0xD63F_0000 | (u32::from(rn & 31) << 5));
+    }
+
+    /// Emits `B #0` placeholder and returns its byte offset for [`patch_b`].
+    #[inline]
+    fn b_placeholder(&mut self) -> usize {
+        let p = self.pos();
+        self.emit(0x1400_0000);
+        p
+    }
+
+    /// Emits `BL #0` placeholder and returns its byte offset for [`patch_bl`].
+    #[inline]
+    fn bl_placeholder(&mut self) -> usize {
+        let p = self.pos();
+        self.emit(0x9400_0000);
+        p
+    }
+
+    /// Emits `B.cond #0` placeholder and returns its byte offset for [`patch_b_cond`].
+    #[inline]
+    fn b_cond_placeholder(&mut self, cond: u8) -> usize {
+        let p = self.pos();
+        self.emit(0x5400_0000 | u32::from(cond & 15));
+        p
+    }
+
+    /// Emits `CBZ Xt, #0` placeholder and returns its byte offset for [`patch_cbz`].
+    #[inline]
+    fn cbz_placeholder(&mut self, rt: u8) -> usize {
+        let p = self.pos();
+        self.emit(0xB400_0000 | u32::from(rt & 31));
+        p
+    }
+
+    /// Emits `CBNZ Xt, #0` placeholder and returns its byte offset for [`patch_cbz`].
+    #[inline]
+    fn cbnz_placeholder(&mut self, rt: u8) -> usize {
+        let p = self.pos();
+        self.emit(0xB500_0000 | u32::from(rt & 31));
+        p
+    }
+
+    /// Emits `B #imm26` directly to a known target byte offset.
+    fn b_to(&mut self, target: usize) -> Result<(), AotError> {
+        let p = self.b_placeholder();
+        self.patch_b(p, target)
+    }
+
+    /// Emits `B.cond #imm19` directly to a known target byte offset.
+    fn b_cond_to(&mut self, cond: u8, target: usize) -> Result<(), AotError> {
+        let p = self.b_cond_placeholder(cond);
+        self.patch_b_cond(p, target)
+    }
+
+    /// Emits `B.cond` with a small forward instruction offset (`insns` in `1..=65535`).
+    #[inline]
+    fn b_cond_insns(&mut self, cond: u8, insns: i32) {
+        let imm19 = (insns as u32) & 0x7_FFFF;
+        self.emit(0x5400_0000 | (imm19 << 5) | u32::from(cond & 15));
+    }
+
+    #[inline]
+    fn cbz_insns(&mut self, rt: u8, insns: i32) {
+        let imm19 = (insns as u32) & 0x7_FFFF;
+        self.emit(0xB400_0000 | (imm19 << 5) | u32::from(rt & 31));
+    }
+
+    #[inline]
+    fn cbnz_insns(&mut self, rt: u8, insns: i32) {
+        let imm19 = (insns as u32) & 0x7_FFFF;
+        self.emit(0xB500_0000 | (imm19 << 5) | u32::from(rt & 31));
+    }
+
+    fn patch_b(&mut self, patch_pos: usize, target_pos: usize) -> Result<(), AotError> {
+        patch_b_in_buf(&mut self.code, patch_pos, target_pos)
+    }
+
+    fn patch_b_cond(&mut self, patch_pos: usize, target_pos: usize) -> Result<(), AotError> {
+        patch_b_cond_in_buf(&mut self.code, patch_pos, target_pos)
+    }
+
+    /// Emits `ADRP Xd, #0; ADD Xd, Xd, #0` placeholder pair and returns byte offset of `ADRP`.
+    #[inline]
+    fn adrp_add_placeholder(&mut self, rd: u8) -> usize {
+        let p = self.pos();
+        self.emit(0x9000_0000 | u32::from(rd & 31));
+        self.emit(0x9100_0000 | (u32::from(rd & 31) << 5) | u32::from(rd & 31));
+        p
+    }
+
+    // ---- Move / Immediate ----
+
+    #[inline]
+    fn movz(&mut self, rd: u8, imm16: u16, hw: u8) {
+        self.emit(
+            0xD280_0000 | (u32::from(hw & 3) << 21) | (u32::from(imm16) << 5) | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn movn(&mut self, rd: u8, imm16: u16, hw: u8) {
+        self.emit(
+            0x9280_0000 | (u32::from(hw & 3) << 21) | (u32::from(imm16) << 5) | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn movk(&mut self, rd: u8, imm16: u16, hw: u8) {
+        self.emit(
+            0xF280_0000 | (u32::from(hw & 3) << 21) | (u32::from(imm16) << 5) | u32::from(rd & 31),
+        );
+    }
+
+    /// Materializes an arbitrary 64-bit constant into `rd` in 1..=4 instructions.
+    fn mov_imm64(&mut self, rd: u8, val: u64) {
+        if val == 0 {
+            self.movz(rd, 0, 0);
+            return;
+        }
+        let inv = !val;
+        for hw in 0..4u8 {
+            let shift = u32::from(hw) * 16;
+            if (inv & !(0xFFFF_u64 << shift)) == 0 {
+                let chunk = ((inv >> shift) & 0xFFFF) as u16;
+                self.movn(rd, chunk, hw);
+                return;
+            }
+        }
+        let mut first = true;
+        for hw in 0..4u8 {
+            let chunk = ((val >> (u32::from(hw) * 16)) & 0xFFFF) as u16;
+            if chunk != 0 {
+                if first {
+                    self.movz(rd, chunk, hw);
+                    first = false;
+                } else {
+                    self.movk(rd, chunk, hw);
+                }
+            }
+        }
+    }
+
+    /// `MOV Xd, Xm` (`ORR Xd, XZR, Xm`) — must NOT be used with `SP`.
+    #[inline]
+    fn mov_x(&mut self, rd: u8, rm: u8) {
+        if rd != rm {
+            self.emit(0xAA00_03E0 | (u32::from(rm & 31) << 16) | u32::from(rd & 31));
+        }
+    }
+
+    /// `MOV Wd, Wm` (zero-extends 32-bit to 64-bit).
+    #[inline]
+    fn mov_w(&mut self, rd: u8, rm: u8) {
+        self.emit(0x2A00_03E0 | (u32::from(rm & 31) << 16) | u32::from(rd & 31));
+    }
+
+    /// `MOV Xd, SP` (`ADD Xd, SP, #0`).
+    #[inline]
+    fn mov_from_sp(&mut self, rd: u8) {
+        self.emit(0x9100_03E0 | u32::from(rd & 31));
+    }
+
+    /// `MOV SP, Xn` (`ADD SP, Xn, #0`).
+    #[inline]
+    fn mov_to_sp(&mut self, rn: u8) {
+        self.emit(0x9100_001F | (u32::from(rn & 31) << 5));
+    }
+
+    // ---- Integer Arithmetic & Bitwise ----
+
+    /// `ADD Xd, Xn, #imm12` (valid with `SP`).
+    #[inline]
+    fn add_imm(&mut self, rd: u8, rn: u8, imm12: u16) {
+        self.emit(
+            0x9100_0000
+                | (u32::from(imm12 & 0xFFF) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `ADD Xd, Xn, #imm12, LSL #12` (valid with `SP`).
+    #[inline]
+    fn add_imm_lsl12(&mut self, rd: u8, rn: u8, imm12: u16) {
+        self.emit(
+            0x9140_0000
+                | (u32::from(imm12 & 0xFFF) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `SUB Xd, Xn, #imm12` (valid with `SP`).
+    #[inline]
+    fn sub_imm(&mut self, rd: u8, rn: u8, imm12: u16) {
+        self.emit(
+            0xD100_0000
+                | (u32::from(imm12 & 0xFFF) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `SUB Xd, Xn, #imm12, LSL #12` (valid with `SP`).
+    #[inline]
+    fn sub_imm_lsl12(&mut self, rd: u8, rn: u8, imm12: u16) {
+        self.emit(
+            0xD140_0000
+                | (u32::from(imm12 & 0xFFF) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// Adjusts `SP` downward by `bytes` (must be a multiple of 16).
+    fn sub_sp(&mut self, bytes: u32) {
+        if bytes == 0 {
+            return;
+        }
+        let lo = (bytes & 0xFFF) as u16;
+        let hi = bytes >> 12;
+        if hi == 0 {
+            self.sub_imm(SP, SP, lo);
+        } else if hi <= 0xFFF {
+            self.sub_imm_lsl12(SP, SP, hi as u16);
+            if lo != 0 {
+                self.sub_imm(SP, SP, lo);
+            }
+        } else {
+            self.mov_imm64(X16, u64::from(bytes));
+            // SUB SP, SP, X16 (extended register: UXTX = 011)
+            self.emit(0xCB20_63FF | (u32::from(X16) << 16));
+        }
+    }
+
+    /// Adjusts `SP` upward by `bytes` (must be a multiple of 16).
+    fn add_sp(&mut self, bytes: u32) {
+        if bytes == 0 {
+            return;
+        }
+        let lo = (bytes & 0xFFF) as u16;
+        let hi = bytes >> 12;
+        if hi == 0 {
+            self.add_imm(SP, SP, lo);
+        } else if hi <= 0xFFF {
+            self.add_imm_lsl12(SP, SP, hi as u16);
+            if lo != 0 {
+                self.add_imm(SP, SP, lo);
+            }
+        } else {
+            self.mov_imm64(X16, u64::from(bytes));
+            // ADD SP, SP, X16 (extended register: UXTX = 011)
+            self.emit(0x8B20_63FF | (u32::from(X16) << 16));
+        }
+    }
+
+    /// `CMN Xn, #imm12` (`ADDS XZR, Xn, #imm12`).
+    #[inline]
+    fn cmn_imm(&mut self, rn: u8, imm12: u16) {
+        self.emit(0xB100_001F | (u32::from(imm12 & 0xFFF) << 10) | (u32::from(rn & 31) << 5));
+    }
+
+    /// `CMP Xn, #imm12` (`SUBS XZR, Xn, #imm12`).
+    #[inline]
+    fn cmp_imm(&mut self, rn: u8, imm12: u16) {
+        self.emit(0xF100_001F | (u32::from(imm12 & 0xFFF) << 10) | (u32::from(rn & 31) << 5));
+    }
+
+    #[inline]
+    fn add_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x8B00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `ADD Xd, Xn, Xm, LSL #sh` (`0..=63`).
+    #[inline]
+    fn add_x_lsl(&mut self, rd: u8, rn: u8, rm: u8, sh: u8) {
+        self.emit(
+            0x8B00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(sh & 63) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn sub_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xCB00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn subs_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xEB00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn cmp_x(&mut self, rn: u8, rm: u8) {
+        self.subs_x(XZR, rn, rm);
+    }
+
+    #[inline]
+    fn neg_x(&mut self, rd: u8, rm: u8) {
+        self.sub_x(rd, XZR, rm);
+    }
+
+    #[inline]
+    fn mul_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x9B00_7C00
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `MSUB Xd, Xn, Xm, Xa` (`Xd = Xa - Xn * Xm`).
+    #[inline]
+    fn msub_x(&mut self, rd: u8, rn: u8, rm: u8, ra: u8) {
+        self.emit(
+            0x9B00_8000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(ra & 31) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn sdiv_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x9AC0_0C00
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn udiv_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x9AC0_0800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn and_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x8A00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn orr_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xAA00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn orr_x_lsl(&mut self, rd: u8, rn: u8, rm: u8, sh: u8) {
+        self.emit(
+            0xAA00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(sh & 63) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn eor_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xCA00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `AND Xd, Xn, #((1 << bits) - 1)` for `bits` in `1..=63` (e.g. `1 -> #1`, `8 -> #0xFF`, `32 -> #0xFFFF_FFFF`).
+    #[inline]
+    fn and_low_bits(&mut self, rd: u8, rn: u8, bits: u8) {
+        let imms = u32::from(bits.saturating_sub(1) & 63);
+        self.emit(0x9240_0000 | (imms << 10) | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// `AND Xd, Xn, #-4096` (`~0xFFF`).
+    #[inline]
+    fn and_neg4096(&mut self, rd: u8, rn: u8) {
+        self.emit(0x9274_CC00 | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// `AND Xd, Xn, #-16` (`~0xF`).
+    #[inline]
+    fn and_neg16(&mut self, rd: u8, rn: u8) {
+        self.emit(0x927C_EC00 | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// `EOR Xd, Xn, #1`.
+    #[inline]
+    fn eor_imm1(&mut self, rd: u8, rn: u8) {
+        self.emit(0xD240_0000 | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// `TST Xn, #(1 << bit)` (`0..=63`).
+    #[inline]
+    fn tst_bit(&mut self, rn: u8, bit: u8) {
+        let immr = u32::from(64u8.wrapping_sub(bit) & 63);
+        self.emit(0xF240_001F | (immr << 16) | (u32::from(rn & 31) << 5));
+    }
+
+    #[inline]
+    fn lsl_imm(&mut self, rd: u8, rn: u8, shift: u8) {
+        let s = shift & 63;
+        if s == 0 {
+            self.mov_x(rd, rn);
+            return;
+        }
+        let immr = u32::from((64 - s) & 63);
+        let imms = u32::from((63 - s) & 63);
+        self.emit(
+            0xD340_0000
+                | (immr << 16)
+                | (imms << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn lsr_imm(&mut self, rd: u8, rn: u8, shift: u8) {
+        let s = shift & 63;
+        if s == 0 {
+            self.mov_x(rd, rn);
+            return;
+        }
+        self.emit(
+            0xD340_FC00 | (u32::from(s) << 16) | (u32::from(rn & 31) << 5) | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn asr_imm(&mut self, rd: u8, rn: u8, shift: u8) {
+        let s = shift & 63;
+        if s == 0 {
+            self.mov_x(rd, rn);
+            return;
+        }
+        self.emit(
+            0x9340_FC00 | (u32::from(s) << 16) | (u32::from(rn & 31) << 5) | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn lslv_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x9AC0_2000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn lsrv_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x9AC0_2400
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn asrv_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x9AC0_2800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn csel_x(&mut self, rd: u8, rn: u8, rm: u8, cond: u8) {
+        self.emit(
+            0x9A80_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(cond & 15) << 12)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `CSET Xd, cond` (sets `1` if `cond`, else `0`).
+    #[inline]
+    fn cset_x(&mut self, rd: u8, cond: u8) {
+        self.emit(0x9A9F_07E0 | (u32::from((cond ^ 1) & 15) << 12) | u32::from(rd & 31));
+    }
+
+    /// `CSETM Xd, cond` (sets `0xFFFF_FFFF_FFFF_FFFF` if `cond`, else `0`).
+    #[inline]
+    fn csetm_x(&mut self, rd: u8, cond: u8) {
+        self.emit(0xDA9F_03E0 | (u32::from((cond ^ 1) & 15) << 12) | u32::from(rd & 31));
+    }
+
+    // ---- Loads / Stores (GPR & FP/NEON) ----
+
+    /// `STP Xt1, Xt2, [SP, #imm7*8]!` (pre-index; `imm_bytes` must be multiple of 8 in `-512..=504`).
+    #[inline]
+    fn stp_pre(&mut self, rt1: u8, rt2: u8, rn: u8, imm_bytes: i32) {
+        let imm7 = ((imm_bytes / 8) as u32) & 0x7F;
+        self.emit(
+            0xA980_0000
+                | (imm7 << 15)
+                | (u32::from(rt2 & 31) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt1 & 31),
+        );
+    }
+
+    /// `LDP Xt1, Xt2, [SP], #imm7*8` (post-index).
+    #[inline]
+    fn ldp_post(&mut self, rt1: u8, rt2: u8, rn: u8, imm_bytes: i32) {
+        let imm7 = ((imm_bytes / 8) as u32) & 0x7F;
+        self.emit(
+            0xA8C0_0000
+                | (imm7 << 15)
+                | (u32::from(rt2 & 31) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt1 & 31),
+        );
+    }
+
+    /// `STP Qt1, Qt2, [SP, #imm7*16]!` (pre-index for 128-bit NEON regs).
+    #[inline]
+    fn stp_q_pre(&mut self, qt1: u8, qt2: u8, rn: u8, imm_bytes: i32) {
+        let imm7 = ((imm_bytes / 16) as u32) & 0x7F;
+        self.emit(
+            0xAD80_0000
+                | (imm7 << 15)
+                | (u32::from(qt2 & 31) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(qt1 & 31),
+        );
+    }
+
+    /// `LDP Qt1, Qt2, [SP], #imm7*16` (post-index for 128-bit NEON regs).
+    #[inline]
+    fn ldp_q_post(&mut self, qt1: u8, qt2: u8, rn: u8, imm_bytes: i32) {
+        let imm7 = ((imm_bytes / 16) as u32) & 0x7F;
+        self.emit(
+            0xACC0_0000
+                | (imm7 << 15)
+                | (u32::from(qt2 & 31) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(qt1 & 31),
+        );
+    }
+
+    /// `LDR Xt, [Xn, #off]` where `off` is any non-negative multiple of 8 (uses `x14` if > 32760).
+    fn ldr_x_uoff(&mut self, rt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(8) && (off / 8) <= 0xFFF {
+            let imm12 = off / 8;
+            self.emit(0xF940_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(rt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0xF940_0000 | (u32::from(X14) << 5) | u32::from(rt & 31));
+        }
+    }
+
+    /// `STR Xt, [Xn, #off]` where `off` is any non-negative multiple of 8 (uses `x14` if > 32760).
+    fn str_x_uoff(&mut self, rt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(8) && (off / 8) <= 0xFFF {
+            let imm12 = off / 8;
+            self.emit(0xF900_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(rt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0xF900_0000 | (u32::from(X14) << 5) | u32::from(rt & 31));
+        }
+    }
+
+    /// `LDR Dt, [Xn, #off]` where `off` is any non-negative multiple of 8.
+    fn ldr_d_uoff(&mut self, dt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(8) && (off / 8) <= 0xFFF {
+            let imm12 = off / 8;
+            self.emit(0xFD40_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(dt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0xFD40_0000 | (u32::from(X14) << 5) | u32::from(dt & 31));
+        }
+    }
+
+    /// `STR Dt, [Xn, #off]` where `off` is any non-negative multiple of 8.
+    fn str_d_uoff(&mut self, dt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(8) && (off / 8) <= 0xFFF {
+            let imm12 = off / 8;
+            self.emit(0xFD00_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(dt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0xFD00_0000 | (u32::from(X14) << 5) | u32::from(dt & 31));
+        }
+    }
+
+    /// `LDR Qt, [Xn, #off]` where `off` is any non-negative multiple of 16.
+    fn ldr_q_uoff(&mut self, qt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(16) && (off / 16) <= 0xFFF {
+            let imm12 = off / 16;
+            self.emit(0x3DC0_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(qt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0x3DC0_0000 | (u32::from(X14) << 5) | u32::from(qt & 31));
+        }
+    }
+
+    /// `STR Qt, [Xn, #off]` where `off` is any non-negative multiple of 16.
+    fn str_q_uoff(&mut self, qt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(16) && (off / 16) <= 0xFFF {
+            let imm12 = off / 16;
+            self.emit(0x3D80_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(qt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0x3D80_0000 | (u32::from(X14) << 5) | u32::from(qt & 31));
+        }
+    }
+
+    /// Computes `dst = rn + off` (valid when `rn == SP`, never clobbers `dst` unless `dst == rn`).
+    fn addr_uoff(&mut self, dst: u8, rn: u8, off: u32) {
+        if off == 0 {
+            if rn == SP {
+                self.mov_from_sp(dst);
+            } else {
+                self.mov_x(dst, rn);
+            }
+            return;
+        }
+        let lo = (off & 0xFFF) as u16;
+        let hi = off >> 12;
+        if hi == 0 {
+            self.add_imm(dst, rn, lo);
+        } else if hi <= 0xFFF {
+            self.add_imm_lsl12(dst, rn, hi as u16);
+            if lo != 0 {
+                self.add_imm(dst, dst, lo);
+            }
+        } else {
+            let tmp = if dst == rn { X17 } else { dst };
+            self.mov_imm64(tmp, u64::from(off));
+            if rn == SP {
+                // ADD Xd, SP, Xm (UXTX)
+                self.emit(0x8B20_63E0 | (u32::from(tmp) << 16) | u32::from(dst & 31));
+            } else {
+                self.add_x(dst, rn, tmp);
+            }
+        }
+    }
+
+    #[inline]
+    fn ldr_x_reg_lsl3(&mut self, rt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xF860_7800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        );
+    }
+
+    #[inline]
+    fn str_x_reg_lsl3(&mut self, rt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xF820_7800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        );
+    }
+
+    /// `LDR Xt, [Xn, Xm]` (unscaled byte offset).
+    #[inline]
+    fn ldr_x_reg(&mut self, rt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xF860_6800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        );
+    }
+
+    /// `LDRSW Xt, [Xn, Xm, LSL #2]` (sign-extending 32-bit table entry load).
+    #[inline]
+    fn ldrsw_reg_lsl2(&mut self, rt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xB8A0_7800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        );
+    }
+
+    #[inline]
+    fn ldrb_reg(&mut self, rt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x3860_6800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        );
+    }
+
+    #[inline]
+    fn strb_reg(&mut self, rt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x3820_6800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        );
+    }
+
+    #[inline]
+    fn ldrh_reg(&mut self, rt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x7860_6800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        );
+    }
+
+    #[inline]
+    fn strh_reg(&mut self, rt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x7820_6800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        );
+    }
+
+    #[inline]
+    fn ldr_d_reg_lsl3(&mut self, dt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xFC60_7800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(dt & 31),
+        );
+    }
+
+    #[inline]
+    fn str_d_reg_lsl3(&mut self, dt: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xFC20_7800
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(dt & 31),
+        );
+    }
+
+    /// `STR XZR, [Xn], #8` (post-index zero store).
+    #[inline]
+    fn str_xzr_post8(&mut self, rn: u8) {
+        self.emit(0xF800_841F | (u32::from(rn & 31) << 5));
+    }
+
+    /// `STRB WZR, [Xn], #1` (post-index zero byte store).
+    #[inline]
+    fn strb_wzr_post1(&mut self, rn: u8) {
+        self.emit(0x3800_141F | (u32::from(rn & 31) << 5));
+    }
+
+    // ---- Scalar Floating-Point (`f64` / `D`) ----
+
+    #[inline]
+    fn fmov_d(&mut self, dd: u8, dn: u8) {
+        if dd != dn {
+            self.emit(0x1E60_4000 | (u32::from(dn & 31) << 5) | u32::from(dd & 31));
+        }
+    }
+
+    #[inline]
+    fn fmov_d_x(&mut self, dd: u8, xn: u8) {
+        self.emit(0x9E67_0000 | (u32::from(xn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn fmov_x_d(&mut self, xd: u8, dn: u8) {
+        self.emit(0x9E66_0000 | (u32::from(dn & 31) << 5) | u32::from(xd & 31));
+    }
+
+    #[inline]
+    fn fadd_d(&mut self, dd: u8, dn: u8, dm: u8) {
+        self.emit(
+            0x1E60_2800
+                | (u32::from(dm & 31) << 16)
+                | (u32::from(dn & 31) << 5)
+                | u32::from(dd & 31),
+        );
+    }
+
+    #[inline]
+    fn fsub_d(&mut self, dd: u8, dn: u8, dm: u8) {
+        self.emit(
+            0x1E60_3800
+                | (u32::from(dm & 31) << 16)
+                | (u32::from(dn & 31) << 5)
+                | u32::from(dd & 31),
+        );
+    }
+
+    #[inline]
+    fn fmul_d(&mut self, dd: u8, dn: u8, dm: u8) {
+        self.emit(
+            0x1E60_0800
+                | (u32::from(dm & 31) << 16)
+                | (u32::from(dn & 31) << 5)
+                | u32::from(dd & 31),
+        );
+    }
+
+    #[inline]
+    fn fdiv_d(&mut self, dd: u8, dn: u8, dm: u8) {
+        self.emit(
+            0x1E60_1800
+                | (u32::from(dm & 31) << 16)
+                | (u32::from(dn & 31) << 5)
+                | u32::from(dd & 31),
+        );
+    }
+
+    /// `FMADD Dd, Dn, Dm, Da` (`Dn * Dm + Da`, single rounding).
+    #[inline]
+    fn fmadd_d(&mut self, dd: u8, dn: u8, dm: u8, da: u8) {
+        self.emit(
+            0x1F40_0000
+                | (u32::from(dm & 31) << 16)
+                | (u32::from(da & 31) << 10)
+                | (u32::from(dn & 31) << 5)
+                | u32::from(dd & 31),
+        );
+    }
+
+    #[inline]
+    fn fabs_d(&mut self, dd: u8, dn: u8) {
+        self.emit(0x1E60_C000 | (u32::from(dn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn fsqrt_d(&mut self, dd: u8, dn: u8) {
+        self.emit(0x1E61_C000 | (u32::from(dn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn frintm_d(&mut self, dd: u8, dn: u8) {
+        self.emit(0x1E65_4000 | (u32::from(dn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn frintp_d(&mut self, dd: u8, dn: u8) {
+        self.emit(0x1E64_C000 | (u32::from(dn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn frintz_d(&mut self, dd: u8, dn: u8) {
+        self.emit(0x1E65_C000 | (u32::from(dn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn fmaxnm_d(&mut self, dd: u8, dn: u8, dm: u8) {
+        self.emit(
+            0x1E60_6800
+                | (u32::from(dm & 31) << 16)
+                | (u32::from(dn & 31) << 5)
+                | u32::from(dd & 31),
+        );
+    }
+
+    #[inline]
+    fn fminnm_d(&mut self, dd: u8, dn: u8, dm: u8) {
+        self.emit(
+            0x1E60_7800
+                | (u32::from(dm & 31) << 16)
+                | (u32::from(dn & 31) << 5)
+                | u32::from(dd & 31),
+        );
+    }
+
+    #[inline]
+    fn fcmp_d(&mut self, dn: u8, dm: u8) {
+        self.emit(0x1E60_2000 | (u32::from(dm & 31) << 16) | (u32::from(dn & 31) << 5));
+    }
+
+    #[inline]
+    fn fcmp_d_zero(&mut self, dn: u8) {
+        self.emit(0x1E60_2008 | (u32::from(dn & 31) << 5));
+    }
+
+    #[inline]
+    fn fcsel_d(&mut self, dd: u8, dn: u8, dm: u8, cond: u8) {
+        self.emit(
+            0x1E60_0C00
+                | (u32::from(dm & 31) << 16)
+                | (u32::from(cond & 15) << 12)
+                | (u32::from(dn & 31) << 5)
+                | u32::from(dd & 31),
+        );
+    }
+
+    #[inline]
+    fn scvtf_d_x(&mut self, dd: u8, xn: u8) {
+        self.emit(0x9E62_0000 | (u32::from(xn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn ucvtf_d_x(&mut self, dd: u8, xn: u8) {
+        self.emit(0x9E63_0000 | (u32::from(xn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn fcvtzs_x_d(&mut self, xd: u8, dn: u8) {
+        self.emit(0x9E78_0000 | (u32::from(dn & 31) << 5) | u32::from(xd & 31));
+    }
+
+    #[inline]
+    fn fcvtzs_w_d(&mut self, wd: u8, dn: u8) {
+        self.emit(0x1E78_0000 | (u32::from(dn & 31) << 5) | u32::from(wd & 31));
+    }
+
+    /// Scalar IEEE-754 `Min(a, b)` matching `Tier 0` (`if a < b { a } else { b }`).
+    #[inline]
+    fn fmin_tier0_d(&mut self, dd: u8, da: u8, db: u8) {
+        self.fcmp_d(da, db);
+        self.fcsel_d(dd, da, db, CC_MI);
+    }
+
+    /// Scalar IEEE-754 `Max(a, b)` matching `Tier 0` (`if a > b { a } else { b }`).
+    #[inline]
+    fn fmax_tier0_d(&mut self, dd: u8, da: u8, db: u8) {
+        self.fcmp_d(da, db);
+        self.fcsel_d(dd, da, db, CC_GT);
+    }
+
+    // ---- 128-Bit `NEON` Advanced SIMD (`V*.2D` / `V*.16B`) ----
+
+    #[inline]
+    fn mov_v16b(&mut self, vd: u8, vn: u8) {
+        if vd != vn {
+            self.orr_v16b(vd, vn, vn);
+        }
+    }
+
+    #[inline]
+    fn dup_v2d_x(&mut self, vd: u8, xn: u8) {
+        self.emit(0x4E08_0C00 | (u32::from(xn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    #[inline]
+    fn dup_v2d_lane0(&mut self, vd: u8, vn: u8) {
+        self.emit(0x4E08_0400 | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    #[inline]
+    fn ins_vd_x(&mut self, vd: u8, lane: u8, xn: u8) {
+        let base = if lane == 0 { 0x4E08_1C00 } else { 0x4E18_1C00 };
+        self.emit(base | (u32::from(xn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    #[inline]
+    fn umov_x_vd(&mut self, xd: u8, vn: u8, lane: u8) {
+        let base = if lane == 0 { 0x4E08_3C00 } else { 0x4E18_3C00 };
+        self.emit(base | (u32::from(vn & 31) << 5) | u32::from(xd & 31));
+    }
+
+    #[inline]
+    fn fadd_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4E60_D400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn fsub_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4EE0_D400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn fmul_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6E60_DC00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn fdiv_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6E60_FC00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    /// `FMLA Vd.2D, Vn.2D, Vm.2D` (`Vd += Vn * Vm`, fused single rounding).
+    #[inline]
+    fn fmla_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4E60_CC00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn fabs_v2d(&mut self, vd: u8, vn: u8) {
+        self.emit(0x4EE0_F800 | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    #[inline]
+    fn fsqrt_v2d(&mut self, vd: u8, vn: u8) {
+        self.emit(0x6EE1_F800 | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    #[inline]
+    fn frintm_v2d(&mut self, vd: u8, vn: u8) {
+        self.emit(0x4E61_9800 | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    #[inline]
+    fn frintp_v2d(&mut self, vd: u8, vn: u8) {
+        self.emit(0x4EE1_8800 | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    #[inline]
+    fn frintn_v2d(&mut self, vd: u8, vn: u8) {
+        self.emit(0x4E61_8800 | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    #[inline]
+    fn fmaxnm_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4E60_C400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn fminnm_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4EE0_C400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn faddp_d_v2d(&mut self, dd: u8, vn: u8) {
+        self.emit(0x7E70_D800 | (u32::from(vn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn fmaxnmp_d_v2d(&mut self, dd: u8, vn: u8) {
+        self.emit(0x7E70_C800 | (u32::from(vn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn fminnmp_d_v2d(&mut self, dd: u8, vn: u8) {
+        self.emit(0x7EF0_C800 | (u32::from(vn & 31) << 5) | u32::from(dd & 31));
+    }
+
+    #[inline]
+    fn fcmgt_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6EE0_E400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn fcmeq_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4E60_E400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn fcmge_v2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6E60_E400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn and_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4E20_1C00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn bic_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4E60_1C00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn orr_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x4EA0_1C00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn bsl_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6E60_1C00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn bit_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6EA0_1C00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn bif_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6EE0_1C00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    #[inline]
+    fn ushr_v2d(&mut self, vd: u8, vn: u8, shift: u8) {
+        let immhb = u32::from(128u8.saturating_sub(shift) & 0x7F);
+        self.emit(0x6F00_0400 | (immhb << 16) | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    #[inline]
+    fn shl_v2d(&mut self, vd: u8, vn: u8, shift: u8) {
+        let immhb = u32::from(64u8.saturating_add(shift) & 0x7F);
+        self.emit(0x4F00_5400 | (immhb << 16) | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
+    }
+
+    // ---- Linux AArch64 Syscall Snippets ----
+
+    /// Emits `SYS_exit_group(status)` (3 instructions = 12 bytes).
+    #[inline]
+    fn sys_exit_group(&mut self, status: u32) {
+        self.movz(X0, status as u16, 0);
+        self.movz(X8, SYS_EXIT_GROUP as u16, 0);
+        self.svc0();
+    }
+
+    /// Emits `SYS_mmap(NULL, x1=len, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=0x22, -1, 0)`
+    /// and traps with exit `74` (`AOT_EXIT_REGION_OOM`) on kernel error (`x0 >= -4095`).
+    fn sys_mmap_anon_x1(&mut self) {
+        self.movz(X0, 0, 0);
+        self.movz(X2, 3, 0);
+        self.movz(X3, 0x22, 0);
+        self.movn(X4, 0, 0); // -1
+        self.movz(X5, 0, 0);
+        self.movz(X8, SYS_MMAP as u16, 0);
+        self.svc0();
+        self.cmn_imm(X0, 4095);
+        self.b_cond_insns(CC_LO, 4); // skip 3-insn exit(74)
+        self.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+    }
+
+    /// Emits `SYS_mremap(x0=old_addr, x1=old_size, x2=new_size, MREMAP_MAYMOVE=1, 0)`
+    /// and traps with exit `74` on error.
+    fn sys_mremap_x0_x1_x2(&mut self) {
+        self.movz(X3, 1, 0);
+        self.movz(X4, 0, 0);
+        self.movz(X8, SYS_MREMAP as u16, 0);
+        self.svc0();
+        self.cmn_imm(X0, 4095);
+        self.b_cond_insns(CC_LO, 4);
+        self.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+    }
+
+    /// Emits `SYS_munmap(x0=addr, x1=len)`.
+    fn sys_munmap_x0_x1(&mut self) {
+        self.movz(X8, SYS_MUNMAP as u16, 0);
+        self.svc0();
+    }
+
+    /// Emits a zero-fill loop for `[ptr .. ptr + len)` clobbering `ptr` and `len`.
+    fn emit_zero_mem(&mut self, ptr_reg: u8, len_reg: u8) -> Result<(), AotError> {
+        let qloop = self.pos();
+        self.cmp_imm(len_reg, 8);
+        let bloop_patch = self.b_cond_placeholder(CC_LO);
+        self.str_xzr_post8(ptr_reg);
+        self.sub_imm(len_reg, len_reg, 8);
+        self.b_to(qloop)?;
+
+        let bloop = self.pos();
+        self.patch_b_cond(bloop_patch, bloop)?;
+        let done_patch = self.cbz_placeholder(len_reg);
+        self.strb_wzr_post1(ptr_reg);
+        self.sub_imm(len_reg, len_reg, 1);
+        self.b_to(bloop)?;
+
+        let done = self.pos();
+        self.patch_b_cond(done_patch, done)
+    }
+
+    /// Emits a full `SYS_write(1, buf_reg, len_reg)` retry loop handling short writes and `EINTR`.
+    fn emit_write_all_stdout(&mut self, buf_reg: u8, len_reg: u8) -> Result<(), AotError> {
+        // Use x19=buf, x20=len, x21=written (only called in `_start` epilogue).
+        self.mov_x(X19, buf_reg);
+        self.mov_x(X20, len_reg);
+        self.movz(X21, 0, 0);
+
+        let wloop = self.pos();
+        self.cmp_x(X21, X20);
+        let done_patch = self.b_cond_placeholder(CC_HS);
+        self.movz(X0, 1, 0);
+        self.add_x(X1, X19, X21);
+        self.sub_x(X2, X20, X21);
+        self.movz(X8, SYS_WRITE as u16, 0);
+        self.svc0();
+        // Check EINTR (-4)
+        self.cmn_imm(X0, 4);
+        self.b_cond_to(CC_EQ, wloop)?;
+        // Check x0 > 0, else exit(74)
+        self.cmp_imm(X0, 0);
+        self.b_cond_insns(CC_GT, 4);
+        self.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+        self.add_x(X21, X21, X0);
+        self.b_to(wloop)?;
+
+        let done = self.pos();
+        self.patch_b_cond(done_patch, done)
+    }
+}
+
+fn patch_b_in_buf(buf: &mut [u8], patch_pos: usize, target_pos: usize) -> Result<(), AotError> {
+    let delta_bytes = i64::try_from(target_pos)
+        .unwrap_or(0)
+        .checked_sub(i64::try_from(patch_pos).unwrap_or(0))
+        .ok_or(AotError::UnsupportedGraph("AArch64 branch offset overflow"))?;
+    if (delta_bytes & 3) != 0 {
+        return Err(AotError::UnsupportedGraph(
+            "unaligned AArch64 branch target",
+        ));
+    }
+    let imm26 = delta_bytes >> 2;
+    if !(-(1_i64 << 25)..(1_i64 << 25)).contains(&imm26) {
+        return Err(AotError::UnsupportedGraph(
+            "AArch64 B/BL displacement exceeds ±128 MiB",
+        ));
+    }
+    let slice = buf
+        .get_mut(patch_pos..patch_pos + 4)
+        .ok_or(AotError::UnsupportedGraph("invalid AArch64 B patch offset"))?;
+    let word_bytes: [u8; 4] = slice
+        .as_ref()
+        .try_into()
+        .map_err(|_e| AotError::UnsupportedGraph("invalid AArch64 B patch slice"))?;
+    let mut word = u32::from_le_bytes(word_bytes);
+    word = (word & 0xFC00_0000) | ((imm26 as u32) & 0x03FF_FFFF);
+    slice.copy_from_slice(&word.to_le_bytes());
+    Ok(())
+}
+
+fn patch_b_cond_in_buf(
+    buf: &mut [u8],
+    patch_pos: usize,
+    target_pos: usize,
+) -> Result<(), AotError> {
+    let delta_bytes = i64::try_from(target_pos)
+        .unwrap_or(0)
+        .checked_sub(i64::try_from(patch_pos).unwrap_or(0))
+        .ok_or(AotError::UnsupportedGraph(
+            "AArch64 conditional branch offset overflow",
+        ))?;
+    if (delta_bytes & 3) != 0 {
+        return Err(AotError::UnsupportedGraph(
+            "unaligned AArch64 conditional branch target",
+        ));
+    }
+    let imm19 = delta_bytes >> 2;
+    if !(-(1_i64 << 18)..(1_i64 << 18)).contains(&imm19) {
+        return Err(AotError::UnsupportedGraph(
+            "AArch64 B.cond/CBZ displacement exceeds ±1 MiB",
+        ));
+    }
+    let slice = buf
+        .get_mut(patch_pos..patch_pos + 4)
+        .ok_or(AotError::UnsupportedGraph(
+            "invalid AArch64 B.cond patch offset",
+        ))?;
+    let word_bytes: [u8; 4] = slice
+        .as_ref()
+        .try_into()
+        .map_err(|_e| AotError::UnsupportedGraph("invalid AArch64 B.cond patch slice"))?;
+    let mut word = u32::from_le_bytes(word_bytes);
+    word = (word & 0xFF00_001F) | (((imm19 as u32) & 0x7_FFFF) << 5);
+    slice.copy_from_slice(&word.to_le_bytes());
+    Ok(())
+}
+
+fn patch_adrp_add_in_buf(
+    buf: &mut [u8],
+    adrp_file_pos: usize,
+    target_file_pos: usize,
+) -> Result<(), AotError> {
+    let pc_vaddr = ELF_BASE_VADDR.saturating_add(adrp_file_pos as u64);
+    let tgt_vaddr = ELF_BASE_VADDR.saturating_add(target_file_pos as u64);
+    let pc_page = pc_vaddr & !0xFFF;
+    let tgt_page = tgt_vaddr & !0xFFF;
+    let page_delta = (tgt_page as i64 - pc_page as i64) >> 12;
+    if !(-(1_i64 << 20)..(1_i64 << 20)).contains(&page_delta) {
+        return Err(AotError::UnsupportedGraph(
+            "AArch64 ADRP displacement exceeds ±4 GiB",
+        ));
+    }
+    let imm21 = page_delta as u32;
+    let immlo = imm21 & 0x3;
+    let immhi = (imm21 >> 2) & 0x7_FFFF;
+    let lo12 = (tgt_vaddr & 0xFFF) as u32;
+
+    let adrp_slice = buf
+        .get_mut(adrp_file_pos..adrp_file_pos + 4)
+        .ok_or(AotError::UnsupportedGraph("invalid ADRP patch offset"))?;
+    let adrp_bytes: [u8; 4] = adrp_slice
+        .as_ref()
+        .try_into()
+        .map_err(|_e| AotError::UnsupportedGraph("invalid ADRP patch slice"))?;
+    let mut adrp_w = u32::from_le_bytes(adrp_bytes);
+    adrp_w = (adrp_w & 0x9F00_001F) | (immlo << 29) | (immhi << 5);
+    adrp_slice.copy_from_slice(&adrp_w.to_le_bytes());
+
+    let add_slice = buf
+        .get_mut(adrp_file_pos + 4..adrp_file_pos + 8)
+        .ok_or(AotError::UnsupportedGraph("invalid ADRP+ADD patch offset"))?;
+    let add_bytes: [u8; 4] = add_slice
+        .as_ref()
+        .try_into()
+        .map_err(|_e| AotError::UnsupportedGraph("invalid ADRP+ADD patch slice"))?;
+    let mut add_w = u32::from_le_bytes(add_bytes);
+    add_w = (add_w & 0xFFC0_03FF) | (lo12 << 10);
+    add_slice.copy_from_slice(&add_w.to_le_bytes());
+    Ok(())
+}
+
+// =========================================================================
+// Static Linux AArch64 ELF64 Header Writer (PT_LOAD#0 Code + Optional PF_R Rodata)
+// =========================================================================
+
+fn write_aarch64_elf64_headers(
+    buf: &mut Vec<u8>,
+    code_offset: usize,
+    machine_code_bytes: usize,
+    rodata_segment: Option<(u64, u64)>,
+) {
+    let entry_vaddr = ELF_BASE_VADDR + (code_offset as u64);
+    let phnum: u16 = if rodata_segment.is_some() { 2 } else { 1 };
+
+    // 1. Elf64_Ehdr (64 bytes)
+    buf.extend_from_slice(&[
+        0x7F, b'E', b'L', b'F', // Magic
+        2,    // EI_CLASS = ELFCLASS64
+        1,    // EI_DATA = ELFDATA2LSB
+        1,    // EI_VERSION = EV_CURRENT
+        0,    // EI_OSABI = ELFOSABI_NONE
+        0, 0, 0, 0, 0, 0, 0, 0, // EI_PAD
+    ]);
+    buf.extend_from_slice(&2u16.to_le_bytes()); // e_type = ET_EXEC (2)
+    buf.extend_from_slice(&183u16.to_le_bytes()); // e_machine = EM_AARCH64 (183)
+    buf.extend_from_slice(&1u32.to_le_bytes()); // e_version = EV_CURRENT (1)
+    buf.extend_from_slice(&entry_vaddr.to_le_bytes()); // e_entry
+    buf.extend_from_slice(&(ELF_EHDR_SIZE as u64).to_le_bytes()); // e_phoff = 64
+    buf.extend_from_slice(&0u64.to_le_bytes()); // e_shoff = 0
+    buf.extend_from_slice(&0u32.to_le_bytes()); // e_flags = 0
+    buf.extend_from_slice(&(ELF_EHDR_SIZE as u16).to_le_bytes()); // e_ehsize = 64
+    buf.extend_from_slice(&(ELF_PHDR_SIZE as u16).to_le_bytes()); // e_phentsize = 56
+    buf.extend_from_slice(&phnum.to_le_bytes()); // e_phnum = 1 or 2
+    buf.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize = 0
+    buf.extend_from_slice(&0u16.to_le_bytes()); // e_shnum = 0
+    buf.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx = 0
+
+    // 2. Elf64_Phdr #0 (56 bytes) — Pure executable ARM64 `.text` (PF_R | PF_X = 5)
+    //    Starts at `p_offset = code_offset, p_vaddr = entry_vaddr` so `llvm-objdump -d`
+    //    disassembles strictly valid 4-byte AArch64 instructions with zero header/data bytes.
+    buf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD (1)
+    buf.extend_from_slice(&5u32.to_le_bytes()); // p_flags = PF_R | PF_X (5)
+    buf.extend_from_slice(&(code_offset as u64).to_le_bytes()); // p_offset
+    buf.extend_from_slice(&entry_vaddr.to_le_bytes()); // p_vaddr
+    buf.extend_from_slice(&entry_vaddr.to_le_bytes()); // p_paddr
+    buf.extend_from_slice(&(machine_code_bytes as u64).to_le_bytes()); // p_filesz
+    buf.extend_from_slice(&(machine_code_bytes as u64).to_le_bytes()); // p_memsz
+    buf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align = 4096
+
+    // 3. Optional Elf64_Phdr #1 (56 bytes) — Non-executable `PF_R` read-only data (W^X):
+    //    holds `const_data`, `BrTable`/`CallTable` displacement tables, and `Ln`/`Exp` constants.
+    if let Some((rodata_offset, rodata_len)) = rodata_segment {
+        let rodata_vaddr = ELF_BASE_VADDR.saturating_add(rodata_offset);
+        buf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD (1)
+        buf.extend_from_slice(&4u32.to_le_bytes()); // p_flags = PF_R (4, non-executable)
+        buf.extend_from_slice(&rodata_offset.to_le_bytes());
+        buf.extend_from_slice(&rodata_vaddr.to_le_bytes());
+        buf.extend_from_slice(&rodata_vaddr.to_le_bytes());
+        buf.extend_from_slice(&rodata_len.to_le_bytes());
+        buf.extend_from_slice(&rodata_len.to_le_bytes());
+        buf.extend_from_slice(&0x1000u64.to_le_bytes());
+    }
+}
+
+// =========================================================================
+// Shared NEON Vectorized `Ln` & `Exp` Subroutines (`v0.2d -> v0.2d`)
+// =========================================================================
+
+/// Returns the byte offset inside the `PF_R` math constant table for `slot_idx` (`2..=37`).
+#[inline]
+const fn neon_math_const_off(slot_idx: usize) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "math constant table has 36 entries * 16 bytes = 576 bytes"
+    )]
+    {
+        (slot_idx.saturating_sub(2) * 16) as u32
+    }
+}
+
+/// Appends the 36 x 16-byte (`2 x f64` duplicated) math constant table to `rodata`
+/// and returns its starting byte offset within `rodata`.
+fn append_math_const_table(rodata: &mut Vec<u8>) -> usize {
+    while (rodata.len() & 15) != 0 {
+        rodata.push(0);
+    }
+    let base = rodata.len();
+    rodata.resize(base + 36 * 16, 0);
+    for &(slot_idx, bits) in MATH_CONST_TABLE {
+        let off = base + (neon_math_const_off(slot_idx) as usize);
+        let b = bits.to_le_bytes();
+        if let Some(dst) = rodata.get_mut(off..off + 16) {
+            if let Some(lo) = dst.get_mut(0..8) {
+                lo.copy_from_slice(&b);
+            }
+            if let Some(hi) = dst.get_mut(8..16) {
+                hi.copy_from_slice(&b);
+            }
+        }
+    }
+    base
+}
+
+/// Emits a 2-way `NEON` `v0.2d -> v0.2d` natural logarithm subroutine (`ln(x)`)
+/// using fdlibm's rational transformation `s = (m - 1) / (m + 1)` and degree-7 minimax series
+/// `Lg1..Lg7` with hardware `fmla` and full IEEE-754 special cases.
+///
+/// Preserves all GPRs except `x16` and all FP/SIMD regs except `v0..v3` (`q4` saved/restored on stack).
+/// Returns the `ADRP+ADD` patch position targeting `math_const_table` in `PF_R` rodata.
+fn emit_neon_ln_subroutine(asm: &mut Arm64Asm) -> usize {
+    // Save original input `x` (`q0`) at `[sp, #0]` and callee's `q4` at `[sp, #16]`.
+    asm.stp_q_pre(0, 4, SP, -32);
+    let adrp_pos = asm.adrp_add_placeholder(X16);
+
+    // 0. Normalize subnormals (`0 < x < DBL_MIN`): scale `x *= 2^54` and remember mask in `v3`.
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_DBL_MIN));
+    asm.fcmgt_v2d(3, 4, 0); // v3 = (DBL_MIN > x)
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_TWO54));
+    asm.fmul_v2d(2, 0, 4);
+    asm.bit_v16b(0, 2, 3); // if subnormal: v0 = x * 2^54
+
+    // 1. Extract unbiased exponent `e0 = ((bits >> 52) & 0x7FF) - 1022` as f64 in `v1`.
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_EXP_MASK));
+    asm.and_v16b(1, 0, 4);
+    asm.ushr_v2d(1, 1, 52);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_TWO52_BITS));
+    asm.orr_v16b(1, 1, 4);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_TWO52_PLUS_1022));
+    asm.fsub_v2d(1, 1, 4);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_FIFTY_FOUR));
+    asm.and_v16b(3, 3, 4);
+    asm.fsub_v2d(1, 1, 3);
+
+    // 2. Extract mantissa `m in [0.5, 1.0)` in `v2`.
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_MANT_MASK));
+    asm.and_v16b(2, 0, 4);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_HALF_EXP));
+    asm.orr_v16b(2, 2, 4);
+
+    // 3. Center `m` into `[sqrt(0.5), sqrt(2))`: if `m < sqrt(0.5)`, `m *= 2` and `e -= 1.0`.
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_SQRT_HALF));
+    asm.fcmgt_v2d(3, 4, 2); // v3 = (sqrt(0.5) > m)
+    asm.and_v16b(0, 2, 3);
+    asm.fadd_v2d(2, 2, 0);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_ONE));
+    asm.and_v16b(3, 3, 4);
+    asm.fsub_v2d(1, 1, 3); // v1 = e
+
+    // 4. `s = (m - 1) / (m + 1)` in `v2` and `z = s * s` in `v3`.
+    asm.fsub_v2d(0, 2, 4); // m - 1 (v4 still holds 1.0)
+    asm.fadd_v2d(2, 2, 4); // m + 1
+    asm.fdiv_v2d(2, 0, 2); // v2 = s
+    asm.fmul_v2d(3, 2, 2); // v3 = z = s * s
+
+    // 5. Horner `R(z) = z * (Lg1 + z * (Lg2 + ... + z * Lg7))` alternating `v0` & `v4`.
+    asm.ldr_q_uoff(0, X16, neon_math_const_off(MATH_LG7));
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_LG6));
+    asm.fmla_v2d(4, 0, 3);
+    asm.ldr_q_uoff(0, X16, neon_math_const_off(MATH_LG5));
+    asm.fmla_v2d(0, 4, 3);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_LG4));
+    asm.fmla_v2d(4, 0, 3);
+    asm.ldr_q_uoff(0, X16, neon_math_const_off(MATH_LG3));
+    asm.fmla_v2d(0, 4, 3);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_LG2));
+    asm.fmla_v2d(4, 0, 3);
+    asm.ldr_q_uoff(0, X16, neon_math_const_off(MATH_LG1));
+    asm.fmla_v2d(0, 4, 3);
+    asm.fmul_v2d(0, 0, 3); // v0 = R(z)
+    asm.fadd_v2d(3, 2, 2); // v3 = 2.0 * s
+    asm.fmla_v2d(3, 0, 2); // v3 = 2.0 * s + R(z) * s = ln(m)
+
+    // 6. Combine with `e * ln(2)` using Cody-Waite `LN2_LO` + `LN2_HI`:
+    //    v3 = e * LN2_LO + ln(m); v3 = e * LN2_HI + v3 -> v0.
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_LN2_LO));
+    asm.fmla_v2d(3, 1, 4);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_LN2_HI));
+    asm.fmla_v2d(3, 1, 4);
+    asm.mov_v16b(0, 3);
+
+    // 7. IEEE-754 special cases using saved original `x` from `[sp, #0]`.
+    asm.ldr_q_uoff(1, SP, 0);
+    // 7a. `x == 0.0` (including `-0.0`) -> `-Inf`
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_ZERO));
+    asm.fcmeq_v2d(2, 1, 4);
+    asm.ldr_q_uoff(3, X16, neon_math_const_off(MATH_NEG_INF));
+    asm.bit_v16b(0, 3, 2);
+    // 7b. `x == +Inf` -> `+Inf`
+    asm.ldr_q_uoff(3, X16, neon_math_const_off(MATH_EXP_MASK));
+    asm.fcmeq_v2d(2, 1, 3);
+    asm.bit_v16b(0, 3, 2);
+    // 7c. `!(x >= 0.0)` (i.e. `x < 0.0 || x.is_nan()`) -> `QNaN`
+    asm.fcmge_v2d(2, 1, 4); // v4 still holds 0.0
+    asm.ldr_q_uoff(3, X16, neon_math_const_off(MATH_QNAN));
+    asm.bif_v16b(0, 3, 2);
+
+    // Restore `q4` (discarding saved `q0` into `q3` scratch) and return.
+    asm.ldp_q_post(3, 4, SP, 32);
+    asm.ret();
+    adrp_pos
+}
+
+/// Emits a 2-way `NEON` `v0.2d -> v0.2d` exponential subroutine (`exp(x)`)
+/// using Cody-Waite range reduction `x = k * ln(2) + r` (`|r| <= ln(2)/2`) and degree-12
+/// Horner polynomial with hardware `fmla` and full IEEE-754 overflow/underflow/NaN handling.
+fn emit_neon_exp_subroutine(asm: &mut Arm64Asm) -> usize {
+    asm.stp_q_pre(0, 4, SP, -32);
+    let adrp_pos = asm.adrp_add_placeholder(X16);
+
+    // 1. Clamp `x` into `[-745.1332191019412, 709.78271289338397]`.
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_EXP_CLAMP_LO));
+    asm.fmaxnm_v2d(0, 0, 4);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_EXP_CLAMP_HI));
+    asm.fminnm_v2d(0, 0, 4);
+
+    // 2. Range reduction `k = round_nearest_even(x * LOG2_E)` in `v1` and `r = (x - k*LN2_HI) - k*LN2_LO` in `v0`.
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_LOG2_E));
+    asm.fmul_v2d(1, 0, 4);
+    asm.frintn_v2d(1, 1);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_LN2_HI));
+    asm.fmul_v2d(2, 1, 4);
+    asm.fsub_v2d(0, 0, 2);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_LN2_LO));
+    asm.fmul_v2d(2, 1, 4);
+    asm.fsub_v2d(0, 0, 2);
+
+    // 3. Split `k = k1 + k2` (`k1 = floor(k * 0.5)` in `v3`, `k2 = k - k1` in `v1`) -> `2^k1`, `2^k2`.
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_HALF_EXP));
+    asm.fmul_v2d(3, 1, 4);
+    asm.frintm_v2d(3, 3);
+    asm.fsub_v2d(1, 1, 3);
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_TWO52_PLUS_1023));
+    asm.fadd_v2d(3, 3, 4);
+    asm.shl_v2d(3, 3, 52); // v3 = 2^k1
+    asm.fadd_v2d(1, 1, 4);
+    asm.shl_v2d(1, 1, 52); // v1 = 2^k2
+
+    // 4. Horner evaluation of `exp(r)` in `v2` (alternating `v2` & `v4`, 12 steps -> ends in `v2`).
+    asm.ldr_q_uoff(2, X16, neon_math_const_off(MATH_EXP_C12));
+    let coeffs: [usize; 12] = [
+        MATH_EXP_C11,
+        MATH_EXP_C10,
+        MATH_EXP_C9,
+        MATH_EXP_C8,
+        MATH_EXP_C7,
+        MATH_EXP_C6,
+        MATH_EXP_C5,
+        MATH_EXP_C4,
+        MATH_EXP_C3,
+        MATH_HALF_EXP,
+        MATH_ONE,
+        MATH_ONE,
+    ];
+    let mut cur = 2u8;
+    let mut alt = 4u8;
+    for &c_slot in &coeffs {
+        asm.ldr_q_uoff(alt, X16, neon_math_const_off(c_slot));
+        asm.fmla_v2d(alt, cur, 0);
+        std::mem::swap(&mut cur, &mut alt);
+    }
+    // 12 swaps -> `cur` is back at `2`!
+    asm.fmul_v2d(0, cur, 3); // exp(r) * 2^k1
+    asm.fmul_v2d(0, 0, 1); // (exp(r) * 2^k1) * 2^k2
+
+    // 5. IEEE-754 special cases using saved original `x` from `[sp, #0]`.
+    asm.ldr_q_uoff(1, SP, 0);
+    // 5a. `x < -745.1332191019412` (including `-Inf`) -> `+0.0`
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_EXP_CLAMP_LO));
+    asm.fcmgt_v2d(2, 4, 1); // CLAMP_LO > x
+    asm.bic_v16b(0, 0, 2);
+    // 5b. `x > 709.782712893384` (including `+Inf`) -> `+Inf`
+    asm.ldr_q_uoff(4, X16, neon_math_const_off(MATH_EXP_CLAMP_HI));
+    asm.fcmgt_v2d(2, 1, 4); // x > CLAMP_HI
+    asm.ldr_q_uoff(3, X16, neon_math_const_off(MATH_EXP_MASK));
+    asm.bit_v16b(0, 3, 2);
+    // 5c. `x.is_nan()` -> `QNaN`
+    asm.fcmeq_v2d(2, 1, 1); // true iff not NaN
+    asm.ldr_q_uoff(3, X16, neon_math_const_off(MATH_QNAN));
+    asm.bif_v16b(0, 3, 2);
+
+    asm.ldp_q_post(3, 4, SP, 32);
+    asm.ret();
+    adrp_pos
+}
+
+// =========================================================================
+// Top-Level AArch64 Entry Point
+// =========================================================================
+
+pub(crate) fn compile_aarch64_to_elf64_bytes(
+    program: &RulProgram,
+    summary: &VerifiedSummary,
+    verify_ns: u64,
+    t_cg: Instant,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    if program.uses_structured_control_or_locals() {
+        return compile_aarch64_structured(program, summary, verify_ns, t_cg);
+    }
+    compile_aarch64_columnar(program, verify_ns, t_cg)
+}
+
+// =========================================================================
+// v0.4 Columnar `NEON` `ELF64` Backend (30 Opcodes)
+// =========================================================================
+
+#[inline]
+fn col_node_off(node_idx: usize) -> u32 {
+    // Frame layout above `sp` (all 16-byte aligned):
+    // [sp + 0 .. sp + 128)  : `struct stat` buffer for `SYS_newfstatat` + stdout 8B slot at `[sp + 0]`
+    // [sp + 128]            : NUL byte for `AT_EMPTY_PATH`
+    // [sp + 144 + idx * 16] : 16-byte (`2 x f64` NEON `q` / scalar `d`) SSA slot for node `idx`
+    // [sp + 144 + node_count * 16 + red_k * 64 + lane * 8] : 64-byte (`8 x f64`) accumulator per reduction
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "verified columnar programs fit well within 32-bit stack frame offsets"
+    )]
+    {
+        144u32.saturating_add((node_idx as u32).saturating_mul(16))
+    }
+}
+
+#[inline]
+fn col_red_acc_off(node_count: usize, red_k: usize, lane: u32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "verified columnar programs fit well within 32-bit stack frame offsets"
+    )]
+    {
+        144u32
+            .saturating_add((node_count as u32).saturating_mul(16))
+            .saturating_add((red_k as u32).saturating_mul(64))
+            .saturating_add(lane.saturating_mul(8))
+    }
+}
+
+fn neon_free_if_dying(
+    node_idx: usize,
+    cur_idx: usize,
+    last_use: &[usize],
+    free_v_mask: &mut u32,
+    node_v: &mut [Option<u8>],
+) {
+    if last_use.get(node_idx).copied().unwrap_or(usize::MAX) <= cur_idx {
+        if let Some(slot) = node_v.get_mut(node_idx) {
+            if let Some(reg) = slot.take() {
+                if (4..=27).contains(&reg) {
+                    *free_v_mask |= 1u32 << reg;
+                }
+            }
+        }
+    }
+}
+
+fn neon_alloc_v_slot(node_idx: usize, free_v_mask: &mut u32, node_v: &mut [Option<u8>]) -> u8 {
+    if *free_v_mask != 0 {
+        let reg = (*free_v_mask).trailing_zeros() as u8;
+        *free_v_mask &= !(1u32 << reg);
+        if let Some(slot) = node_v.get_mut(node_idx) {
+            *slot = Some(reg);
+        }
+        reg
+    } else {
+        0 // Spill fallback via scratch `v0`
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass linear AArch64 NEON + scalar columnar ELF64 emitter"
+)]
+fn compile_aarch64_columnar(
+    program: &RulProgram,
+    verify_ns: u64,
+    t_cg: Instant,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    let ColumnarAnalysis {
+        live,
+        phases,
+        col_metas,
+        eval_in_loop,
+        reductions,
+        post_reduce_nodes,
+        filter_mask_node,
+        has_gather,
+        arena_byte_offsets,
+        total_arena_bytes,
+        domain_start,
+        final_domain_end,
+    } = analyze_columnar_program(program)?;
+
+    let node_count = program.nodes.len();
+    let simd_vectorized = !has_gather
+        && filter_mask_node.is_none()
+        && final_domain_end.saturating_sub(domain_start) >= 2;
+
+    let has_live_ln = program
+        .nodes
+        .iter()
+        .enumerate()
+        .any(|(idx, f)| live.get(idx).copied().unwrap_or(false) && f.opcode == Opcode::Ln);
+    let has_live_exp = program
+        .nodes
+        .iter()
+        .enumerate()
+        .any(|(idx, f)| live.get(idx).copied().unwrap_or(false) && f.opcode == Opcode::Exp);
+    let has_rodata = has_live_ln || has_live_exp;
+    let code_offset = if has_rodata {
+        ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
+    } else {
+        ELF_CODE_OFFSET
+    };
+
+    let mut asm = Arm64Asm::with_capacity(1024 + node_count.saturating_mul(24));
+    let mut ln_call_patches: Vec<usize> = Vec::new();
+    let mut exp_call_patches: Vec<usize> = Vec::new();
+
+    // 1. Entry prologue: capture `argc` (`x23`) and `argv[1]` (`x24`), ensure 16-byte `sp`, allocate frame.
+    //    Linux AArch64 `_start` stack: `[sp] = argc`, `[sp + 8] = argv[0]`, `[sp + 16] = argv[1]`.
+    asm.ldr_x_uoff(X23, SP, 0);
+    asm.ldr_x_uoff(X24, SP, 16);
+    asm.mov_from_sp(X16);
+    asm.and_neg16(X16, X16);
+    asm.mov_to_sp(X16);
+
+    let raw_frame = 144usize
+        .saturating_add(node_count.saturating_mul(16))
+        .saturating_add(reductions.len().saturating_mul(64));
+    let frame_bytes = u32::try_from(raw_frame.div_ceil(16).saturating_mul(16))
+        .map_err(|_e| AotError::UnsupportedGraph("AArch64 columnar stack frame overflow"))?;
+    asm.sub_sp(frame_bytes);
+
+    // 2. Zero-copy `mmap` of arena data file (`argv[1]`) if `total_arena_bytes > 0`.
+    if total_arena_bytes > 0 {
+        // Require `argc >= 2`, else exit(64).
+        asm.cmp_imm(X23, 2);
+        asm.b_cond_insns(CC_HS, 4);
+        asm.sys_exit_group(64);
+
+        // SYS_openat(AT_FDCWD=-100, argv[1]=x24, O_RDONLY=0, mode=0) -> x0=fd
+        asm.mov_imm64(X0, AT_FDCWD_U64);
+        asm.mov_x(X1, X24);
+        asm.movz(X2, 0, 0);
+        asm.movz(X3, 0, 0);
+        asm.movz(X8, SYS_OPENAT as u16, 0);
+        asm.svc0();
+        asm.cmp_imm(X0, 0);
+        asm.b_cond_insns(CC_GE, 4);
+        asm.sys_exit_group(66);
+        asm.mov_x(X25, X0); // x25 = fd
+
+        // Verify file size >= `total_arena_bytes` via `SYS_newfstatat(fd, "", statbuf=sp, AT_EMPTY_PATH=0x1000)`
+        // before `SYS_mmap` so a short/truncated arena file exits cleanly with code 71 (`AOT_EXIT_GATHER_OOB`).
+        asm.str_x_uoff(XZR, SP, AARCH64_STAT_SIZE); // NUL-terminated "" at [sp + 128]
+        asm.mov_x(X0, X25);
+        asm.add_imm(X1, SP, AARCH64_STAT_SIZE as u16);
+        asm.mov_from_sp(X2);
+        asm.movz(X3, AT_EMPTY_PATH as u16, 0);
+        asm.movz(X8, SYS_NEWFSTATAT as u16, 0);
+        asm.svc0();
+        asm.cmp_imm(X0, 0);
+        asm.b_cond_insns(CC_EQ, 4);
+        asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+
+        // Load `st_size` from `[sp + 48]` and compare against `total_arena_bytes`.
+        asm.ldr_x_uoff(X9, SP, AARCH64_STAT_ST_SIZE_OFF);
+        asm.cmp_imm(X9, 0);
+        asm.b_cond_insns(CC_GE, 4);
+        asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+        asm.mov_imm64(X10, total_arena_bytes);
+        asm.cmp_x(X9, X10);
+        asm.b_cond_insns(CC_HS, 4);
+        asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+
+        // SYS_mmap(NULL, total_arena_bytes, PROT_READ=1, MAP_PRIVATE=2, fd=x25, offset=0)
+        asm.movz(X0, 0, 0);
+        asm.mov_imm64(X1, total_arena_bytes);
+        asm.movz(X2, 1, 0);
+        asm.movz(X3, 2, 0);
+        asm.mov_x(X4, X25);
+        asm.movz(X5, 0, 0);
+        asm.movz(X8, SYS_MMAP as u16, 0);
+        asm.svc0();
+        asm.cmn_imm(X0, 4095);
+        asm.b_cond_insns(CC_LO, 4);
+        asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+        asm.mov_x(X19, X0); // x19 = mmap arena base pointer
+
+        // SYS_close(fd=x25)
+        asm.mov_x(X0, X25);
+        asm.movz(X8, SYS_CLOSE as u16, 0);
+        asm.svc0();
+    }
+
+    // 3. LICM: pre-broadcast all live `ConstF64` nodes into both 64-bit lanes of their 16B stack slot.
+    for (idx, frame) in program.nodes.iter().enumerate() {
+        if !live.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if frame.opcode == Opcode::ConstF64 {
+            let bits = frame.decode_const_f64().to_bits();
+            let off = col_node_off(idx);
+            asm.mov_imm64(X9, bits);
+            asm.dup_v2d_x(0, X9);
+            asm.str_q_uoff(0, SP, off);
+        }
+    }
+
+    // 4. Initialize 8-lane reduction accumulators and active step counter `x22 = 0`.
+    asm.movz(X22, 0, 0);
+    for (red_k, spec) in reductions.iter().enumerate() {
+        let init_bits = match spec.reduction {
+            AotReduction::Sum => 0.0_f64.to_bits(),
+            AotReduction::Max => f64::NEG_INFINITY.to_bits(),
+            AotReduction::Min => f64::INFINITY.to_bits(),
+        };
+        asm.mov_imm64(X9, init_bits);
+        asm.dup_v2d_x(0, X9);
+        for pair in 0..4u32 {
+            asm.str_q_uoff(0, SP, col_red_acc_off(node_count, red_k, pair * 2));
+        }
+    }
+
+    // 5. Initialize domain bounds: `x20 = domain_start`, `x21 = final_domain_end`.
+    asm.mov_imm64(X20, domain_start);
+    asm.mov_imm64(X21, final_domain_end);
+
+    // 5a. Primary 128-Bit `NEON` `v*.2d` Vector Loop (`2 x f64` per step, linear-scan `v4..v27`,
+    //     4 x `v*.2d` pinned 8-lane accumulators `v28..v31` when `reductions.len() == 1`).
+    if simd_vectorized {
+        let mut last_use = vec![0usize; node_count];
+        for (idx, frame) in program.nodes.iter().enumerate() {
+            if !eval_in_loop.get(idx).copied().unwrap_or(false)
+                || phases.get(idx).copied() != Some(AotNodePhase::Column)
+            {
+                continue;
+            }
+            match frame.opcode {
+                Opcode::ArenaInput | Opcode::ConstF64 | Opcode::ArenaSlice => {}
+                Opcode::ArenaMutate => {
+                    if let Some(lu) = last_use.get_mut(frame.in_b as usize) {
+                        *lu = idx;
+                    }
+                }
+                Opcode::Abs
+                | Opcode::Sqrt
+                | Opcode::Floor
+                | Opcode::Ceil
+                | Opcode::Ln
+                | Opcode::Exp => {
+                    if let Some(lu) = last_use.get_mut(frame.in_a as usize) {
+                        *lu = idx;
+                    }
+                }
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Min
+                | Opcode::Max
+                | Opcode::CmpGt
+                | Opcode::CmpLt
+                | Opcode::CmpEq
+                | Opcode::MaskAnd
+                | Opcode::MaskOr
+                | Opcode::SelectZero
+                | Opcode::FilterCompact => {
+                    if let Some(lu) = last_use.get_mut(frame.in_a as usize) {
+                        *lu = idx;
+                    }
+                    if let Some(lu) = last_use.get_mut(frame.in_b as usize) {
+                        *lu = idx;
+                    }
+                }
+                Opcode::Fma => {
+                    let (in_b, in_c) = frame.decode_fma_bc();
+                    if let Some(lu) = last_use.get_mut(frame.in_a as usize) {
+                        *lu = idx;
+                    }
+                    if let Some(lu) = last_use.get_mut(in_b as usize) {
+                        *lu = idx;
+                    }
+                    if let Some(lu) = last_use.get_mut(in_c as usize) {
+                        *lu = idx;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for spec in &reductions {
+            if let Some(lu) = last_use.get_mut(spec.reduce_input_idx) {
+                *lu = node_count;
+            }
+        }
+
+        if reductions.len() == 1 {
+            asm.ldr_q_uoff(28, SP, col_red_acc_off(node_count, 0, 0));
+            asm.ldr_q_uoff(29, SP, col_red_acc_off(node_count, 0, 2));
+            asm.ldr_q_uoff(30, SP, col_red_acc_off(node_count, 0, 4));
+            asm.ldr_q_uoff(31, SP, col_red_acc_off(node_count, 0, 6));
+        }
+
+        let mut free_v_mask: u32 = A64_ALLOC_FP_MASK;
+        let mut node_v: Vec<Option<u8>> = vec![None; node_count];
+
+        let vec_loop_top = asm.pos();
+        // if x20 + 2 > x21 -> exit vector loop
+        asm.add_imm(X9, X20, 2);
+        asm.cmp_x(X9, X21);
+        let vec_exit_patch = asm.b_cond_placeholder(CC_HI);
+
+        for (idx, frame) in program.nodes.iter().enumerate() {
+            if !eval_in_loop.get(idx).copied().unwrap_or(false)
+                || phases.get(idx).copied() != Some(AotNodePhase::Column)
+            {
+                continue;
+            }
+            let a = frame.in_a as usize;
+            let b = frame.in_b as usize;
+            let off = col_node_off(idx);
+            let off_a = col_node_off(a);
+            let off_b = col_node_off(b);
+
+            match frame.opcode {
+                Opcode::ConstF64 => {}
+                Opcode::ArenaInput | Opcode::ArenaSlice => {
+                    let meta = col_metas.get(idx).copied().unwrap_or(AotColMeta {
+                        origin_arena: None,
+                        slice_offset: 0,
+                        col_len: 0,
+                    });
+                    let orig_arena = meta.origin_arena.unwrap_or(a);
+                    let arena_off = arena_byte_offsets
+                        .get(orig_arena)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(meta.slice_offset.saturating_mul(8));
+
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if arena_off == 0 {
+                        asm.add_x_lsl(X9, X19, X20, 3);
+                    } else {
+                        asm.mov_imm64(X10, arena_off);
+                        asm.add_x(X9, X19, X10);
+                        asm.add_x_lsl(X9, X9, X20, 3);
+                    }
+                    asm.ldr_q_uoff(dst, X9, 0);
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::ArenaMutate | Opcode::FilterCompact => {
+                    let rb = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_b);
+                        0
+                    };
+                    neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if dst == 0 {
+                        asm.str_q_uoff(rb, SP, off);
+                    } else {
+                        asm.mov_v16b(dst, rb);
+                    }
+                }
+                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div => {
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else if b == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, off_b);
+                        1
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b != a {
+                        neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    match frame.opcode {
+                        Opcode::Add => asm.fadd_v2d(dst, ra, rb),
+                        Opcode::Sub => asm.fsub_v2d(dst, ra, rb),
+                        Opcode::Mul => asm.fmul_v2d(dst, ra, rb),
+                        _ => asm.fdiv_v2d(dst, ra, rb),
+                    }
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::Min | Opcode::Max => {
+                    // Exact Tier 0 / x86_64 semantics: Min = (a < b ? a : b), Max = (a > b ? a : b).
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else if b == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, off_b);
+                        1
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b != a {
+                        neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    // Compute comparison mask into scratch `v2` (never aliases ra/rb), then BSL.
+                    if frame.opcode == Opcode::Min {
+                        asm.fcmgt_v2d(2, rb, ra); // b > a  <=>  a < b
+                    } else {
+                        asm.fcmgt_v2d(2, ra, rb); // a > b
+                    }
+                    asm.bsl_v16b(2, ra, rb);
+                    if dst == 0 {
+                        asm.str_q_uoff(2, SP, off);
+                    } else {
+                        asm.mov_v16b(dst, 2);
+                    }
+                }
+                Opcode::Fma => {
+                    let (in_b, in_c) = frame.decode_fma_bc();
+                    let b_idx = in_b as usize;
+                    let c_idx = in_c as usize;
+                    let off_b_fma = col_node_off(b_idx);
+                    let off_c_fma = col_node_off(c_idx);
+
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b_idx).copied().flatten() {
+                        r
+                    } else if b_idx == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, off_b_fma);
+                        1
+                    };
+                    let rc = if let Some(r) = node_v.get(c_idx).copied().flatten() {
+                        r
+                    } else if c_idx == a {
+                        ra
+                    } else if c_idx == b_idx {
+                        rb
+                    } else {
+                        asm.ldr_q_uoff(2, SP, off_c_fma);
+                        2
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b_idx != a {
+                        neon_free_if_dying(b_idx, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    if c_idx != a && c_idx != b_idx {
+                        neon_free_if_dying(c_idx, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if dst == rc && dst != 0 {
+                        asm.fmla_v2d(dst, ra, rb);
+                    } else if dst != 0 && dst != ra && dst != rb {
+                        asm.mov_v16b(dst, rc);
+                        asm.fmla_v2d(dst, ra, rb);
+                    } else {
+                        asm.mov_v16b(3, rc);
+                        asm.fmla_v2d(3, ra, rb);
+                        if dst == 0 {
+                            asm.str_q_uoff(3, SP, off);
+                        } else {
+                            asm.mov_v16b(dst, 3);
+                        }
+                    }
+                }
+                Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq => {
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else if b == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, off_b);
+                        1
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b != a {
+                        neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    match frame.opcode {
+                        Opcode::CmpGt => asm.fcmgt_v2d(dst, ra, rb),
+                        Opcode::CmpLt => asm.fcmgt_v2d(dst, rb, ra),
+                        _ => asm.fcmeq_v2d(dst, ra, rb),
+                    }
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::SelectZero | Opcode::MaskAnd | Opcode::MaskOr => {
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else if b == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, off_b);
+                        1
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b != a {
+                        neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if frame.opcode == Opcode::MaskOr {
+                        asm.orr_v16b(dst, ra, rb);
+                    } else {
+                        asm.and_v16b(dst, ra, rb);
+                    }
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::Abs | Opcode::Sqrt | Opcode::Floor | Opcode::Ceil => {
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    match frame.opcode {
+                        Opcode::Abs => asm.fabs_v2d(dst, ra),
+                        Opcode::Sqrt => asm.fsqrt_v2d(dst, ra),
+                        Opcode::Floor => asm.frintm_v2d(dst, ra),
+                        _ => asm.frintp_v2d(dst, ra),
+                    }
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::Ln | Opcode::Exp => {
+                    if let Some(ra) = node_v.get(a).copied().flatten() {
+                        asm.mov_v16b(0, ra);
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                    }
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    let bl_pos = asm.bl_placeholder();
+                    if frame.opcode == Opcode::Ln {
+                        ln_call_patches.push(bl_pos);
+                    } else {
+                        exp_call_patches.push(bl_pos);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    } else {
+                        asm.mov_v16b(dst, 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Accumulate into canonical 8-lane accumulators (`v28..v31` or stack slots).
+        if let [spec] = reductions.as_slice() {
+            let r_in = if let Some(r) = node_v.get(spec.reduce_input_idx).copied().flatten() {
+                r
+            } else {
+                asm.ldr_q_uoff(0, SP, col_node_off(spec.reduce_input_idx));
+                0
+            };
+            match spec.reduction {
+                AotReduction::Sum => {
+                    // Cycle `x22 & 3` across `v28` (0..2), `v29` (2..4), `v30` (4..6), `v31` (6..8).
+                    asm.and_low_bits(X9, X22, 2); // x9 = x22 & 3
+                    asm.cmp_imm(X9, 1);
+                    let p_eq1 = asm.b_cond_placeholder(CC_EQ);
+                    let p_hi1 = asm.b_cond_placeholder(CC_HI);
+                    // lane 0..2 -> v28
+                    asm.fadd_v2d(28, 28, r_in);
+                    let p_done0 = asm.b_placeholder();
+                    // lane 2..4 -> v29
+                    let pos1 = asm.pos();
+                    asm.patch_b_cond(p_eq1, pos1)?;
+                    asm.fadd_v2d(29, 29, r_in);
+                    let p_done1 = asm.b_placeholder();
+                    // x9 == 2 or 3
+                    let pos_hi = asm.pos();
+                    asm.patch_b_cond(p_hi1, pos_hi)?;
+                    asm.cmp_imm(X9, 2);
+                    let p_eq3 = asm.b_cond_placeholder(CC_NE);
+                    asm.fadd_v2d(30, 30, r_in);
+                    let p_done2 = asm.b_placeholder();
+                    let pos3 = asm.pos();
+                    asm.patch_b_cond(p_eq3, pos3)?;
+                    asm.fadd_v2d(31, 31, r_in);
+                    let pos_done = asm.pos();
+                    asm.patch_b(p_done0, pos_done)?;
+                    asm.patch_b(p_done1, pos_done)?;
+                    asm.patch_b(p_done2, pos_done)?;
+                    asm.add_imm(X22, X22, 1);
+                }
+                AotReduction::Max => {
+                    asm.fmaxnm_v2d(28, 28, r_in);
+                    asm.add_imm(X22, X22, 1);
+                }
+                AotReduction::Min => {
+                    asm.fminnm_v2d(28, 28, r_in);
+                    asm.add_imm(X22, X22, 1);
+                }
+            }
+        } else {
+            for spec in &reductions {
+                if let Some(r) = node_v.get(spec.reduce_input_idx).copied().flatten() {
+                    asm.str_q_uoff(r, SP, col_node_off(spec.reduce_input_idx));
+                }
+            }
+            asm.and_low_bits(X9, X22, 2);
+            asm.lsl_imm(X9, X9, 4); // (x22 & 3) * 16 bytes
+            asm.add_imm(X22, X22, 1);
+            for (red_k, spec) in reductions.iter().enumerate() {
+                let off_in = col_node_off(spec.reduce_input_idx);
+                let acc0 = col_red_acc_off(node_count, red_k, 0);
+                asm.ldr_q_uoff(0, SP, off_in);
+                match spec.reduction {
+                    AotReduction::Sum => {
+                        asm.addr_uoff(X10, SP, acc0);
+                        asm.add_x(X10, X10, X9);
+                        asm.ldr_q_uoff(1, X10, 0);
+                        asm.fadd_v2d(1, 1, 0);
+                        asm.str_q_uoff(1, X10, 0);
+                    }
+                    AotReduction::Max => {
+                        asm.ldr_q_uoff(1, SP, acc0);
+                        asm.fmaxnm_v2d(1, 1, 0);
+                        asm.str_q_uoff(1, SP, acc0);
+                    }
+                    AotReduction::Min => {
+                        asm.ldr_q_uoff(1, SP, acc0);
+                        asm.fminnm_v2d(1, 1, 0);
+                        asm.str_q_uoff(1, SP, acc0);
+                    }
+                }
+            }
+        }
+
+        // Advance `x20 += 2` and loop back.
+        asm.add_imm(X20, X20, 2);
+        asm.b_to(vec_loop_top)?;
+
+        let vec_exit_pos = asm.pos();
+        asm.patch_b_cond(vec_exit_patch, vec_exit_pos)?;
+
+        // Flush pinned accumulators back to stack slots.
+        if reductions.len() == 1 {
+            asm.str_q_uoff(28, SP, col_red_acc_off(node_count, 0, 0));
+            if reductions.first().map(|s| s.reduction) == Some(AotReduction::Sum) {
+                asm.str_q_uoff(29, SP, col_red_acc_off(node_count, 0, 2));
+                asm.str_q_uoff(30, SP, col_red_acc_off(node_count, 0, 4));
+                asm.str_q_uoff(31, SP, col_red_acc_off(node_count, 0, 6));
+            }
+        }
+        // Convert `x22` from 2-element NEON step count to scalar element index (`x22 <<= 1`).
+        asm.lsl_imm(X22, X22, 1);
+    }
+
+    // 5b. Scalar Cleanup / Indirect-Gather / FilterCompact Loop (`x20 .. x21`).
+    let scalar_loop_top = asm.pos();
+    asm.cmp_x(X20, X21);
+    let scalar_exit_patch = asm.b_cond_placeholder(CC_HS);
+
+    for (idx, frame) in program.nodes.iter().enumerate() {
+        if !eval_in_loop.get(idx).copied().unwrap_or(false)
+            || phases.get(idx).copied() != Some(AotNodePhase::Column)
+        {
+            continue;
+        }
+        let off = col_node_off(idx);
+        let off_a = col_node_off(frame.in_a as usize);
+        let off_b = col_node_off(frame.in_b as usize);
+
+        match frame.opcode {
+            Opcode::ConstF64 => {}
+            Opcode::ArenaInput | Opcode::ArenaSlice => {
+                let meta = col_metas.get(idx).copied().unwrap_or(AotColMeta {
+                    origin_arena: None,
+                    slice_offset: 0,
+                    col_len: 0,
+                });
+                let orig_arena = meta.origin_arena.unwrap_or(frame.in_a as usize);
+                let arena_off = arena_byte_offsets
+                    .get(orig_arena)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(meta.slice_offset.saturating_mul(8));
+                if arena_off == 0 {
+                    asm.ldr_d_reg_lsl3(0, X19, X20);
+                } else {
+                    asm.mov_imm64(X10, arena_off);
+                    asm.add_x(X9, X19, X10);
+                    asm.ldr_d_reg_lsl3(0, X9, X20);
+                }
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::ArenaMutate | Opcode::FilterCompact => {
+                asm.ldr_d_uoff(0, SP, off_b);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Min | Opcode::Max => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, off_b);
+                match frame.opcode {
+                    Opcode::Add => asm.fadd_d(0, 0, 1),
+                    Opcode::Sub => asm.fsub_d(0, 0, 1),
+                    Opcode::Mul => asm.fmul_d(0, 0, 1),
+                    Opcode::Div => asm.fdiv_d(0, 0, 1),
+                    Opcode::Min => asm.fmin_tier0_d(0, 0, 1),
+                    _ => asm.fmax_tier0_d(0, 0, 1),
+                }
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Fma => {
+                let (in_b, in_c) = frame.decode_fma_bc();
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, col_node_off(in_b as usize));
+                asm.ldr_d_uoff(2, SP, col_node_off(in_c as usize));
+                asm.fmadd_d(0, 0, 1, 2);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, off_b);
+                asm.fcmp_d(0, 1);
+                let cc = match frame.opcode {
+                    Opcode::CmpGt => CC_GT,
+                    Opcode::CmpLt => CC_MI,
+                    _ => CC_EQ,
+                };
+                asm.csetm_x(X9, cc);
+                asm.str_x_uoff(X9, SP, off);
+            }
+            Opcode::SelectZero | Opcode::MaskAnd => {
+                asm.ldr_x_uoff(X9, SP, off_a);
+                asm.ldr_x_uoff(X10, SP, off_b);
+                asm.and_x(X9, X9, X10);
+                asm.str_x_uoff(X9, SP, off);
+            }
+            Opcode::MaskOr => {
+                asm.ldr_x_uoff(X9, SP, off_a);
+                asm.ldr_x_uoff(X10, SP, off_b);
+                asm.orr_x(X9, X9, X10);
+                asm.str_x_uoff(X9, SP, off);
+            }
+            Opcode::Abs => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.fabs_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Sqrt => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.fsqrt_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Floor => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.frintm_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Ceil => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.frintp_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Ln | Opcode::Exp => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.dup_v2d_lane0(0, 0);
+                let bl_pos = asm.bl_placeholder();
+                if frame.opcode == Opcode::Ln {
+                    ln_call_patches.push(bl_pos);
+                } else {
+                    exp_call_patches.push(bl_pos);
+                }
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Gather => {
+                let proof = program
+                    .proofs
+                    .get(usize::from(frame.proof_idx.saturating_sub(1)))
+                    .ok_or(AotError::UnsupportedGraph("missing gather ProofEntry"))?;
+                let target_meta =
+                    col_metas
+                        .get(frame.in_a as usize)
+                        .copied()
+                        .unwrap_or(AotColMeta {
+                            origin_arena: None,
+                            slice_offset: 0,
+                            col_len: 0,
+                        });
+                let target_arena_idx = target_meta
+                    .origin_arena
+                    .unwrap_or(usize::from(proof.target_arena));
+                let target_off = arena_byte_offsets
+                    .get(target_arena_idx)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(target_meta.slice_offset.saturating_mul(8));
+                let bound_hi = u64::from(proof.bound_hi).min(target_meta.col_len);
+
+                // Load index `f64`, check exact integer round-trip (rejects NaN, Inf, fractional),
+                // and check unsigned `< bound_hi` -> else exit(71).
+                asm.ldr_d_uoff(0, SP, off_b);
+                asm.fcvtzs_x_d(X9, 0);
+                asm.scvtf_d_x(1, X9);
+                asm.fcmp_d(0, 1);
+                asm.b_cond_insns(CC_EQ, 4);
+                asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+
+                asm.mov_imm64(X10, bound_hi);
+                asm.cmp_x(X9, X10);
+                asm.b_cond_insns(CC_LO, 4);
+                asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+
+                if target_off == 0 {
+                    asm.ldr_d_reg_lsl3(0, X19, X9);
+                } else {
+                    asm.mov_imm64(X10, target_off);
+                    asm.add_x(X10, X19, X10);
+                    asm.ldr_d_reg_lsl3(0, X10, X9);
+                }
+                asm.str_d_uoff(0, SP, off);
+            }
+            _ => {}
+        }
+    }
+
+    // 6. Accumulate scalar loop values into canonical `acc[x22 & 7]`.
+    let mut skip_accum_patch: Option<usize> = None;
+    if let Some(mask_idx) = filter_mask_node {
+        asm.ldr_x_uoff(X9, SP, col_node_off(mask_idx));
+        skip_accum_patch = Some(asm.cbz_placeholder(X9));
+    }
+
+    asm.and_low_bits(X9, X22, 3); // x9 = x22 & 7
+    asm.add_imm(X22, X22, 1);
+    for (red_k, spec) in reductions.iter().enumerate() {
+        let off_in = col_node_off(spec.reduce_input_idx);
+        let acc0 = col_red_acc_off(node_count, red_k, 0);
+        let acc4 = col_red_acc_off(node_count, red_k, 4);
+        asm.ldr_d_uoff(1, SP, off_in);
+        match spec.reduction {
+            AotReduction::Sum => {
+                asm.addr_uoff(X10, SP, acc0);
+                asm.ldr_d_reg_lsl3(0, X10, X9);
+                asm.fadd_d(0, 0, 1);
+                asm.str_d_reg_lsl3(0, X10, X9);
+            }
+            AotReduction::Max => {
+                asm.ldr_d_uoff(0, SP, acc4);
+                asm.fmaxnm_d(0, 0, 1);
+                asm.str_d_uoff(0, SP, acc4);
+            }
+            AotReduction::Min => {
+                asm.ldr_d_uoff(0, SP, acc4);
+                asm.fminnm_d(0, 0, 1);
+                asm.str_d_uoff(0, SP, acc4);
+            }
+        }
+    }
+
+    if let Some(p) = skip_accum_patch {
+        let target = asm.pos();
+        asm.patch_b_cond(p, target)?;
+    }
+
+    asm.add_imm(X20, X20, 1);
+    asm.b_to(scalar_loop_top)?;
+
+    let scalar_exit_pos = asm.pos();
+    asm.patch_b_cond(scalar_exit_patch, scalar_exit_pos)?;
+
+    // 7. Post-loop horizontal reduction fold matching `stencil_reduce_sum_f64x8` BIT-FOR-BIT:
+    //    `(((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])`.
+    for (red_k, spec) in reductions.iter().enumerate() {
+        match spec.reduction {
+            AotReduction::Sum => {
+                asm.ldr_q_uoff(0, SP, col_red_acc_off(node_count, red_k, 0));
+                asm.ldr_q_uoff(1, SP, col_red_acc_off(node_count, red_k, 2));
+                asm.ldr_q_uoff(2, SP, col_red_acc_off(node_count, red_k, 4));
+                asm.ldr_q_uoff(3, SP, col_red_acc_off(node_count, red_k, 6));
+                asm.faddp_d_v2d(0, 0); // acc[0] + acc[1]
+                asm.faddp_d_v2d(1, 1); // acc[2] + acc[3]
+                asm.fadd_d(0, 0, 1);
+                asm.faddp_d_v2d(1, 2); // acc[4] + acc[5]
+                asm.fadd_d(0, 0, 1);
+                asm.faddp_d_v2d(1, 3); // acc[6] + acc[7]
+                asm.fadd_d(0, 0, 1);
+            }
+            AotReduction::Max => {
+                asm.ldr_q_uoff(1, SP, col_red_acc_off(node_count, red_k, 0));
+                asm.fmaxnmp_d_v2d(1, 1);
+                asm.ldr_d_uoff(0, SP, col_red_acc_off(node_count, red_k, 4));
+                asm.fmaxnm_d(0, 0, 1);
+            }
+            AotReduction::Min => {
+                asm.ldr_q_uoff(1, SP, col_red_acc_off(node_count, red_k, 0));
+                asm.fminnmp_d_v2d(1, 1);
+                asm.ldr_d_uoff(0, SP, col_red_acc_off(node_count, red_k, 4));
+                asm.fminnm_d(0, 0, 1);
+            }
+        }
+        asm.str_d_uoff(0, SP, col_node_off(spec.reduce_idx));
+    }
+
+    // 8. Post-reduction scalar epilogue nodes.
+    for &idx in &post_reduce_nodes {
+        let Some(frame) = program.nodes.get(idx) else {
+            continue;
+        };
+        let off = col_node_off(idx);
+        let off_a = col_node_off(frame.in_a as usize);
+        let off_b = col_node_off(frame.in_b as usize);
+        match frame.opcode {
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Min | Opcode::Max => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, off_b);
+                match frame.opcode {
+                    Opcode::Add => asm.fadd_d(0, 0, 1),
+                    Opcode::Sub => asm.fsub_d(0, 0, 1),
+                    Opcode::Mul => asm.fmul_d(0, 0, 1),
+                    Opcode::Div => asm.fdiv_d(0, 0, 1),
+                    Opcode::Min => asm.fmin_tier0_d(0, 0, 1),
+                    _ => asm.fmax_tier0_d(0, 0, 1),
+                }
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Fma => {
+                let (in_b, in_c) = frame.decode_fma_bc();
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, col_node_off(in_b as usize));
+                asm.ldr_d_uoff(2, SP, col_node_off(in_c as usize));
+                asm.fmadd_d(0, 0, 1, 2);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Abs => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.fabs_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Sqrt => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.fsqrt_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Floor => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.frintm_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Ceil => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.frintp_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Ln | Opcode::Exp => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.dup_v2d_lane0(0, 0);
+                let bl_pos = asm.bl_placeholder();
+                if frame.opcode == Opcode::Ln {
+                    ln_call_patches.push(bl_pos);
+                } else {
+                    exp_call_patches.push(bl_pos);
+                }
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::RingEnqueue => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::AssertContract => {
+                asm.ldr_x_uoff(X9, SP, off_a);
+                asm.str_x_uoff(X9, SP, off);
+                asm.movz(X10, 0x7FF0, 3);
+                asm.and_x(X9, X9, X10);
+                asm.cmp_x(X9, X10);
+                asm.b_cond_insns(CC_NE, 4);
+                asm.sys_exit_group(AOT_EXIT_CONTRACT_FAILED as u32);
+            }
+            _ => {
+                return Err(AotError::UnsupportedGraph(
+                    "unsupported opcode in AArch64 post-reduction scalar phase",
+                ));
+            }
+        }
+    }
+
+    // 9. Write final 8-byte little-endian `f64` scalar output from `[sp + 0]` to `stdout` and `exit(0)`.
+    asm.ldr_x_uoff(X9, SP, col_node_off(program.output_node as usize));
+    asm.str_x_uoff(X9, SP, 0);
+    asm.mov_from_sp(X9);
+    asm.movz(X10, 8, 0);
+    asm.emit_write_all_stdout(X9, X10)?;
+    asm.sys_exit_group(0);
+
+    // 10. Optional out-of-line NEON `Ln` / `Exp` subroutines.
+    let mut math_adrp_patches: Vec<usize> = Vec::new();
+    if !ln_call_patches.is_empty() {
+        let ln_off = asm.pos();
+        math_adrp_patches.push(emit_neon_ln_subroutine(&mut asm));
+        for p in ln_call_patches {
+            asm.patch_b(p, ln_off)?;
+        }
+    }
+    if !exp_call_patches.is_empty() {
+        let exp_off = asm.pos();
+        math_adrp_patches.push(emit_neon_exp_subroutine(&mut asm));
+        for p in exp_call_patches {
+            asm.patch_b(p, exp_off)?;
+        }
+    }
+
+    let machine_code_bytes = asm.code.len();
+    let mut elf =
+        Vec::with_capacity(code_offset + machine_code_bytes + if has_rodata { 4672 } else { 0 });
+    elf.resize(code_offset, 0);
+    elf.extend_from_slice(&asm.code);
+
+    let rodata_segment = if has_rodata {
+        let rodata_file_offset =
+            usize::try_from(align_up_4096(elf.len() as u64)).map_err(|_e| {
+                AotError::UnsupportedGraph("AArch64 rodata offset exceeds address space")
+            })?;
+        elf.resize(rodata_file_offset, 0);
+        let mut rodata = Vec::with_capacity(600);
+        let math_rel = append_math_const_table(&mut rodata);
+        let math_file_pos = rodata_file_offset.saturating_add(math_rel);
+        for p in math_adrp_patches {
+            patch_adrp_add_in_buf(&mut elf, code_offset.saturating_add(p), math_file_pos)?;
+        }
+        elf.extend_from_slice(&rodata);
+        Some((rodata_file_offset as u64, rodata.len() as u64))
+    } else {
+        None
+    };
+
+    let mut hdr = Vec::with_capacity(code_offset);
+    write_aarch64_elf64_headers(&mut hdr, code_offset, machine_code_bytes, rodata_segment);
+    if let Some(dst) = elf.get_mut(..code_offset) {
+        dst.copy_from_slice(&hdr);
+    }
+
+    let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let report = AotCompileReport {
+        target: AotTarget::AArch64Linux,
+        elf_bytes: elf.len(),
+        machine_code_bytes,
+        simd_vectorized,
+        avx2_vectorized: false,
+        verify_ns,
+        codegen_ns,
+        total_compile_ns: verify_ns.saturating_add(codegen_ns),
+    };
+    Ok((elf, report))
+}
+
+// =========================================================================
+// v0.5–v0.7 Structured Core, Ownership, ConstData, BrTable, CallIndirect
+// & Bridged `RegionColumn`/`RegionColumnStore` NEON Kernels
+// =========================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum A64StubKind {
+    RegionNew = 0,
+    RegionGrow = 1,
+    RegionFree = 2,
+    ExitOob71 = 3,
+    NeonLn = 4,
+    NeonExp = 5,
+    StackOverflow75 = 6,
+}
+
+const A64_STUB_COUNT: usize = 7;
+
+enum A64BrTableEntry {
+    /// Already-resolved target byte offset inside `asm.code` (e.g. `Loop` header).
+    Resolved(usize),
+    /// Unresolved forward target; will be filled when the enclosing `Block`/`If` emits `End`.
+    Pending,
+}
+
+struct A64PendingBrTable {
+    adrp_pos: usize,
+    entries: Vec<A64BrTableEntry>,
+}
+
+struct A64PatchLists {
+    /// `(bl_pos, target_func_id)`
+    call_patches: Vec<(usize, usize)>,
+    /// `(adrp_pos, call_table_id)`
+    call_table_patches: Vec<(usize, usize)>,
+    /// `(adrp_pos, byte_offset_inside_const_data)`
+    const_data_patches: Vec<(usize, u32)>,
+    /// `(branch_pos, stub_kind, is_cond_branch)`
+    stub_patches: Vec<(usize, A64StubKind, bool)>,
+    /// Collected `BrTable`s to serialize into `PF_R` rodata.
+    br_tables: Vec<A64PendingBrTable>,
+}
+
+enum A64CtrlKind {
+    Block {
+        end_node_idx: usize,
+    },
+    Loop {
+        body_start_offset: usize,
+        loop_node_idx: usize,
+        bounded: bool,
+    },
+    If {
+        end_node_idx: usize,
+        false_jump_patch: usize,
+        else_end_patch: Option<usize>,
+    },
+}
+
+struct A64CtrlFrame {
+    kind: A64CtrlKind,
+    /// `(patch_pos, is_cond_branch)`
+    end_patches: Vec<(usize, bool)>,
+    /// `(br_table_idx, entry_idx)` pointing into `A64PatchLists::br_tables`
+    table_patches: Vec<(usize, usize)>,
+}
+
+struct A64RegAllocState {
+    free_gpr_mask: u32,
+    free_fp_mask: u32,
+    used_callee_saved_mask: u32,
+    gpr_end: [u32; 32],
+    fp_end: [u32; 32],
+    next_spill_slot: u32,
+}
+
+impl A64RegAllocState {
+    fn new(free_gpr_mask: u32, free_fp_mask: u32, used_callee_saved_mask: u32) -> Self {
+        Self {
+            free_gpr_mask,
+            free_fp_mask,
+            used_callee_saved_mask,
+            gpr_end: [u32::MAX; 32],
+            fp_end: [u32::MAX; 32],
+            next_spill_slot: 0,
+        }
+    }
+
+    fn expire_at(&mut self, idx: usize, scratch: &mut ScUnitScratch) {
+        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+        for &r in &A64_ALL_GPRS_ORDER {
+            let ri = usize::from(r);
+            if let Some(end) = self.gpr_end.get_mut(ri) {
+                if *end <= idx_u32 {
+                    *end = u32::MAX;
+                    self.free_gpr_mask |= 1u32 << r;
+                }
+            }
+        }
+        for d in 4..=27usize {
+            if let Some(end) = self.fp_end.get_mut(d) {
+                if *end <= idx_u32 {
+                    *end = u32::MAX;
+                    self.free_fp_mask |= 1u32 << d;
+                }
+            }
+        }
+        if let Some(head) = scratch.spill_expire_head.get_mut(idx) {
+            let mut cur = std::mem::replace(head, u32::MAX);
+            while cur != u32::MAX {
+                if let Some(&(slot, next)) = scratch.spill_entries.get(cur as usize) {
+                    scratch.free_spill_slots.push(slot);
+                    cur = next;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn alloc_spill(&mut self, eff_lu: usize, scratch: &mut ScUnitScratch) -> ScHome {
+        let slot = if let Some(reused) = scratch.free_spill_slots.pop() {
+            reused
+        } else {
+            let s = self.next_spill_slot;
+            self.next_spill_slot = self.next_spill_slot.saturating_add(1);
+            s
+        };
+        if eff_lu < scratch.spill_expire_head.len() {
+            let entry_idx = u32::try_from(scratch.spill_entries.len()).unwrap_or(u32::MAX);
+            if let Some(head) = scratch.spill_expire_head.get_mut(eff_lu) {
+                let prev = *head;
+                *head = entry_idx;
+                scratch.spill_entries.push((slot, prev));
+            }
+        }
+        ScHome::Spill(slot)
+    }
+
+    fn alloc_home(
+        &mut self,
+        elem: ElemType,
+        eff_lu: usize,
+        spans_bar: bool,
+        scratch: &mut ScUnitScratch,
+    ) -> ScHome {
+        let end_u32 = u32::try_from(eff_lu).unwrap_or(u32::MAX);
+        if elem == ElemType::F64 {
+            if !spans_bar && self.free_fp_mask != 0 {
+                let d = self.free_fp_mask.trailing_zeros() as u8;
+                self.free_fp_mask &= !(1u32 << d);
+                if let Some(e) = self.fp_end.get_mut(usize::from(d)) {
+                    *e = end_u32;
+                }
+                return ScHome::Xmm(d);
+            }
+            return self.alloc_spill(eff_lu, scratch);
+        }
+        let pool: &[u8] = if spans_bar {
+            &A64_CALLEE_SAVED_GPRS
+        } else {
+            &A64_ALL_GPRS_ORDER
+        };
+        if let Some(reg) = pool
+            .iter()
+            .copied()
+            .find(|&r| (self.free_gpr_mask & (1u32 << r)) != 0)
+        {
+            self.free_gpr_mask &= !(1u32 << reg);
+            if (A64_CALLEE_SAVED_MASK & (1u32 << reg)) != 0 {
+                self.used_callee_saved_mask |= 1u32 << reg;
+            }
+            if let Some(e) = self.gpr_end.get_mut(usize::from(reg)) {
+                *e = end_u32;
+            }
+            return ScHome::Gpr(reg);
+        }
+        self.alloc_spill(eff_lu, scratch)
+    }
+
+    fn try_reuse_gpr(
+        &mut self,
+        op_idx: usize,
+        cur_idx: usize,
+        eff_lu: usize,
+        spans_bar: bool,
+        scratch: &ScUnitScratch,
+        unit_nodes: &[NodeFrame],
+    ) -> Option<ScHome> {
+        let ScHome::Gpr(r) = scratch.get_home(op_idx, unit_nodes) else {
+            return None;
+        };
+        if scratch.eff_last_use(op_idx) > cur_idx {
+            return None;
+        }
+        if spans_bar && (A64_CALLEE_SAVED_MASK & (1u32 << r)) == 0 {
+            return None;
+        }
+        if let Some(e) = self.gpr_end.get_mut(usize::from(r)) {
+            *e = u32::try_from(eff_lu).unwrap_or(u32::MAX);
+        }
+        Some(ScHome::Gpr(r))
+    }
+
+    fn try_reuse_fp(
+        &mut self,
+        op_idx: usize,
+        cur_idx: usize,
+        eff_lu: usize,
+        spans_bar: bool,
+        scratch: &ScUnitScratch,
+        unit_nodes: &[NodeFrame],
+    ) -> Option<ScHome> {
+        if spans_bar {
+            return None;
+        }
+        let ScHome::Xmm(d) = scratch.get_home(op_idx, unit_nodes) else {
+            return None;
+        };
+        if scratch.eff_last_use(op_idx) > cur_idx {
+            return None;
+        }
+        if let Some(e) = self.fp_end.get_mut(usize::from(d)) {
+            *e = u32::try_from(eff_lu).unwrap_or(u32::MAX);
+        }
+        Some(ScHome::Xmm(d))
+    }
+}
+
+#[inline]
+fn a64_spill_off(spill_base_slot: u32, spill_idx: u32) -> u32 {
+    spill_base_slot.saturating_add(spill_idx).saturating_mul(8)
+}
+
+fn a64_load_home_gpr(asm: &mut Arm64Asm, dst: u8, home: ScHome, spill_base: u32) {
+    match home {
+        ScHome::Gpr(r) | ScHome::AliasGpr(r) => asm.mov_x(dst, r),
+        ScHome::Xmm(d) | ScHome::AliasXmm(d) => asm.fmov_x_d(dst, d),
+        ScHome::Spill(s) => asm.ldr_x_uoff(dst, SP, a64_spill_off(spill_base, s)),
+        ScHome::ConstI64(v) => asm.mov_imm64(dst, v.cast_unsigned()),
+        ScHome::ConstU8(b) => asm.movz(dst, u16::from(b), 0),
+        ScHome::ConstF64(bits) => asm.mov_imm64(dst, bits),
+        ScHome::None => asm.movz(dst, 0, 0),
+    }
+}
+
+fn a64_store_gpr_home(asm: &mut Arm64Asm, home: ScHome, src: u8, spill_base: u32) {
+    match home {
+        ScHome::Gpr(r) | ScHome::AliasGpr(r) => asm.mov_x(r, src),
+        ScHome::Xmm(d) | ScHome::AliasXmm(d) => asm.fmov_d_x(d, src),
+        ScHome::Spill(s) => asm.str_x_uoff(src, SP, a64_spill_off(spill_base, s)),
+        _ => {}
+    }
+}
+
+fn a64_load_home_fp(asm: &mut Arm64Asm, dst_d: u8, home: ScHome, spill_base: u32) {
+    match home {
+        ScHome::Xmm(d) | ScHome::AliasXmm(d) => asm.fmov_d(dst_d, d),
+        ScHome::Gpr(r) | ScHome::AliasGpr(r) => asm.fmov_d_x(dst_d, r),
+        ScHome::Spill(s) => asm.ldr_d_uoff(dst_d, SP, a64_spill_off(spill_base, s)),
+        ScHome::ConstF64(bits) => {
+            asm.mov_imm64(X16, bits);
+            asm.fmov_d_x(dst_d, X16);
+        }
+        ScHome::ConstI64(v) => {
+            asm.mov_imm64(X16, v.cast_unsigned());
+            asm.fmov_d_x(dst_d, X16);
+        }
+        ScHome::ConstU8(b) => {
+            asm.movz(X16, u16::from(b), 0);
+            asm.fmov_d_x(dst_d, X16);
+        }
+        ScHome::None => {
+            asm.movz(X16, 0, 0);
+            asm.fmov_d_x(dst_d, X16);
+        }
+    }
+}
+
+fn a64_store_fp_home(asm: &mut Arm64Asm, home: ScHome, src_d: u8, spill_base: u32) {
+    match home {
+        ScHome::Xmm(d) | ScHome::AliasXmm(d) => asm.fmov_d(d, src_d),
+        ScHome::Gpr(r) | ScHome::AliasGpr(r) => asm.fmov_x_d(r, src_d),
+        ScHome::Spill(s) => asm.str_d_uoff(src_d, SP, a64_spill_off(spill_base, s)),
+        _ => {}
+    }
+}
+
+fn a64_move_home_to_home(asm: &mut Arm64Asm, dst: ScHome, src: ScHome, spill_base: u32) {
+    if dst == ScHome::None || dst == src {
+        return;
+    }
+    match (dst, src) {
+        (ScHome::Xmm(dx) | ScHome::AliasXmm(dx), _) => {
+            a64_load_home_fp(asm, dx, src, spill_base);
+        }
+        (ScHome::Gpr(dr) | ScHome::AliasGpr(dr), _) => {
+            a64_load_home_gpr(asm, dr, src, spill_base);
+        }
+        (ScHome::Spill(ds), ScHome::Xmm(sx) | ScHome::AliasXmm(sx)) => {
+            asm.str_d_uoff(sx, SP, a64_spill_off(spill_base, ds));
+        }
+        (ScHome::Spill(ds), ScHome::Gpr(sr) | ScHome::AliasGpr(sr)) => {
+            asm.str_x_uoff(sr, SP, a64_spill_off(spill_base, ds));
+        }
+        (ScHome::Spill(ds), _) => {
+            a64_load_home_gpr(asm, X16, src, spill_base);
+            asm.str_x_uoff(X16, SP, a64_spill_off(spill_base, ds));
+        }
+        _ => {}
+    }
+}
+
+/// Emits parallel GPR moves `(dst, src)` using `X16` as cycle breaker.
+fn emit_parallel_gpr_moves_a64(asm: &mut Arm64Asm, pairs: &[(u8, u8)]) {
+    let mut pending = [(0u8, 0u8); 4];
+    let mut count = 0usize;
+    for &(d, s) in pairs {
+        if d != s {
+            if let Some(slot) = pending.get_mut(count) {
+                *slot = (d, s);
+                count += 1;
+            }
+        }
+    }
+    while count > 0 {
+        let mut ready_idx: Option<usize> = None;
+        let active = pending.get(..count).unwrap_or(&[]);
+        for (i, &(dst, _src)) in active.iter().enumerate() {
+            if !active.iter().any(|&(_, s)| s == dst) {
+                ready_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = ready_idx {
+            if let Some(&(dst, src)) = pending.get(i) {
+                asm.mov_x(dst, src);
+            }
+            let last = pending.get(count - 1).copied().unwrap_or((0, 0));
+            if let Some(slot) = pending.get_mut(i) {
+                *slot = last;
+            }
+            count -= 1;
+        } else {
+            // Break cycle via scratch `X16`.
+            if let Some(&(dst, src)) = pending.first() {
+                asm.mov_x(X16, src);
+                if let Some(first) = pending.first_mut() {
+                    *first = (dst, X16);
+                }
+            }
+        }
+    }
+}
+
+/// Emits checked integer `Div`/`Rem` (`I64` signed or `U8` unsigned) with exact exit `72` on
+/// divide-by-zero or `i64::MIN / -1` (`i64::MIN % -1`).
+fn emit_a64_int_div_rem(
+    asm: &mut Arm64Asm,
+    is_u8: bool,
+    is_rem: bool,
+    home_a: ScHome,
+    home_b: ScHome,
+    dst_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X17, home_b, spill_base);
+    if is_u8 {
+        asm.and_low_bits(X17, X17, 8);
+    }
+    asm.cbnz_insns(X17, 4);
+    asm.sys_exit_group(AOT_EXIT_INT_DIV_ERR as u32);
+
+    a64_load_home_gpr(asm, X16, home_a, spill_base);
+    if is_u8 {
+        asm.and_low_bits(X16, X16, 8);
+        asm.udiv_x(X15, X16, X17);
+    } else {
+        // Guard `i64::MIN / -1` and `i64::MIN % -1` -> exit(72).
+        asm.cmn_imm(X17, 1); // X17 + 1 == 0 iff X17 == -1
+        let ok1 = asm.b_cond_placeholder(CC_NE);
+        asm.movz(X15, 0x8000, 3); // 0x8000_0000_0000_0000 (i64::MIN)
+        asm.cmp_x(X16, X15);
+        let ok2 = asm.b_cond_placeholder(CC_NE);
+        asm.sys_exit_group(AOT_EXIT_INT_DIV_ERR as u32);
+        let ok_pos = asm.pos();
+        asm.patch_b_cond(ok1, ok_pos)?;
+        asm.patch_b_cond(ok2, ok_pos)?;
+
+        asm.sdiv_x(X15, X16, X17);
+    }
+    if is_rem {
+        // rem = a - q * b
+        asm.msub_x(X15, X15, X17, X16);
+    }
+    a64_store_gpr_home(asm, dst_home, X15, spill_base);
+    Ok(())
+}
+
+/// Emits checked scalar primitive `Cast` matching `Tier 0` (`eval_cast_tier0`) bit-for-bit,
+/// trapping with `exit(73)` on `NaN`, `Inf`, or out-of-range float-to-integer conversions.
+fn emit_a64_cast(
+    asm: &mut Arm64Asm,
+    src_elem: ElemType,
+    dst_elem: ElemType,
+    home_a: ScHome,
+    dst_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    match (src_elem, dst_elem) {
+        (ElemType::I64, ElemType::U8) | (ElemType::U8, ElemType::I64) => {
+            let dr = dst_home.gpr_reg().unwrap_or(X16);
+            a64_load_home_gpr(asm, dr, home_a, spill_base);
+            asm.and_low_bits(dr, dr, 8);
+            a64_store_gpr_home(asm, dst_home, dr, spill_base);
+        }
+        (ElemType::BoolMask, ElemType::I64) => {
+            let dr = dst_home.gpr_reg().unwrap_or(X16);
+            a64_load_home_gpr(asm, dr, home_a, spill_base);
+            asm.and_low_bits(dr, dr, 1);
+            a64_store_gpr_home(asm, dst_home, dr, spill_base);
+        }
+        (ElemType::I64, ElemType::F64) => {
+            let sr = if let Some(r) = home_a.gpr_reg() {
+                r
+            } else {
+                a64_load_home_gpr(asm, X16, home_a, spill_base);
+                X16
+            };
+            let dd = dst_home.xmm_reg().unwrap_or(0);
+            asm.scvtf_d_x(dd, sr);
+            a64_store_fp_home(asm, dst_home, dd, spill_base);
+        }
+        (ElemType::U8, ElemType::F64) => {
+            a64_load_home_gpr(asm, X16, home_a, spill_base);
+            asm.and_low_bits(X16, X16, 8);
+            let dd = dst_home.xmm_reg().unwrap_or(0);
+            asm.ucvtf_d_x(dd, X16);
+            a64_store_fp_home(asm, dst_home, dd, spill_base);
+        }
+        (ElemType::F64, ElemType::I64) => {
+            a64_load_home_fp(asm, 0, home_a, spill_base);
+            // Require `-2^63 <= x < 2^63` (rejects NaN, Inf, out-of-range).
+            // `fcmp d0, d1; b.ge skip` is true ONLY when ordered AND d0 >= d1 (false on NaN!).
+            asm.mov_imm64(X16, (-9_223_372_036_854_775_808.0_f64).to_bits());
+            asm.fmov_d_x(1, X16);
+            asm.fcmp_d(0, 1);
+            asm.b_cond_insns(CC_GE, 4);
+            asm.sys_exit_group(AOT_EXIT_CAST_ERR as u32);
+            // `fcmp d0, d1; b.mi skip` is true ONLY when ordered AND d0 < d1 (false on >= 2^63 or NaN!).
+            asm.mov_imm64(X16, (9_223_372_036_854_775_808.0_f64).to_bits());
+            asm.fmov_d_x(1, X16);
+            asm.fcmp_d(0, 1);
+            asm.b_cond_insns(CC_MI, 4);
+            asm.sys_exit_group(AOT_EXIT_CAST_ERR as u32);
+
+            let dr = dst_home.gpr_reg().unwrap_or(X16);
+            asm.fcvtzs_x_d(dr, 0);
+            a64_store_gpr_home(asm, dst_home, dr, spill_base);
+        }
+        (ElemType::F64, ElemType::U8) => {
+            a64_load_home_fp(asm, 0, home_a, spill_base);
+            asm.frintz_d(0, 0); // trunc toward zero (`-0.5 -> -0.0`, `255.9 -> 255.0`)
+            asm.fcmp_d_zero(0);
+            asm.b_cond_insns(CC_GE, 4); // rejects `< 0.0` and `NaN`
+            asm.sys_exit_group(AOT_EXIT_CAST_ERR as u32);
+            asm.mov_imm64(X16, 255.0_f64.to_bits());
+            asm.fmov_d_x(1, X16);
+            asm.fcmp_d(0, 1);
+            asm.b_cond_insns(CC_LS, 4); // `LS` (C==0 || Z==1): true iff ordered `<= 255.0`, false on `> 255.0` or `+Inf`!
+            asm.sys_exit_group(AOT_EXIT_CAST_ERR as u32);
+
+            let dr = dst_home.gpr_reg().unwrap_or(X16);
+            asm.fcvtzs_w_d(dr, 0);
+            a64_store_gpr_home(asm, dst_home, dr, spill_base);
+        }
+        _ => {
+            return Err(AotError::UnsupportedGraph(
+                "unsupported Cast element-type pair in AArch64 structured AOT",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Emits integer comparison (`I64` signed, `U8` unsigned, `CmpLtU` unsigned) and returns
+/// the AArch64 condition code (`CC_*`) for the TRUE result.
+fn emit_a64_int_cmp(
+    asm: &mut Arm64Asm,
+    opcode: Opcode,
+    elem: ElemType,
+    home_a: ScHome,
+    home_b: ScHome,
+    spill_base: u32,
+) -> u8 {
+    let ra = if let Some(r) = home_a.gpr_reg() {
+        r
+    } else {
+        a64_load_home_gpr(asm, X16, home_a, spill_base);
+        X16
+    };
+    match home_b {
+        ScHome::Gpr(rb) | ScHome::AliasGpr(rb) => asm.cmp_x(ra, rb),
+        ScHome::ConstI64(v) if (0..=4095).contains(&v) => {
+            asm.cmp_imm(ra, v as u16);
+        }
+        ScHome::ConstU8(b) => asm.cmp_imm(ra, u16::from(b)),
+        _ => {
+            a64_load_home_gpr(asm, X17, home_b, spill_base);
+            asm.cmp_x(ra, X17);
+        }
+    }
+    if opcode == Opcode::CmpLtU {
+        CC_LO
+    } else if elem == ElemType::U8 {
+        match opcode {
+            Opcode::CmpGt => CC_HI,
+            Opcode::CmpLt => CC_LO,
+            _ => CC_EQ,
+        }
+    } else {
+        match opcode {
+            Opcode::CmpGt => CC_GT,
+            Opcode::CmpLt => CC_LT,
+            _ => CC_EQ,
+        }
+    }
+}
+
+fn emit_a64_int_binary(
+    asm: &mut Arm64Asm,
+    opcode: Opcode,
+    elem: ElemType,
+    home_a: ScHome,
+    home_b: ScHome,
+    dst_home: ScHome,
+    spill_base: u32,
+) {
+    let is_u8 = elem == ElemType::U8;
+    let dr = dst_home.gpr_reg().unwrap_or(X16);
+    let ra = if let Some(r) = home_a.gpr_reg() {
+        r
+    } else {
+        a64_load_home_gpr(asm, X16, home_a, spill_base);
+        X16
+    };
+
+    // Fast path: `BitAnd` with `0xFFFF_FFFF` -> 32-bit zero-extending `MOV Wd, Wn`.
+    if opcode == Opcode::BitAnd && elem == ElemType::I64 {
+        if let ScHome::ConstI64(0xFFFF_FFFF) = home_b {
+            asm.mov_w(dr, ra);
+            a64_store_gpr_home(asm, dst_home, dr, spill_base);
+            return;
+        }
+    }
+
+    // Immediate fast paths for `Add`/`Sub` in `0..=4095`.
+    if matches!(opcode, Opcode::Add | Opcode::Sub) {
+        let imm_opt = match home_b {
+            ScHome::ConstI64(v) if (0..=4095).contains(&v) => Some(v as u16),
+            ScHome::ConstU8(b) => Some(u16::from(b)),
+            _ => None,
+        };
+        if let Some(imm) = imm_opt {
+            if opcode == Opcode::Add {
+                asm.add_imm(dr, ra, imm);
+            } else {
+                asm.sub_imm(dr, ra, imm);
+            }
+            if is_u8 {
+                asm.and_low_bits(dr, dr, 8);
+            }
+            a64_store_gpr_home(asm, dst_home, dr, spill_base);
+            return;
+        }
+    }
+
+    let rb = if let Some(r) = home_b.gpr_reg() {
+        r
+    } else {
+        a64_load_home_gpr(asm, X17, home_b, spill_base);
+        X17
+    };
+    match opcode {
+        Opcode::Add => asm.add_x(dr, ra, rb),
+        Opcode::Sub => asm.sub_x(dr, ra, rb),
+        Opcode::Mul => asm.mul_x(dr, ra, rb),
+        Opcode::BitAnd | Opcode::MaskAnd => asm.and_x(dr, ra, rb),
+        Opcode::BitOr | Opcode::MaskOr => asm.orr_x(dr, ra, rb),
+        _ => asm.eor_x(dr, ra, rb), // BitXor
+    }
+    if is_u8 && matches!(opcode, Opcode::Add | Opcode::Sub | Opcode::Mul) {
+        asm.and_low_bits(dr, dr, 8);
+    }
+    a64_store_gpr_home(asm, dst_home, dr, spill_base);
+}
+
+fn emit_a64_shift(
+    asm: &mut Arm64Asm,
+    opcode: Opcode,
+    elem: ElemType,
+    home_a: ScHome,
+    home_b: ScHome,
+    dst_home: ScHome,
+    spill_base: u32,
+) {
+    let is_u8 = elem == ElemType::U8;
+    let dr = dst_home.gpr_reg().unwrap_or(X16);
+    let ra = if let Some(r) = home_a.gpr_reg() {
+        r
+    } else {
+        a64_load_home_gpr(asm, X16, home_a, spill_base);
+        X16
+    };
+
+    let const_cnt = match home_b {
+        ScHome::ConstI64(v) => Some((v & 63) as u8),
+        ScHome::ConstU8(b) => Some(b),
+        _ => None,
+    };
+    if let Some(cnt) = const_cnt {
+        if is_u8 {
+            let c = cnt & 7;
+            if opcode == Opcode::Shl {
+                asm.lsl_imm(dr, ra, c);
+                asm.and_low_bits(dr, dr, 8);
+            } else {
+                asm.and_low_bits(X16, ra, 8);
+                asm.lsr_imm(dr, X16, c);
+            }
+        } else {
+            match opcode {
+                Opcode::Shl => asm.lsl_imm(dr, ra, cnt),
+                Opcode::ShrU => asm.lsr_imm(dr, ra, cnt),
+                _ => asm.asr_imm(dr, ra, cnt),
+            }
+        }
+        a64_store_gpr_home(asm, dst_home, dr, spill_base);
+        return;
+    }
+
+    // Dynamic shift count: ARM64 `LSLV`/`LSRV`/`ASRV` automatically mask count `& 63` for 64-bit!
+    // For `U8`, explicitly mask count `& 7` and mask result `& 0xFF` for `Shl`.
+    a64_load_home_gpr(asm, X17, home_b, spill_base);
+    if is_u8 {
+        asm.and_low_bits(X17, X17, 3); // & 7
+        if opcode == Opcode::Shl {
+            asm.lslv_x(dr, ra, X17);
+            asm.and_low_bits(dr, dr, 8);
+        } else {
+            asm.and_low_bits(X16, ra, 8);
+            asm.lsrv_x(dr, X16, X17);
+        }
+    } else {
+        match opcode {
+            Opcode::Shl => asm.lslv_x(dr, ra, X17),
+            Opcode::ShrU => asm.lsrv_x(dr, ra, X17),
+            _ => asm.asrv_x(dr, ra, X17),
+        }
+    }
+    a64_store_gpr_home(asm, dst_home, dr, spill_base);
+}
+
+fn emit_a64_loop_backedge_jump(
+    asm: &mut Arm64Asm,
+    body_start_offset: usize,
+    fuel_home: ScHome,
+    spill_base: u32,
+    bounded: bool,
+) -> Result<(), AotError> {
+    if bounded {
+        match fuel_home {
+            ScHome::Gpr(r) | ScHome::AliasGpr(r) => {
+                asm.cbnz_insns(r, 4);
+                asm.sys_exit_group(AOT_EXIT_CONTRACT_FAILED as u32);
+                asm.sub_imm(r, r, 1);
+            }
+            ScHome::Spill(s) => {
+                let off = a64_spill_off(spill_base, s);
+                asm.ldr_x_uoff(X16, SP, off);
+                asm.cbnz_insns(X16, 4);
+                asm.sys_exit_group(AOT_EXIT_CONTRACT_FAILED as u32);
+                asm.sub_imm(X16, X16, 1);
+                asm.str_x_uoff(X16, SP, off);
+            }
+            _ => {}
+        }
+    }
+    asm.b_to(body_start_offset)
+}
+
+/// Emits packed `x27` budget subtraction and overflow check (`exit(75)` via `StackOverflow75` stub).
+fn emit_a64_budget_sub_check(asm: &mut Arm64Asm, delta_u32: u32, patches: &mut A64PatchLists) {
+    asm.mov_imm64(X16, u64::from(delta_u32));
+    asm.subs_x(X27_BUDGET, X27_BUDGET, X16);
+    let p_depth = asm.b_cond_placeholder(CC_MI);
+    patches
+        .stub_patches
+        .push((p_depth, A64StubKind::StackOverflow75, true));
+    asm.tst_bit(X27_BUDGET, 21);
+    let p_units = asm.b_cond_placeholder(CC_NE);
+    patches
+        .stub_patches
+        .push((p_units, A64StubKind::StackOverflow75, true));
+}
+
+// ---- Region Startup & Out-of-Line Runtime Stubs (AArch64) ----
+
+fn emit_a64_save_callee_to_x28(asm: &mut Arm64Asm) {
+    let base = SC_R15_SAVE_OFF as u32;
+    for (i, &r) in A64_CALLEE_SAVED_GPRS.iter().enumerate() {
+        asm.str_x_uoff(r, X28_META, base + (i as u32) * 8);
+    }
+    asm.str_x_uoff(X30_LR, X28_META, base + 64);
+}
+
+fn emit_a64_restore_callee_from_x28(asm: &mut Arm64Asm) {
+    let base = SC_R15_SAVE_OFF as u32;
+    for (i, &r) in A64_CALLEE_SAVED_GPRS.iter().enumerate() {
+        asm.ldr_x_uoff(r, X28_META, base + (i as u32) * 8);
+    }
+    asm.ldr_x_uoff(X30_LR, X28_META, base + 64);
+}
+
+fn emit_a64_region_startup(
+    asm: &mut Arm64Asm,
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+) -> Result<(), AotError> {
+    for (slot, opt_decl) in regions.iter().enumerate() {
+        let Some(decl) = *opt_decl else {
+            continue;
+        };
+        let off_base = sc_region_off(slot, 0) as u32;
+        let off_len = sc_region_off(slot, 8) as u32;
+        let off_cap = sc_region_off(slot, 16) as u32;
+
+        if decl.role == RegionRole::Input {
+            if decl.max_len == 0 {
+                // Probe 1 byte from stdin: must see EOF (0), else exit(74).
+                let probe_pos = asm.pos();
+                asm.movz(X0, 0, 0);
+                asm.addr_uoff(X1, X28_META, SC_SCRATCH_IO_OFF as u32);
+                asm.movz(X2, 1, 0);
+                asm.movz(X8, SYS_READ as u16, 0);
+                asm.svc0();
+                asm.cmn_imm(X0, 4); // EINTR
+                asm.b_cond_to(CC_EQ, probe_pos)?;
+                asm.cbz_insns(X0, 4);
+                asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+            } else {
+                let max_cap = align_up_4096(decl.max_len);
+                // x19 = len, x20 = cap, x21 = base
+                asm.movz(X19, 0, 0);
+                asm.movz(X20, 0, 0);
+                asm.movz(X21, 0, 0);
+
+                let read_loop = asm.pos();
+                asm.mov_imm64(X9, decl.max_len);
+                asm.cmp_x(X19, X9);
+                let not_full_patch = asm.b_cond_placeholder(CC_LO);
+
+                // Already read max_len bytes: probe 1 extra byte to verify EOF (else oversized -> exit(74)).
+                let probe_eof = asm.pos();
+                asm.movz(X0, 0, 0);
+                asm.addr_uoff(X1, X28_META, SC_SCRATCH_IO_OFF as u32);
+                asm.movz(X2, 1, 0);
+                asm.movz(X8, SYS_READ as u16, 0);
+                asm.svc0();
+                asm.cmn_imm(X0, 4);
+                asm.b_cond_to(CC_EQ, probe_eof)?;
+                let probe_done_patch = asm.cbz_placeholder(X0);
+                asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+                let not_full_pos = asm.pos();
+                asm.patch_b_cond(not_full_patch, not_full_pos)?;
+
+                asm.cmp_x(X19, X20);
+                let have_cap_1 = asm.b_cond_placeholder(CC_LO);
+
+                let grow_mremap = asm.cbnz_placeholder(X20);
+                // First allocation: 4096 bytes
+                asm.movz(X1, 4096, 0);
+                asm.sys_mmap_anon_x1();
+                asm.mov_x(X21, X0);
+                asm.movz(X20, 4096, 0);
+                let have_cap_2 = asm.b_placeholder();
+
+                let mremap_pos = asm.pos();
+                asm.patch_b_cond(grow_mremap, mremap_pos)?;
+                asm.lsl_imm(X22, X20, 1); // new_cap = cap * 2
+                asm.mov_imm64(X9, max_cap);
+                asm.cmp_x(X22, X9);
+                asm.csel_x(X22, X9, X22, CC_HI); // clamp to max_cap
+                asm.mov_x(X0, X21);
+                asm.mov_x(X1, X20);
+                asm.mov_x(X2, X22);
+                asm.sys_mremap_x0_x1_x2();
+                asm.mov_x(X21, X0);
+                asm.mov_x(X20, X22);
+
+                let have_cap_pos = asm.pos();
+                asm.patch_b_cond(have_cap_1, have_cap_pos)?;
+                asm.patch_b(have_cap_2, have_cap_pos)?;
+
+                // count = min(cap, max_len) - len
+                asm.mov_imm64(X2, decl.max_len);
+                asm.cmp_x(X20, X2);
+                asm.csel_x(X2, X20, X2, CC_LO);
+                asm.sub_x(X2, X2, X19);
+                asm.movz(X0, 0, 0);
+                asm.add_x(X1, X21, X19);
+                asm.movz(X8, SYS_READ as u16, 0);
+                asm.svc0();
+                asm.cmn_imm(X0, 4); // EINTR
+                asm.b_cond_to(CC_EQ, read_loop)?;
+                asm.cmp_imm(X0, 0);
+                asm.b_cond_insns(CC_GE, 4);
+                asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+                let read_done_patch = asm.cbz_placeholder(X0);
+                asm.add_x(X19, X19, X0);
+                asm.b_to(read_loop)?;
+
+                let input_done = asm.pos();
+                asm.patch_b_cond(probe_done_patch, input_done)?;
+                asm.patch_b_cond(read_done_patch, input_done)?;
+                asm.str_x_uoff(X21, X28_META, off_base);
+                asm.str_x_uoff(X19, X28_META, off_len);
+                asm.str_x_uoff(X20, X28_META, off_cap);
+            }
+        } else if decl.min_len > 0 {
+            let elem_bytes = decl.elem.region_elem_bytes() as u64;
+            let init_cap = align_up_4096(decl.min_len.saturating_mul(elem_bytes));
+            asm.mov_imm64(X1, init_cap);
+            asm.sys_mmap_anon_x1();
+            asm.str_x_uoff(X0, X28_META, off_base);
+            asm.mov_imm64(X9, decl.min_len);
+            asm.str_x_uoff(X9, X28_META, off_len);
+            asm.mov_imm64(X9, init_cap);
+            asm.str_x_uoff(X9, X28_META, off_cap);
+        }
+    }
+    Ok(())
+}
+
+/// Shared out-of-line stub for `RegionNew`.
+/// Calling convention: `x0 = len`, `x1 = slot_off`, `x2 = elem_shift (0|3)`, `x3 = min_len`, `x4 = max_len`.
+fn emit_a64_region_new_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+    asm.mov_x(X19, X0); // x19 = len
+    asm.add_x(X20, X28_META, X1); // x20 = &desc
+
+    // Require min_len <= len <= max_len (unsigned covers negative len), else exit(74).
+    asm.cmp_x(X19, X3);
+    asm.b_cond_insns(CC_HS, 4);
+    asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+    asm.cmp_x(X19, X4);
+    asm.b_cond_insns(CC_LS, 4);
+    asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+    // x21 = len << elem_shift (needed bytes)
+    asm.lslv_x(X21, X19, X2);
+    // x22 = desc.cap; if needed <= cap -> reuse
+    asm.ldr_x_uoff(X22, X20, 16);
+    asm.cmp_x(X21, X22);
+    let reuse_patch = asm.b_cond_placeholder(CC_LS);
+
+    // if cap != 0 -> munmap(desc.base, cap)
+    let skip_unmap_patch = asm.cbz_placeholder(X22);
+    asm.ldr_x_uoff(X0, X20, 0);
+    asm.mov_x(X1, X22);
+    asm.sys_munmap_x0_x1();
+    asm.str_x_uoff(XZR, X20, 0);
+    asm.str_x_uoff(XZR, X20, 8);
+    asm.str_x_uoff(XZR, X20, 16);
+
+    let skip_unmap_pos = asm.pos();
+    asm.patch_b_cond(skip_unmap_patch, skip_unmap_pos)?;
+
+    // x21 = align_up_4096(needed)
+    asm.add_imm(X21, X21, 4095);
+    asm.and_neg4096(X21, X21);
+    asm.mov_x(X1, X21);
+    asm.sys_mmap_anon_x1();
+    asm.str_x_uoff(X0, X20, 0);
+    asm.str_x_uoff(X19, X20, 8);
+    asm.str_x_uoff(X21, X20, 16);
+    let done_patch = asm.b_placeholder();
+
+    let reuse_pos = asm.pos();
+    asm.patch_b_cond(reuse_patch, reuse_pos)?;
+    asm.ldr_x_uoff(X9, X20, 0);
+    asm.mov_x(X10, X21);
+    asm.emit_zero_mem(X9, X10)?;
+    asm.str_x_uoff(X19, X20, 8);
+
+    let done_pos = asm.pos();
+    asm.patch_b(done_patch, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    asm.ret();
+    Ok(())
+}
+
+/// Shared out-of-line stub for `RegionGrow`.
+/// Calling convention: `x0 = add_len`, `x1 = slot_off`, `x2 = elem_shift (0|3)`, `x3 = max_len`;
+/// returns `x0 = new_len`.
+fn emit_a64_region_grow_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+    asm.mov_x(X19, X0); // x19 = add_len
+    asm.add_x(X20, X28_META, X1); // x20 = &desc
+    asm.mov_x(X21, X2); // x21 = elem_shift
+    asm.mov_x(X22, X3); // x22 = max_len
+
+    // Check add_len <= max_len (unsigned covers negative add_len)
+    asm.cmp_x(X19, X22);
+    asm.b_cond_insns(CC_LS, 4);
+    asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+    // x23 = old_len; x24 = old_len + add_len; check new_len <= max_len
+    asm.ldr_x_uoff(X23, X20, 8);
+    asm.add_x(X24, X23, X19);
+    asm.cmp_x(X24, X22);
+    asm.b_cond_insns(CC_LS, 4);
+    asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+    // if add_len == 0 -> done
+    let done_patch = asm.cbz_placeholder(X19);
+
+    // x25 = new_len << elem_shift (needed bytes)
+    asm.lslv_x(X25, X24, X21);
+    // x26 = desc.cap; if needed <= cap -> zero_tail
+    asm.ldr_x_uoff(X26, X20, 16);
+    asm.cmp_x(X25, X26);
+    let zero_tail_1 = asm.b_cond_placeholder(CC_LS);
+
+    // x25 = align_up_4096(needed)
+    asm.add_imm(X25, X25, 4095);
+    asm.and_neg4096(X25, X25);
+
+    let mremap_patch = asm.cbnz_placeholder(X26);
+    // Initial mmap
+    asm.mov_x(X1, X25);
+    asm.sys_mmap_anon_x1();
+    asm.str_x_uoff(X0, X20, 0);
+    asm.str_x_uoff(X25, X20, 16);
+    let zero_tail_2 = asm.b_placeholder();
+
+    let mremap_pos = asm.pos();
+    asm.patch_b_cond(mremap_patch, mremap_pos)?;
+    // x25 = min(max(x25, cap * 2), align_up_4096(max_len << elem_shift))
+    asm.lsl_imm(X9, X26, 1);
+    asm.cmp_x(X9, X25);
+    asm.csel_x(X25, X9, X25, CC_HI);
+    asm.lslv_x(X9, X22, X21);
+    asm.add_imm(X9, X9, 4095);
+    asm.and_neg4096(X9, X9);
+    asm.cmp_x(X25, X9);
+    asm.csel_x(X25, X9, X25, CC_HI);
+
+    asm.ldr_x_uoff(X0, X20, 0);
+    asm.mov_x(X1, X26);
+    asm.mov_x(X2, X25);
+    asm.sys_mremap_x0_x1_x2();
+    asm.str_x_uoff(X0, X20, 0);
+    asm.str_x_uoff(X25, X20, 16);
+
+    let zero_tail_pos = asm.pos();
+    asm.patch_b_cond(zero_tail_1, zero_tail_pos)?;
+    asm.patch_b(zero_tail_2, zero_tail_pos)?;
+
+    // Zero [base + (old_len << shift) .. +(add_len << shift)) and update desc.len = new_len.
+    asm.ldr_x_uoff(X9, X20, 0);
+    asm.lslv_x(X10, X23, X21);
+    asm.add_x(X9, X9, X10);
+    asm.lslv_x(X10, X19, X21);
+    asm.emit_zero_mem(X9, X10)?;
+    asm.str_x_uoff(X24, X20, 8);
+
+    let done_pos = asm.pos();
+    asm.patch_b_cond(done_patch, done_pos)?;
+    asm.mov_x(X0, X24);
+    emit_a64_restore_callee_from_x28(asm);
+    asm.ret();
+    Ok(())
+}
+
+/// Shared out-of-line stub for `RegionFree` and `RegionDrop`.
+/// Calling convention: `x0 = slot_off`.
+fn emit_a64_region_free_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+    asm.add_x(X19, X28_META, X0);
+    asm.ldr_x_uoff(X1, X19, 16);
+    let skip_patch = asm.cbz_placeholder(X1);
+    asm.ldr_x_uoff(X0, X19, 0);
+    asm.sys_munmap_x0_x1();
+    let skip_pos = asm.pos();
+    asm.patch_b_cond(skip_patch, skip_pos)?;
+    asm.str_x_uoff(XZR, X19, 0);
+    asm.str_x_uoff(XZR, X19, 8);
+    asm.str_x_uoff(XZR, X19, 16);
+    emit_a64_restore_callee_from_x28(asm);
+    asm.ret();
+    Ok(())
+}
+
+fn emit_a64_region_move(asm: &mut Arm64Asm, src_slot: usize, dst_slot: usize) {
+    let s0 = sc_region_off(src_slot, 0) as u32;
+    let s8 = sc_region_off(src_slot, 8) as u32;
+    let s16 = sc_region_off(src_slot, 16) as u32;
+    let d0 = sc_region_off(dst_slot, 0) as u32;
+    let d8 = sc_region_off(dst_slot, 8) as u32;
+    let d16 = sc_region_off(dst_slot, 16) as u32;
+    asm.ldr_x_uoff(X16, X28_META, s0);
+    asm.ldr_x_uoff(X17, X28_META, s8);
+    asm.str_x_uoff(X16, X28_META, d0);
+    asm.str_x_uoff(X17, X28_META, d8);
+    asm.ldr_x_uoff(X16, X28_META, s16);
+    asm.str_x_uoff(X16, X28_META, d16);
+    asm.str_x_uoff(XZR, X28_META, s0);
+    asm.str_x_uoff(XZR, X28_META, s8);
+    asm.str_x_uoff(XZR, X28_META, s16);
+}
+
+// =========================================================================
+// Structured Unit Emitter (`sc_emit_unit_aarch64`)
+// =========================================================================
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "single-pass AArch64 linear-scan structured unit codegen covering all v0.5–v0.6 opcodes"
+)]
+fn sc_emit_unit_aarch64(
+    asm: &mut Arm64Asm,
+    program: &RulProgram,
+    unit_nodes: &[NodeFrame],
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    func_sigs: &[Option<FuncSigInfo>],
+    tables: &AotDispatchTables,
+    cur_sig: Option<FuncSigInfo>,
+    output_region_slot: Option<usize>,
+    patches: &mut A64PatchLists,
+    scratch: &mut ScUnitScratch,
+) -> Result<(), AotError> {
+    let func_mode = cur_sig.is_some();
+    let len = unit_nodes.len();
+    let output_node_opt = if func_mode {
+        None
+    } else {
+        Some(program.output_node as usize)
+    };
+
+    let ScUnitMeta {
+        local_elem,
+        local_used,
+        local_score,
+        has_x87,
+    } = sc_analyze_unit(
+        unit_nodes,
+        regions,
+        func_sigs,
+        tables,
+        cur_sig,
+        output_node_opt,
+        scratch,
+    )?;
+
+    let has_any_barrier = !scratch.barrier_positions.is_empty();
+
+    // Assign hot locals to registers (callee-saved if unit has any barrier, else caller-saved first).
+    let mut gpr_cands = [(0u64, 0usize); 64];
+    let mut gpr_cand_len = 0usize;
+    let mut fp_cands = [(0u64, 0usize); 64];
+    let mut fp_cand_len = 0usize;
+    for slot in 0..64usize {
+        if !local_used.get(slot).copied().unwrap_or(false) {
+            continue;
+        }
+        let score = local_score.get(slot).copied().unwrap_or(0);
+        if local_elem.get(slot).copied() == Some(ElemType::F64) {
+            if let Some(dst) = fp_cands.get_mut(fp_cand_len) {
+                *dst = (score, slot);
+                fp_cand_len += 1;
+            }
+        } else if let Some(dst) = gpr_cands.get_mut(gpr_cand_len) {
+            *dst = (score, slot);
+            gpr_cand_len += 1;
+        }
+    }
+    let gpr_slice = gpr_cands.get_mut(..gpr_cand_len).unwrap_or(&mut []);
+    let fp_slice = fp_cands.get_mut(..fp_cand_len).unwrap_or(&mut []);
+    gpr_slice.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    fp_slice.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut local_home: [ScLocalHome; 64] = [ScLocalHome::Unused; 64];
+    let mut free_gpr_mask = A64_ALLOC_GPR_MASK;
+    let mut free_fp_mask = A64_ALLOC_FP_MASK;
+    let mut used_callee_saved_mask: u32 = 0;
+
+    let max_pinned_gpr = if has_any_barrier { 6usize } else { 10usize };
+    let winner_count = gpr_slice.len().min(max_pinned_gpr);
+    let gpr_winners = gpr_slice.get(..winner_count).unwrap_or(&[]);
+
+    if !has_any_barrier {
+        if let Some(sig) = cur_sig {
+            let arity = usize::from(sig.arity);
+            for &(_score, slot) in gpr_winners {
+                if slot < arity {
+                    if let Some(&arg_reg) = A64_ARG_GPRS.get(slot) {
+                        if (free_gpr_mask & (1u32 << arg_reg)) != 0 {
+                            free_gpr_mask &= !(1u32 << arg_reg);
+                            if let Some(lh) = local_home.get_mut(slot) {
+                                *lh = ScLocalHome::Gpr(arg_reg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let gpr_pool: &[u8] = if has_any_barrier {
+        &A64_CALLEE_SAVED_GPRS
+    } else {
+        &A64_ALL_GPRS_ORDER
+    };
+    for &(_score, slot) in gpr_winners {
+        if local_home.get(slot).copied() != Some(ScLocalHome::Unused) {
+            continue;
+        }
+        if let Some(reg) = gpr_pool
+            .iter()
+            .copied()
+            .find(|&r| (free_gpr_mask & (1u32 << r)) != 0)
+        {
+            free_gpr_mask &= !(1u32 << reg);
+            if (A64_CALLEE_SAVED_MASK & (1u32 << reg)) != 0 {
+                used_callee_saved_mask |= 1u32 << reg;
+            }
+            if let Some(lh) = local_home.get_mut(slot) {
+                *lh = ScLocalHome::Gpr(reg);
+            }
+        }
+    }
+
+    if !has_any_barrier {
+        for (pinned_fp_count, &(_score, slot)) in fp_slice.iter().enumerate() {
+            if pinned_fp_count >= 16 || free_fp_mask == 0 {
+                break;
+            }
+            let d = free_fp_mask.trailing_zeros() as u8;
+            free_fp_mask &= !(1u32 << d);
+            if let Some(lh) = local_home.get_mut(slot) {
+                *lh = ScLocalHome::Xmm(d);
+            }
+        }
+    }
+
+    // Assign positive SP-relative offsets (multiples of 8) to unpinned locals and optional stdout slot.
+    let mut fixed_slots: u32 = 0;
+    for slot in 0..64usize {
+        if local_used.get(slot).copied().unwrap_or(false)
+            && local_home.get(slot).copied() == Some(ScLocalHome::Unused)
+        {
+            let off = fixed_slots.saturating_mul(8);
+            if let Some(lh) = local_home.get_mut(slot) {
+                *lh = ScLocalHome::Slot(off as i32);
+            }
+            fixed_slots = fixed_slots.saturating_add(1);
+        }
+    }
+    let stdout_off: u32 = if !func_mode && output_region_slot.is_none() {
+        let off = fixed_slots.saturating_mul(8);
+        fixed_slots = fixed_slots.saturating_add(1);
+        off
+    } else {
+        0
+    };
+    let spill_base_slot = fixed_slots;
+
+    let mut alloc = A64RegAllocState::new(free_gpr_mask, free_fp_mask, used_callee_saved_mask);
+    let mut body = Arm64Asm::with_capacity(len.saturating_mul(16));
+    let mut ctrl_stack: Vec<A64CtrlFrame> = Vec::new();
+    let mut epilogue_patches: Vec<usize> = Vec::new();
+    let mut pending_call_args: Option<(u32, u32)> = None;
+
+    let body_call_start = patches.call_patches.len();
+    let body_call_table_start = patches.call_table_patches.len();
+    let body_const_data_start = patches.const_data_patches.len();
+    let body_stub_start = patches.stub_patches.len();
+    let body_br_table_start = patches.br_tables.len();
+
+    let fn_frame_units = func_frame_units(len);
+    let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
+    let mut next_barrier_cursor = 0usize;
+
+    for (idx, frame) in unit_nodes.iter().enumerate() {
+        let a_idx = frame.in_a as usize;
+        let b_idx = frame.in_b as usize;
+        let home_a = if a_idx < idx {
+            scratch.get_home(a_idx, unit_nodes)
+        } else {
+            ScHome::None
+        };
+        let home_b = if b_idx < idx {
+            scratch.get_home(b_idx, unit_nodes)
+        } else {
+            ScHome::None
+        };
+        let (uc, eff_lu) = if let Some(info) = scratch.nodes.get(idx) {
+            let lu = info.last_use as usize;
+            let elu = if !scratch.has_any_loop || info.outer_loop_header == u32::MAX {
+                lu
+            } else {
+                let lend = scratch
+                    .nodes
+                    .get(info.outer_loop_header as usize)
+                    .map_or(0, |h| h.aux as usize);
+                lu.max(lend)
+            };
+            (info.use_count(), elu)
+        } else {
+            (0, 0)
+        };
+        while scratch
+            .barrier_positions
+            .get(next_barrier_cursor)
+            .is_some_and(|&b| (b as usize) <= idx)
+        {
+            next_barrier_cursor += 1;
+        }
+        let spans_bar = scratch
+            .barrier_positions
+            .get(next_barrier_cursor)
+            .is_some_and(|&b| (b as usize) < eff_lu);
+
+        match frame.opcode {
+            Opcode::Func => {}
+            Opcode::ConstF64 => {
+                scratch.set_home(idx, ScHome::ConstF64(0))?;
+            }
+            Opcode::ConstI64 => {
+                scratch.set_home(idx, ScHome::ConstI64(0))?;
+            }
+            Opcode::LocalGet => {
+                if uc > 0 {
+                    let slot = frame.in_a as usize;
+                    let nls = scratch.nodes.get(idx).map_or(u32::MAX, |n| n.aux) as usize;
+                    let can_alias = eff_lu < nls;
+                    let lh = local_home.get(slot).copied().unwrap_or(ScLocalHome::Unused);
+                    let dst = match lh {
+                        ScLocalHome::Gpr(r) if can_alias => ScHome::AliasGpr(r),
+                        ScLocalHome::Xmm(d) if can_alias => ScHome::AliasXmm(d),
+                        ScLocalHome::Gpr(r) => {
+                            let h = alloc.alloc_home(
+                                scratch.node_elem(idx),
+                                eff_lu,
+                                spans_bar,
+                                scratch,
+                            );
+                            a64_store_gpr_home(&mut body, h, r, spill_base_slot);
+                            h
+                        }
+                        ScLocalHome::Xmm(d) => {
+                            let h = alloc.alloc_home(ElemType::F64, eff_lu, spans_bar, scratch);
+                            a64_store_fp_home(&mut body, h, d, spill_base_slot);
+                            h
+                        }
+                        ScLocalHome::Slot(off) => {
+                            let el = scratch.node_elem(idx);
+                            let h = alloc.alloc_home(el, eff_lu, spans_bar, scratch);
+                            let uoff = off as u32;
+                            match h {
+                                ScHome::Gpr(r) | ScHome::AliasGpr(r) => {
+                                    body.ldr_x_uoff(r, SP, uoff);
+                                }
+                                ScHome::Xmm(d) | ScHome::AliasXmm(d) => {
+                                    body.ldr_d_uoff(d, SP, uoff);
+                                }
+                                ScHome::Spill(s) => {
+                                    body.ldr_x_uoff(X16, SP, uoff);
+                                    body.str_x_uoff(X16, SP, a64_spill_off(spill_base_slot, s));
+                                }
+                                _ => {}
+                            }
+                            h
+                        }
+                        ScLocalHome::Unused => ScHome::None,
+                    };
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::LocalSet => {
+                let slot = frame.in_a as usize;
+                let lh = local_home.get(slot).copied().unwrap_or(ScLocalHome::Unused);
+                match lh {
+                    ScLocalHome::Gpr(r) => {
+                        if home_b.gpr_reg() != Some(r) {
+                            a64_load_home_gpr(&mut body, r, home_b, spill_base_slot);
+                        }
+                    }
+                    ScLocalHome::Xmm(d) => {
+                        if home_b.xmm_reg() != Some(d) {
+                            a64_load_home_fp(&mut body, d, home_b, spill_base_slot);
+                        }
+                    }
+                    ScLocalHome::Slot(off) => {
+                        let uoff = off as u32;
+                        match home_b {
+                            ScHome::Gpr(r) | ScHome::AliasGpr(r) => {
+                                body.str_x_uoff(r, SP, uoff);
+                            }
+                            ScHome::Xmm(d) | ScHome::AliasXmm(d) => {
+                                body.str_d_uoff(d, SP, uoff);
+                            }
+                            _ => {
+                                a64_load_home_gpr(&mut body, X16, home_b, spill_base_slot);
+                                body.str_x_uoff(X16, SP, uoff);
+                            }
+                        }
+                    }
+                    ScLocalHome::Unused => {}
+                }
+                if uc > 0 {
+                    let el = scratch.node_elem(idx);
+                    let dst = alloc.alloc_home(el, eff_lu, spans_bar, scratch);
+                    a64_move_home_to_home(&mut body, dst, home_b, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::Add | Opcode::Sub | Opcode::Mul => {
+                if uc > 0 {
+                    let elem_a = scratch.node_elem(a_idx);
+                    if elem_a == ElemType::F64 {
+                        let dst = alloc
+                            .try_reuse_fp(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                            .unwrap_or_else(|| {
+                                alloc.alloc_home(ElemType::F64, eff_lu, spans_bar, scratch)
+                            });
+                        let da = if let Some(d) = home_a.xmm_reg() {
+                            d
+                        } else {
+                            a64_load_home_fp(&mut body, 0, home_a, spill_base_slot);
+                            0
+                        };
+                        let db = if let Some(d) = home_b.xmm_reg() {
+                            d
+                        } else {
+                            a64_load_home_fp(&mut body, 1, home_b, spill_base_slot);
+                            1
+                        };
+                        let dd = dst.xmm_reg().unwrap_or(0);
+                        match frame.opcode {
+                            Opcode::Add => body.fadd_d(dd, da, db),
+                            Opcode::Sub => body.fsub_d(dd, da, db),
+                            _ => body.fmul_d(dd, da, db),
+                        }
+                        a64_store_fp_home(&mut body, dst, dd, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    } else {
+                        let dst = alloc
+                            .try_reuse_gpr(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                            .or_else(|| {
+                                if frame.opcode != Opcode::Sub {
+                                    alloc.try_reuse_gpr(
+                                        b_idx, idx, eff_lu, spans_bar, scratch, unit_nodes,
+                                    )
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| {
+                                alloc.alloc_home(elem_a, eff_lu, spans_bar, scratch)
+                            });
+                        emit_a64_int_binary(
+                            &mut body,
+                            frame.opcode,
+                            elem_a,
+                            home_a,
+                            home_b,
+                            dst,
+                            spill_base_slot,
+                        );
+                        scratch.set_home(idx, dst)?;
+                    }
+                }
+            }
+            Opcode::Div => {
+                let elem_a = scratch.node_elem(a_idx);
+                if matches!(elem_a, ElemType::I64 | ElemType::U8) {
+                    let dst = if uc > 0 {
+                        alloc.alloc_home(elem_a, eff_lu, spans_bar, scratch)
+                    } else {
+                        ScHome::None
+                    };
+                    emit_a64_int_div_rem(
+                        &mut body,
+                        elem_a == ElemType::U8,
+                        false,
+                        home_a,
+                        home_b,
+                        dst,
+                        spill_base_slot,
+                    )?;
+                    scratch.set_home(idx, dst)?;
+                } else if uc > 0 {
+                    let dst = alloc
+                        .try_reuse_fp(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .unwrap_or_else(|| {
+                            alloc.alloc_home(ElemType::F64, eff_lu, spans_bar, scratch)
+                        });
+                    let da = if let Some(d) = home_a.xmm_reg() {
+                        d
+                    } else {
+                        a64_load_home_fp(&mut body, 0, home_a, spill_base_slot);
+                        0
+                    };
+                    let db = if let Some(d) = home_b.xmm_reg() {
+                        d
+                    } else {
+                        a64_load_home_fp(&mut body, 1, home_b, spill_base_slot);
+                        1
+                    };
+                    let dd = dst.xmm_reg().unwrap_or(0);
+                    body.fdiv_d(dd, da, db);
+                    a64_store_fp_home(&mut body, dst, dd, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::Rem => {
+                let elem_a = scratch.node_elem(a_idx);
+                let dst = if uc > 0 {
+                    alloc.alloc_home(elem_a, eff_lu, spans_bar, scratch)
+                } else {
+                    ScHome::None
+                };
+                emit_a64_int_div_rem(
+                    &mut body,
+                    elem_a == ElemType::U8,
+                    true,
+                    home_a,
+                    home_b,
+                    dst,
+                    spill_base_slot,
+                )?;
+                scratch.set_home(idx, dst)?;
+            }
+            Opcode::BitAnd | Opcode::BitOr | Opcode::BitXor | Opcode::MaskAnd | Opcode::MaskOr => {
+                if uc > 0 {
+                    let elem = scratch.node_elem(idx);
+                    let dst = alloc
+                        .try_reuse_gpr(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .or_else(|| {
+                            alloc.try_reuse_gpr(b_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        })
+                        .unwrap_or_else(|| alloc.alloc_home(elem, eff_lu, spans_bar, scratch));
+                    emit_a64_int_binary(
+                        &mut body,
+                        frame.opcode,
+                        elem,
+                        home_a,
+                        home_b,
+                        dst,
+                        spill_base_slot,
+                    );
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::Shl | Opcode::ShrU | Opcode::ShrS => {
+                if uc > 0 {
+                    let elem_a = scratch.node_elem(a_idx);
+                    let dst = alloc
+                        .try_reuse_gpr(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .unwrap_or_else(|| alloc.alloc_home(elem_a, eff_lu, spans_bar, scratch));
+                    emit_a64_shift(
+                        &mut body,
+                        frame.opcode,
+                        elem_a,
+                        home_a,
+                        home_b,
+                        dst,
+                        spill_base_slot,
+                    );
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::MaskNot => {
+                if uc > 0 && !scratch.is_node_fused_out(idx) {
+                    let dst = alloc
+                        .try_reuse_gpr(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .unwrap_or_else(|| {
+                            alloc.alloc_home(ElemType::BoolMask, eff_lu, spans_bar, scratch)
+                        });
+                    let dr = dst.gpr_reg().unwrap_or(X16);
+                    let ra = if let Some(r) = home_a.gpr_reg() {
+                        r
+                    } else {
+                        a64_load_home_gpr(&mut body, X16, home_a, spill_base_slot);
+                        X16
+                    };
+                    body.eor_imm1(dr, ra);
+                    a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::Cast => {
+                let src_elem = scratch.node_elem(a_idx);
+                let dst_elem = frame.type_lane.elem;
+                if src_elem == ElemType::I64 && dst_elem == ElemType::U8 {
+                    if let ScHome::ConstI64(v) = home_a {
+                        scratch
+                            .set_home(idx, ScHome::ConstU8(u8::try_from(v & 0xFF).unwrap_or(0)))?;
+                        alloc.expire_at(idx, scratch);
+                        continue;
+                    }
+                }
+                let can_trap =
+                    src_elem == ElemType::F64 && matches!(dst_elem, ElemType::I64 | ElemType::U8);
+                if uc > 0 || can_trap {
+                    let dst = if uc > 0 {
+                        alloc.alloc_home(dst_elem, eff_lu, spans_bar, scratch)
+                    } else {
+                        ScHome::None
+                    };
+                    emit_a64_cast(&mut body, src_elem, dst_elem, home_a, dst, spill_base_slot)?;
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::Min | Opcode::Max => {
+                if uc > 0 {
+                    let dst = alloc
+                        .try_reuse_fp(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .unwrap_or_else(|| {
+                            alloc.alloc_home(ElemType::F64, eff_lu, spans_bar, scratch)
+                        });
+                    let da = if let Some(d) = home_a.xmm_reg() {
+                        d
+                    } else {
+                        a64_load_home_fp(&mut body, 0, home_a, spill_base_slot);
+                        0
+                    };
+                    let db = if let Some(d) = home_b.xmm_reg() {
+                        d
+                    } else {
+                        a64_load_home_fp(&mut body, 1, home_b, spill_base_slot);
+                        1
+                    };
+                    let dd = dst.xmm_reg().unwrap_or(0);
+                    if frame.opcode == Opcode::Min {
+                        body.fmin_tier0_d(dd, da, db);
+                    } else {
+                        body.fmax_tier0_d(dd, da, db);
+                    }
+                    a64_store_fp_home(&mut body, dst, dd, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::Fma => {
+                if uc > 0 {
+                    let (in_b, in_c) = frame.decode_fma_bc();
+                    let hb_fma = scratch.get_home(in_b as usize, unit_nodes);
+                    let hc_fma = scratch.get_home(in_c as usize, unit_nodes);
+                    let dst = alloc
+                        .try_reuse_fp(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .unwrap_or_else(|| {
+                            alloc.alloc_home(ElemType::F64, eff_lu, spans_bar, scratch)
+                        });
+                    let da = if let Some(d) = home_a.xmm_reg() {
+                        d
+                    } else {
+                        a64_load_home_fp(&mut body, 0, home_a, spill_base_slot);
+                        0
+                    };
+                    let db = if let Some(d) = hb_fma.xmm_reg() {
+                        d
+                    } else {
+                        a64_load_home_fp(&mut body, 1, hb_fma, spill_base_slot);
+                        1
+                    };
+                    let dc = if let Some(d) = hc_fma.xmm_reg() {
+                        d
+                    } else {
+                        a64_load_home_fp(&mut body, 2, hc_fma, spill_base_slot);
+                        2
+                    };
+                    let dd = dst.xmm_reg().unwrap_or(0);
+                    body.fmadd_d(dd, da, db, dc);
+                    a64_store_fp_home(&mut body, dst, dd, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::Abs | Opcode::Sqrt | Opcode::Floor | Opcode::Ceil => {
+                if uc > 0 {
+                    let dst = alloc
+                        .try_reuse_fp(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .unwrap_or_else(|| {
+                            alloc.alloc_home(ElemType::F64, eff_lu, spans_bar, scratch)
+                        });
+                    let da = if let Some(d) = home_a.xmm_reg() {
+                        d
+                    } else {
+                        a64_load_home_fp(&mut body, 0, home_a, spill_base_slot);
+                        0
+                    };
+                    let dd = dst.xmm_reg().unwrap_or(0);
+                    match frame.opcode {
+                        Opcode::Abs => body.fabs_d(dd, da),
+                        Opcode::Sqrt => body.fsqrt_d(dd, da),
+                        Opcode::Floor => body.frintm_d(dd, da),
+                        _ => body.frintp_d(dd, da),
+                    }
+                    a64_store_fp_home(&mut body, dst, dd, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::Ln | Opcode::Exp => {
+                if uc > 0 {
+                    let dst = alloc
+                        .try_reuse_fp(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .unwrap_or_else(|| {
+                            alloc.alloc_home(ElemType::F64, eff_lu, spans_bar, scratch)
+                        });
+                    a64_load_home_fp(&mut body, 0, home_a, spill_base_slot);
+                    body.dup_v2d_lane0(0, 0);
+                    let bl_pos = body.bl_placeholder();
+                    patches.stub_patches.push((
+                        bl_pos,
+                        if frame.opcode == Opcode::Ln {
+                            A64StubKind::NeonLn
+                        } else {
+                            A64StubKind::NeonExp
+                        },
+                        false,
+                    ));
+                    a64_store_fp_home(&mut body, dst, 0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq | Opcode::CmpLtU => {
+                if uc > 0 && !scratch.is_node_fused_out(idx) {
+                    let elem_a = scratch.node_elem(a_idx);
+                    let dst = alloc.alloc_home(ElemType::BoolMask, eff_lu, spans_bar, scratch);
+                    let dr = dst.gpr_reg().unwrap_or(X16);
+                    if elem_a == ElemType::I64 || elem_a == ElemType::U8 {
+                        let cc = emit_a64_int_cmp(
+                            &mut body,
+                            frame.opcode,
+                            elem_a,
+                            home_a,
+                            home_b,
+                            spill_base_slot,
+                        );
+                        body.cset_x(dr, cc);
+                    } else {
+                        let da = if let Some(d) = home_a.xmm_reg() {
+                            d
+                        } else {
+                            a64_load_home_fp(&mut body, 0, home_a, spill_base_slot);
+                            0
+                        };
+                        let db = if let Some(d) = home_b.xmm_reg() {
+                            d
+                        } else {
+                            a64_load_home_fp(&mut body, 1, home_b, spill_base_slot);
+                            1
+                        };
+                        body.fcmp_d(da, db);
+                        let cc = match frame.opcode {
+                            Opcode::CmpGt => CC_GT,
+                            Opcode::CmpLt => CC_MI,
+                            _ => CC_EQ,
+                        };
+                        body.cset_x(dr, cc);
+                    }
+                    a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::SelectZero => {
+                if uc > 0 {
+                    let el_b = scratch.node_elem(b_idx);
+                    let dst = alloc.alloc_home(el_b, eff_lu, spans_bar, scratch);
+                    a64_load_home_gpr(&mut body, X16, home_a, spill_base_slot);
+                    body.neg_x(X16, X16); // 0 -> 0, 1 -> !0
+                    let rb = if let Some(r) = home_b.gpr_reg() {
+                        r
+                    } else {
+                        a64_load_home_gpr(&mut body, X17, home_b, spill_base_slot);
+                        X17
+                    };
+                    body.and_x(X16, X16, rb);
+                    a64_store_gpr_home(&mut body, dst, X16, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::RingEnqueue => {
+                if uc > 0 {
+                    let el_a = scratch.node_elem(a_idx);
+                    let dst = alloc.alloc_home(el_a, eff_lu, spans_bar, scratch);
+                    a64_move_home_to_home(&mut body, dst, home_a, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::AssertContract => {
+                let el_a = scratch.node_elem(a_idx);
+                let dst = if uc > 0 {
+                    alloc.alloc_home(el_a, eff_lu, spans_bar, scratch)
+                } else {
+                    ScHome::None
+                };
+                if el_a == ElemType::F64 {
+                    a64_load_home_gpr(&mut body, X16, home_a, spill_base_slot);
+                    a64_store_gpr_home(&mut body, dst, X16, spill_base_slot);
+                    body.movz(X17, 0x7FF0, 3);
+                    body.and_x(X16, X16, X17);
+                    body.cmp_x(X16, X17);
+                    body.b_cond_insns(CC_NE, 4);
+                    body.sys_exit_group(AOT_EXIT_CONTRACT_FAILED as u32);
+                } else {
+                    a64_move_home_to_home(&mut body, dst, home_a, spill_base_slot);
+                }
+                scratch.set_home(idx, dst)?;
+            }
+            Opcode::Block => {
+                let hdr_info = scratch.nodes.get(idx).copied();
+                let end_idx = hdr_info.map_or(0, |n| n.aux as usize);
+                if hdr_info.is_some_and(|n| (n.elem_flags & FLAG_SCOPE_HAS_RESULT) != 0) {
+                    let end_uc = scratch.nodes.get(end_idx).map_or(0, |n| n.use_count());
+                    if end_uc > 0 {
+                        let end_el = scratch.node_elem(end_idx);
+                        let end_lu = scratch.eff_last_use(end_idx);
+                        let end_spans = scratch.spans_barrier(end_idx, end_lu);
+                        let res_home = alloc.alloc_home(end_el, end_lu, end_spans, scratch);
+                        scratch.set_home(end_idx, res_home)?;
+                    }
+                }
+                ctrl_stack.push(A64CtrlFrame {
+                    kind: A64CtrlKind::Block {
+                        end_node_idx: end_idx,
+                    },
+                    end_patches: Vec::new(),
+                    table_patches: Vec::new(),
+                });
+            }
+            Opcode::Loop => {
+                let end_idx = scratch.nodes.get(idx).map_or(0, |n| n.aux as usize);
+                let bounded = if frame.proof_idx > 0 {
+                    let proof = program
+                        .proofs
+                        .get(usize::from(frame.proof_idx - 1))
+                        .ok_or(AotError::UnsupportedGraph("missing LoopBound proof"))?;
+                    let fuel_spans = scratch.spans_barrier(idx, end_idx);
+                    let fuel_home = alloc.alloc_home(ElemType::I64, end_idx, fuel_spans, scratch);
+                    match fuel_home {
+                        ScHome::Gpr(r) | ScHome::AliasGpr(r) => {
+                            body.mov_imm64(r, u64::from(proof.bound_hi));
+                        }
+                        ScHome::Spill(s) => {
+                            body.mov_imm64(X16, u64::from(proof.bound_hi));
+                            body.str_x_uoff(X16, SP, a64_spill_off(spill_base_slot, s));
+                        }
+                        _ => {}
+                    }
+                    scratch.set_home(idx, fuel_home)?;
+                    true
+                } else {
+                    false
+                };
+                let body_start_offset = body.pos();
+                ctrl_stack.push(A64CtrlFrame {
+                    kind: A64CtrlKind::Loop {
+                        body_start_offset,
+                        loop_node_idx: idx,
+                        bounded,
+                    },
+                    end_patches: Vec::new(),
+                    table_patches: Vec::new(),
+                });
+            }
+            Opcode::If => {
+                let hdr_info = scratch.nodes.get(idx).copied();
+                let end_idx = hdr_info.map_or(0, |n| n.aux as usize);
+                if hdr_info.is_some_and(|n| (n.elem_flags & FLAG_SCOPE_HAS_RESULT) != 0) {
+                    let end_uc = scratch.nodes.get(end_idx).map_or(0, |n| n.use_count());
+                    if end_uc > 0 {
+                        let end_el = scratch.node_elem(end_idx);
+                        let end_lu = scratch.eff_last_use(end_idx);
+                        let end_spans = scratch.spans_barrier(end_idx, end_lu);
+                        let res_home = alloc.alloc_home(end_el, end_lu, end_spans, scratch);
+                        scratch.set_home(end_idx, res_home)?;
+                    }
+                }
+                let false_jump_patch =
+                    if let Some((cmp_idx, inverted)) = scratch.is_branch_fused(idx) {
+                        let cf = unit_nodes
+                            .get(cmp_idx)
+                            .ok_or(AotError::UnsupportedGraph("missing fused cmp node"))?;
+                        let ca_home = scratch.get_home(cf.in_a as usize, unit_nodes);
+                        let cb_home = scratch.get_home(cf.in_b as usize, unit_nodes);
+                        let cel = scratch.node_elem(cf.in_a as usize);
+                        let true_cc = emit_a64_int_cmp(
+                            &mut body,
+                            cf.opcode,
+                            cel,
+                            ca_home,
+                            cb_home,
+                            spill_base_slot,
+                        );
+                        let false_cc = if inverted { true_cc } else { true_cc ^ 1 };
+                        body.b_cond_placeholder(false_cc)
+                    } else if let Some(r) = home_a.gpr_reg() {
+                        body.cbz_placeholder(r)
+                    } else {
+                        a64_load_home_gpr(&mut body, X16, home_a, spill_base_slot);
+                        body.cbz_placeholder(X16)
+                    };
+                ctrl_stack.push(A64CtrlFrame {
+                    kind: A64CtrlKind::If {
+                        end_node_idx: end_idx,
+                        false_jump_patch,
+                        else_end_patch: None,
+                    },
+                    end_patches: Vec::new(),
+                    table_patches: Vec::new(),
+                });
+            }
+            Opcode::Else => {
+                let (end_node_idx, false_jump_patch) = {
+                    let top = ctrl_stack
+                        .last()
+                        .ok_or(AotError::UnsupportedGraph("Else without open If"))?;
+                    let A64CtrlKind::If {
+                        end_node_idx,
+                        false_jump_patch,
+                        ..
+                    } = top.kind
+                    else {
+                        return Err(AotError::UnsupportedGraph("Else without matching If"));
+                    };
+                    (end_node_idx, false_jump_patch)
+                };
+                if frame.in_b != 0 {
+                    let res_home = scratch.get_home(end_node_idx, unit_nodes);
+                    a64_move_home_to_home(&mut body, res_home, home_a, spill_base_slot);
+                }
+                let end_patch = body.b_placeholder();
+                let else_body_pos = body.pos();
+                body.patch_b_cond(false_jump_patch, else_body_pos)?;
+                if let Some(top) = ctrl_stack.last_mut() {
+                    if let A64CtrlKind::If {
+                        ref mut else_end_patch,
+                        ..
+                    } = top.kind
+                    {
+                        *else_end_patch = Some(end_patch);
+                    }
+                }
+            }
+            Opcode::End => {
+                if let Some(popped) = ctrl_stack.pop() {
+                    let patch_ctrl_end = |body: &mut Arm64Asm,
+                                          patches: &mut A64PatchLists,
+                                          end_patches: Vec<(usize, bool)>,
+                                          table_patches: Vec<(usize, usize)>,
+                                          end_pos: usize|
+                     -> Result<(), AotError> {
+                        for (p, is_cond) in end_patches {
+                            if is_cond {
+                                body.patch_b_cond(p, end_pos)?;
+                            } else {
+                                body.patch_b(p, end_pos)?;
+                            }
+                        }
+                        for (bt_idx, ent_idx) in table_patches {
+                            if let Some(bt) = patches.br_tables.get_mut(bt_idx) {
+                                if let Some(slot) = bt.entries.get_mut(ent_idx) {
+                                    *slot = A64BrTableEntry::Resolved(end_pos);
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+
+                    match popped.kind {
+                        A64CtrlKind::Block { end_node_idx } => {
+                            if frame.in_b != 0 {
+                                let res_home = scratch.get_home(end_node_idx, unit_nodes);
+                                a64_move_home_to_home(&mut body, res_home, home_a, spill_base_slot);
+                            }
+                            let end_pos = body.pos();
+                            patch_ctrl_end(
+                                &mut body,
+                                patches,
+                                popped.end_patches,
+                                popped.table_patches,
+                                end_pos,
+                            )?;
+                        }
+                        A64CtrlKind::Loop { .. } => {
+                            let end_pos = body.pos();
+                            patch_ctrl_end(
+                                &mut body,
+                                patches,
+                                popped.end_patches,
+                                popped.table_patches,
+                                end_pos,
+                            )?;
+                        }
+                        A64CtrlKind::If {
+                            end_node_idx,
+                            false_jump_patch,
+                            else_end_patch,
+                        } => {
+                            if let Some(ep) = else_end_patch {
+                                if frame.in_b != 0 {
+                                    let res_home = scratch.get_home(end_node_idx, unit_nodes);
+                                    a64_move_home_to_home(
+                                        &mut body,
+                                        res_home,
+                                        home_a,
+                                        spill_base_slot,
+                                    );
+                                }
+                                let join_pos = body.pos();
+                                body.patch_b(ep, join_pos)?;
+                                patch_ctrl_end(
+                                    &mut body,
+                                    patches,
+                                    popped.end_patches,
+                                    popped.table_patches,
+                                    join_pos,
+                                )?;
+                            } else {
+                                let end_pos = body.pos();
+                                body.patch_b_cond(false_jump_patch, end_pos)?;
+                                patch_ctrl_end(
+                                    &mut body,
+                                    patches,
+                                    popped.end_patches,
+                                    popped.table_patches,
+                                    end_pos,
+                                )?;
+                            }
+                        }
+                    }
+                } else if func_mode {
+                    // End of `Func`: emit return value move and epilogue into `body`.
+                    if frame.in_b != 0 {
+                        a64_load_home_gpr(&mut body, X0, home_a, spill_base_slot);
+                    }
+                    let epilogue_pos = body.pos();
+                    for p in epilogue_patches.drain(..) {
+                        body.patch_b(p, epilogue_pos)?;
+                    }
+                    let total_slots = spill_base_slot.saturating_add(alloc.next_spill_slot);
+                    let frame_bytes = total_slots
+                        .saturating_mul(8)
+                        .div_ceil(16)
+                        .saturating_mul(16);
+                    let saved_regs: Vec<u8> = A64_CALLEE_SAVED_GPRS
+                        .iter()
+                        .copied()
+                        .filter(|&r| (alloc.used_callee_saved_mask & (1u32 << r)) != 0)
+                        .collect();
+                    let needs_fp_lr = has_any_barrier || has_x87 || frame_bytes > 0;
+
+                    body.add_sp(frame_bytes);
+                    // Restore callee-saved GPRs in reverse pair order.
+                    for chunk in saved_regs.chunks(2).rev() {
+                        let r1 = chunk.first().copied().unwrap_or(XZR);
+                        let r2 = chunk.get(1).copied().unwrap_or(XZR);
+                        body.ldp_post(r1, r2, SP, 16);
+                    }
+                    if needs_fp_lr {
+                        body.ldp_post(X29_FP, X30_LR, SP, 16);
+                    }
+                    body.mov_imm64(X16, u64::from(budget_delta_u32));
+                    body.add_x(X27_BUDGET, X27_BUDGET, X16);
+                    body.ret();
+                } else {
+                    return Err(AotError::UnsupportedGraph("End without open block"));
+                }
+            }
+            Opcode::Br => {
+                let depth = frame.in_a as usize;
+                let pos = ctrl_stack
+                    .len()
+                    .checked_sub(1 + depth)
+                    .ok_or(AotError::UnsupportedGraph("Br depth overflow"))?;
+                let target = ctrl_stack
+                    .get_mut(pos)
+                    .ok_or(AotError::UnsupportedGraph("Br target missing"))?;
+                match target.kind {
+                    A64CtrlKind::Loop {
+                        body_start_offset,
+                        loop_node_idx,
+                        bounded,
+                    } => {
+                        let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
+                        emit_a64_loop_backedge_jump(
+                            &mut body,
+                            body_start_offset,
+                            fuel_home,
+                            spill_base_slot,
+                            bounded,
+                        )?;
+                    }
+                    A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
+                        let p = body.b_placeholder();
+                        target.end_patches.push((p, false));
+                    }
+                }
+            }
+            Opcode::BrIf => {
+                let depth = frame.in_b as usize;
+                let pos = ctrl_stack
+                    .len()
+                    .checked_sub(1 + depth)
+                    .ok_or(AotError::UnsupportedGraph("BrIf depth overflow"))?;
+
+                let target_loop = match ctrl_stack.get(pos).map(|f| &f.kind) {
+                    Some(A64CtrlKind::Loop {
+                        body_start_offset,
+                        loop_node_idx,
+                        bounded,
+                    }) => Some((*body_start_offset, *loop_node_idx, *bounded)),
+                    Some(A64CtrlKind::Block { .. } | A64CtrlKind::If { .. }) => None,
+                    None => return Err(AotError::UnsupportedGraph("BrIf target missing")),
+                };
+
+                if let Some((cmp_idx, inverted)) = scratch.is_branch_fused(idx) {
+                    let cf = unit_nodes
+                        .get(cmp_idx)
+                        .ok_or(AotError::UnsupportedGraph("missing fused cmp node"))?;
+                    let ca_home = scratch.get_home(cf.in_a as usize, unit_nodes);
+                    let cb_home = scratch.get_home(cf.in_b as usize, unit_nodes);
+                    let cel = scratch.node_elem(cf.in_a as usize);
+                    let cc = emit_a64_int_cmp(
+                        &mut body,
+                        cf.opcode,
+                        cel,
+                        ca_home,
+                        cb_home,
+                        spill_base_slot,
+                    );
+                    let true_cc = if inverted { cc ^ 1 } else { cc };
+                    if let Some((body_start_offset, loop_node_idx, bounded)) = target_loop {
+                        if bounded {
+                            let skip_patch = body.b_cond_placeholder(true_cc ^ 1);
+                            let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
+                            emit_a64_loop_backedge_jump(
+                                &mut body,
+                                body_start_offset,
+                                fuel_home,
+                                spill_base_slot,
+                                true,
+                            )?;
+                            let after = body.pos();
+                            body.patch_b_cond(skip_patch, after)?;
+                        } else {
+                            body.b_cond_to(true_cc, body_start_offset)?;
+                        }
+                    } else if let Some(target) = ctrl_stack.get_mut(pos) {
+                        let p = body.b_cond_placeholder(true_cc);
+                        target.end_patches.push((p, true));
+                    }
+                } else {
+                    let rc = if let Some(r) = home_a.gpr_reg() {
+                        r
+                    } else {
+                        a64_load_home_gpr(&mut body, X16, home_a, spill_base_slot);
+                        X16
+                    };
+                    if let Some((body_start_offset, loop_node_idx, bounded)) = target_loop {
+                        if bounded {
+                            let skip_patch = body.cbz_placeholder(rc);
+                            let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
+                            emit_a64_loop_backedge_jump(
+                                &mut body,
+                                body_start_offset,
+                                fuel_home,
+                                spill_base_slot,
+                                true,
+                            )?;
+                            let after = body.pos();
+                            body.patch_b_cond(skip_patch, after)?;
+                        } else {
+                            let p = body.cbnz_placeholder(rc);
+                            body.patch_b_cond(p, body_start_offset)?;
+                        }
+                    } else if let Some(target) = ctrl_stack.get_mut(pos) {
+                        let p = body.cbnz_placeholder(rc);
+                        target.end_patches.push((p, true));
+                    }
+                }
+            }
+            Opcode::BrTable => {
+                let br_table_id = frame.in_b as usize;
+                let spec = tables
+                    .br_tables
+                    .get(br_table_id)
+                    .ok_or(AotError::UnsupportedGraph("unknown BrTable id"))?;
+                let sel_elem = scratch.node_elem(a_idx);
+                a64_load_home_gpr(&mut body, X16, home_a, spill_base_slot);
+                if sel_elem == ElemType::U8 {
+                    body.and_low_bits(X16, X16, 8);
+                }
+
+                let case_count = spec.case_depths.len();
+                if let Ok(c12) = u16::try_from(case_count) {
+                    if c12 <= 4095 {
+                        body.cmp_imm(X16, c12);
+                    } else {
+                        body.mov_imm64(X17, case_count as u64);
+                        body.cmp_x(X16, X17);
+                    }
+                } else {
+                    body.mov_imm64(X17, case_count as u64);
+                    body.cmp_x(X16, X17);
+                }
+
+                // Out-of-range (unsigned >= case_count) -> default target.
+                let def_pos = ctrl_stack
+                    .len()
+                    .checked_sub(1 + spec.default_depth)
+                    .ok_or(AotError::UnsupportedGraph("BrTable default depth overflow"))?;
+                let def_patch = body.b_cond_placeholder(CC_HS);
+                let def_target = ctrl_stack
+                    .get_mut(def_pos)
+                    .ok_or(AotError::UnsupportedGraph("BrTable default target missing"))?;
+                match def_target.kind {
+                    A64CtrlKind::Loop {
+                        body_start_offset, ..
+                    } => {
+                        body.patch_b_cond(def_patch, body_start_offset)?;
+                    }
+                    A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
+                        def_target.end_patches.push((def_patch, true));
+                    }
+                }
+
+                // O(1) dispatch via `PF_R` rodata `i32` offset table (`target_vaddr - table_vaddr`):
+                let adrp_pos = body.adrp_add_placeholder(X17);
+                body.ldrsw_reg_lsl2(X16, X17, X16);
+                body.add_x(X17, X17, X16);
+                body.br(X17);
+
+                let bt_idx = patches.br_tables.len();
+                let mut entries = Vec::with_capacity(case_count);
+                for (ent_idx, &depth) in spec.case_depths.iter().enumerate() {
+                    let pos = ctrl_stack
+                        .len()
+                        .checked_sub(1 + depth)
+                        .ok_or(AotError::UnsupportedGraph("BrTable case depth overflow"))?;
+                    let target = ctrl_stack
+                        .get_mut(pos)
+                        .ok_or(AotError::UnsupportedGraph("BrTable case target missing"))?;
+                    match target.kind {
+                        A64CtrlKind::Loop {
+                            body_start_offset, ..
+                        } => {
+                            entries.push(A64BrTableEntry::Resolved(body_start_offset));
+                        }
+                        A64CtrlKind::Block { .. } | A64CtrlKind::If { .. } => {
+                            entries.push(A64BrTableEntry::Pending);
+                            target.table_patches.push((bt_idx, ent_idx));
+                        }
+                    }
+                }
+                patches
+                    .br_tables
+                    .push(A64PendingBrTable { adrp_pos, entries });
+            }
+            Opcode::ConstDataLen => {
+                if uc > 0 {
+                    let seg = tables
+                        .const_segs
+                        .get(frame.in_a as usize)
+                        .copied()
+                        .ok_or(AotError::UnsupportedGraph("unknown ConstDataLen segment"))?;
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    let dr = dst.gpr_reg().unwrap_or(X16);
+                    body.mov_imm64(dr, u64::from(seg.len));
+                    a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::ConstDataLoad => {
+                let seg = tables
+                    .const_segs
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .ok_or(AotError::UnsupportedGraph("unknown ConstDataLoad segment"))?;
+                let elem = frame.type_lane.elem;
+                let elem_bytes: u64 = if elem == ElemType::I64 { 8 } else { 1 };
+                let dst = if uc > 0 {
+                    alloc.alloc_home(elem, eff_lu, spans_bar, scratch)
+                } else {
+                    ScHome::None
+                };
+
+                if u64::from(seg.len) < elem_bytes {
+                    body.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+                } else {
+                    let r_idx = if let Some(r) = home_b.gpr_reg() {
+                        r
+                    } else {
+                        a64_load_home_gpr(&mut body, X16, home_b, spill_base_slot);
+                        X16
+                    };
+                    if frame.proof_idx == 0 {
+                        let max_valid = u64::from(seg.len) - elem_bytes;
+                        if max_valid <= 4095 {
+                            body.cmp_imm(r_idx, max_valid as u16);
+                        } else {
+                            body.mov_imm64(X17, max_valid);
+                            body.cmp_x(r_idx, X17);
+                        }
+                        let oob_patch = body.b_cond_placeholder(CC_HI);
+                        patches
+                            .stub_patches
+                            .push((oob_patch, A64StubKind::ExitOob71, true));
+                    }
+                    if uc > 0 {
+                        let adrp_pos = body.adrp_add_placeholder(X17);
+                        patches.const_data_patches.push((adrp_pos, seg.offset));
+                        let dr = dst.gpr_reg().unwrap_or(X16);
+                        if elem == ElemType::U8 {
+                            body.ldrb_reg(dr, X17, r_idx);
+                        } else {
+                            body.ldr_x_reg(dr, X17, r_idx);
+                        }
+                        a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    }
+                }
+                scratch.set_home(idx, dst)?;
+            }
+            Opcode::RegionNew => {
+                let slot = frame.in_a as usize;
+                let decl = regions
+                    .get(slot)
+                    .and_then(|d| *d)
+                    .ok_or(AotError::UnsupportedGraph("undeclared RegionNew slot"))?;
+                a64_load_home_gpr(&mut body, X0, home_b, spill_base_slot);
+                body.mov_imm64(X1, sc_region_off(slot, 0) as u64);
+                body.movz(
+                    X2,
+                    if decl.elem.region_elem_bytes() == 8 {
+                        3
+                    } else {
+                        0
+                    },
+                    0,
+                );
+                body.mov_imm64(X3, decl.min_len);
+                body.mov_imm64(X4, decl.max_len);
+                let bl_pos = body.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::RegionNew, false));
+            }
+            Opcode::RegionGrow => {
+                let slot = frame.in_a as usize;
+                let decl = regions
+                    .get(slot)
+                    .and_then(|d| *d)
+                    .ok_or(AotError::UnsupportedGraph("undeclared RegionGrow slot"))?;
+                a64_load_home_gpr(&mut body, X0, home_b, spill_base_slot);
+                body.mov_imm64(X1, sc_region_off(slot, 0) as u64);
+                body.movz(
+                    X2,
+                    if decl.elem.region_elem_bytes() == 8 {
+                        3
+                    } else {
+                        0
+                    },
+                    0,
+                );
+                body.mov_imm64(X3, decl.max_len);
+                alloc.expire_at(idx, scratch);
+                let bl_pos = body.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::RegionGrow, false));
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::RegionLen => {
+                if uc > 0 {
+                    let slot = frame.in_a as usize;
+                    let off_len = sc_region_off(slot, 8) as u32;
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    let dr = dst.gpr_reg().unwrap_or(X16);
+                    body.ldr_x_uoff(dr, X28_META, off_len);
+                    a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
+            Opcode::RegionLoad => {
+                let slot = frame.in_a as usize;
+                let decl = regions
+                    .get(slot)
+                    .and_then(|d| *d)
+                    .ok_or(AotError::UnsupportedGraph("undeclared RegionLoad slot"))?;
+                let off_base = sc_region_off(slot, 0) as u32;
+                let off_len = sc_region_off(slot, 8) as u32;
+                let dst = if uc > 0 {
+                    alloc.alloc_home(decl.elem, eff_lu, spans_bar, scratch)
+                } else {
+                    ScHome::None
+                };
+
+                let r_idx = if let Some(r) = home_b.gpr_reg() {
+                    r
+                } else {
+                    a64_load_home_gpr(&mut body, X16, home_b, spill_base_slot);
+                    X16
+                };
+                if frame.proof_idx == 0 {
+                    body.ldr_x_uoff(X17, X28_META, off_len);
+                    body.cmp_x(r_idx, X17);
+                    let oob_patch = body.b_cond_placeholder(CC_HS);
+                    patches
+                        .stub_patches
+                        .push((oob_patch, A64StubKind::ExitOob71, true));
+                }
+                if uc > 0 {
+                    body.ldr_x_uoff(X17, X28_META, off_base);
+                    if decl.elem == ElemType::F64 {
+                        let dd = dst.xmm_reg().unwrap_or(0);
+                        body.ldr_d_reg_lsl3(dd, X17, r_idx);
+                        a64_store_fp_home(&mut body, dst, dd, spill_base_slot);
+                    } else {
+                        let dr = dst.gpr_reg().unwrap_or(X16);
+                        if matches!(decl.elem, ElemType::U8 | ElemType::BoolMask) {
+                            body.ldrb_reg(dr, X17, r_idx);
+                        } else {
+                            body.ldr_x_reg_lsl3(dr, X17, r_idx);
+                        }
+                        a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    }
+                }
+                scratch.set_home(idx, dst)?;
+            }
+            Opcode::RegionStore => {
+                let slot = frame.in_a as usize;
+                let decl = regions
+                    .get(slot)
+                    .and_then(|d| *d)
+                    .ok_or(AotError::UnsupportedGraph("undeclared RegionStore slot"))?;
+                let (idx_node, val_node) = frame.decode_u16_pair();
+                let idx_home = scratch.get_home(idx_node as usize, unit_nodes);
+                let val_home = scratch.get_home(val_node as usize, unit_nodes);
+                let off_base = sc_region_off(slot, 0) as u32;
+                let off_len = sc_region_off(slot, 8) as u32;
+
+                let r_idx = if let Some(r) = idx_home.gpr_reg() {
+                    r
+                } else {
+                    a64_load_home_gpr(&mut body, X15, idx_home, spill_base_slot);
+                    X15
+                };
+                if frame.proof_idx == 0 {
+                    body.ldr_x_uoff(X17, X28_META, off_len);
+                    body.cmp_x(r_idx, X17);
+                    let oob_patch = body.b_cond_placeholder(CC_HS);
+                    patches
+                        .stub_patches
+                        .push((oob_patch, A64StubKind::ExitOob71, true));
+                }
+                body.ldr_x_uoff(X17, X28_META, off_base);
+                if decl.elem == ElemType::F64 {
+                    let dv = if let Some(d) = val_home.xmm_reg() {
+                        d
+                    } else {
+                        a64_load_home_fp(&mut body, 0, val_home, spill_base_slot);
+                        0
+                    };
+                    body.str_d_reg_lsl3(dv, X17, r_idx);
+                } else {
+                    let rv = if let Some(r) = val_home.gpr_reg() {
+                        r
+                    } else {
+                        a64_load_home_gpr(&mut body, X16, val_home, spill_base_slot);
+                        X16
+                    };
+                    if matches!(decl.elem, ElemType::U8 | ElemType::BoolMask) {
+                        body.strb_reg(rv, X17, r_idx);
+                    } else {
+                        body.str_x_reg_lsl3(rv, X17, r_idx);
+                    }
+                }
+            }
+            Opcode::RegionFree | Opcode::RegionDrop => {
+                let slot = frame.in_a as usize;
+                body.mov_imm64(X0, sc_region_off(slot, 0) as u64);
+                let bl_pos = body.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::RegionFree, false));
+            }
+            Opcode::RegionLease | Opcode::RegionEndLease => {}
+            Opcode::RegionMove => {
+                emit_a64_region_move(&mut body, frame.in_a as usize, frame.in_b as usize);
+            }
+            Opcode::Return => {
+                if frame.in_a != 0 {
+                    a64_load_home_gpr(&mut body, X0, home_a, spill_base_slot);
+                }
+                epilogue_patches.push(body.b_placeholder());
+            }
+            Opcode::CallArg => {
+                pending_call_args = Some((frame.in_a, frame.in_b));
+            }
+            Opcode::Call => {
+                let target_id = frame.in_a as usize;
+                let callee_sig = func_sigs
+                    .get(target_id)
+                    .copied()
+                    .flatten()
+                    .ok_or(AotError::UnsupportedGraph("unknown callee FuncSig"))?;
+                let (arg0_raw, arg1_raw) = frame.decode_u16_pair();
+                let sentinel = u32::from(CALL_ARG_SENTINEL);
+                let mut arg_homes: [Option<ScHome>; 4] = [None; 4];
+                if arg0_raw != sentinel {
+                    arg_homes[0] = Some(scratch.get_home(arg0_raw as usize, unit_nodes));
+                }
+                if arg1_raw != sentinel {
+                    arg_homes[1] = Some(scratch.get_home(arg1_raw as usize, unit_nodes));
+                }
+                if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                    arg_homes[2] = Some(scratch.get_home(raw_a as usize, unit_nodes));
+                    if raw_b != sentinel {
+                        arg_homes[3] = Some(scratch.get_home(raw_b as usize, unit_nodes));
+                    }
+                }
+                let mut gpr_moves: [(u8, u8); 4] = [(0, 0); 4];
+                let mut gm_len = 0usize;
+                for (i, opt_h) in arg_homes.iter().enumerate() {
+                    if let (Some(&dst_arg), Some(h)) = (A64_ARG_GPRS.get(i), *opt_h) {
+                        if let Some(src_r) = h.gpr_reg() {
+                            if let Some(slot) = gpr_moves.get_mut(gm_len) {
+                                *slot = (dst_arg, src_r);
+                                gm_len += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(slice) = gpr_moves.get(..gm_len) {
+                    emit_parallel_gpr_moves_a64(&mut body, slice);
+                }
+                for (i, opt_h) in arg_homes.iter().enumerate() {
+                    if let (Some(&dst_arg), Some(h)) = (A64_ARG_GPRS.get(i), *opt_h) {
+                        if h.gpr_reg().is_none() {
+                            a64_load_home_gpr(&mut body, dst_arg, h, spill_base_slot);
+                        }
+                    }
+                }
+
+                alloc.expire_at(idx, scratch);
+                let bl_pos = body.bl_placeholder();
+                patches.call_patches.push((bl_pos, target_id));
+
+                if let Some(ret_elem) = callee_sig.ret_elem {
+                    if uc > 0 {
+                        let dst = alloc.alloc_home(ret_elem, eff_lu, spans_bar, scratch);
+                        a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    }
+                }
+                continue;
+            }
+            Opcode::CallIndirect => {
+                let (table_id, index_node) = frame.decode_in_a_u16_pair();
+                let table = tables
+                    .call_tables
+                    .get(table_id as usize)
+                    .ok_or(AotError::UnsupportedGraph("unknown CallIndirect table"))?;
+                let idx_home = scratch.get_home(index_node as usize, unit_nodes);
+                let (arg0_raw, arg1_raw) = frame.decode_u16_pair();
+                let sentinel = u32::from(CALL_ARG_SENTINEL);
+                let mut arg_homes: [Option<ScHome>; 4] = [None; 4];
+                if arg0_raw != sentinel {
+                    arg_homes[0] = Some(scratch.get_home(arg0_raw as usize, unit_nodes));
+                }
+                if arg1_raw != sentinel {
+                    arg_homes[1] = Some(scratch.get_home(arg1_raw as usize, unit_nodes));
+                }
+                if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                    arg_homes[2] = Some(scratch.get_home(raw_a as usize, unit_nodes));
+                    if raw_b != sentinel {
+                        arg_homes[3] = Some(scratch.get_home(raw_b as usize, unit_nodes));
+                    }
+                }
+
+                // Bounds check index BEFORE touching `x0..x3`, compute target function address into `x15`.
+                a64_load_home_gpr(&mut body, X16, idx_home, spill_base_slot);
+                let entry_count = table.func_ids.len() as u64;
+                if entry_count <= 4095 {
+                    body.cmp_imm(X16, entry_count as u16);
+                } else {
+                    body.mov_imm64(X17, entry_count);
+                    body.cmp_x(X16, X17);
+                }
+                body.b_cond_insns(CC_LO, 4);
+                body.sys_exit_group(AOT_EXIT_INDIRECT_CALL_OOB as u32);
+
+                let adrp_pos = body.adrp_add_placeholder(X15);
+                patches
+                    .call_table_patches
+                    .push((adrp_pos, table_id as usize));
+                body.ldrsw_reg_lsl2(X16, X15, X16);
+                body.add_x(X15, X15, X16);
+
+                // Materialize args into `x0..x3` (never touches `x15`).
+                let mut gpr_moves: [(u8, u8); 4] = [(0, 0); 4];
+                let mut gm_len = 0usize;
+                for (i, opt_h) in arg_homes.iter().enumerate() {
+                    if let (Some(&dst_arg), Some(h)) = (A64_ARG_GPRS.get(i), *opt_h) {
+                        if let Some(src_r) = h.gpr_reg() {
+                            if let Some(slot) = gpr_moves.get_mut(gm_len) {
+                                *slot = (dst_arg, src_r);
+                                gm_len += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(slice) = gpr_moves.get(..gm_len) {
+                    emit_parallel_gpr_moves_a64(&mut body, slice);
+                }
+                for (i, opt_h) in arg_homes.iter().enumerate() {
+                    if let (Some(&dst_arg), Some(h)) = (A64_ARG_GPRS.get(i), *opt_h) {
+                        if h.gpr_reg().is_none() {
+                            a64_load_home_gpr(&mut body, dst_arg, h, spill_base_slot);
+                        }
+                    }
+                }
+
+                alloc.expire_at(idx, scratch);
+                body.blr(X15);
+
+                if let Some(ret_elem) = table.sig.ret_elem {
+                    if uc > 0 {
+                        let dst = alloc.alloc_home(ret_elem, eff_lu, spans_bar, scratch);
+                        a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    }
+                }
+                continue;
+            }
+            _ => {
+                return Err(AotError::UnsupportedGraph(
+                    "unsupported opcode in AArch64 Slice 1 structured AOT",
+                ));
+            }
+        }
+
+        alloc.expire_at(idx, scratch);
+    }
+
+    // Record end of body-relative stub patches BEFORE emitting the prologue into `asm`
+    // (the prologue's `StackOverflow75` patches are already relative to `asm`, not `body`).
+    let body_stub_end = patches.stub_patches.len();
+
+    // Emit prologue into `asm` now that `frame_bytes` and `used_callee_saved_mask` are final.
+    let total_slots = spill_base_slot.saturating_add(alloc.next_spill_slot);
+    let frame_bytes = total_slots
+        .saturating_mul(8)
+        .div_ceil(16)
+        .saturating_mul(16);
+
+    if let Some(sig) = cur_sig {
+        let saved_regs: Vec<u8> = A64_CALLEE_SAVED_GPRS
+            .iter()
+            .copied()
+            .filter(|&r| (alloc.used_callee_saved_mask & (1u32 << r)) != 0)
+            .collect();
+        let needs_fp_lr = has_any_barrier || has_x87 || frame_bytes > 0;
+
+        emit_a64_budget_sub_check(asm, budget_delta_u32, patches);
+        if needs_fp_lr {
+            asm.stp_pre(X29_FP, X30_LR, SP, -16);
+            asm.mov_from_sp(X29_FP);
+        }
+        for chunk in saved_regs.chunks(2) {
+            let r1 = chunk.first().copied().unwrap_or(XZR);
+            let r2 = chunk.get(1).copied().unwrap_or(XZR);
+            asm.stp_pre(r1, r2, SP, -16);
+        }
+        asm.sub_sp(frame_bytes);
+
+        let arity = usize::from(sig.arity);
+        for i in 0..arity {
+            let Some(&arg_reg) = A64_ARG_GPRS.get(i) else {
+                continue;
+            };
+            match local_home.get(i).copied().unwrap_or(ScLocalHome::Unused) {
+                ScLocalHome::Slot(off) => asm.str_x_uoff(arg_reg, SP, off as u32),
+                ScLocalHome::Xmm(d) => asm.fmov_d_x(d, arg_reg),
+                ScLocalHome::Gpr(_) | ScLocalHome::Unused => {}
+            }
+        }
+        let mut param_moves: [(u8, u8); 4] = [(0, 0); 4];
+        let mut pm_len = 0usize;
+        for i in 0..arity {
+            if let (Some(&arg_reg), Some(ScLocalHome::Gpr(dst_r))) =
+                (A64_ARG_GPRS.get(i), local_home.get(i).copied())
+            {
+                if let Some(slot) = param_moves.get_mut(pm_len) {
+                    *slot = (dst_r, arg_reg);
+                    pm_len += 1;
+                }
+            }
+        }
+        if let Some(slice) = param_moves.get(..pm_len) {
+            emit_parallel_gpr_moves_a64(asm, slice);
+        }
+    } else {
+        // Non-func top-level structured program `_start` prologue.
+        let has_any_region = regions.iter().any(Option::is_some);
+        if has_any_region {
+            asm.mov_from_sp(X19);
+        }
+        asm.mov_from_sp(X16);
+        asm.and_neg16(X16, X16);
+        asm.mov_to_sp(X16);
+        asm.sub_sp(frame_bytes);
+        if has_any_region {
+            asm.movz(X1, 4096, 0);
+            asm.sys_mmap_anon_x1();
+            asm.mov_x(X28_META, X0);
+            asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
+            emit_a64_region_startup(asm, regions)?;
+        }
+    }
+
+    let body_base = asm.pos();
+    asm.code.extend_from_slice(&body.code);
+
+    // Relocate all patch offsets recorded inside `body` by `body_base`.
+    if let Some(slice) = patches.call_patches.get_mut(body_call_start..) {
+        for (p, _) in slice {
+            *p = p.saturating_add(body_base);
+        }
+    }
+    if let Some(slice) = patches.call_table_patches.get_mut(body_call_table_start..) {
+        for (p, _) in slice {
+            *p = p.saturating_add(body_base);
+        }
+    }
+    if let Some(slice) = patches.const_data_patches.get_mut(body_const_data_start..) {
+        for (p, _) in slice {
+            *p = p.saturating_add(body_base);
+        }
+    }
+    if let Some(slice) = patches.stub_patches.get_mut(body_stub_start..body_stub_end) {
+        for (p, _, _) in slice {
+            *p = p.saturating_add(body_base);
+        }
+    }
+    if let Some(slice) = patches.br_tables.get_mut(body_br_table_start..) {
+        for bt in slice {
+            bt.adrp_pos = bt.adrp_pos.saturating_add(body_base);
+            for ent in &mut bt.entries {
+                if let A64BrTableEntry::Resolved(ref mut off) = ent {
+                    *off = off.saturating_add(body_base);
+                }
+            }
+        }
+    }
+
+    if !func_mode {
+        if let Some(out_slot) = output_region_slot {
+            asm.ldr_x_uoff(X9, X28_META, sc_region_off(out_slot, 0) as u32);
+            asm.ldr_x_uoff(X10, X28_META, sc_region_off(out_slot, 8) as u32);
+            asm.emit_write_all_stdout(X9, X10)?;
+            asm.sys_exit_group(0);
+        } else {
+            let out_home = scratch.get_home(program.output_node as usize, unit_nodes);
+            a64_load_home_gpr(asm, X9, out_home, spill_base_slot);
+            asm.str_x_uoff(X9, SP, stdout_off);
+            asm.addr_uoff(X9, SP, stdout_off);
+            asm.movz(X10, 8, 0);
+            asm.emit_write_all_stdout(X9, X10)?;
+            asm.sys_exit_group(0);
+        }
+    }
+
+    Ok(())
+}
+
+// =========================================================================
+// v0.7 Bridged Columnar Kernel `Func` (`RegionColumn` / `RegionColumnStore`)
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum A64ColFuncPhase {
+    Control,
+    PreLoopScalar,
+    Column,
+    Reduce,
+    PostReduceScalar,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct A64ColFuncReduction {
+    reduce_idx: usize,
+    reduce_input_idx: usize,
+    reduction: AotReduction,
+    is_compacted: bool,
+}
+
+const A64_COL_BASE_GPRS: [u8; 5] = [X19, X20, X21, X22, X23];
+
+#[inline]
+fn col_fn_node_off(idx: usize) -> u32 {
+    // [sp + 0 .. 32)               : 4 saved parameter slots (`arg0..arg3`)
+    // [sp + 32 + idx * 16]         : 16-byte (`2 x f64` / scalar) node slot
+    // [sp + 32 + node_count*16 + red_k*64 + lane*8] : 64-byte (`8 x f64`) reduction accumulators
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "verified columnar kernel functions fit well within 32-bit frame offsets"
+    )]
+    {
+        32u32.saturating_add((idx as u32).saturating_mul(16))
+    }
+}
+
+#[inline]
+fn col_fn_red_acc_off(node_count: usize, red_k: usize, lane: u32) -> u32 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "verified columnar kernel functions fit well within 32-bit frame offsets"
+    )]
+    {
+        32u32
+            .saturating_add((node_count as u32).saturating_mul(16))
+            .saturating_add((red_k as u32).saturating_mul(64))
+            .saturating_add(lane.saturating_mul(8))
+    }
+}
+
+#[inline]
+fn col_fn_spill_home(idx: usize) -> Result<ScHome, AotError> {
+    // `a64_spill_off(4, idx * 2)` == `(4 + idx * 2) * 8` == `32 + idx * 16` == `col_fn_node_off(idx)`!
+    let slot = u32::try_from(idx)
+        .ok()
+        .and_then(|i| i.checked_mul(2))
+        .ok_or(AotError::UnsupportedGraph(
+            "columnar kernel node index overflow",
+        ))?;
+    Ok(ScHome::Spill(slot))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "emits all scalar pre-loop and post-reduction opcodes inside an AArch64 Columnar Kernel Func"
+)]
+fn emit_a64_col_scalar_node(
+    asm: &mut Arm64Asm,
+    frame: &NodeFrame,
+    idx: usize,
+    elems: &[ElemType],
+    used_as_col_scalar: &[bool],
+    local_node_off: &mut [Option<(u32, bool)>; 64],
+    is_post_reduce: bool,
+    patches: &mut A64PatchLists,
+) -> Result<(), AotError> {
+    let off = col_fn_node_off(idx);
+    let a = frame.in_a as usize;
+    let b = frame.in_b as usize;
+    let off_a = col_fn_node_off(a);
+    let off_b = col_fn_node_off(b);
+    let elem = elems.get(idx).copied().unwrap_or(ElemType::F64);
+    let elem_a = elems.get(a).copied().unwrap_or(ElemType::F64);
+
+    let load_bool_scalar_x9 = |out: &mut Arm64Asm, src_idx: usize, src_off: u32| {
+        out.ldr_x_uoff(X9, SP, src_off);
+        if is_post_reduce && used_as_col_scalar.get(src_idx).copied().unwrap_or(false) {
+            out.cmp_imm(X9, 0);
+            out.cset_x(X9, CC_NE);
+        }
+    };
+
+    match frame.opcode {
+        Opcode::ConstF64 => {
+            asm.mov_imm64(X9, frame.decode_const_f64().to_bits());
+            asm.str_x_uoff(X9, SP, off);
+        }
+        Opcode::ConstI64 => {
+            asm.mov_imm64(X9, frame.decode_const_i64().cast_unsigned());
+            asm.str_x_uoff(X9, SP, off);
+        }
+        Opcode::LocalGet => {
+            let (src_off, needs_norm) =
+                local_node_off
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .ok_or(AotError::UnsupportedGraph(
+                        "uninitialized LocalGet in columnar kernel",
+                    ))?;
+            asm.ldr_x_uoff(X9, SP, src_off);
+            if elem == ElemType::BoolMask && is_post_reduce && needs_norm {
+                asm.cmp_imm(X9, 0);
+                asm.cset_x(X9, CC_NE);
+            }
+            asm.str_x_uoff(X9, SP, off);
+        }
+        Opcode::LocalSet => {
+            if elem == ElemType::BoolMask {
+                load_bool_scalar_x9(asm, b, off_b);
+            } else {
+                asm.ldr_x_uoff(X9, SP, off_b);
+            }
+            asm.str_x_uoff(X9, SP, off);
+            if let Some(slot) = local_node_off.get_mut(a) {
+                *slot = Some((
+                    off,
+                    !is_post_reduce && used_as_col_scalar.get(idx).copied().unwrap_or(false),
+                ));
+            }
+        }
+        Opcode::RegionLen => {
+            asm.ldr_x_uoff(X9, X28_META, sc_region_off(a, 8) as u32);
+            asm.str_x_uoff(X9, SP, off);
+        }
+        Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div => {
+            if elem == ElemType::F64 {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, off_b);
+                match frame.opcode {
+                    Opcode::Add => asm.fadd_d(0, 0, 1),
+                    Opcode::Sub => asm.fsub_d(0, 0, 1),
+                    Opcode::Mul => asm.fmul_d(0, 0, 1),
+                    _ => asm.fdiv_d(0, 0, 1),
+                }
+                asm.str_d_uoff(0, SP, off);
+            } else if frame.opcode == Opcode::Div {
+                let ha = col_fn_spill_home(a)?;
+                let hb = col_fn_spill_home(b)?;
+                let hd = col_fn_spill_home(idx)?;
+                emit_a64_int_div_rem(asm, elem == ElemType::U8, false, ha, hb, hd, 4)?;
+            } else {
+                asm.ldr_x_uoff(X9, SP, off_a);
+                asm.ldr_x_uoff(X10, SP, off_b);
+                match frame.opcode {
+                    Opcode::Add => asm.add_x(X9, X9, X10),
+                    Opcode::Sub => asm.sub_x(X9, X9, X10),
+                    _ => asm.mul_x(X9, X9, X10),
+                }
+                if elem == ElemType::U8 {
+                    asm.and_low_bits(X9, X9, 8);
+                }
+                asm.str_x_uoff(X9, SP, off);
+            }
+        }
+        Opcode::Rem => {
+            let ha = col_fn_spill_home(a)?;
+            let hb = col_fn_spill_home(b)?;
+            let hd = col_fn_spill_home(idx)?;
+            emit_a64_int_div_rem(asm, elem == ElemType::U8, true, ha, hb, hd, 4)?;
+        }
+        Opcode::BitAnd | Opcode::BitOr | Opcode::BitXor => {
+            asm.ldr_x_uoff(X9, SP, off_a);
+            asm.ldr_x_uoff(X10, SP, off_b);
+            match frame.opcode {
+                Opcode::BitAnd => asm.and_x(X9, X9, X10),
+                Opcode::BitOr => asm.orr_x(X9, X9, X10),
+                _ => asm.eor_x(X9, X9, X10),
+            }
+            if elem == ElemType::U8 {
+                asm.and_low_bits(X9, X9, 8);
+            }
+            asm.str_x_uoff(X9, SP, off);
+        }
+        Opcode::Shl | Opcode::ShrU | Opcode::ShrS => {
+            let ha = col_fn_spill_home(a)?;
+            let hb = col_fn_spill_home(b)?;
+            let hd = col_fn_spill_home(idx)?;
+            emit_a64_shift(asm, frame.opcode, elem, ha, hb, hd, 4);
+        }
+        Opcode::Min | Opcode::Max => {
+            asm.ldr_d_uoff(0, SP, off_a);
+            asm.ldr_d_uoff(1, SP, off_b);
+            if frame.opcode == Opcode::Min {
+                asm.fmin_tier0_d(0, 0, 1);
+            } else {
+                asm.fmax_tier0_d(0, 0, 1);
+            }
+            asm.str_d_uoff(0, SP, off);
+        }
+        Opcode::Fma => {
+            let (in_b, in_c) = frame.decode_fma_bc();
+            asm.ldr_d_uoff(0, SP, off_a);
+            asm.ldr_d_uoff(1, SP, col_fn_node_off(in_b as usize));
+            asm.ldr_d_uoff(2, SP, col_fn_node_off(in_c as usize));
+            asm.fmadd_d(0, 0, 1, 2);
+            asm.str_d_uoff(0, SP, off);
+        }
+        Opcode::Abs => {
+            asm.ldr_d_uoff(0, SP, off_a);
+            asm.fabs_d(0, 0);
+            asm.str_d_uoff(0, SP, off);
+        }
+        Opcode::Sqrt => {
+            asm.ldr_d_uoff(0, SP, off_a);
+            asm.fsqrt_d(0, 0);
+            asm.str_d_uoff(0, SP, off);
+        }
+        Opcode::Floor => {
+            asm.ldr_d_uoff(0, SP, off_a);
+            asm.frintm_d(0, 0);
+            asm.str_d_uoff(0, SP, off);
+        }
+        Opcode::Ceil => {
+            asm.ldr_d_uoff(0, SP, off_a);
+            asm.frintp_d(0, 0);
+            asm.str_d_uoff(0, SP, off);
+        }
+        Opcode::Ln | Opcode::Exp => {
+            asm.ldr_d_uoff(0, SP, off_a);
+            asm.dup_v2d_lane0(0, 0);
+            let bl_pos = asm.bl_placeholder();
+            patches.stub_patches.push((
+                bl_pos,
+                if frame.opcode == Opcode::Ln {
+                    A64StubKind::NeonLn
+                } else {
+                    A64StubKind::NeonExp
+                },
+                false,
+            ));
+            asm.str_d_uoff(0, SP, off);
+        }
+        Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq | Opcode::CmpLtU => {
+            if elem_a == ElemType::F64 {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, off_b);
+                asm.fcmp_d(0, 1);
+                let cc = match frame.opcode {
+                    Opcode::CmpGt => CC_GT,
+                    Opcode::CmpLt => CC_MI,
+                    _ => CC_EQ,
+                };
+                asm.cset_x(X9, cc);
+                asm.str_x_uoff(X9, SP, off);
+            } else {
+                let ha = col_fn_spill_home(a)?;
+                let hb = col_fn_spill_home(b)?;
+                let cc = emit_a64_int_cmp(asm, frame.opcode, elem_a, ha, hb, 4);
+                asm.cset_x(X9, cc);
+                asm.str_x_uoff(X9, SP, off);
+            }
+        }
+        Opcode::MaskAnd | Opcode::MaskOr => {
+            load_bool_scalar_x9(asm, a, off_a);
+            asm.mov_x(X10, X9);
+            load_bool_scalar_x9(asm, b, off_b);
+            if frame.opcode == Opcode::MaskAnd {
+                asm.and_x(X9, X9, X10);
+            } else {
+                asm.orr_x(X9, X9, X10);
+            }
+            asm.str_x_uoff(X9, SP, off);
+        }
+        Opcode::MaskNot => {
+            load_bool_scalar_x9(asm, a, off_a);
+            asm.eor_imm1(X9, X9);
+            asm.str_x_uoff(X9, SP, off);
+        }
+        Opcode::SelectZero => {
+            load_bool_scalar_x9(asm, a, off_a);
+            asm.neg_x(X10, X9);
+            if elem == ElemType::BoolMask {
+                load_bool_scalar_x9(asm, b, off_b);
+                asm.and_x(X9, X9, X10);
+            } else {
+                asm.ldr_x_uoff(X9, SP, off_b);
+                asm.and_x(X9, X9, X10);
+            }
+            asm.str_x_uoff(X9, SP, off);
+        }
+        Opcode::Cast => {
+            let ha = if elem_a == ElemType::BoolMask
+                && is_post_reduce
+                && used_as_col_scalar.get(a).copied().unwrap_or(false)
+            {
+                load_bool_scalar_x9(asm, a, off_a);
+                ScHome::AliasGpr(X9)
+            } else {
+                col_fn_spill_home(a)?
+            };
+            let hd = col_fn_spill_home(idx)?;
+            emit_a64_cast(asm, elem_a, elem, ha, hd, 4)?;
+        }
+        Opcode::AssertContract => {
+            if elem_a == ElemType::BoolMask {
+                load_bool_scalar_x9(asm, a, off_a);
+            } else {
+                asm.ldr_x_uoff(X9, SP, off_a);
+            }
+            asm.str_x_uoff(X9, SP, off);
+            if elem_a == ElemType::F64 {
+                asm.movz(X10, 0x7FF0, 3);
+                asm.and_x(X9, X9, X10);
+                asm.cmp_x(X9, X10);
+                asm.b_cond_insns(CC_NE, 4);
+                asm.sys_exit_group(AOT_EXIT_CONTRACT_FAILED as u32);
+            }
+        }
+        _ => {
+            return Err(AotError::UnsupportedGraph(
+                "unsupported scalar opcode in AArch64 Columnar Kernel Func",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass AArch64 NEON + scalar-tail bridged Columnar Kernel Func emitter"
+)]
+fn emit_sc_columnar_func_aarch64(
+    asm: &mut Arm64Asm,
+    unit_nodes: &[NodeFrame],
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    sig: FuncSigInfo,
+    patches: &mut A64PatchLists,
+) -> Result<bool, AotError> {
+    let node_count = unit_nodes.len();
+    if node_count < 2 {
+        return Err(AotError::UnsupportedGraph("malformed Columnar Kernel Func"));
+    }
+
+    let mut phases = vec![A64ColFuncPhase::Control; node_count];
+    let mut elems = vec![ElemType::F64; node_count];
+    let mut is_compacted = vec![false; node_count];
+    let mut local_elems: [Option<ElemType>; 64] = [None; 64];
+    let mut local_post_reduce = [false; 64];
+    for i in 0..usize::from(sig.arity) {
+        if let (Some(slot), Some(&el)) = (local_elems.get_mut(i), sig.params.get(i)) {
+            *slot = Some(el);
+        }
+    }
+
+    let mut len_key: u16 = CALL_ARG_SENTINEL;
+    let mut seen_slots_mask: u64 = 0;
+    let mut region_slots: Vec<u16> = Vec::new();
+    let mut reductions: Vec<A64ColFuncReduction> = Vec::new();
+    let mut filter_mask_node: Option<usize> = None;
+    let mut pre_loop_nodes: Vec<usize> = Vec::new();
+    let mut post_reduce_nodes: Vec<usize> = Vec::new();
+    let mut store_nodes: Vec<usize> = Vec::new();
+    let mut return_node: Option<usize> = None;
+    let mut total_red_count = 0usize;
+    let mut has_any_ln_or_exp = false;
+    let mut reached_return = false;
+
+    for (idx, frame) in unit_nodes.iter().enumerate() {
+        if matches!(
+            frame.opcode,
+            Opcode::ReduceSum | Opcode::ReduceMax | Opcode::ReduceMin
+        ) {
+            total_red_count = total_red_count.saturating_add(1);
+        }
+        if matches!(frame.opcode, Opcode::Ln | Opcode::Exp) {
+            has_any_ln_or_exp = true;
+        }
+        if reached_return {
+            continue;
+        }
+        let a = frame.in_a as usize;
+        let b = frame.in_b as usize;
+        let phase_a = phases.get(a).copied();
+        let phase_b = phases.get(b).copied();
+        let elem_a = elems.get(a).copied().unwrap_or(ElemType::F64);
+        let elem_b = elems.get(b).copied().unwrap_or(ElemType::F64);
+        let comp_a = is_compacted.get(a).copied().unwrap_or(false);
+        let comp_b = is_compacted.get(b).copied().unwrap_or(false);
+        let is_post_p = |p: Option<A64ColFuncPhase>| {
+            matches!(
+                p,
+                Some(A64ColFuncPhase::Reduce | A64ColFuncPhase::PostReduceScalar)
+            )
+        };
+
+        let (phase, elem, compacted) = match frame.opcode {
+            Opcode::Func => (A64ColFuncPhase::Control, ElemType::I64, false),
+            Opcode::Return => {
+                if sig.ret_elem.is_some() {
+                    return_node = Some(a);
+                }
+                reached_return = true;
+                (A64ColFuncPhase::Control, ElemType::I64, false)
+            }
+            Opcode::End => {
+                if sig.ret_elem.is_some() && frame.in_b != 0 {
+                    return_node = Some(a);
+                }
+                reached_return = true;
+                (A64ColFuncPhase::Control, ElemType::I64, false)
+            }
+            Opcode::ConstF64 => {
+                pre_loop_nodes.push(idx);
+                (A64ColFuncPhase::PreLoopScalar, ElemType::F64, false)
+            }
+            Opcode::ConstI64 => {
+                pre_loop_nodes.push(idx);
+                (A64ColFuncPhase::PreLoopScalar, ElemType::I64, false)
+            }
+            Opcode::LocalGet => {
+                let el = local_elems
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(ElemType::I64);
+                if local_post_reduce.get(a).copied().unwrap_or(false) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, el, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, el, false)
+                }
+            }
+            Opcode::LocalSet => {
+                if let Some(slot) = local_elems.get_mut(a) {
+                    *slot = Some(elem_b);
+                }
+                let is_post = is_post_p(phase_b);
+                if let Some(flag) = local_post_reduce.get_mut(a) {
+                    *flag = is_post;
+                }
+                if is_post {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, elem_b, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, elem_b, false)
+                }
+            }
+            Opcode::RegionLen => {
+                pre_loop_nodes.push(idx);
+                (A64ColFuncPhase::PreLoopScalar, ElemType::I64, false)
+            }
+            Opcode::RegionColumn => {
+                let slot = u16::try_from(frame.in_a).unwrap_or(0);
+                len_key = u16::try_from(frame.in_b).unwrap_or(CALL_ARG_SENTINEL);
+                if usize::from(slot) < MAX_REGION_SLOTS && (seen_slots_mask & (1u64 << slot)) == 0 {
+                    seen_slots_mask |= 1u64 << slot;
+                    region_slots.push(slot);
+                }
+                let decl = regions
+                    .get(usize::from(slot))
+                    .and_then(|d| *d)
+                    .ok_or(AotError::UnsupportedGraph("undeclared RegionColumn slot"))?;
+                (A64ColFuncPhase::Column, decl.elem, false)
+            }
+            Opcode::RegionColumnStore => {
+                let (slot_raw, len_raw) = frame.decode_in_a_u16_pair();
+                let slot = u16::try_from(slot_raw).unwrap_or(0);
+                len_key = u16::try_from(len_raw).unwrap_or(CALL_ARG_SENTINEL);
+                if usize::from(slot) < MAX_REGION_SLOTS && (seen_slots_mask & (1u64 << slot)) == 0 {
+                    seen_slots_mask |= 1u64 << slot;
+                    region_slots.push(slot);
+                }
+                let decl = regions.get(usize::from(slot)).and_then(|d| *d).ok_or(
+                    AotError::UnsupportedGraph("undeclared RegionColumnStore slot"),
+                )?;
+                store_nodes.push(idx);
+                (A64ColFuncPhase::Column, decl.elem, false)
+            }
+            Opcode::FilterCompact => {
+                if phase_a != Some(A64ColFuncPhase::Column)
+                    && phase_b != Some(A64ColFuncPhase::Column)
+                {
+                    return Err(AotError::UnsupportedGraph(
+                        "FilterCompact in Columnar Kernel Func requires Column operand",
+                    ));
+                }
+                if is_post_p(phase_a) || is_post_p(phase_b) {
+                    return Err(AotError::UnsupportedGraph(
+                        "FilterCompact in Columnar Kernel Func depends on reduction output",
+                    ));
+                }
+                if let Some(prev) = filter_mask_node {
+                    if prev != a {
+                        return Err(AotError::UnsupportedGraph(
+                            "Columnar Kernel Func supports at most one distinct FilterCompact mask",
+                        ));
+                    }
+                } else {
+                    filter_mask_node = Some(a);
+                }
+                (A64ColFuncPhase::Column, elem_b, true)
+            }
+            Opcode::ReduceSum | Opcode::ReduceMax | Opcode::ReduceMin => {
+                if phase_a != Some(A64ColFuncPhase::Column) {
+                    return Err(AotError::UnsupportedGraph(
+                        "Reduce* in Columnar Kernel Func requires Column operand",
+                    ));
+                }
+                let reduction = match frame.opcode {
+                    Opcode::ReduceSum => AotReduction::Sum,
+                    Opcode::ReduceMax => AotReduction::Max,
+                    _ => AotReduction::Min,
+                };
+                reductions.push(A64ColFuncReduction {
+                    reduce_idx: idx,
+                    reduce_input_idx: a,
+                    reduction,
+                    is_compacted: comp_a,
+                });
+                (A64ColFuncPhase::Reduce, ElemType::F64, false)
+            }
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Min | Opcode::Max => {
+                if phase_a == Some(A64ColFuncPhase::Column)
+                    || phase_b == Some(A64ColFuncPhase::Column)
+                {
+                    if is_post_p(phase_a) || is_post_p(phase_b) {
+                        return Err(AotError::UnsupportedGraph(
+                            "column arithmetic in Columnar Kernel Func depends on reduction output",
+                        ));
+                    }
+                    (A64ColFuncPhase::Column, ElemType::F64, comp_a || comp_b)
+                } else if is_post_p(phase_a) || is_post_p(phase_b) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, elem_a, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, elem_a, false)
+                }
+            }
+            Opcode::Fma => {
+                let (in_b, in_c) = frame.decode_fma_bc();
+                let pb = phases.get(in_b as usize).copied();
+                let pc = phases.get(in_c as usize).copied();
+                let cb = is_compacted.get(in_b as usize).copied().unwrap_or(false);
+                let cc = is_compacted.get(in_c as usize).copied().unwrap_or(false);
+                if phase_a == Some(A64ColFuncPhase::Column)
+                    || pb == Some(A64ColFuncPhase::Column)
+                    || pc == Some(A64ColFuncPhase::Column)
+                {
+                    if is_post_p(phase_a) || is_post_p(pb) || is_post_p(pc) {
+                        return Err(AotError::UnsupportedGraph(
+                            "column Fma in Columnar Kernel Func depends on reduction output",
+                        ));
+                    }
+                    (A64ColFuncPhase::Column, ElemType::F64, comp_a || cb || cc)
+                } else if is_post_p(phase_a) || is_post_p(pb) || is_post_p(pc) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, ElemType::F64, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, ElemType::F64, false)
+                }
+            }
+            Opcode::Abs
+            | Opcode::Sqrt
+            | Opcode::Floor
+            | Opcode::Ceil
+            | Opcode::Ln
+            | Opcode::Exp => {
+                if phase_a == Some(A64ColFuncPhase::Column) {
+                    (A64ColFuncPhase::Column, ElemType::F64, comp_a)
+                } else if is_post_p(phase_a) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, ElemType::F64, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, ElemType::F64, false)
+                }
+            }
+            Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq | Opcode::MaskAnd | Opcode::MaskOr => {
+                if phase_a == Some(A64ColFuncPhase::Column)
+                    || phase_b == Some(A64ColFuncPhase::Column)
+                {
+                    if is_post_p(phase_a) || is_post_p(phase_b) {
+                        return Err(AotError::UnsupportedGraph(
+                            "column mask/cmp op in Columnar Kernel Func depends on reduction output",
+                        ));
+                    }
+                    (
+                        A64ColFuncPhase::Column,
+                        ElemType::BoolMask,
+                        comp_a || comp_b,
+                    )
+                } else if is_post_p(phase_a) || is_post_p(phase_b) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, ElemType::BoolMask, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, ElemType::BoolMask, false)
+                }
+            }
+            Opcode::SelectZero => {
+                if phase_a == Some(A64ColFuncPhase::Column)
+                    || phase_b == Some(A64ColFuncPhase::Column)
+                {
+                    if is_post_p(phase_a) || is_post_p(phase_b) {
+                        return Err(AotError::UnsupportedGraph(
+                            "column SelectZero in Columnar Kernel Func depends on reduction output",
+                        ));
+                    }
+                    (A64ColFuncPhase::Column, elem_b, comp_a || comp_b)
+                } else if is_post_p(phase_a) || is_post_p(phase_b) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, elem_b, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, elem_b, false)
+                }
+            }
+            Opcode::CmpLtU => {
+                if is_post_p(phase_a) || is_post_p(phase_b) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, ElemType::BoolMask, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, ElemType::BoolMask, false)
+                }
+            }
+            Opcode::Rem
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::ShrU
+            | Opcode::ShrS => {
+                if is_post_p(phase_a) || is_post_p(phase_b) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, elem_a, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, elem_a, false)
+                }
+            }
+            Opcode::MaskNot => {
+                if is_post_p(phase_a) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, ElemType::BoolMask, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, ElemType::BoolMask, false)
+                }
+            }
+            Opcode::Cast => {
+                let dst_el = frame.type_lane.elem;
+                if is_post_p(phase_a) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, dst_el, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, dst_el, false)
+                }
+            }
+            Opcode::AssertContract => {
+                if phase_a == Some(A64ColFuncPhase::Column) {
+                    return Err(AotError::UnsupportedGraph(
+                        "AssertContract on a column in Columnar Kernel Func",
+                    ));
+                }
+                if is_post_p(phase_a) {
+                    post_reduce_nodes.push(idx);
+                    (A64ColFuncPhase::PostReduceScalar, elem_a, false)
+                } else {
+                    pre_loop_nodes.push(idx);
+                    (A64ColFuncPhase::PreLoopScalar, elem_a, false)
+                }
+            }
+            _ => {
+                return Err(AotError::UnsupportedGraph(
+                    "unsupported opcode inside AArch64 Columnar Kernel Func",
+                ));
+            }
+        };
+
+        if let Some(p) = phases.get_mut(idx) {
+            *p = phase;
+        }
+        if let Some(e) = elems.get_mut(idx) {
+            *e = elem;
+        }
+        if let Some(c) = is_compacted.get_mut(idx) {
+            *c = compacted;
+        }
+    }
+
+    if region_slots.is_empty() {
+        return Err(AotError::UnsupportedGraph(
+            "Columnar Kernel Func has no RegionColumn or RegionColumnStore",
+        ));
+    }
+
+    let mut eval_in_loop = vec![false; node_count];
+    let mut used_as_col_scalar = vec![false; node_count];
+    for spec in &reductions {
+        if let Some(s) = eval_in_loop.get_mut(spec.reduce_input_idx) {
+            *s = true;
+        }
+    }
+    for &st in &store_nodes {
+        if let Some(s) = eval_in_loop.get_mut(st) {
+            *s = true;
+        }
+    }
+    if let Some(m) = filter_mask_node {
+        if let Some(s) = eval_in_loop.get_mut(m) {
+            *s = true;
+        }
+    }
+    let mark_in =
+        |op_idx: usize,
+         phases: &[A64ColFuncPhase],
+         eval_in_loop: &mut [bool],
+         used_as_col_scalar: &mut [bool]| match phases.get(op_idx).copied() {
+            Some(A64ColFuncPhase::Column) => {
+                if let Some(s) = eval_in_loop.get_mut(op_idx) {
+                    *s = true;
+                }
+            }
+            Some(A64ColFuncPhase::PreLoopScalar) => {
+                if let Some(s) = used_as_col_scalar.get_mut(op_idx) {
+                    *s = true;
+                }
+            }
+            _ => {}
+        };
+    for idx in (0..node_count).rev() {
+        if !eval_in_loop.get(idx).copied().unwrap_or(false)
+            || phases.get(idx).copied() != Some(A64ColFuncPhase::Column)
+        {
+            continue;
+        }
+        let Some(frame) = unit_nodes.get(idx) else {
+            continue;
+        };
+        match frame.opcode {
+            Opcode::RegionColumn => {}
+            Opcode::RegionColumnStore => {
+                mark_in(
+                    frame.in_b as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+            }
+            Opcode::Abs
+            | Opcode::Sqrt
+            | Opcode::Floor
+            | Opcode::Ceil
+            | Opcode::Ln
+            | Opcode::Exp => {
+                mark_in(
+                    frame.in_a as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+            }
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Min
+            | Opcode::Max
+            | Opcode::CmpGt
+            | Opcode::CmpLt
+            | Opcode::CmpEq
+            | Opcode::MaskAnd
+            | Opcode::MaskOr
+            | Opcode::SelectZero
+            | Opcode::FilterCompact => {
+                mark_in(
+                    frame.in_a as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+                mark_in(
+                    frame.in_b as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+            }
+            Opcode::Fma => {
+                let (in_b, in_c) = frame.decode_fma_bc();
+                mark_in(
+                    frame.in_a as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+                mark_in(
+                    in_b as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+                mark_in(
+                    in_c as usize,
+                    &phases,
+                    &mut eval_in_loop,
+                    &mut used_as_col_scalar,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let simd_vectorized = filter_mask_node.is_none();
+    let raw_frame = 32usize
+        .saturating_add(node_count.saturating_mul(16))
+        .saturating_add(reductions.len().saturating_mul(64));
+    let frame_bytes = u32::try_from(raw_frame.div_ceil(16).saturating_mul(16))
+        .map_err(|_e| AotError::UnsupportedGraph("AArch64 Columnar Kernel Func frame overflow"))?;
+    let fn_frame_units = columnar_func_frame_units(node_count, total_red_count, has_any_ln_or_exp);
+    let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
+
+    // Prologue: budget check, save FP/LR + x19..x26 (5 pairs = 80B), allocate 16B-aligned frame, save args.
+    emit_a64_budget_sub_check(asm, budget_delta_u32, patches);
+    asm.stp_pre(X29_FP, X30_LR, SP, -16);
+    asm.mov_from_sp(X29_FP);
+    asm.stp_pre(X19, X20, SP, -16);
+    asm.stp_pre(X21, X22, SP, -16);
+    asm.stp_pre(X23, X24, SP, -16);
+    asm.stp_pre(X25, X26, SP, -16);
+    asm.sub_sp(frame_bytes);
+
+    let mut local_node_off: [Option<(u32, bool)>; 64] = [None; 64];
+    for i in 0..usize::from(sig.arity) {
+        if let Some(&arg_gpr) = A64_ARG_GPRS.get(i) {
+            let arg_off = (i as u32) * 8;
+            asm.str_x_uoff(arg_gpr, SP, arg_off);
+            if let Some(slot) = local_node_off.get_mut(i) {
+                *slot = Some((arg_off, false));
+            }
+        }
+    }
+
+    // 4. Evaluate `PreLoopScalar` nodes.
+    for &idx in &pre_loop_nodes {
+        let Some(frame) = unit_nodes.get(idx) else {
+            continue;
+        };
+        emit_a64_col_scalar_node(
+            asm,
+            frame,
+            idx,
+            &elems,
+            &used_as_col_scalar,
+            &mut local_node_off,
+            false,
+            patches,
+        )?;
+    }
+
+    // 5. Upfront runtime bounds check -> `x25 = N` (validated element count), else exit(71).
+    if len_key != CALL_ARG_SENTINEL {
+        asm.ldr_x_uoff(X25, SP, col_fn_node_off(usize::from(len_key)));
+        asm.cmp_imm(X25, 0);
+        asm.b_cond_insns(CC_GE, 4);
+        asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+        for &slot in &region_slots {
+            asm.ldr_x_uoff(X9, X28_META, sc_region_off(usize::from(slot), 8) as u32);
+            asm.cmp_x(X25, X9);
+            asm.b_cond_insns(CC_LS, 4);
+            asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+        }
+    } else {
+        let first_slot = region_slots.first().copied().unwrap_or(0);
+        asm.ldr_x_uoff(
+            X25,
+            X28_META,
+            sc_region_off(usize::from(first_slot), 8) as u32,
+        );
+        for &slot in region_slots.get(1..).unwrap_or(&[]) {
+            asm.ldr_x_uoff(X9, X28_META, sc_region_off(usize::from(slot), 8) as u32);
+            asm.cmp_x(X25, X9);
+            asm.b_cond_insns(CC_EQ, 4);
+            asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+        }
+    }
+
+    // 6. Broadcast `PreLoopScalar` nodes consumed by `Column` ops into both 64-bit lanes.
+    for &idx in &pre_loop_nodes {
+        if !used_as_col_scalar.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let off = col_fn_node_off(idx);
+        let el = elems.get(idx).copied().unwrap_or(ElemType::F64);
+        asm.ldr_x_uoff(X9, SP, off);
+        if el == ElemType::BoolMask {
+            asm.cmp_imm(X9, 0);
+            asm.csetm_x(X9, CC_NE);
+        }
+        asm.dup_v2d_x(0, X9);
+        asm.str_q_uoff(0, SP, off);
+    }
+
+    // 7. Preload up to 5 region base pointers into `x19..=x23`.
+    let mut slot_base_gpr: [Option<u8>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
+    for (k, &slot) in region_slots.iter().enumerate() {
+        if let (Some(&gpr), Some(entry)) = (
+            A64_COL_BASE_GPRS.get(k),
+            slot_base_gpr.get_mut(usize::from(slot)),
+        ) {
+            asm.ldr_x_uoff(gpr, X28_META, sc_region_off(usize::from(slot), 0) as u32);
+            *entry = Some(gpr);
+        }
+    }
+
+    // 8. Initialize loop index `x24 = 0`, active counter `x26 = 0`, and 8-lane reduction accumulators.
+    asm.movz(X24, 0, 0);
+    asm.movz(X26, 0, 0);
+    for (red_k, spec) in reductions.iter().enumerate() {
+        let init_bits = match spec.reduction {
+            AotReduction::Sum => 0.0_f64.to_bits(),
+            AotReduction::Max => f64::NEG_INFINITY.to_bits(),
+            AotReduction::Min => f64::INFINITY.to_bits(),
+        };
+        asm.mov_imm64(X9, init_bits);
+        asm.dup_v2d_x(0, X9);
+        for pair in 0..4u32 {
+            asm.str_q_uoff(0, SP, col_fn_red_acc_off(node_count, red_k, pair * 2));
+        }
+    }
+
+    // 9a. Primary 128-Bit `NEON` `v*.2d` Vector Loop (`2` elements per step).
+    if simd_vectorized {
+        let mut last_use = vec![0usize; node_count];
+        for (idx, frame) in unit_nodes.iter().enumerate() {
+            if !eval_in_loop.get(idx).copied().unwrap_or(false)
+                || phases.get(idx).copied() != Some(A64ColFuncPhase::Column)
+            {
+                continue;
+            }
+            match frame.opcode {
+                Opcode::RegionColumn => {}
+                Opcode::RegionColumnStore => {
+                    if let Some(lu) = last_use.get_mut(frame.in_b as usize) {
+                        *lu = idx;
+                    }
+                }
+                Opcode::Abs
+                | Opcode::Sqrt
+                | Opcode::Floor
+                | Opcode::Ceil
+                | Opcode::Ln
+                | Opcode::Exp => {
+                    if let Some(lu) = last_use.get_mut(frame.in_a as usize) {
+                        *lu = idx;
+                    }
+                }
+                Opcode::Add
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Min
+                | Opcode::Max
+                | Opcode::CmpGt
+                | Opcode::CmpLt
+                | Opcode::CmpEq
+                | Opcode::MaskAnd
+                | Opcode::MaskOr
+                | Opcode::SelectZero => {
+                    if let Some(lu) = last_use.get_mut(frame.in_a as usize) {
+                        *lu = idx;
+                    }
+                    if let Some(lu) = last_use.get_mut(frame.in_b as usize) {
+                        *lu = idx;
+                    }
+                }
+                Opcode::Fma => {
+                    let (in_b, in_c) = frame.decode_fma_bc();
+                    if let Some(lu) = last_use.get_mut(frame.in_a as usize) {
+                        *lu = idx;
+                    }
+                    if let Some(lu) = last_use.get_mut(in_b as usize) {
+                        *lu = idx;
+                    }
+                    if let Some(lu) = last_use.get_mut(in_c as usize) {
+                        *lu = idx;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for spec in &reductions {
+            if let Some(lu) = last_use.get_mut(spec.reduce_input_idx) {
+                *lu = node_count;
+            }
+        }
+
+        if reductions.len() == 1 {
+            asm.ldr_q_uoff(28, SP, col_fn_red_acc_off(node_count, 0, 0));
+            asm.ldr_q_uoff(29, SP, col_fn_red_acc_off(node_count, 0, 2));
+            asm.ldr_q_uoff(30, SP, col_fn_red_acc_off(node_count, 0, 4));
+            asm.ldr_q_uoff(31, SP, col_fn_red_acc_off(node_count, 0, 6));
+        }
+
+        let mut free_v_mask: u32 = A64_ALLOC_FP_MASK;
+        let mut node_v: Vec<Option<u8>> = vec![None; node_count];
+
+        let vec_loop_top = asm.pos();
+        asm.add_imm(X9, X24, 2);
+        asm.cmp_x(X9, X25);
+        let vec_exit_patch = asm.b_cond_placeholder(CC_HI);
+
+        for (idx, frame) in unit_nodes.iter().enumerate() {
+            if !eval_in_loop.get(idx).copied().unwrap_or(false)
+                || phases.get(idx).copied() != Some(A64ColFuncPhase::Column)
+            {
+                continue;
+            }
+            let a = frame.in_a as usize;
+            let b = frame.in_b as usize;
+            let off = col_fn_node_off(idx);
+            let off_a = col_fn_node_off(a);
+            let off_b = col_fn_node_off(b);
+
+            match frame.opcode {
+                Opcode::RegionColumn => {
+                    let slot = a;
+                    let base_gpr = if let Some(g) = slot_base_gpr.get(slot).copied().flatten() {
+                        g
+                    } else {
+                        asm.ldr_x_uoff(X9, X28_META, sc_region_off(slot, 0) as u32);
+                        X9
+                    };
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if elems.get(idx).copied() == Some(ElemType::BoolMask) {
+                        // Load 2 `BoolMask` bytes and expand each to `0` or `0xFFFF_FFFF_FFFF_FFFF`.
+                        asm.ldrh_reg(X10, base_gpr, X24);
+                        asm.and_low_bits(X11, X10, 8);
+                        asm.cmp_imm(X11, 0);
+                        asm.csetm_x(X11, CC_NE);
+                        asm.ins_vd_x(dst, 0, X11);
+                        asm.lsr_imm(X10, X10, 8);
+                        asm.cmp_imm(X10, 0);
+                        asm.csetm_x(X10, CC_NE);
+                        asm.ins_vd_x(dst, 1, X10);
+                    } else {
+                        asm.add_x_lsl(X10, base_gpr, X24, 3);
+                        asm.ldr_q_uoff(dst, X10, 0);
+                    }
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::RegionColumnStore => {
+                    let (slot_raw, _) = frame.decode_in_a_u16_pair();
+                    let slot = slot_raw as usize;
+                    let rv = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_b);
+                        0
+                    };
+                    neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    let base_gpr = if let Some(g) = slot_base_gpr.get(slot).copied().flatten() {
+                        g
+                    } else {
+                        asm.ldr_x_uoff(X9, X28_META, sc_region_off(slot, 0) as u32);
+                        X9
+                    };
+                    if elems.get(idx).copied() == Some(ElemType::BoolMask) {
+                        asm.umov_x_vd(X10, rv, 0);
+                        asm.cmp_imm(X10, 0);
+                        asm.cset_x(X10, CC_NE);
+                        asm.umov_x_vd(X11, rv, 1);
+                        asm.cmp_imm(X11, 0);
+                        asm.cset_x(X11, CC_NE);
+                        asm.orr_x_lsl(X10, X10, X11, 8);
+                        asm.strh_reg(X10, base_gpr, X24);
+                    } else {
+                        asm.add_x_lsl(X10, base_gpr, X24, 3);
+                        asm.str_q_uoff(rv, X10, 0);
+                    }
+                }
+                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div => {
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else if b == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, off_b);
+                        1
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b != a {
+                        neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    match frame.opcode {
+                        Opcode::Add => asm.fadd_v2d(dst, ra, rb),
+                        Opcode::Sub => asm.fsub_v2d(dst, ra, rb),
+                        Opcode::Mul => asm.fmul_v2d(dst, ra, rb),
+                        _ => asm.fdiv_v2d(dst, ra, rb),
+                    }
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::Min | Opcode::Max => {
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else if b == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, off_b);
+                        1
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b != a {
+                        neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if frame.opcode == Opcode::Min {
+                        asm.fcmgt_v2d(2, rb, ra);
+                    } else {
+                        asm.fcmgt_v2d(2, ra, rb);
+                    }
+                    asm.bsl_v16b(2, ra, rb);
+                    if dst == 0 {
+                        asm.str_q_uoff(2, SP, off);
+                    } else {
+                        asm.mov_v16b(dst, 2);
+                    }
+                }
+                Opcode::Fma => {
+                    let (in_b, in_c) = frame.decode_fma_bc();
+                    let b_idx = in_b as usize;
+                    let c_idx = in_c as usize;
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b_idx).copied().flatten() {
+                        r
+                    } else if b_idx == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, col_fn_node_off(b_idx));
+                        1
+                    };
+                    let rc = if let Some(r) = node_v.get(c_idx).copied().flatten() {
+                        r
+                    } else if c_idx == a {
+                        ra
+                    } else if c_idx == b_idx {
+                        rb
+                    } else {
+                        asm.ldr_q_uoff(2, SP, col_fn_node_off(c_idx));
+                        2
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b_idx != a {
+                        neon_free_if_dying(b_idx, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    if c_idx != a && c_idx != b_idx {
+                        neon_free_if_dying(c_idx, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if dst == rc && dst != 0 {
+                        asm.fmla_v2d(dst, ra, rb);
+                    } else if dst != 0 && dst != ra && dst != rb {
+                        asm.mov_v16b(dst, rc);
+                        asm.fmla_v2d(dst, ra, rb);
+                    } else {
+                        asm.mov_v16b(3, rc);
+                        asm.fmla_v2d(3, ra, rb);
+                        if dst == 0 {
+                            asm.str_q_uoff(3, SP, off);
+                        } else {
+                            asm.mov_v16b(dst, 3);
+                        }
+                    }
+                }
+                Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq => {
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else if b == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, off_b);
+                        1
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b != a {
+                        neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    match frame.opcode {
+                        Opcode::CmpGt => asm.fcmgt_v2d(dst, ra, rb),
+                        Opcode::CmpLt => asm.fcmgt_v2d(dst, rb, ra),
+                        _ => asm.fcmeq_v2d(dst, ra, rb),
+                    }
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::SelectZero | Opcode::MaskAnd | Opcode::MaskOr => {
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    let rb = if let Some(r) = node_v.get(b).copied().flatten() {
+                        r
+                    } else if b == a {
+                        ra
+                    } else {
+                        asm.ldr_q_uoff(1, SP, off_b);
+                        1
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    if b != a {
+                        neon_free_if_dying(b, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    }
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if frame.opcode == Opcode::MaskOr {
+                        asm.orr_v16b(dst, ra, rb);
+                    } else {
+                        asm.and_v16b(dst, ra, rb);
+                    }
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::Abs | Opcode::Sqrt | Opcode::Floor | Opcode::Ceil => {
+                    let ra = if let Some(r) = node_v.get(a).copied().flatten() {
+                        r
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                        0
+                    };
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    match frame.opcode {
+                        Opcode::Abs => asm.fabs_v2d(dst, ra),
+                        Opcode::Sqrt => asm.fsqrt_v2d(dst, ra),
+                        Opcode::Floor => asm.frintm_v2d(dst, ra),
+                        _ => asm.frintp_v2d(dst, ra),
+                    }
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    }
+                }
+                Opcode::Ln | Opcode::Exp => {
+                    if let Some(ra) = node_v.get(a).copied().flatten() {
+                        asm.mov_v16b(0, ra);
+                    } else {
+                        asm.ldr_q_uoff(0, SP, off_a);
+                    }
+                    neon_free_if_dying(a, idx, &last_use, &mut free_v_mask, &mut node_v);
+                    let bl_pos = asm.bl_placeholder();
+                    patches.stub_patches.push((
+                        bl_pos,
+                        if frame.opcode == Opcode::Ln {
+                            A64StubKind::NeonLn
+                        } else {
+                            A64StubKind::NeonExp
+                        },
+                        false,
+                    ));
+                    let dst = neon_alloc_v_slot(idx, &mut free_v_mask, &mut node_v);
+                    if dst == 0 {
+                        asm.str_q_uoff(0, SP, off);
+                    } else {
+                        asm.mov_v16b(dst, 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let [spec] = reductions.as_slice() {
+            let r_in = if let Some(r) = node_v.get(spec.reduce_input_idx).copied().flatten() {
+                r
+            } else {
+                asm.ldr_q_uoff(0, SP, col_fn_node_off(spec.reduce_input_idx));
+                0
+            };
+            match spec.reduction {
+                AotReduction::Sum => {
+                    asm.and_low_bits(X9, X26, 2);
+                    asm.cmp_imm(X9, 1);
+                    let p_eq1 = asm.b_cond_placeholder(CC_EQ);
+                    let p_hi1 = asm.b_cond_placeholder(CC_HI);
+                    asm.fadd_v2d(28, 28, r_in);
+                    let p_done0 = asm.b_placeholder();
+                    let pos1 = asm.pos();
+                    asm.patch_b_cond(p_eq1, pos1)?;
+                    asm.fadd_v2d(29, 29, r_in);
+                    let p_done1 = asm.b_placeholder();
+                    let pos_hi = asm.pos();
+                    asm.patch_b_cond(p_hi1, pos_hi)?;
+                    asm.cmp_imm(X9, 2);
+                    let p_eq3 = asm.b_cond_placeholder(CC_NE);
+                    asm.fadd_v2d(30, 30, r_in);
+                    let p_done2 = asm.b_placeholder();
+                    let pos3 = asm.pos();
+                    asm.patch_b_cond(p_eq3, pos3)?;
+                    asm.fadd_v2d(31, 31, r_in);
+                    let pos_done = asm.pos();
+                    asm.patch_b(p_done0, pos_done)?;
+                    asm.patch_b(p_done1, pos_done)?;
+                    asm.patch_b(p_done2, pos_done)?;
+                    asm.add_imm(X26, X26, 1);
+                }
+                AotReduction::Max => {
+                    asm.fmaxnm_v2d(28, 28, r_in);
+                    asm.add_imm(X26, X26, 1);
+                }
+                AotReduction::Min => {
+                    asm.fminnm_v2d(28, 28, r_in);
+                    asm.add_imm(X26, X26, 1);
+                }
+            }
+        } else if !reductions.is_empty() {
+            for spec in &reductions {
+                if let Some(r) = node_v.get(spec.reduce_input_idx).copied().flatten() {
+                    asm.str_q_uoff(r, SP, col_fn_node_off(spec.reduce_input_idx));
+                }
+            }
+            asm.and_low_bits(X9, X26, 2);
+            asm.lsl_imm(X9, X9, 4);
+            asm.add_imm(X26, X26, 1);
+            for (red_k, spec) in reductions.iter().enumerate() {
+                let off_in = col_fn_node_off(spec.reduce_input_idx);
+                let acc0 = col_fn_red_acc_off(node_count, red_k, 0);
+                asm.ldr_q_uoff(0, SP, off_in);
+                match spec.reduction {
+                    AotReduction::Sum => {
+                        asm.addr_uoff(X10, SP, acc0);
+                        asm.add_x(X10, X10, X9);
+                        asm.ldr_q_uoff(1, X10, 0);
+                        asm.fadd_v2d(1, 1, 0);
+                        asm.str_q_uoff(1, X10, 0);
+                    }
+                    AotReduction::Max => {
+                        asm.ldr_q_uoff(1, SP, acc0);
+                        asm.fmaxnm_v2d(1, 1, 0);
+                        asm.str_q_uoff(1, SP, acc0);
+                    }
+                    AotReduction::Min => {
+                        asm.ldr_q_uoff(1, SP, acc0);
+                        asm.fminnm_v2d(1, 1, 0);
+                        asm.str_q_uoff(1, SP, acc0);
+                    }
+                }
+            }
+        }
+
+        asm.add_imm(X24, X24, 2);
+        asm.b_to(vec_loop_top)?;
+
+        let vec_exit_pos = asm.pos();
+        asm.patch_b_cond(vec_exit_patch, vec_exit_pos)?;
+
+        if reductions.len() == 1 {
+            asm.str_q_uoff(28, SP, col_fn_red_acc_off(node_count, 0, 0));
+            if reductions.first().map(|s| s.reduction) == Some(AotReduction::Sum) {
+                asm.str_q_uoff(29, SP, col_fn_red_acc_off(node_count, 0, 2));
+                asm.str_q_uoff(30, SP, col_fn_red_acc_off(node_count, 0, 4));
+                asm.str_q_uoff(31, SP, col_fn_red_acc_off(node_count, 0, 6));
+            }
+        }
+        if !reductions.is_empty() {
+            asm.lsl_imm(X26, X26, 1);
+        }
+    }
+
+    // 9b. Scalar Cleanup / `FilterCompact` Loop (`x24 .. x25`).
+    let scalar_top = asm.pos();
+    asm.cmp_x(X24, X25);
+    let scalar_exit_patch = asm.b_cond_placeholder(CC_HS);
+
+    for (idx, frame) in unit_nodes.iter().enumerate() {
+        if !eval_in_loop.get(idx).copied().unwrap_or(false)
+            || phases.get(idx).copied() != Some(A64ColFuncPhase::Column)
+        {
+            continue;
+        }
+        let off = col_fn_node_off(idx);
+        let off_a = col_fn_node_off(frame.in_a as usize);
+        let off_b = col_fn_node_off(frame.in_b as usize);
+        match frame.opcode {
+            Opcode::RegionColumn => {
+                let slot = frame.in_a as usize;
+                let base_gpr = if let Some(g) = slot_base_gpr.get(slot).copied().flatten() {
+                    g
+                } else {
+                    asm.ldr_x_uoff(X9, X28_META, sc_region_off(slot, 0) as u32);
+                    X9
+                };
+                if elems.get(idx).copied() == Some(ElemType::BoolMask) {
+                    asm.ldrb_reg(X10, base_gpr, X24);
+                    asm.cmp_imm(X10, 0);
+                    asm.csetm_x(X10, CC_NE);
+                    asm.str_x_uoff(X10, SP, off);
+                } else {
+                    asm.ldr_d_reg_lsl3(0, base_gpr, X24);
+                    asm.str_d_uoff(0, SP, off);
+                }
+            }
+            Opcode::RegionColumnStore => {
+                let (slot_raw, _) = frame.decode_in_a_u16_pair();
+                let slot = slot_raw as usize;
+                let base_gpr = if let Some(g) = slot_base_gpr.get(slot).copied().flatten() {
+                    g
+                } else {
+                    asm.ldr_x_uoff(X9, X28_META, sc_region_off(slot, 0) as u32);
+                    X9
+                };
+                if elems.get(idx).copied() == Some(ElemType::BoolMask) {
+                    asm.ldr_x_uoff(X10, SP, off_b);
+                    asm.cmp_imm(X10, 0);
+                    asm.cset_x(X10, CC_NE);
+                    asm.strb_reg(X10, base_gpr, X24);
+                } else {
+                    asm.ldr_d_uoff(0, SP, off_b);
+                    asm.str_d_reg_lsl3(0, base_gpr, X24);
+                }
+            }
+            Opcode::FilterCompact => {
+                asm.ldr_d_uoff(0, SP, off_b);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Min | Opcode::Max => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, off_b);
+                match frame.opcode {
+                    Opcode::Add => asm.fadd_d(0, 0, 1),
+                    Opcode::Sub => asm.fsub_d(0, 0, 1),
+                    Opcode::Mul => asm.fmul_d(0, 0, 1),
+                    Opcode::Div => asm.fdiv_d(0, 0, 1),
+                    Opcode::Min => asm.fmin_tier0_d(0, 0, 1),
+                    _ => asm.fmax_tier0_d(0, 0, 1),
+                }
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Fma => {
+                let (in_b, in_c) = frame.decode_fma_bc();
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, col_fn_node_off(in_b as usize));
+                asm.ldr_d_uoff(2, SP, col_fn_node_off(in_c as usize));
+                asm.fmadd_d(0, 0, 1, 2);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.ldr_d_uoff(1, SP, off_b);
+                asm.fcmp_d(0, 1);
+                let cc = match frame.opcode {
+                    Opcode::CmpGt => CC_GT,
+                    Opcode::CmpLt => CC_MI,
+                    _ => CC_EQ,
+                };
+                asm.csetm_x(X9, cc);
+                asm.str_x_uoff(X9, SP, off);
+            }
+            Opcode::SelectZero | Opcode::MaskAnd => {
+                asm.ldr_x_uoff(X9, SP, off_a);
+                asm.ldr_x_uoff(X10, SP, off_b);
+                asm.and_x(X9, X9, X10);
+                asm.str_x_uoff(X9, SP, off);
+            }
+            Opcode::MaskOr => {
+                asm.ldr_x_uoff(X9, SP, off_a);
+                asm.ldr_x_uoff(X10, SP, off_b);
+                asm.orr_x(X9, X9, X10);
+                asm.str_x_uoff(X9, SP, off);
+            }
+            Opcode::Abs => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.fabs_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Sqrt => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.fsqrt_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Floor => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.frintm_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Ceil => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.frintp_d(0, 0);
+                asm.str_d_uoff(0, SP, off);
+            }
+            Opcode::Ln | Opcode::Exp => {
+                asm.ldr_d_uoff(0, SP, off_a);
+                asm.dup_v2d_lane0(0, 0);
+                let bl_pos = asm.bl_placeholder();
+                patches.stub_patches.push((
+                    bl_pos,
+                    if frame.opcode == Opcode::Ln {
+                        A64StubKind::NeonLn
+                    } else {
+                        A64StubKind::NeonExp
+                    },
+                    false,
+                ));
+                asm.str_d_uoff(0, SP, off);
+            }
+            _ => {}
+        }
+    }
+
+    if !reductions.is_empty() {
+        let emit_scalar_accum = |out: &mut Arm64Asm, red_k: usize, spec: A64ColFuncReduction| {
+            let off_in = col_fn_node_off(spec.reduce_input_idx);
+            let acc0 = col_fn_red_acc_off(node_count, red_k, 0);
+            let acc4 = col_fn_red_acc_off(node_count, red_k, 4);
+            out.ldr_d_uoff(1, SP, off_in);
+            match spec.reduction {
+                AotReduction::Sum => {
+                    out.addr_uoff(X10, SP, acc0);
+                    out.ldr_d_reg_lsl3(0, X10, X9);
+                    out.fadd_d(0, 0, 1);
+                    out.str_d_reg_lsl3(0, X10, X9);
+                }
+                AotReduction::Max => {
+                    out.ldr_d_uoff(0, SP, acc4);
+                    out.fmaxnm_d(0, 0, 1);
+                    out.str_d_uoff(0, SP, acc4);
+                }
+                AotReduction::Min => {
+                    out.ldr_d_uoff(0, SP, acc4);
+                    out.fminnm_d(0, 0, 1);
+                    out.str_d_uoff(0, SP, acc4);
+                }
+            }
+        };
+
+        if let Some(mask_idx) = filter_mask_node {
+            if reductions.iter().any(|r| !r.is_compacted) {
+                asm.and_low_bits(X9, X24, 3);
+                for (red_k, &spec) in reductions.iter().enumerate() {
+                    if !spec.is_compacted {
+                        emit_scalar_accum(asm, red_k, spec);
+                    }
+                }
+            }
+            if reductions.iter().any(|r| r.is_compacted) {
+                asm.ldr_x_uoff(X9, SP, col_fn_node_off(mask_idx));
+                let skip_patch = asm.cbz_placeholder(X9);
+                asm.and_low_bits(X9, X26, 3);
+                asm.add_imm(X26, X26, 1);
+                for (red_k, &spec) in reductions.iter().enumerate() {
+                    if spec.is_compacted {
+                        emit_scalar_accum(asm, red_k, spec);
+                    }
+                }
+                let after = asm.pos();
+                asm.patch_b_cond(skip_patch, after)?;
+            }
+        } else {
+            asm.and_low_bits(X9, X26, 3);
+            asm.add_imm(X26, X26, 1);
+            for (red_k, &spec) in reductions.iter().enumerate() {
+                emit_scalar_accum(asm, red_k, spec);
+            }
+        }
+    }
+
+    asm.add_imm(X24, X24, 1);
+    asm.b_to(scalar_top)?;
+
+    let scalar_exit_pos = asm.pos();
+    asm.patch_b_cond(scalar_exit_patch, scalar_exit_pos)?;
+
+    // 10. Post-loop horizontal fold matching `stencil_reduce_sum_f64x8` BIT-FOR-BIT.
+    for (red_k, spec) in reductions.iter().enumerate() {
+        match spec.reduction {
+            AotReduction::Sum => {
+                asm.ldr_q_uoff(0, SP, col_fn_red_acc_off(node_count, red_k, 0));
+                asm.ldr_q_uoff(1, SP, col_fn_red_acc_off(node_count, red_k, 2));
+                asm.ldr_q_uoff(2, SP, col_fn_red_acc_off(node_count, red_k, 4));
+                asm.ldr_q_uoff(3, SP, col_fn_red_acc_off(node_count, red_k, 6));
+                asm.faddp_d_v2d(0, 0);
+                asm.faddp_d_v2d(1, 1);
+                asm.fadd_d(0, 0, 1);
+                asm.faddp_d_v2d(1, 2);
+                asm.fadd_d(0, 0, 1);
+                asm.faddp_d_v2d(1, 3);
+                asm.fadd_d(0, 0, 1);
+            }
+            AotReduction::Max => {
+                asm.ldr_q_uoff(1, SP, col_fn_red_acc_off(node_count, red_k, 0));
+                asm.fmaxnmp_d_v2d(1, 1);
+                asm.ldr_d_uoff(0, SP, col_fn_red_acc_off(node_count, red_k, 4));
+                asm.fmaxnm_d(0, 0, 1);
+            }
+            AotReduction::Min => {
+                asm.ldr_q_uoff(1, SP, col_fn_red_acc_off(node_count, red_k, 0));
+                asm.fminnmp_d_v2d(1, 1);
+                asm.ldr_d_uoff(0, SP, col_fn_red_acc_off(node_count, red_k, 4));
+                asm.fminnm_d(0, 0, 1);
+            }
+        }
+        asm.str_d_uoff(0, SP, col_fn_node_off(spec.reduce_idx));
+    }
+
+    // 11. Post-reduction scalar epilogue nodes.
+    for &idx in &post_reduce_nodes {
+        let Some(frame) = unit_nodes.get(idx) else {
+            continue;
+        };
+        emit_a64_col_scalar_node(
+            asm,
+            frame,
+            idx,
+            &elems,
+            &used_as_col_scalar,
+            &mut local_node_off,
+            true,
+            patches,
+        )?;
+    }
+
+    // 12. Epilogue: load return value in `x0`, restore stack & callee-saved GPRs, restore `x27`, `ret`.
+    if sig.ret_elem.is_some() {
+        if let Some(ret_idx) = return_node {
+            asm.ldr_x_uoff(X0, SP, col_fn_node_off(ret_idx));
+            if elems.get(ret_idx).copied() == Some(ElemType::BoolMask)
+                && used_as_col_scalar.get(ret_idx).copied().unwrap_or(false)
+            {
+                asm.cmp_imm(X0, 0);
+                asm.cset_x(X0, CC_NE);
+            }
+        }
+    }
+    asm.add_sp(frame_bytes);
+    asm.ldp_post(X25, X26, SP, 16);
+    asm.ldp_post(X23, X24, SP, 16);
+    asm.ldp_post(X21, X22, SP, 16);
+    asm.ldp_post(X19, X20, SP, 16);
+    asm.ldp_post(X29_FP, X30_LR, SP, 16);
+    asm.mov_imm64(X16, u64::from(budget_delta_u32));
+    asm.add_x(X27_BUDGET, X27_BUDGET, X16);
+    asm.ret();
+
+    Ok(simd_vectorized)
+}
+
+// =========================================================================
+// Structured Program Compiler Entry (`compile_aarch64_structured`)
+// =========================================================================
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass AArch64 structured/function/bridged ELF64 compiler with PF_R rodata"
+)]
+fn compile_aarch64_structured(
+    program: &RulProgram,
+    summary: &VerifiedSummary,
+    verify_ns: u64,
+    t_cg: Instant,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    if !program.arenas.is_empty() {
+        return Err(AotError::UnsupportedGraph(
+            "structured control-flow AOT requires scalar-only programs without columnar arenas",
+        ));
+    }
+    let scan = ScProgramFlags::scan_program(program)?;
+    let flags = scan.flags;
+    // Fail closed on v0.7–v0.9 OS syscalls, MPMC channels, tasks, and dynamic FFI until Slice 2.
+    if flags.has_any_sys_op
+        || flags.has_any_chan_op
+        || flags.has_any_task_op
+        || flags.has_any_ffi_op
+    {
+        return Err(AotError::UnsupportedGraph(
+            "AArch64 Slice 1 does not yet support v0.7-v0.9 Sys*/Chan*/Task*/Ffi* opcodes",
+        ));
+    }
+    if !flags.func_mode && program.nodes.len() > 65_536 {
+        return Err(AotError::UnsupportedGraph(
+            "structured control-flow AOT exceeds 65,536-node stack frame limit",
+        ));
+    }
+    if program.nodes.get(program.output_node as usize).is_none() {
+        return Err(AotError::UnsupportedGraph("invalid output node index"));
+    }
+    if summary.output_shape != ValueShape::Scalar {
+        return Err(AotError::UnsupportedGraph(
+            "structured control-flow AOT requires scalar output_node",
+        ));
+    }
+
+    let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
+    let mut has_any_region = false;
+    let mut output_region_slot: Option<usize> = None;
+    let mut func_sigs_raw: Vec<FuncSigInfo> = Vec::new();
+    let mut raw_const_segs: Vec<(usize, AotConstSeg)> = Vec::new();
+    let mut raw_br_tables: Vec<(usize, AotBrTable)> = Vec::new();
+    let mut raw_call_tables: Vec<(usize, Vec<usize>)> = Vec::new();
+
+    for proof in &program.proofs {
+        match proof.rule_kind {
+            ProofRuleKind::RegionDecl => {
+                let Some((elem, role)) = ProofEntry::decode_region_decl_witness(proof.witness_node)
+                else {
+                    return Err(AotError::UnsupportedGraph("invalid RegionDecl witness"));
+                };
+                let slot = usize::from(proof.target_arena);
+                if let Some(entry) = regions.get_mut(slot) {
+                    *entry = Some(AotRegionDecl {
+                        min_len: u64::from(proof.bound_lo),
+                        max_len: u64::from(proof.bound_hi),
+                        elem,
+                        role,
+                    });
+                    has_any_region = true;
+                    if role == RegionRole::Output {
+                        output_region_slot = Some(slot);
+                    }
+                }
+            }
+            ProofRuleKind::FuncSig => {
+                let sig = proof
+                    .decode_func_sig()
+                    .ok_or(AotError::UnsupportedGraph("invalid FuncSig proof"))?;
+                func_sigs_raw.push(sig);
+            }
+            ProofRuleKind::ConstDataSeg => {
+                raw_const_segs.push((
+                    usize::from(proof.target_arena),
+                    AotConstSeg {
+                        offset: proof.bound_lo,
+                        len: proof.bound_hi,
+                    },
+                ));
+            }
+            ProofRuleKind::BrTableSpec => {
+                let lo = proof.bound_lo as usize;
+                let count = proof.bound_hi as usize;
+                let slice = program
+                    .const_data
+                    .get(lo..lo.saturating_add(count.saturating_mul(4)))
+                    .ok_or(AotError::UnsupportedGraph("BrTableSpec payload OOB"))?;
+                let mut case_depths = Vec::with_capacity(count);
+                for chunk in slice.as_chunks::<4>().0 {
+                    case_depths.push(u32::from_le_bytes(*chunk) as usize);
+                }
+                raw_br_tables.push((
+                    proof.witness_node as usize,
+                    AotBrTable {
+                        default_depth: usize::from(proof.target_arena),
+                        case_depths,
+                    },
+                ));
+            }
+            ProofRuleKind::CallTable => {
+                let lo = proof.bound_lo as usize;
+                let count = proof.bound_hi as usize;
+                let slice = program
+                    .const_data
+                    .get(lo..lo.saturating_add(count.saturating_mul(4)))
+                    .ok_or(AotError::UnsupportedGraph("CallTable payload OOB"))?;
+                let mut func_ids = Vec::with_capacity(count);
+                for chunk in slice.as_chunks::<4>().0 {
+                    func_ids.push(u32::from_le_bytes(*chunk) as usize);
+                }
+                raw_call_tables.push((usize::from(proof.target_arena), func_ids));
+            }
+            ProofRuleKind::ChanDecl => {
+                return Err(AotError::UnsupportedGraph(
+                    "AArch64 Slice 1 does not yet support v0.8 ChanDecl",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let func_count = func_sigs_raw.len();
+    let mut func_sigs: Vec<Option<FuncSigInfo>> = vec![None; func_count];
+    for sig in func_sigs_raw {
+        if let Some(slot) = func_sigs.get_mut(usize::from(sig.func_id)) {
+            *slot = Some(sig);
+        }
+    }
+    let mut const_segs = vec![AotConstSeg { offset: 0, len: 0 }; raw_const_segs.len()];
+    for (id, seg) in raw_const_segs {
+        if let Some(slot) = const_segs.get_mut(id) {
+            *slot = seg;
+        }
+    }
+    let mut br_tables = vec![
+        AotBrTable {
+            default_depth: 0,
+            case_depths: Vec::new(),
+        };
+        raw_br_tables.len()
+    ];
+    for (id, bt) in raw_br_tables {
+        if let Some(slot) = br_tables.get_mut(id) {
+            *slot = bt;
+        }
+    }
+    let dummy_sig = FuncSigInfo {
+        func_id: 0,
+        arity: 0,
+        params: [ElemType::I64; 4],
+        ret_elem: None,
+    };
+    let mut call_tables = vec![
+        AotCallTable {
+            sig: dummy_sig,
+            func_ids: Vec::new(),
+        };
+        raw_call_tables.len()
+    ];
+    for (id, func_ids) in raw_call_tables {
+        let rep_sig = func_ids
+            .first()
+            .and_then(|&fid| func_sigs.get(fid).copied().flatten())
+            .ok_or(AotError::UnsupportedGraph("CallTable missing FuncSig"))?;
+        if let Some(slot) = call_tables.get_mut(id) {
+            *slot = AotCallTable {
+                sig: rep_sig,
+                func_ids,
+            };
+        }
+    }
+
+    let tables = AotDispatchTables {
+        const_segs,
+        br_tables,
+        call_tables,
+        chans: [None; MAX_CHAN_SLOTS],
+        task_table_offset: 0,
+        has_task_table: false,
+        total_chan_bytes: 0,
+        ffi_meta: FfiMetadata {
+            libs: Vec::new(),
+            imports: Vec::new(),
+        },
+    };
+
+    let has_any_ln_or_exp = program
+        .nodes
+        .iter()
+        .any(|n| matches!(n.opcode, Opcode::Ln | Opcode::Exp));
+    let has_rodata = !program.const_data.is_empty()
+        || !tables.br_tables.is_empty()
+        || !tables.call_tables.is_empty()
+        || has_any_ln_or_exp;
+    let code_offset = if has_rodata {
+        ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
+    } else {
+        ELF_CODE_OFFSET
+    };
+
+    let mut asm = Arm64Asm::with_capacity(512 + program.nodes.len().saturating_mul(16));
+    let mut patches = A64PatchLists {
+        call_patches: Vec::new(),
+        call_table_patches: Vec::new(),
+        const_data_patches: Vec::new(),
+        stub_patches: Vec::new(),
+        br_tables: Vec::new(),
+    };
+    let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
+    let mut scratch = ScUnitScratch::new(flags);
+    let mut any_simd_vectorized = false;
+
+    if flags.func_mode {
+        // 1. Entry stub `_start`: map 4096-byte global region/metadata page in `x28`, save initial `sp`.
+        asm.mov_from_sp(X19);
+        asm.movz(X1, 4096, 0);
+        asm.sys_mmap_anon_x1();
+        asm.mov_x(X28_META, X0);
+        asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
+
+        // 2. Map private stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` guard page.
+        let stack_total_bytes = u64::from(MAX_STACK_UNITS)
+            .saturating_mul(8)
+            .saturating_add(4096);
+        asm.mov_imm64(X1, stack_total_bytes);
+        asm.sys_mmap_anon_x1();
+        asm.mov_x(X19, X0); // stack base
+                            // SYS_mprotect(base, 4096, PROT_NONE=0)
+        asm.movz(X1, 4096, 0);
+        asm.movz(X2, 0, 0);
+        asm.movz(X8, SYS_MPROTECT as u16, 0);
+        asm.svc0();
+        asm.cmn_imm(X0, 4095);
+        asm.b_cond_insns(CC_LO, 4);
+        asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+        // Switch `sp` and `fp` to top of private guarded stack (already 4096-byte -> 16-byte aligned!).
+        asm.mov_imm64(X9, stack_total_bytes);
+        asm.add_x(X19, X19, X9);
+        asm.mov_to_sp(X19);
+        asm.mov_x(X29_FP, X19);
+
+        if has_any_region {
+            emit_a64_region_startup(&mut asm, &regions)?;
+        }
+
+        // 3. Initialize packed remaining depth + stack-unit budget in `x27`.
+        let init_budget = (u64::from(MAX_CALL_DEPTH) << 22) | u64::from(MAX_STACK_UNITS);
+        asm.mov_imm64(X27_BUDGET, init_budget);
+
+        // 4. Call entry function (`func_count - 1`).
+        let entry_func_id = func_count
+            .checked_sub(1)
+            .ok_or(AotError::UnsupportedGraph("empty function table"))?;
+        let bl_entry = asm.bl_placeholder();
+        patches.call_patches.push((bl_entry, entry_func_id));
+
+        if let Some(out_slot) = output_region_slot {
+            asm.ldr_x_uoff(X9, X28_META, sc_region_off(out_slot, 0) as u32);
+            asm.ldr_x_uoff(X10, X28_META, sc_region_off(out_slot, 8) as u32);
+            asm.emit_write_all_stdout(X9, X10)?;
+            asm.sys_exit_group(0);
+        } else {
+            asm.str_x_uoff(X0, X28_META, SC_SCRATCH_IO_OFF as u32);
+            asm.addr_uoff(X9, X28_META, SC_SCRATCH_IO_OFF as u32);
+            asm.movz(X10, 8, 0);
+            asm.emit_write_all_stdout(X9, X10)?;
+            asm.sys_exit_group(0);
+        }
+
+        // 5. Emit each `Func..End` unit.
+        let mut covered_nodes = 0usize;
+        for &(func_id, fn_start, fn_end, is_columnar_kernel) in &scan.func_spans {
+            if fn_start != covered_nodes {
+                return Err(AotError::UnsupportedGraph(
+                    "expected Func header at top level of function program",
+                ));
+            }
+            let sig = func_sigs
+                .get(func_id)
+                .copied()
+                .flatten()
+                .ok_or(AotError::UnsupportedGraph("missing FuncSig in AOT"))?;
+            while (asm.pos() & 15) != 0 {
+                asm.nop();
+            }
+            if let Some(slot) = func_offsets.get_mut(func_id) {
+                *slot = Some(asm.pos());
+            }
+            let unit_slice = program
+                .nodes
+                .get(fn_start..=fn_end)
+                .ok_or(AotError::UnsupportedGraph("Func slice out of bounds"))?;
+            if is_columnar_kernel {
+                let used_neon = emit_sc_columnar_func_aarch64(
+                    &mut asm,
+                    unit_slice,
+                    &regions,
+                    sig,
+                    &mut patches,
+                )?;
+                if used_neon {
+                    any_simd_vectorized = true;
+                }
+            } else {
+                sc_emit_unit_aarch64(
+                    &mut asm,
+                    program,
+                    unit_slice,
+                    &regions,
+                    &func_sigs,
+                    &tables,
+                    Some(sig),
+                    output_region_slot,
+                    &mut patches,
+                    &mut scratch,
+                )?;
+            }
+            covered_nodes = fn_end + 1;
+        }
+        if covered_nodes != program.nodes.len() {
+            return Err(AotError::UnsupportedGraph(
+                "expected Func header at top level of function program",
+            ));
+        }
+    } else {
+        sc_emit_unit_aarch64(
+            &mut asm,
+            program,
+            &program.nodes,
+            &regions,
+            &func_sigs,
+            &tables,
+            None,
+            output_region_slot,
+            &mut patches,
+            &mut scratch,
+        )?;
+    }
+
+    // 6. Emit only the referenced out-of-line runtime stubs in `.text` and patch calls/branches.
+    let mut used_stubs = [false; A64_STUB_COUNT];
+    for &(_, kind, _) in &patches.stub_patches {
+        if let Some(u) = used_stubs.get_mut(kind as usize) {
+            *u = true;
+        }
+    }
+    let mut stub_offsets: [Option<usize>; A64_STUB_COUNT] = [None; A64_STUB_COUNT];
+    let mut math_adrp_patches: Vec<usize> = Vec::new();
+    let all_stubs = [
+        A64StubKind::RegionNew,
+        A64StubKind::RegionGrow,
+        A64StubKind::RegionFree,
+        A64StubKind::ExitOob71,
+        A64StubKind::NeonLn,
+        A64StubKind::NeonExp,
+        A64StubKind::StackOverflow75,
+    ];
+    for kind in all_stubs {
+        if !used_stubs.get(kind as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        let off = asm.pos();
+        if let Some(slot) = stub_offsets.get_mut(kind as usize) {
+            *slot = Some(off);
+        }
+        match kind {
+            A64StubKind::RegionNew => emit_a64_region_new_stub(&mut asm)?,
+            A64StubKind::RegionGrow => emit_a64_region_grow_stub(&mut asm)?,
+            A64StubKind::RegionFree => emit_a64_region_free_stub(&mut asm)?,
+            A64StubKind::ExitOob71 => asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32),
+            A64StubKind::NeonLn => math_adrp_patches.push(emit_neon_ln_subroutine(&mut asm)),
+            A64StubKind::NeonExp => math_adrp_patches.push(emit_neon_exp_subroutine(&mut asm)),
+            A64StubKind::StackOverflow75 => asm.sys_exit_group(AOT_EXIT_STACK_OVERFLOW as u32),
+        }
+    }
+
+    // Patch direct function calls and stub calls/branches inside `.text`.
+    for (patch_pos, target_id) in patches.call_patches {
+        let target_off = func_offsets
+            .get(target_id)
+            .copied()
+            .flatten()
+            .ok_or(AotError::UnsupportedGraph("unresolved AArch64 Call target"))?;
+        asm.patch_b(patch_pos, target_off)?;
+    }
+    for (patch_pos, kind, is_cond) in patches.stub_patches {
+        let target_off = stub_offsets.get(kind as usize).copied().flatten().ok_or(
+            AotError::UnsupportedGraph("unresolved AArch64 runtime stub"),
+        )?;
+        if is_cond {
+            asm.patch_b_cond(patch_pos, target_off)?;
+        } else {
+            asm.patch_b(patch_pos, target_off)?;
+        }
+    }
+
+    // 7. Assemble final static `ELF64` image with optional `PF_R` `rodata` segment.
+    let machine_code_bytes = asm.code.len();
+    let mut elf =
+        Vec::with_capacity(code_offset + machine_code_bytes + if has_rodata { 4096 } else { 0 });
+    elf.resize(code_offset, 0);
+    elf.extend_from_slice(&asm.code);
+
+    let rodata_segment =
+        if has_rodata {
+            let rodata_file_offset =
+                usize::try_from(align_up_4096(elf.len() as u64)).map_err(|_e| {
+                    AotError::UnsupportedGraph("AArch64 rodata offset exceeds address space")
+                })?;
+            elf.resize(rodata_file_offset, 0);
+            let mut rodata: Vec<u8> = Vec::with_capacity(
+                program.const_data.len()
+                    + tables.call_tables.len().saturating_mul(32)
+                    + patches.br_tables.len().saturating_mul(32)
+                    + if math_adrp_patches.is_empty() { 0 } else { 600 },
+            );
+
+            // 7a. Program `const_data` at offset 0 of `rodata`.
+            rodata.extend_from_slice(&program.const_data);
+            for (adrp_pos, seg_off) in patches.const_data_patches {
+                let target_file_pos = rodata_file_offset.saturating_add(seg_off as usize);
+                patch_adrp_add_in_buf(
+                    &mut elf,
+                    code_offset.saturating_add(adrp_pos),
+                    target_file_pos,
+                )?;
+            }
+
+            // 7b. `CallTable` i32 displacement tables (relative to table's own file position).
+            let mut call_table_file_offs = Vec::with_capacity(tables.call_tables.len());
+            for ct in &tables.call_tables {
+                while (rodata.len() & 3) != 0 {
+                    rodata.push(0);
+                }
+                let table_file_pos = rodata_file_offset.saturating_add(rodata.len());
+                call_table_file_offs.push(table_file_pos);
+                for &fid in &ct.func_ids {
+                    let target_code_off = func_offsets.get(fid).copied().flatten().ok_or(
+                        AotError::UnsupportedGraph("unresolved AArch64 CallTable target"),
+                    )?;
+                    let target_file_pos = code_offset.saturating_add(target_code_off);
+                    let rel = i32::try_from(
+                        i64::try_from(target_file_pos).unwrap_or(0)
+                            - i64::try_from(table_file_pos).unwrap_or(0),
+                    )
+                    .map_err(|_e| {
+                        AotError::UnsupportedGraph("CallTable displacement exceeds i32")
+                    })?;
+                    rodata.extend_from_slice(&rel.to_le_bytes());
+                }
+            }
+            for (adrp_pos, table_id) in patches.call_table_patches {
+                let table_file_pos = call_table_file_offs.get(table_id).copied().ok_or(
+                    AotError::UnsupportedGraph("unresolved AArch64 CallTable patch"),
+                )?;
+                patch_adrp_add_in_buf(
+                    &mut elf,
+                    code_offset.saturating_add(adrp_pos),
+                    table_file_pos,
+                )?;
+            }
+
+            // 7c. `BrTable` i32 displacement tables (relative to table's own file position).
+            for bt in patches.br_tables {
+                while (rodata.len() & 3) != 0 {
+                    rodata.push(0);
+                }
+                let table_file_pos = rodata_file_offset.saturating_add(rodata.len());
+                patch_adrp_add_in_buf(
+                    &mut elf,
+                    code_offset.saturating_add(bt.adrp_pos),
+                    table_file_pos,
+                )?;
+                for ent in bt.entries {
+                    let A64BrTableEntry::Resolved(target_code_off) = ent else {
+                        return Err(AotError::UnsupportedGraph(
+                            "unresolved AArch64 BrTable target",
+                        ));
+                    };
+                    let target_file_pos = code_offset.saturating_add(target_code_off);
+                    let rel = i32::try_from(
+                        i64::try_from(target_file_pos).unwrap_or(0)
+                            - i64::try_from(table_file_pos).unwrap_or(0),
+                    )
+                    .map_err(|_e| AotError::UnsupportedGraph("BrTable displacement exceeds i32"))?;
+                    rodata.extend_from_slice(&rel.to_le_bytes());
+                }
+            }
+
+            // 7d. Optional 16-byte-aligned NEON `Ln`/`Exp` math constant table.
+            if !math_adrp_patches.is_empty() {
+                let math_rel = append_math_const_table(&mut rodata);
+                let math_file_pos = rodata_file_offset.saturating_add(math_rel);
+                for adrp_pos in math_adrp_patches {
+                    patch_adrp_add_in_buf(
+                        &mut elf,
+                        code_offset.saturating_add(adrp_pos),
+                        math_file_pos,
+                    )?;
+                }
+            }
+
+            if rodata.is_empty() {
+                rodata.resize(16, 0);
+            }
+            let rodata_len = rodata.len() as u64;
+            elf.extend_from_slice(&rodata);
+            Some((rodata_file_offset as u64, rodata_len))
+        } else {
+            None
+        };
+
+    let mut hdr = Vec::with_capacity(code_offset);
+    write_aarch64_elf64_headers(&mut hdr, code_offset, machine_code_bytes, rodata_segment);
+    if let Some(dst) = elf.get_mut(..code_offset) {
+        dst.copy_from_slice(&hdr);
+    }
+
+    let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let report = AotCompileReport {
+        target: AotTarget::AArch64Linux,
+        elf_bytes: elf.len(),
+        machine_code_bytes,
+        simd_vectorized: any_simd_vectorized,
+        avx2_vectorized: false,
+        verify_ns,
+        codegen_ns,
+        total_compile_ns: verify_ns.saturating_add(codegen_ns),
+    };
+    Ok((elf, report))
+}
