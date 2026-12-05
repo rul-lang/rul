@@ -1,0 +1,20 @@
+cap TASK|DIVERGE
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
+proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 3 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 4 rule=func_region_effect func=0 slot=none pre=owned post=owned
+proof 5 rule=func_region_effect func=1 slot=0 pre=owned post=owned
+node $f0 = Func i64x1 a=0 b=0
+node $x = LocalGet i64x1 a=0 b=0
+node $c7 = ConstI64 i64x1 const_i64=7
+node $sq = Mul i64x1 a=$x b=$x
+node $r = Add i64x1 a=$sq b=$c7
+node $ef0 = End i64x1 a=$r b=1
+node $f1 = Func i64x1 a=1 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $xb = RegionLoad u8x1 a=0 b=$z
+node $xi = Cast i64x1 a=$xb b=0
+node $th = TaskSpawn i64x1 a=0 b=$xi c=none
+node $res = TaskJoin i64x1 a=$th b=0
+node $ef1 = End i64x1 a=$res b=1
+output $f1

@@ -1,0 +1,35 @@
+cap 0x0
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
+proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 3 rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof 4 rule=func_sig target=2 lo=1 hi=i64 witness=i64
+proof 5 rule=func_sig target=3 lo=0 hi=0 witness=i64
+proof 6 rule=func_region_effect func=0 slot=none pre=owned post=owned
+proof 7 rule=func_region_effect func=1 slot=none pre=owned post=owned
+proof 8 rule=func_region_effect func=2 slot=none pre=owned post=owned
+proof 9 rule=func_region_effect func=3 slot=0 pre=owned post=owned
+call_table 0 funcs=0,1,2
+node $f0 = Func i64x1 a=0 b=0
+node $x0 = LocalGet i64x1 a=0 b=0
+node $c10 = ConstI64 i64x1 const_i64=10
+node $r0 = Add i64x1 a=$x0 b=$c10
+node $e0 = End i64x1 a=$r0 b=1
+node $f1 = Func i64x1 a=1 b=0
+node $x1 = LocalGet i64x1 a=0 b=0
+node $c3 = ConstI64 i64x1 const_i64=3
+node $r1 = Mul i64x1 a=$x1 b=$c3
+node $e1 = End i64x1 a=$r1 b=1
+node $f2 = Func i64x1 a=2 b=0
+node $x2 = LocalGet i64x1 a=0 b=0
+node $r2 = Mul i64x1 a=$x2 b=$x2
+node $e2 = End i64x1 a=$r2 b=1
+node $f3 = Func i64x1 a=3 b=0
+node $i0 = ConstI64 i64x1 const_i64=0
+node $i1 = ConstI64 i64x1 const_i64=1
+node $ib = RegionLoad u8x1 a=0 b=$i0
+node $xb = RegionLoad u8x1 a=0 b=$i1
+node $idx = Cast i64x1 a=$ib b=0
+node $x = Cast i64x1 a=$xb b=0
+node $ans = CallIndirect i64x1 table=0 idx=$idx b=$x c=none
+node $e3 = End i64x1 a=$ans b=1
+output $f3

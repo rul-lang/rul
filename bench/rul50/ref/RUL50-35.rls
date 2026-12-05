@@ -1,0 +1,26 @@
+cap STDIO|FS_READ|DIVERGE
+proof 1 rule=region_decl target=0 lo=0 hi=512 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=4096 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $at = ConstI64 i64x1 const_i64=-100
+node $n512 = ConstI64 i64x1 const_i64=512
+node $n4096 = ConstI64 i64x1 const_i64=4096
+node $rn0 = RegionNew u8x1 a=0 b=$n512
+node $rn1 = RegionNew u8x1 a=1 b=$n4096
+node $plen = SysArgv i64x1 a=$z b=0 c=$z d=$n512
+node $ca = CallArg i64x1 a=$z b=$plen c=$z d=$z
+node $fd = SysOpenAt i64x1 a=$at b=0
+node $blk = Block i64x1 a=0 b=0
+node $lp = Loop i64x1 a=0 b=0
+node $nr = SysRead i64x1 a=$fd b=1 c=$z d=$n4096
+node $pos = CmpGt maskx1 a=$nr b=$z
+node $done = MaskNot maskx1 a=$pos b=0
+node $ex = BrIf i64x1 a=$done b=1
+node $w = SysWrite i64x1 a=$one b=1 c=$z d=$nr
+node $br = Br i64x1 a=0 b=0
+node $e1 = End i64x1 a=0 b=0
+node $e2 = End i64x1 a=0 b=0
+node $cl = SysClose i64x1 a=$fd b=0
+node $exit = SysExit i64x1 a=$z b=0
+output $z

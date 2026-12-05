@@ -1,0 +1,10 @@
+cap 0x0
+arena 0 len=8 lane=f64x8
+node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
+node $lo = ConstF64 f64x1 fg=1 pol=simd const=0.0
+node $hi = ConstF64 f64x1 fg=1 pol=simd const=100.0
+node $c1 = Max f64x8 fg=1 pol=simd a=$x b=$lo
+node $c2 = Min f64x8 fg=1 pol=simd a=$c1 b=$hi
+node $mx = ReduceMax f64x1 fg=1 pol=simd a=$c2 b=0
+node $o = AssertContract f64x1 fg=1 pol=simd a=$mx b=0
+output $o

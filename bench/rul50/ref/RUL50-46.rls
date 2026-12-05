@@ -1,0 +1,15 @@
+cap FFI
+proof 1 rule=region_decl target=0 lo=0 hi=256 witness=u8:input
+ffi 0 lib="libc.so.6" sym="memcmp" params=ptr_ro,ptr_ro,i64 ret=i64
+node $z = ConstI64 i64x1 const_i64=0
+node $n2 = ConstI64 i64x1 const_i64=2
+node $len = RegionLen i64x1 a=0 b=0
+node $half = Div i64x1 a=$len b=$n2
+node $ls = RegionLease u8x1 a=0 b=0
+node $b1 = FfiBuf i64x1 a=0 b=ptr_ro c=$z d=$half
+node $b2 = FfiBuf i64x1 a=0 b=ptr_ro c=$half d=$half
+node $cmp = FfiCall i64x1 a=0 b=$b1 c=$b2 d=$half
+node $el = RegionEndLease u8x1 a=0 b=0
+node $eq = CmpEq maskx1 a=$cmp b=$z
+node $res = Cast i64x1 a=$eq b=0
+output $res

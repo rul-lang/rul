@@ -1,0 +1,24 @@
+cap DIVERGE
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $ab = RegionLoad u8x1 a=0 b=$z
+node $bb = RegionLoad u8x1 a=0 b=$one
+node $ai = Cast i64x1 a=$ab b=0
+node $bi = Cast i64x1 a=$bb b=0
+node $sa = LocalSet i64x1 a=0 b=$ai
+node $sb = LocalSet i64x1 a=1 b=$bi
+node $blk = Block i64x1 a=0 b=0
+node $lp = Loop i64x1 a=0 b=0
+node $b = LocalGet i64x1 a=1 b=0
+node $bz = CmpEq maskx1 a=$b b=$z
+node $ex = BrIf i64x1 a=$bz b=1
+node $a = LocalGet i64x1 a=0 b=0
+node $r = Rem i64x1 a=$a b=$b
+node $sa2 = LocalSet i64x1 a=0 b=$b
+node $sb2 = LocalSet i64x1 a=1 b=$r
+node $br = Br i64x1 a=0 b=0
+node $e1 = End i64x1 a=0 b=0
+node $e2 = End i64x1 a=0 b=0
+node $res = LocalGet i64x1 a=0 b=0
+output $res

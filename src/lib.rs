@@ -57,9 +57,13 @@ mod v08_task_epoll_tests;
 #[cfg(test)]
 mod v09_diagnostics_tests;
 #[cfg(test)]
+mod v09_exit_tests;
+#[cfg(test)]
 mod v09_ffi_aot_tier0_tests;
 #[cfg(test)]
 mod v09_ffi_format_tests;
+#[cfg(test)]
+mod v09_rul50_tests;
 
 #[cfg(test)]
 mod tests {

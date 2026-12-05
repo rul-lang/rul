@@ -1,0 +1,10 @@
+cap FFI
+proof 1 rule=region_decl target=0 lo=0 hi=256 witness=u8:input
+ffi 0 lib="libc.so.6" sym="strlen" params=ptr_nul ret=i64
+node $z = ConstI64 i64x1 const_i64=0
+node $len = RegionLen i64x1 a=0 b=0
+node $ls = RegionLease u8x1 a=0 b=0
+node $buf = FfiBuf i64x1 a=0 b=ptr_nul c=$z d=$len
+node $res = FfiCall i64x1 a=0 b=$buf c=none d=none
+node $el = RegionEndLease u8x1 a=0 b=0
+output $res

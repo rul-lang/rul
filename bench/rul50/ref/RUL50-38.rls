@@ -1,0 +1,34 @@
+cap STDIO|NET
+proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=256 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=0 hi=256 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $n2 = ConstI64 i64x1 const_i64=2
+node $n4 = ConstI64 i64x1 const_i64=4
+node $n7 = ConstI64 i64x1 const_i64=7
+node $n16 = ConstI64 i64x1 const_i64=16
+node $n64 = ConstI64 i64x1 const_i64=64
+node $n127 = ConstI64 i64x1 const_i64=127
+node $n256 = ConstI64 i64x1 const_i64=256
+node $rn0 = RegionNew u8x1 a=0 b=$n64
+node $rn1 = RegionNew u8x1 a=1 b=$n256
+node $rn2 = RegionNew u8x1 a=2 b=$n256
+node $mlen = SysArgv i64x1 a=$z b=1 c=$z d=$n256
+node $fd = SysSocket i64x1 a=$n2 b=$n2 c=$z
+node $b2 = Cast u8x1 a=$n2 b=0
+node $b127 = Cast u8x1 a=$n127 b=0
+node $b1 = Cast u8x1 a=$one b=0
+node $sa0 = RegionStore u8x1 a=0 b=$z c=$b2
+node $sa4 = RegionStore u8x1 a=0 b=$n4 c=$b127
+node $sa7 = RegionStore u8x1 a=0 b=$n7 c=$b1
+node $bd = SysBind i64x1 a=$fd b=0 c=$z d=$n16
+node $gn = SysGetsockname i64x1 a=$fd b=0 c=$z d=$n16
+node $ca1 = CallArg i64x1 a=0 b=$z c=$n16
+node $sn = SysSendTo i64x1 a=$fd b=1 c=$z d=$mlen
+node $ca2 = CallArg i64x1 a=none b=none c=none
+node $rv = SysRecvFrom i64x1 a=$fd b=2 c=$z d=$n256
+node $w = SysWrite i64x1 a=$one b=2 c=$z d=$rv
+node $cl = SysClose i64x1 a=$fd b=0
+node $exit = SysExit i64x1 a=$z b=0
+output $z

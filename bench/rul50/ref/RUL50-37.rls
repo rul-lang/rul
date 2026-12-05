@@ -1,0 +1,41 @@
+cap STDIO|CLOCK
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $n2 = ConstI64 i64x1 const_i64=2
+node $n3 = ConstI64 i64x1 const_i64=3
+node $n4 = ConstI64 i64x1 const_i64=4
+node $rn = RegionNew u8x1 a=0 b=$n4
+node $t1 = SysClockGettime i64x1 a=$one b=0
+node $t2 = SysClockGettime i64x1 a=$one b=0
+node $gt0 = CmpGt maskx1 a=$t1 b=$z
+node $lt = CmpLt maskx1 a=$t2 b=$t1
+node $ge = MaskNot maskx1 a=$lt b=0
+node $ok = MaskAnd maskx1 a=$gt0 b=$ge
+node $co = ConstI64 i64x1 const_i64=111
+node $ck = ConstI64 i64x1 const_i64=107
+node $cnl = ConstI64 i64x1 const_i64=10
+node $cb = ConstI64 i64x1 const_i64=98
+node $ca = ConstI64 i64x1 const_i64=97
+node $cd = ConstI64 i64x1 const_i64=100
+node $if = If i64x1 a=$ok b=0
+node $bo = Cast u8x1 a=$co b=0
+node $bk = Cast u8x1 a=$ck b=0
+node $bn = Cast u8x1 a=$cnl b=0
+node $s0 = RegionStore u8x1 a=0 b=$z c=$bo
+node $s1 = RegionStore u8x1 a=0 b=$one c=$bk
+node $s2 = RegionStore u8x1 a=0 b=$n2 c=$bn
+node $w1 = SysWrite i64x1 a=$one b=0 c=$z d=$n3
+node $el = Else i64x1 a=0 b=0
+node $bb = Cast u8x1 a=$cb b=0
+node $ba = Cast u8x1 a=$ca b=0
+node $bd = Cast u8x1 a=$cd b=0
+node $bn2 = Cast u8x1 a=$cnl b=0
+node $t0 = RegionStore u8x1 a=0 b=$z c=$bb
+node $t1s = RegionStore u8x1 a=0 b=$one c=$ba
+node $t2s = RegionStore u8x1 a=0 b=$n2 c=$bd
+node $t3s = RegionStore u8x1 a=0 b=$n3 c=$bn2
+node $w2 = SysWrite i64x1 a=$one b=0 c=$z d=$n4
+node $eif = End i64x1 a=0 b=0
+node $exit = SysExit i64x1 a=$z b=0
+output $z

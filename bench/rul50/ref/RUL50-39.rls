@@ -1,0 +1,48 @@
+cap STDIO|NET|DIVERGE
+proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=256 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=0 hi=256 witness=u8:plain
+proof 4 rule=region_decl target=3 lo=0 hi=16 witness=i64:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $n2 = ConstI64 i64x1 const_i64=2
+node $n4 = ConstI64 i64x1 const_i64=4
+node $n7 = ConstI64 i64x1 const_i64=7
+node $n16 = ConstI64 i64x1 const_i64=16
+node $n64 = ConstI64 i64x1 const_i64=64
+node $n127 = ConstI64 i64x1 const_i64=127
+node $n256 = ConstI64 i64x1 const_i64=256
+node $to = ConstI64 i64x1 const_i64=2000
+node $rn0 = RegionNew u8x1 a=0 b=$n64
+node $rn1 = RegionNew u8x1 a=1 b=$n256
+node $rn2 = RegionNew u8x1 a=2 b=$n256
+node $rn3 = RegionNew i64x1 a=3 b=$n16
+node $mlen = SysArgv i64x1 a=$z b=1 c=$z d=$n256
+node $lfd = SysSocket i64x1 a=$n2 b=$one c=$z
+node $so = SysSetsockopt i64x1 a=$lfd b=$one c=$one
+node $b2 = Cast u8x1 a=$n2 b=0
+node $b127 = Cast u8x1 a=$n127 b=0
+node $b1 = Cast u8x1 a=$one b=0
+node $sa0 = RegionStore u8x1 a=0 b=$z c=$b2
+node $sa4 = RegionStore u8x1 a=0 b=$n4 c=$b127
+node $sa7 = RegionStore u8x1 a=0 b=$n7 c=$b1
+node $bd = SysBind i64x1 a=$lfd b=0 c=$z d=$n16
+node $li = SysListen i64x1 a=$lfd b=$n16
+node $gn = SysGetsockname i64x1 a=$lfd b=0 c=$z d=$n16
+node $cfd = SysSocket i64x1 a=$n2 b=$one c=$z
+node $cn = SysConnect i64x1 a=$cfd b=0 c=$z d=$n16
+node $sfd = SysAccept i64x1 a=$lfd b=none c=none d=$z
+node $ep = SysEpollCreate i64x1 a=$z b=0
+node $ca1 = CallArg i64x1 a=$one b=$one
+node $ec = SysEpollCtl i64x1 a=$ep b=$one c=$sfd
+node $sw = SysWrite i64x1 a=$cfd b=1 c=$z d=$mlen
+node $ca2 = CallArg i64x1 a=$n4 b=$to
+node $ew = SysEpollWait i64x1 a=$ep b=3 c=$z
+node $nr = SysRead i64x1 a=$sfd b=2 c=$z d=$n256
+node $out = SysWrite i64x1 a=$one b=2 c=$z d=$nr
+node $c1 = SysClose i64x1 a=$sfd b=0
+node $c2 = SysClose i64x1 a=$cfd b=0
+node $c3 = SysClose i64x1 a=$lfd b=0
+node $c4 = SysClose i64x1 a=$ep b=0
+node $exit = SysExit i64x1 a=$z b=0
+output $z
