@@ -897,7 +897,7 @@ pub fn compile_rl_to_executable(
     {
         let mut file = File::create(&tmp_path).map_err(AotError::Io)?;
         file.write_all(&elf_bytes).map_err(AotError::Io)?;
-        file.sync_all().map_err(AotError::Io)?;
+        file.flush().map_err(AotError::Io)?;
     }
     let perms = fs::Permissions::from_mode(0o755);
     fs::set_permissions(&tmp_path, perms).map_err(AotError::Io)?;
@@ -942,7 +942,7 @@ pub fn run_compiled_executable(
     let output = loop {
         match Command::new(exe_ref).arg(data_ref).output() {
             Ok(out) => break out,
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 32 => {
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }
@@ -996,7 +996,7 @@ pub fn run_compiled_structured_executable(
             .spawn()
         {
             Ok(child) => break child,
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 32 => {
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }
@@ -1118,7 +1118,7 @@ pub fn run_compiled_executable_with_io(
 
         match cmd.spawn() {
             Ok(child) => break child,
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 64 => {
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_micros(250));
             }

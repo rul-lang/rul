@@ -3866,7 +3866,7 @@ impl Tier0FfiBridge {
                 .spawn()
             {
                 Ok(c) => break c,
-                Err(e) if e.raw_os_error() == Some(26) && attempt < 32 => {
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
                     attempt += 1;
                     std::thread::sleep(Duration::from_micros(250));
                 }

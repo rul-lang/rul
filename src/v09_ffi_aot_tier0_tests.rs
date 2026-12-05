@@ -173,12 +173,22 @@ fn assert_bounds_trap_tier0_and_aot(
         "{tag}: expected AotError::GatherOutOfBounds, got {aot_struct:?}"
     );
     // Directly confirm the raw OS exit status is ISA trap code 71 with empty stdout.
-    let mut child = std::process::Command::new(&exe.0)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{tag}: spawn raw AOT binary failed: {e}"))?;
+    let mut attempt = 0u32;
+    let mut child = loop {
+        match std::process::Command::new(&exe.0)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            Err(e) => return Err(format!("{tag}: spawn raw AOT binary failed: {e}")),
+        }
+    };
     if let Some(mut child_in) = child.stdin.take() {
         use std::io::Write as _;
         let _ = child_in.write_all(stdin);
