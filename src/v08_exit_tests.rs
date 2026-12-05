@@ -1538,7 +1538,7 @@ fn test_v08_spec_opcode_catalog_consistency() -> Result<(), String> {
     let spec =
         fs::read_to_string(&spec_path).map_err(|e| format!("read {}: {e}", spec_path.display()))?;
 
-    // 1. Enumerate EVERY Opcode variant from 0x00..=0xFF and assert exact count == 103
+    // 1. Enumerate EVERY Opcode variant from 0x00..=0xFF and assert exact count == 105 (103 v0.8 + 2 v0.9 FFI)
     let mut opcodes: Vec<(u8, Opcode)> = Vec::new();
     for raw in 0u8..=u8::MAX {
         if let Ok(op) = Opcode::from_u8(raw) {
@@ -1547,8 +1547,8 @@ fn test_v08_spec_opcode_catalog_consistency() -> Result<(), String> {
     }
     assert_eq!(
         opcodes.len(),
-        103,
-        "expected exactly 103 opcodes in v0.8 ISA, found {}",
+        105,
+        "expected exactly 105 opcodes in v0.9 ISA (103 v0.8 + 2 v0.9 FFI), found {}",
         opcodes.len()
     );
 

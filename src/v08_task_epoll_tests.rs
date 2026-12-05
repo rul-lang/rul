@@ -193,8 +193,8 @@ fn test_v08_task_and_eventfd_verifier_linker_and_rls_roundtrip() -> Result<(), S
         .filter(|&b| Opcode::from_u8(b).is_ok())
         .count();
     assert_eq!(
-        valid_opcode_count, 103,
-        "v0.8 Milestone 4b ISA must have exactly 103 opcodes"
+        valid_opcode_count, 105,
+        "v0.9 ISA must have exactly 105 opcodes (103 v0.8 + 2 v0.9 FFI)"
     );
 
     // 2. Lossless `.rls <-> .rl` round-trip covering all 6 opcodes + 4-arg CallArg->TaskSpawn

@@ -16,10 +16,10 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::bytecode::{
-    ChanDeclInfo, ChanKind, FuncSigInfo, LinkDirection, LinkSymbolKind, NodeFrame, Opcode,
-    ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError, RulProgram,
-    CALL_ARG_SENTINEL, CAP_DIVERGE, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES, MAX_REGION_SLOTS,
-    MAX_SECTION_ITEMS,
+    ChanDeclInfo, ChanKind, FfiImport, FfiMetadata, FuncSigInfo, LinkDirection, LinkSymbolKind,
+    NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError,
+    RulProgram, CALL_ARG_SENTINEL, CAP_DIVERGE, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES,
+    MAX_FFI_IMPORTS, MAX_FFI_LIBS, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
 };
 use crate::verifier::{
     declared_region_mask, func_sig_matches, scan_chan_decls, scan_func_region_contracts,
@@ -82,6 +82,24 @@ pub enum LinkError {
         module_index: usize,
         /// Format decoding error.
         error: RulFormatError,
+    },
+    /// Input module contains malformed Section 5c (`ffi_meta`) metadata.
+    InvalidFfiMetadata {
+        /// Zero-based index of the offending input module.
+        module_index: usize,
+        /// Format decoding error.
+        error: RulFormatError,
+    },
+    /// Two input modules imported the same `(lib, sym)` foreign function with conflicting signatures.
+    ConflictingFfiImport {
+        /// Shared library SONAME.
+        lib: String,
+        /// Foreign C symbol identifier.
+        sym: String,
+        /// Module index of the first import declaration.
+        first_module: usize,
+        /// Module index of the conflicting import declaration.
+        second_module: usize,
     },
     /// Input module declares columnar `ArenaDescriptor`s (unsupported until the `v0.7` columnar bridge).
     UnsupportedColumnarModule {
@@ -224,6 +242,19 @@ impl fmt::Display for LinkError {
                 module_index,
                 error,
             } => write!(f, "module #{module_index} has invalid link_meta: {error}"),
+            Self::InvalidFfiMetadata {
+                module_index,
+                error,
+            } => write!(f, "module #{module_index} has invalid ffi_meta: {error}"),
+            Self::ConflictingFfiImport {
+                lib,
+                sym,
+                first_module,
+                second_module,
+            } => write!(
+                f,
+                "conflicting FFI import ({lib}, {sym}) signatures between module #{first_module} and module #{second_module}"
+            ),
             Self::UnsupportedColumnarModule { module_index } => write!(
                 f,
                 "module #{module_index} uses columnar arenas, which are unsupported by the v0.6 linker"
@@ -343,6 +374,7 @@ struct ParsedModule {
     exported_regions: Vec<(String, u16)>,
     imported_chans: [Option<String>; MAX_CHAN_SLOTS],
     exported_chans: Vec<(String, u16)>,
+    ffi_meta: FfiMetadata,
     func_bodies: Vec<Option<Range<usize>>>,
     call_tables: Vec<RawCallTable>,
     seg_count: usize,
@@ -371,6 +403,12 @@ fn parse_and_verify_module(
     let link_meta = prog
         .decode_link_meta()
         .map_err(|error| LinkError::InvalidLinkMetadata {
+            module_index,
+            error,
+        })?;
+    let ffi_meta = prog
+        .decode_ffi_meta()
+        .map_err(|error| LinkError::InvalidFfiMetadata {
             module_index,
             error,
         })?;
@@ -510,6 +548,7 @@ fn parse_and_verify_module(
         exported_regions,
         imported_chans,
         exported_chans,
+        ffi_meta,
         func_bodies,
         call_tables,
         seg_count,
@@ -539,6 +578,7 @@ fn remap_contract(
         pre_leased: remap_region_mask(c.pre_leased, map),
         post_owned: remap_region_mask(c.post_owned, map),
         post_leased: remap_region_mask(c.post_leased, map),
+        has_ffi: c.has_ffi,
     }
 }
 
@@ -1074,6 +1114,92 @@ pub fn link_modules(
         }
     }
 
+    // Stage 4c: Deduplicate Section 5c FFI imports across modules and check signature agreement.
+    let mut global_ffi_libs: Vec<String> = Vec::new();
+    let mut global_ffi_lib_map: HashMap<String, u16> = HashMap::new();
+    let mut global_ffi_imports: Vec<FfiImport> = Vec::new();
+    let mut global_ffi_import_map: HashMap<(String, String), (u16, usize)> = HashMap::new();
+    let mut ffi_maps: Vec<Vec<u16>> = Vec::with_capacity(modules.len());
+
+    for (mod_idx, pm) in parsed.iter().enumerate() {
+        let mut mod_ffi_map: Vec<u16> = Vec::with_capacity(pm.ffi_meta.imports.len());
+        for imp in &pm.ffi_meta.imports {
+            let lib_name = pm.ffi_meta.libs.get(usize::from(imp.lib_idx)).ok_or(
+                LinkError::ResourceLimitExceeded {
+                    reason: "FFI import lib_idx out of bounds in parsed module",
+                },
+            )?;
+            let key = (lib_name.clone(), imp.sym.clone());
+            if let Some(&(existing_gid, first_module)) = global_ffi_import_map.get(&key) {
+                let existing = global_ffi_imports.get(usize::from(existing_gid)).ok_or(
+                    LinkError::ResourceLimitExceeded {
+                        reason: "global FFI import index out of bounds",
+                    },
+                )?;
+                if existing.arity != imp.arity
+                    || existing.params != imp.params
+                    || existing.ret != imp.ret
+                {
+                    return Err(LinkError::ConflictingFfiImport {
+                        lib: lib_name.clone(),
+                        sym: imp.sym.clone(),
+                        first_module,
+                        second_module: mod_idx,
+                    });
+                }
+                mod_ffi_map.push(existing_gid);
+            } else {
+                let global_lib_idx =
+                    if let Some(&existing_lib_idx) = global_ffi_lib_map.get(lib_name) {
+                        existing_lib_idx
+                    } else {
+                        if global_ffi_libs.len() >= MAX_FFI_LIBS {
+                            return Err(LinkError::ResourceLimitExceeded {
+                                reason: "combined FFI library count exceeds MAX_FFI_LIBS (4096)",
+                            });
+                        }
+                        let next_lib = u16::try_from(global_ffi_libs.len()).map_err(|_e| {
+                            LinkError::ResourceLimitExceeded {
+                                reason: "combined FFI library count exceeds u16::MAX",
+                            }
+                        })?;
+                        global_ffi_libs.push(lib_name.clone());
+                        global_ffi_lib_map.insert(lib_name.clone(), next_lib);
+                        next_lib
+                    };
+                if global_ffi_imports.len() >= MAX_FFI_IMPORTS {
+                    return Err(LinkError::ResourceLimitExceeded {
+                        reason: "combined FFI import count exceeds MAX_FFI_IMPORTS (4096)",
+                    });
+                }
+                let global_id = u16::try_from(global_ffi_imports.len()).map_err(|_e| {
+                    LinkError::ResourceLimitExceeded {
+                        reason: "combined FFI import count exceeds u16::MAX",
+                    }
+                })?;
+                global_ffi_imports.push(FfiImport {
+                    lib_idx: global_lib_idx,
+                    sym: imp.sym.clone(),
+                    arity: imp.arity,
+                    params: imp.params,
+                    ret: imp.ret,
+                });
+                global_ffi_import_map.insert(key, (global_id, mod_idx));
+                mod_ffi_map.push(global_id);
+            }
+        }
+        ffi_maps.push(mod_ffi_map);
+    }
+
+    let linked_ffi_meta = FfiMetadata {
+        libs: global_ffi_libs,
+        imports: global_ffi_imports,
+    }
+    .to_bytes()
+    .map_err(|_e| LinkError::ResourceLimitExceeded {
+        reason: "combined Section 5c ffi_meta exceeds MAX_FFI_META_BYTES (2 MiB)",
+    })?;
+
     // Stage 5: Collect locally-defined functions and resolve imported functions with exact sig & contract checks.
     let mut defined_funcs: Vec<DefinedFunc> = Vec::new();
     let mut local_func_to_def: Vec<Vec<usize>> = Vec::with_capacity(modules.len());
@@ -1437,6 +1563,9 @@ pub fn link_modules(
             .ok_or(LinkError::ResourceLimitExceeded {
                 reason: "call_table map missing",
             })?;
+        let ffimap = ffi_maps.get(m).ok_or(LinkError::ResourceLimitExceeded {
+            reason: "ffi map missing",
+        })?;
 
         let final_func_id = u32::try_from(final_idx).map_err(|_e| LinkError::TooManyFunctions {
             needed: ordered.len(),
@@ -1672,10 +1801,36 @@ pub fn link_modules(
                     )?;
                     frame.in_a = u32::from(new_chan);
                 }
+                Opcode::FfiBuf => {
+                    let (orig_slot, mode_raw) = frame.decode_in_a_u16_pair();
+                    let new_slot = rmap.get(orig_slot as usize).and_then(|s| *s).ok_or(
+                        LinkError::ResourceLimitExceeded {
+                            reason: "FfiBuf region slot missing from relocation map",
+                        },
+                    )?;
+                    let mode_u16 =
+                        u16::try_from(mode_raw).map_err(|_e| LinkError::ResourceLimitExceeded {
+                            reason: "FfiBuf mode operand exceeds u16::MAX",
+                        })?;
+                    frame.in_a = NodeFrame::encode_u16_pair(new_slot, mode_u16);
+                }
+                Opcode::FfiCall => {
+                    let (orig_ffi_id, arg0_raw) = frame.decode_in_a_u16_pair();
+                    let new_ffi_id = ffimap.get(orig_ffi_id as usize).copied().ok_or(
+                        LinkError::ResourceLimitExceeded {
+                            reason: "FfiCall ffi_id missing from relocation map",
+                        },
+                    )?;
+                    let arg0_u16 =
+                        u16::try_from(arg0_raw).map_err(|_e| LinkError::ResourceLimitExceeded {
+                            reason: "FfiCall arg0 operand exceeds u16::MAX",
+                        })?;
+                    frame.in_a = NodeFrame::encode_u16_pair(new_ffi_id, arg0_u16);
+                }
                 _ => {}
             }
 
-            if frame.proof_idx != 0 {
+            if frame.proof_idx != 0 && frame.opcode != Opcode::CallArg {
                 let orig_proof = prog
                     .proofs
                     .get(usize::from(frame.proof_idx - 1))
@@ -1836,6 +1991,7 @@ pub fn link_modules(
         output_node: entry_start_node,
         const_data: linked_const_data,
         link_meta: Vec::new(),
+        ffi_meta: linked_ffi_meta,
     };
 
     let summary = verify_program(&linked_program).map_err(LinkError::LinkedVerifyFailed)?;

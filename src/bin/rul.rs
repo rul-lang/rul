@@ -32,8 +32,9 @@ use rul::aot::{
     run_compiled_scalar_executable, run_compiled_structured_executable, write_arena_data_file,
 };
 use rul::bytecode::{
-    ElemType, RulProgram, CAP_CLOCK, CAP_DIVERGE, CAP_FS_READ, CAP_FS_WRITE, CAP_GPU_DISPATCH,
-    CAP_NET, CAP_NET_RING, CAP_NONE, CAP_OS_IO_MASK, CAP_STDIO, CAP_STORAGE_DMA, CAP_TASK,
+    ElemType, RulProgram, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE,
+    CAP_GPU_DISPATCH, CAP_NET, CAP_NET_RING, CAP_NONE, CAP_OS_IO_MASK, CAP_STDIO, CAP_STORAGE_DMA,
+    CAP_TASK,
 };
 use rul::engine::{
     autotune_schedule, execute_tier0_interpreter, execute_tier0_interpreter_with_input,
@@ -374,6 +375,7 @@ fn parse_cap_flag(raw: &str) -> Result<u64, String> {
             "clock" | "CLOCK" | "CAP_CLOCK" => CAP_CLOCK,
             "stdio" | "STDIO" | "CAP_STDIO" => CAP_STDIO,
             "task" | "TASK" | "CAP_TASK" => CAP_TASK,
+            "ffi" | "FFI" | "CAP_FFI" => CAP_FFI,
             other => {
                 if let Some(hex) = other
                     .strip_prefix("0x")
@@ -800,10 +802,10 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
 
     // `--diff-ro` rejects programs declaring mutating or non-deterministic OS capabilities.
     if parsed.mode == RunMode::DiffRo {
-        let forbidden = prog.capability_mask & (CAP_FS_WRITE | CAP_NET | CAP_CLOCK);
+        let forbidden = prog.capability_mask & (CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_FFI);
         if forbidden != 0 {
             return Err(format!(
-                "`rul run --diff-ro` forbids programs declaring CAP_FS_WRITE, CAP_NET, or CAP_CLOCK (found forbidden bits {forbidden:#x} in capability_mask {:#x})",
+                "`rul run --diff-ro` forbids programs declaring CAP_FS_WRITE, CAP_NET, CAP_CLOCK, or CAP_FFI (found forbidden bits {forbidden:#x} in capability_mask {:#x})",
                 prog.capability_mask
             ));
         }
@@ -1346,5 +1348,35 @@ output $c
         assert_eq!(out_only_prog.input_region_max_len(), None);
         assert!(out_only_prog.has_output_region());
         Ok(())
+    }
+
+    #[test]
+    fn test_v09_cli_cap_ffi_flag_and_diff_ro_rejection() -> Result<(), String> {
+        assert_eq!(parse_cap_flag("FFI")?, CAP_FFI);
+        assert_eq!(parse_cap_flag("ffi|TASK")?, CAP_FFI | CAP_TASK);
+        assert_eq!(parse_cap_flag("CAP_FFI")?, CAP_FFI);
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "rul_cli_test_diff_ro_ffi_{}.rls",
+            std::process::id()
+        ));
+        let ffi_rls = "\
+cap FFI
+ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64
+node $z = ConstI64 i64x1 const_i64=0
+output $z
+";
+        fs::write(&tmp_path, ffi_rls).map_err(|e| e.to_string())?;
+        let res = cmd_run(&[
+            "--diff-ro".to_owned(),
+            tmp_path.to_string_lossy().into_owned(),
+        ]);
+        let _ = fs::remove_file(&tmp_path);
+        match res {
+            Err(msg) if msg.contains("CAP_FFI") => Ok(()),
+            other => Err(format!(
+                "expected `--diff-ro` to reject CAP_FFI program, got: {other:?}"
+            )),
+        }
     }
 }
