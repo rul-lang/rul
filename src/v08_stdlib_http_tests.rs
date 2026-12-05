@@ -504,11 +504,11 @@ fn push_framed_case(stream: &mut Vec<u8>, payload: &[u8]) {
     reason = "AC-1 verifies ISA count, CAP_NONE static cost, Plain min_len==0 isolation, FuncRegionEffect rules, round-trip, and TaskSpawn linking alongside all stdlib modules"
 )]
 fn test_v08_stdlib_http_verify_link_and_roundtrip() -> Result<(), String> {
-    // 1. Zero new opcodes: ISA must remain strictly 103 opcodes.
+    // 1. Zero new opcodes from stdlib/http.rls: total ISA is 105 opcodes (103 v0.8 + 2 v0.9 FFI).
     let opcode_count = (0u8..=255u8)
         .filter(|&b| Opcode::from_u8(b).is_ok())
         .count();
-    assert_eq!(opcode_count, 103, "stdlib/http.rls must add zero opcodes");
+    assert_eq!(opcode_count, 105, "stdlib/http.rls must add zero opcodes");
 
     // 2. Assemble, verify_module (cap 0x0 + StaticCostSummary), zero syscalls/chans/tasks,
     //    and lossless round-trip.

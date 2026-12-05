@@ -13,12 +13,12 @@ use std::fmt;
 
 use crate::bytecode::{
     columnar_func_frame_units, func_frame_units, shared_chan_arena_bytes, ChanDeclInfo, ChanKind,
-    ElemType, FuncSigInfo, LinkDirection, LinkMetadata, LinkSymbolKind, NodeFrame, Opcode,
-    ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError, RulProgram, SimdWidth,
-    TokenMode, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FS_READ, CAP_FS_WRITE,
-    CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS,
-    MAX_CONST_DATA_BYTES, MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS,
-    MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
+    ElemType, FfiBufMode, FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, LinkDirection,
+    LinkMetadata, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole,
+    RegionState, RulFormatError, RulProgram, SimdWidth, TokenMode, TypeLane, CALL_ARG_SENTINEL,
+    CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO,
+    CAP_TASK, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES, MAX_FUNC_NODES,
+    MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
 };
 
 /// Shape and static length inferred in $O(1)$ per node during the single-pass scan.
@@ -316,6 +316,25 @@ pub enum VerifyErrorKind {
     },
     /// Channel opcode referenced an undeclared or out-of-range channel slot.
     UnknownChannel(u32),
+    /// Invalid or malformed Section 5c (`ffi_meta`) foreign-function import table.
+    InvalidFfiMetadata {
+        /// Reason the FFI metadata was rejected.
+        reason: &'static str,
+    },
+    /// `FfiCall` referenced an undeclared Section 5c FFI import identifier.
+    UnknownFfiImport(u16),
+    /// Invalid `FfiBuf` or `FfiCall` usage, operand kind mismatch, or escaping slice descriptor.
+    InvalidFfiUse(&'static str),
+    /// `FfiCall` attempted to pass a `PtrMut` slice aliasing another pointer argument on the same region slot.
+    FfiAliasingViolation {
+        /// Aliased declared region slot (`0..64`).
+        slot: u16,
+    },
+    /// `TaskSpawn` targeted a worker function that directly or transitively executes `FfiCall`.
+    FfiInTaskWorker {
+        /// Offending worker function identifier.
+        func_id: u16,
+    },
 }
 
 impl fmt::Display for VerifyDiagnostic {
@@ -330,6 +349,15 @@ impl fmt::Display for VerifyDiagnostic {
 
 impl std::error::Error for VerifyDiagnostic {}
 
+/// Static metadata for an `FfiBuf` slice descriptor.
+#[derive(Debug, Clone, Copy)]
+struct FfiBufDesc {
+    slot: u16,
+    mode: FfiBufMode,
+    epoch: u32,
+    loop_header: Option<u32>,
+}
+
 /// Per-node static metadata tracked during the $O(N)$ verification scan.
 #[derive(Debug, Clone, Copy)]
 struct NodeMeta {
@@ -339,6 +367,7 @@ struct NodeMeta {
     is_void: bool,
     const_i64: Option<i64>,
     nonneg_upper_bound: Option<u64>,
+    ffi_buf: Option<FfiBufDesc>,
 }
 
 impl NodeMeta {
@@ -349,6 +378,7 @@ impl NodeMeta {
         is_void: true,
         const_i64: None,
         nonneg_upper_bound: None,
+        ffi_buf: None,
     };
 
     const fn value(shape: ValueShape, elem: ElemType, origin_arena: Option<u16>) -> Self {
@@ -359,6 +389,29 @@ impl NodeMeta {
             is_void: false,
             const_i64: None,
             nonneg_upper_bound: None,
+            ffi_buf: None,
+        }
+    }
+
+    const fn ffi_buf_desc(
+        slot: u16,
+        mode: FfiBufMode,
+        epoch: u32,
+        loop_header: Option<u32>,
+    ) -> Self {
+        Self {
+            shape: ValueShape::Scalar,
+            elem: ElemType::I64,
+            origin_arena: None,
+            is_void: false,
+            const_i64: None,
+            nonneg_upper_bound: None,
+            ffi_buf: Some(FfiBufDesc {
+                slot,
+                mode,
+                epoch,
+                loop_header,
+            }),
         }
     }
 }
@@ -393,11 +446,23 @@ struct ActiveFunc {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum FfiArgInfo {
+    Scalar(ElemType),
+    Buf(FfiBufDesc),
+}
+
+#[derive(Debug, Clone, Copy)]
 enum PendingCallArg {
     Call {
         node_idx: u32,
         arg2_elem: ElemType,
         arg3_elem: Option<ElemType>,
+    },
+    FfiCall {
+        node_idx: u32,
+        arg3: FfiArgInfo,
+        arg4: Option<FfiArgInfo>,
+        arg5: Option<FfiArgInfo>,
     },
     SysOpenAt {
         node_idx: u32,
@@ -425,6 +490,7 @@ impl PendingCallArg {
     const fn node_idx(self) -> u32 {
         match self {
             Self::Call { node_idx, .. }
+            | Self::FfiCall { node_idx, .. }
             | Self::SysOpenAt { node_idx }
             | Self::SysStat { node_idx }
             | Self::SysSendTo { node_idx, .. }
@@ -451,6 +517,7 @@ pub(crate) struct FuncRegionContract {
     pub(crate) pre_leased: u64,
     pub(crate) post_owned: u64,
     pub(crate) post_leased: u64,
+    pub(crate) has_ffi: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,6 +591,7 @@ struct ControlFrame {
     parent_steps: u64,
     then_steps: u64,
     loop_bound: u32,
+    prev_innermost_loop: Option<u32>,
     scope_nodes: Vec<usize>,
 }
 
@@ -877,6 +945,9 @@ struct VerifierState {
     chans: [Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     region_owned: u64,
     region_leased: u64,
+    region_epoch: [u32; MAX_REGION_SLOTS],
+    innermost_loop: Option<u32>,
+    ffi_meta: FfiMetadata,
     has_unproven_region_access: bool,
     const_data_segs: Vec<ConstDataSegInfo>,
     br_tables: Vec<BrTableInfo>,
@@ -1369,6 +1440,7 @@ pub(crate) fn scan_func_region_contracts(
                 pre_leased: 0,
                 post_owned: declared_mask,
                 post_leased: 0,
+                has_ffi: false,
             }
         } else if r.has_none {
             FuncRegionContract {
@@ -1377,6 +1449,7 @@ pub(crate) fn scan_func_region_contracts(
                 pre_leased: 0,
                 post_owned: 0,
                 post_leased: 0,
+                has_ffi: false,
             }
         } else {
             FuncRegionContract {
@@ -1385,6 +1458,7 @@ pub(crate) fn scan_func_region_contracts(
                 pre_leased: r.pre_leased,
                 post_owned: r.post_owned,
                 post_leased: r.post_leased,
+                has_ffi: false,
             }
         };
         contracts.push(c);
@@ -2043,13 +2117,32 @@ fn verify_program_core(
         imported_funcs,
         imported_func_count,
     } = scan_link_meta(program, mode, &regions, &chans, &func_sigs)?;
-    let func_contracts =
+    let ffi_meta = program.decode_ffi_meta().map_err(|e| VerifyDiagnostic {
+        node_idx: 0,
+        kind: VerifyErrorKind::InvalidFfiMetadata {
+            reason: match e {
+                RulFormatError::InvalidFfiMetadata(r) => r,
+                _ => "malformed Section 5c ffi_meta",
+            },
+        },
+    })?;
+    if !program.ffi_meta.is_empty() && (program.capability_mask & CAP_FFI) == 0 {
+        return Err(VerifyDiagnostic {
+            node_idx: 0,
+            kind: VerifyErrorKind::MissingCapability {
+                required: CAP_FFI,
+                actual: program.capability_mask,
+            },
+        });
+    }
+    let mut func_contracts =
         scan_func_region_contracts(program, &regions, declared_mask, &func_sigs, mode)?;
     let ScannedConstTables {
         const_data_segs,
         br_tables,
         call_tables,
     } = scan_const_data_tables(program, &func_sigs, &func_contracts, &imported_funcs)?;
+    propagate_func_has_ffi(program, &call_tables, &mut func_contracts);
     let br_table_used = vec![false; br_tables.len()];
     let has_func_mode = !func_sigs.is_empty();
     let sandbox_mode = (program.capability_mask & CAP_DIVERGE) == 0;
@@ -2071,6 +2164,9 @@ fn verify_program_core(
         chans,
         region_owned: if has_func_mode { 0 } else { declared_mask },
         region_leased: 0,
+        region_epoch: [0; MAX_REGION_SLOTS],
+        innermost_loop: None,
+        ffi_meta,
         has_unproven_region_access: false,
         const_data_segs,
         br_tables,
@@ -2124,6 +2220,7 @@ fn verify_program_core(
                 Opcode::Call
                     | Opcode::CallIndirect
                     | Opcode::TaskSpawn
+                    | Opcode::FfiCall
                     | Opcode::SysOpenAt
                     | Opcode::SysStat
                     | Opcode::SysSendTo
@@ -2134,7 +2231,7 @@ fn verify_program_core(
                 return Err(VerifyDiagnostic {
                     node_idx: pending.node_idx(),
                     kind: VerifyErrorKind::InvalidControlFlow(
-                        "CallArg must immediately precede Call, CallIndirect, TaskSpawn, SysOpenAt, SysStat, SysSendTo, SysRecvFrom, SysEpollCtl, or SysEpollWait",
+                        "CallArg must immediately precede Call, CallIndirect, TaskSpawn, FfiCall, SysOpenAt, SysStat, SysSendTo, SysRecvFrom, SysEpollCtl, or SysEpollWait",
                     ),
                 });
             }
@@ -2390,6 +2487,14 @@ fn verify_program_core(
             kind: VerifyErrorKind::InvalidOutputNode(program.output_node),
         });
     }
+    if output_meta.ffi_buf.is_some() {
+        return Err(VerifyDiagnostic {
+            node_idx: program.output_node,
+            kind: VerifyErrorKind::InvalidFfiUse(
+                "FfiBuf slice descriptor cannot be used as program output",
+            ),
+        });
+    }
     if !state.node_visible.get(output_idx).copied().unwrap_or(false) {
         return Err(VerifyDiagnostic {
             node_idx: program.output_node,
@@ -2507,7 +2612,7 @@ fn verify_token_transition(
     }
 }
 
-fn get_prior_meta(
+fn get_prior_meta_raw(
     node_idx: u32,
     input_idx: u32,
     metas: &[NodeMeta],
@@ -2566,6 +2671,189 @@ fn get_prior_meta(
         });
     }
     Ok(meta)
+}
+
+fn get_prior_meta(
+    node_idx: u32,
+    input_idx: u32,
+    metas: &[NodeMeta],
+    state: &VerifierState,
+) -> Result<NodeMeta, VerifyDiagnostic> {
+    let meta = get_prior_meta_raw(node_idx, input_idx, metas, state)?;
+    if meta.ffi_buf.is_some() {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidFfiUse(
+                "FfiBuf slice descriptor can only be passed directly as an FfiCall argument",
+            ),
+        });
+    }
+    Ok(meta)
+}
+
+fn get_prior_ffi_arg_info(
+    node_idx: u32,
+    input_idx: u32,
+    metas: &[NodeMeta],
+    state: &VerifierState,
+) -> Result<FfiArgInfo, VerifyDiagnostic> {
+    let meta = get_prior_meta_raw(node_idx, input_idx, metas, state)?;
+    if let Some(desc) = meta.ffi_buf {
+        return Ok(FfiArgInfo::Buf(desc));
+    }
+    if meta.shape != ValueShape::Scalar {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::ShapeMismatch {
+                left: ValueShape::Scalar,
+                right: meta.shape,
+            },
+        });
+    }
+    Ok(FfiArgInfo::Scalar(meta.elem))
+}
+
+fn bump_region_epoch(state: &mut VerifierState, slot: u16) {
+    if let Some(ep) = state.region_epoch.get_mut(usize::from(slot)) {
+        *ep = ep.wrapping_add(1);
+    }
+}
+
+fn check_ffi_buf_typestate(
+    node_idx: u32,
+    slot: u16,
+    mode: FfiBufMode,
+    state: &VerifierState,
+) -> Result<(), VerifyDiagnostic> {
+    if !state.reachable {
+        return Ok(());
+    }
+    let bit = 1u64 << slot;
+    match mode {
+        FfiBufMode::PtrRo | FfiBufMode::PtrNul => {
+            if ((state.region_owned | state.region_leased) & bit) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::UseOfMovedRegion { slot },
+                });
+            }
+            if (state.region_leased & bit) == 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::RegionTypestateMismatch {
+                        expected_owned: state.region_owned & !bit,
+                        expected_leased: state.region_leased | bit,
+                        actual_owned: state.region_owned,
+                        actual_leased: state.region_leased,
+                    },
+                });
+            }
+            Ok(())
+        }
+        FfiBufMode::PtrMut => check_region_mutate(node_idx, slot, state),
+    }
+}
+
+/// Precomputes transitive per-function `has_ffi` reachability in strictly linear $O(N + E)$ time
+/// via reverse-BFS across direct `Call` and indirect `CallIndirect`/`CallTable` edges so every
+/// `TaskSpawn` site checks `worker_contract.has_ffi` in $O(1)$.
+fn propagate_func_has_ffi(
+    program: &RulProgram,
+    call_tables: &[CallTableSummary],
+    func_contracts: &mut [FuncRegionContract],
+) {
+    let n_funcs = func_contracts.len();
+    if n_funcs == 0 {
+        return;
+    }
+    let total_nodes = n_funcs.saturating_add(call_tables.len());
+    let mut rev_edges: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+    let mut visited: Vec<bool> = vec![false; total_nodes];
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut table_node_map: HashMap<u16, usize> = HashMap::with_capacity(call_tables.len());
+
+    for (t_idx, table) in call_tables.iter().enumerate() {
+        let t_node = n_funcs.saturating_add(t_idx);
+        table_node_map.insert(table.table_id, t_node);
+        let lo = table.offset as usize;
+        let byte_len = (table.entry_count as usize).saturating_mul(4);
+        if let Some(slice) = program.const_data.get(lo..lo.saturating_add(byte_len)) {
+            for chunk in slice.as_chunks::<4>().0 {
+                let fid = u32::from_le_bytes(*chunk) as usize;
+                if let Some(edges) = rev_edges.get_mut(fid) {
+                    edges.push(t_node);
+                }
+            }
+        }
+    }
+
+    let mut cur_func: Option<usize> = None;
+    let mut ctrl_depth: usize = 0;
+    for frame in &program.nodes {
+        if frame.opcode == Opcode::Func && ctrl_depth == 0 {
+            let fid = frame.in_a as usize;
+            cur_func = (fid < n_funcs).then_some(fid);
+            ctrl_depth = 1;
+            continue;
+        }
+        if matches!(frame.opcode, Opcode::Block | Opcode::Loop | Opcode::If) {
+            ctrl_depth = ctrl_depth.saturating_add(1);
+        } else if frame.opcode == Opcode::End {
+            ctrl_depth = ctrl_depth.saturating_sub(1);
+            if ctrl_depth == 0 {
+                cur_func = None;
+            }
+            continue;
+        }
+
+        let Some(caller_fid) = cur_func else {
+            continue;
+        };
+        match frame.opcode {
+            Opcode::FfiCall | Opcode::FfiBuf => {
+                if let Some(flag) = visited.get_mut(caller_fid) {
+                    if !*flag {
+                        *flag = true;
+                        queue.push_back(caller_fid);
+                    }
+                }
+            }
+            Opcode::Call => {
+                let callee_fid = frame.in_a as usize;
+                if let Some(edges) = rev_edges.get_mut(callee_fid) {
+                    edges.push(caller_fid);
+                }
+            }
+            Opcode::CallIndirect => {
+                let (table_id_raw, _) = frame.decode_in_a_u16_pair();
+                if let Ok(table_id) = u16::try_from(table_id_raw) {
+                    if let Some(&t_node) = table_node_map.get(&table_id) {
+                        if let Some(edges) = rev_edges.get_mut(t_node) {
+                            edges.push(caller_fid);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    while let Some(u) = queue.pop_front() {
+        if let Some(callers) = rev_edges.get(u) {
+            for &caller in callers {
+                if let Some(flag) = visited.get_mut(caller) {
+                    if !*flag {
+                        *flag = true;
+                        queue.push_back(caller);
+                    }
+                }
+            }
+        }
+    }
+
+    for (fid, contract) in func_contracts.iter_mut().enumerate() {
+        contract.has_ffi = visited.get(fid).copied().unwrap_or(false);
+    }
 }
 
 fn require_pure_token(node_idx: u32, frame: &NodeFrame) -> Result<(), VerifyDiagnostic> {
@@ -3139,7 +3427,8 @@ fn check_active_func_frame(
             | Opcode::RingEnqueue
     ) || opcode.is_sys_op()
         || opcode.is_chan_op()
-        || opcode.is_task_op();
+        || opcode.is_task_op()
+        || opcode.is_ffi_op();
     if is_forbidden_in_columnar_kernel {
         if active.is_columnar_kernel {
             return Err(VerifyDiagnostic {
@@ -3530,6 +3819,7 @@ fn verify_node_semantics(
                 is_void: false,
                 const_i64: Some(c),
                 nonneg_upper_bound: u64::try_from(c).ok(),
+                ffi_buf: None,
             })
         }
         Opcode::LocalGet => {
@@ -4053,6 +4343,7 @@ fn verify_node_semantics(
                 is_void: false,
                 const_i64: None,
                 nonneg_upper_bound,
+                ffi_buf: None,
             })
         }
         Opcode::ShrS => {
@@ -4430,6 +4721,7 @@ fn verify_node_semantics(
                 parent_steps,
                 then_steps: 0,
                 loop_bound: 0,
+                prev_innermost_loop: state.innermost_loop,
                 scope_nodes: Vec::new(),
             });
             Ok(NodeMeta::VOID)
@@ -4508,8 +4800,10 @@ fn verify_node_semantics(
                 parent_steps,
                 then_steps: 0,
                 loop_bound,
+                prev_innermost_loop: state.innermost_loop,
                 scope_nodes: Vec::new(),
             });
+            state.innermost_loop = Some(node_idx);
             Ok(NodeMeta::VOID)
         }
         Opcode::If => {
@@ -4570,6 +4864,7 @@ fn verify_node_semantics(
                 parent_steps,
                 then_steps: 0,
                 loop_bound: 0,
+                prev_innermost_loop: state.innermost_loop,
                 scope_nodes: Vec::new(),
             });
             Ok(NodeMeta::VOID)
@@ -4940,6 +5235,7 @@ fn verify_node_semantics(
                     }
                 }
                 ControlKind::Loop => {
+                    state.innermost_loop = popped.prev_innermost_loop;
                     let iters = u64::from(popped.loop_bound).saturating_add(1);
                     let loop_steps = state.cur_steps.saturating_mul(iters);
                     state.cur_steps = popped.parent_steps.saturating_add(loop_steps);
@@ -5006,6 +5302,7 @@ fn verify_node_semantics(
                     state.local_init = 0;
                     state.region_owned = 0;
                     state.region_leased = 0;
+                    state.innermost_loop = None;
                     state.reachable = true;
                     state.cur_steps = 0;
                     state.cur_max_callee_depth = 0;
@@ -5263,6 +5560,7 @@ fn verify_node_semantics(
                     }
                     state.region_owned |= bit;
                 }
+                bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)
         }
@@ -5314,6 +5612,9 @@ fn verify_node_semantics(
                 });
             }
             check_region_mutate(node_idx, decl.slot, state)?;
+            if state.reachable {
+                bump_region_epoch(state, decl.slot);
+            }
             Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
         }
         Opcode::RegionLen => {
@@ -5507,6 +5808,9 @@ fn verify_node_semantics(
                 });
             }
             check_region_mutate(node_idx, decl.slot, state)?;
+            if state.reachable {
+                bump_region_epoch(state, decl.slot);
+            }
             Ok(NodeMeta::VOID)
         }
         Opcode::RegionLease => {
@@ -5555,6 +5859,7 @@ fn verify_node_semantics(
                 }
                 state.region_owned &= !bit;
                 state.region_leased |= bit;
+                bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)
         }
@@ -5609,6 +5914,7 @@ fn verify_node_semantics(
                 }
                 state.region_leased &= !bit;
                 state.region_owned |= bit;
+                bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)
         }
@@ -5735,6 +6041,8 @@ fn verify_node_semantics(
                 }
                 state.region_owned &= !src_bit;
                 state.region_owned |= dst_bit;
+                bump_region_epoch(state, src_decl.slot);
+                bump_region_epoch(state, dst_decl.slot);
             }
             Ok(NodeMeta::VOID)
         }
@@ -5789,6 +6097,7 @@ fn verify_node_semantics(
             check_region_mutate(node_idx, decl.slot, state)?;
             if state.reachable {
                 state.region_owned &= !(1u64 << decl.slot);
+                bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)
         }
@@ -5892,9 +6201,12 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
+                    has_ffi: false,
                 });
             state.region_owned = contract.pre_owned;
             state.region_leased = contract.pre_leased;
+            state.region_epoch = [0; MAX_REGION_SLOTS];
+            state.innermost_loop = None;
             state.reachable = true;
             state.cur_steps = 0;
             state.cur_max_callee_depth = 0;
@@ -5933,6 +6245,7 @@ fn verify_node_semantics(
                 parent_steps: 0,
                 then_steps: 0,
                 loop_bound: 0,
+                prev_innermost_loop: None,
                 scope_nodes: Vec::new(),
             });
             Ok(NodeMeta::VOID)
@@ -6003,14 +6316,68 @@ fn verify_node_semantics(
         }
         Opcode::CallArg => {
             require_pure_token(node_idx, frame)?;
+            let next_frame = program.nodes.get((node_idx as usize).saturating_add(1));
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            if next_frame.map(|nf| nf.opcode) == Some(Opcode::FfiCall) {
+                if frame.proof_idx != 1 {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "CallArg preceding FfiCall requires proof_idx == 1",
+                        ),
+                    });
+                }
+                let (arg3_raw, arg4_raw) = frame.decode_in_a_u16_pair();
+                let (arg5_raw, extra_raw) = frame.decode_u16_pair();
+                if extra_raw != sentinel {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "FfiCall CallArg upper 16 bits of in_b must be 0xFFFF sentinel",
+                        ),
+                    });
+                }
+                if arg3_raw == sentinel {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "FfiCall CallArg requires arg3 operand",
+                        ),
+                    });
+                }
+                let arg3 = get_prior_ffi_arg_info(node_idx, arg3_raw, metas, state)?;
+                let arg4 = if arg4_raw == sentinel {
+                    None
+                } else {
+                    Some(get_prior_ffi_arg_info(node_idx, arg4_raw, metas, state)?)
+                };
+                let arg5 = if arg5_raw == sentinel {
+                    None
+                } else {
+                    if arg4.is_none() {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidControlFlow(
+                                "FfiCall CallArg arg5 provided without arg4",
+                            ),
+                        });
+                    }
+                    Some(get_prior_ffi_arg_info(node_idx, arg5_raw, metas, state)?)
+                };
+                state.pending_call_arg = Some(PendingCallArg::FfiCall {
+                    node_idx,
+                    arg3,
+                    arg4,
+                    arg5,
+                });
+                return Ok(NodeMeta::VOID);
+            }
             if frame.proof_idx != 0 {
                 return Err(VerifyDiagnostic {
                     node_idx,
                     kind: VerifyErrorKind::InvalidControlFlow("CallArg requires proof_idx == 0"),
                 });
             }
-            let next_frame = program.nodes.get((node_idx as usize).saturating_add(1));
-            let sentinel = u32::from(CALL_ARG_SENTINEL);
             match next_frame.map(|nf| nf.opcode) {
                 Some(Opcode::SysOpenAt) => {
                     let (path_off_node, path_len_node) = frame.decode_in_a_u16_pair();
@@ -6264,7 +6631,7 @@ fn verify_node_semantics(
                 _ => Err(VerifyDiagnostic {
                     node_idx,
                     kind: VerifyErrorKind::InvalidControlFlow(
-                        "CallArg must immediately precede Call, CallIndirect, TaskSpawn, SysOpenAt, SysStat, SysSendTo, SysRecvFrom, SysEpollCtl, or SysEpollWait",
+                        "CallArg must immediately precede Call, CallIndirect, TaskSpawn, FfiCall, SysOpenAt, SysStat, SysSendTo, SysRecvFrom, SysEpollCtl, or SysEpollWait",
                     ),
                 }),
             }
@@ -6410,6 +6777,7 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
+                    has_ffi: false,
                 });
             let callee_contract = state
                 .func_contracts
@@ -6421,6 +6789,7 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
+                    has_ffi: false,
                 });
             let extra_mask = callee_contract.dom_mask & !caller_contract.dom_mask;
             if extra_mask != 0 {
@@ -6451,6 +6820,15 @@ fn verify_node_semantics(
                 }
                 state.region_owned = (state.region_owned & !dom) | callee_contract.post_owned;
                 state.region_leased = (state.region_leased & !dom) | callee_contract.post_leased;
+                // Any slot inside the callee's footprint may undergo internal typestate or
+                // reallocation transitions (e.g., EndLease -> Grow -> Lease) even when entry and
+                // exit masks match, so invalidate all pre-call FfiBuf descriptors on `dom`.
+                let mut mutated_dom = dom;
+                while mutated_dom != 0 {
+                    let s = u16::try_from(mutated_dom.trailing_zeros()).unwrap_or(0);
+                    bump_region_epoch(state, s);
+                    mutated_dom &= mutated_dom - 1;
+                }
 
                 if (program.capability_mask & CAP_DIVERGE) == 0 {
                     if let Some(Some(callee)) =
@@ -6537,6 +6915,7 @@ fn verify_node_semantics(
                 is_void: false,
                 const_i64: Some(i64::from(seg.len)),
                 nonneg_upper_bound: Some(u64::from(seg.len)),
+                ffi_buf: None,
             })
         }
         Opcode::ConstDataLoad => {
@@ -6927,6 +7306,7 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
+                    has_ffi: false,
                 });
             let callee_contract = table.contract;
             let extra_mask = callee_contract.dom_mask & !caller_contract.dom_mask;
@@ -6958,6 +7338,15 @@ fn verify_node_semantics(
                 }
                 state.region_owned = (state.region_owned & !dom) | callee_contract.post_owned;
                 state.region_leased = (state.region_leased & !dom) | callee_contract.post_leased;
+                // Any slot inside the callee's footprint may undergo internal typestate or
+                // reallocation transitions (e.g., EndLease -> Grow -> Lease) even when entry and
+                // exit masks match, so invalidate all pre-call FfiBuf descriptors on `dom`.
+                let mut mutated_dom = dom;
+                while mutated_dom != 0 {
+                    let s = u16::try_from(mutated_dom.trailing_zeros()).unwrap_or(0);
+                    bump_region_epoch(state, s);
+                    mutated_dom &= mutated_dom - 1;
+                }
 
                 if (program.capability_mask & CAP_DIVERGE) == 0 {
                     let (max_steps, max_depth, max_stack) = if let Some(cached) = table.cost_summary
@@ -8414,6 +8803,7 @@ fn verify_node_semantics(
                         }
                         if is_blocking {
                             state.region_owned &= !src_bit;
+                            bump_region_epoch(state, src_decl.slot);
                         }
                     }
                 }
@@ -8540,6 +8930,7 @@ fn verify_node_semantics(
                             });
                         }
                         state.region_owned |= dst_bit;
+                        bump_region_epoch(state, dst_decl.slot);
                     }
                 }
             }
@@ -8934,7 +9325,16 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
+                    has_ffi: false,
                 });
+            if worker_contract.has_ffi {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::FfiInTaskWorker {
+                        func_id: callee_sig.func_id,
+                    },
+                });
+            }
             if (worker_contract.dom_mask & state.io_region_mask) != 0
                 || worker_contract.pre_leased != 0
                 || (worker_contract.pre_owned & state.nonzero_min_mask) != 0
@@ -9047,6 +9447,347 @@ fn verify_node_semantics(
                 });
             }
             Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
+        }
+        Opcode::FfiBuf => {
+            if (program.capability_mask & CAP_FFI) != CAP_FFI {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_FFI,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow("FfiBuf requires proof_idx == 0"),
+                });
+            }
+            if frame.type_lane.elem != ElemType::I64 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: ElemType::I64,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+            let (slot_raw, mode_raw) = frame.decode_in_a_u16_pair();
+            let (off_node, len_node) = frame.decode_u16_pair();
+            let mode = u16::try_from(mode_raw)
+                .ok()
+                .and_then(FfiBufMode::from_u16)
+                .ok_or(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidFfiUse(
+                        "FfiBuf mode must be 0 (PtrRo), 1 (PtrNul), or 2 (PtrMut)",
+                    ),
+                })?;
+            let decl = lookup_region_decl(node_idx, slot_raw, &state.regions)?;
+            check_region_in_footprint(node_idx, decl.slot, state)?;
+
+            for op_node in [off_node, len_node] {
+                let m = get_prior_meta(node_idx, op_node, metas, state)?;
+                if m.elem != ElemType::I64 {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ElementTypeMismatch {
+                            expected: ElemType::I64,
+                            actual: m.elem,
+                        },
+                    });
+                }
+                if m.shape != ValueShape::Scalar {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::ShapeMismatch {
+                            left: ValueShape::Scalar,
+                            right: m.shape,
+                        },
+                    });
+                }
+            }
+
+            match mode {
+                FfiBufMode::PtrRo | FfiBufMode::PtrNul => {
+                    if decl.elem != ElemType::U8 {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ElementTypeMismatch {
+                                expected: ElemType::U8,
+                                actual: decl.elem,
+                            },
+                        });
+                    }
+                }
+                FfiBufMode::PtrMut => {
+                    if decl.role == RegionRole::Input {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidFfiUse(
+                                "FfiBuf PtrMut cannot target a read-only Input region",
+                            ),
+                        });
+                    }
+                    if !matches!(decl.elem, ElemType::U8 | ElemType::I64) {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ElementTypeMismatch {
+                                expected: ElemType::U8,
+                                actual: decl.elem,
+                            },
+                        });
+                    }
+                }
+            }
+            check_ffi_buf_typestate(node_idx, decl.slot, mode, state)?;
+            state.has_unproven_region_access = true;
+            let epoch = state
+                .region_epoch
+                .get(usize::from(decl.slot))
+                .copied()
+                .unwrap_or(0);
+            Ok(NodeMeta::ffi_buf_desc(
+                decl.slot,
+                mode,
+                epoch,
+                state.innermost_loop,
+            ))
+        }
+        Opcode::FfiCall => {
+            if (program.capability_mask & CAP_FFI) != CAP_FFI {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingCapability {
+                        required: CAP_FFI,
+                        actual: program.capability_mask,
+                    },
+                });
+            }
+            require_pure_token(node_idx, frame)?;
+            if frame.proof_idx != 0 {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidControlFlow("FfiCall requires proof_idx == 0"),
+                });
+            }
+            let pending = state.pending_call_arg.take();
+            let (ffi_id_raw, arg0_raw) = frame.decode_in_a_u16_pair();
+            let (arg1_raw, arg2_raw) = frame.decode_u16_pair();
+            let ffi_id_u16 = u16::try_from(ffi_id_raw).unwrap_or(u16::MAX);
+            let (arity, params, ret) = state
+                .ffi_meta
+                .imports
+                .get(ffi_id_raw as usize)
+                .map(|imp| (imp.arity, imp.params, imp.ret))
+                .ok_or(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::UnknownFfiImport(ffi_id_u16),
+                })?;
+
+            let expected_ret_elem = match ret {
+                FfiRetKind::Void | FfiRetKind::I64 => ElemType::I64,
+                FfiRetKind::F64 => ElemType::F64,
+            };
+            if frame.type_lane.elem != expected_ret_elem {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ElementTypeMismatch {
+                        expected: expected_ret_elem,
+                        actual: frame.type_lane.elem,
+                    },
+                });
+            }
+            if frame.type_lane.width != SimdWidth::Scalar {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::ShapeMismatch {
+                        left: ValueShape::Scalar,
+                        right: ValueShape::Column(0),
+                    },
+                });
+            }
+
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let mut args: [Option<FfiArgInfo>; 6] = [None; 6];
+            if arg0_raw != sentinel {
+                args[0] = Some(get_prior_ffi_arg_info(node_idx, arg0_raw, metas, state)?);
+            }
+            if arg1_raw != sentinel {
+                if args[0].is_none() {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "FfiCall arg1 provided without arg0",
+                        ),
+                    });
+                }
+                args[1] = Some(get_prior_ffi_arg_info(node_idx, arg1_raw, metas, state)?);
+            }
+            if arg2_raw != sentinel {
+                if args[1].is_none() {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "FfiCall arg2 provided without arg1",
+                        ),
+                    });
+                }
+                args[2] = Some(get_prior_ffi_arg_info(node_idx, arg2_raw, metas, state)?);
+            }
+            if let Some(p) = pending {
+                let PendingCallArg::FfiCall {
+                    arg3, arg4, arg5, ..
+                } = p
+                else {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "incompatible CallArg preceding FfiCall",
+                        ),
+                    });
+                };
+                if args[0].is_none() || args[1].is_none() || args[2].is_none() {
+                    return Err(VerifyDiagnostic {
+                        node_idx,
+                        kind: VerifyErrorKind::InvalidControlFlow(
+                            "CallArg provided when FfiCall has fewer than 3 arguments",
+                        ),
+                    });
+                }
+                args[3] = Some(arg3);
+                args[4] = arg4;
+                args[5] = arg5;
+            }
+
+            let provided_arity = args.iter().take_while(|a| a.is_some()).count();
+            if provided_arity != usize::from(arity) {
+                return Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::InvalidFfiUse(
+                        "FfiCall argument count does not match FfiImport arity",
+                    ),
+                });
+            }
+
+            let mut mut_slots_mask: u64 = 0;
+            let mut all_slots_mask: u64 = 0;
+            for i in 0..usize::from(arity) {
+                let (Some(&expected_param), Some(Some(actual_arg))) =
+                    (params.get(i), args.get(i).copied())
+                else {
+                    continue;
+                };
+                match (expected_param, actual_arg) {
+                    (FfiParamKind::I64, FfiArgInfo::Scalar(ElemType::I64))
+                    | (FfiParamKind::F64, FfiArgInfo::Scalar(ElemType::F64)) => {}
+                    (FfiParamKind::I64, FfiArgInfo::Scalar(actual)) => {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ElementTypeMismatch {
+                                expected: ElemType::I64,
+                                actual,
+                            },
+                        });
+                    }
+                    (FfiParamKind::F64, FfiArgInfo::Scalar(actual)) => {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::ElementTypeMismatch {
+                                expected: ElemType::F64,
+                                actual,
+                            },
+                        });
+                    }
+                    (FfiParamKind::I64 | FfiParamKind::F64, FfiArgInfo::Buf { .. }) => {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidFfiUse(
+                                "FfiBuf slice descriptor cannot be passed to a scalar FFI parameter",
+                            ),
+                        });
+                    }
+                    (
+                        FfiParamKind::PtrRo | FfiParamKind::PtrNul | FfiParamKind::PtrMut,
+                        FfiArgInfo::Scalar(_),
+                    ) => {
+                        return Err(VerifyDiagnostic {
+                            node_idx,
+                            kind: VerifyErrorKind::InvalidFfiUse(
+                                "scalar value cannot be passed to a pointer FFI parameter (FfiBuf required)",
+                            ),
+                        });
+                    }
+                    (
+                        expected_ptr @ (FfiParamKind::PtrRo
+                        | FfiParamKind::PtrNul
+                        | FfiParamKind::PtrMut),
+                        FfiArgInfo::Buf(desc),
+                    ) => {
+                        if desc.mode.to_param_kind() != expected_ptr {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::InvalidFfiUse(
+                                    "FfiBuf mode does not match FfiImport pointer parameter kind",
+                                ),
+                            });
+                        }
+                        if desc.loop_header != state.innermost_loop {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::InvalidFfiUse(
+                                    "FfiBuf slice descriptor cannot cross a Loop boundary",
+                                ),
+                            });
+                        }
+                        check_ffi_buf_typestate(node_idx, desc.slot, desc.mode, state)?;
+                        if state.reachable {
+                            let cur_epoch = state
+                                .region_epoch
+                                .get(usize::from(desc.slot))
+                                .copied()
+                                .unwrap_or(0);
+                            if cur_epoch != desc.epoch {
+                                return Err(VerifyDiagnostic {
+                                    node_idx,
+                                    kind: VerifyErrorKind::InvalidFfiUse(
+                                        "FfiBuf slice descriptor invalidated by intervening region mutation or typestate change",
+                                    ),
+                                });
+                            }
+                        }
+                        let bit = 1u64 << desc.slot;
+                        if desc.mode == FfiBufMode::PtrMut {
+                            if (all_slots_mask & bit) != 0 {
+                                return Err(VerifyDiagnostic {
+                                    node_idx,
+                                    kind: VerifyErrorKind::FfiAliasingViolation { slot: desc.slot },
+                                });
+                            }
+                            mut_slots_mask |= bit;
+                        } else if (mut_slots_mask & bit) != 0 {
+                            return Err(VerifyDiagnostic {
+                                node_idx,
+                                kind: VerifyErrorKind::FfiAliasingViolation { slot: desc.slot },
+                            });
+                        }
+                        all_slots_mask |= bit;
+                    }
+                }
+            }
+
+            Ok(NodeMeta::value(ValueShape::Scalar, expected_ret_elem, None))
         }
     }
 }

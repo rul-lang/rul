@@ -359,6 +359,8 @@ pub enum ExecError {
         /// Entry count of the target `CallTable`.
         entry_count: u32,
     },
+    /// Opcode is verified by the static verifier but not yet implemented in this execution tier.
+    UnsupportedOpcode(Opcode),
 }
 
 impl fmt::Display for ExecError {
@@ -439,6 +441,9 @@ impl fmt::Display for ExecError {
                 f,
                 "indirect call index out of bounds at node #{node_idx} (table #{table_id}): index={index}, entry_count={entry_count}"
             ),
+            Self::UnsupportedOpcode(op) => {
+                write!(f, "opcode {op:?} is not yet supported in this execution tier")
+            }
         }
     }
 }
@@ -536,7 +541,9 @@ pub fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {
             | Opcode::ChanClose
             | Opcode::TaskSpawn
             | Opcode::TaskSelf
-            | Opcode::SysCpuCount => {}
+            | Opcode::SysCpuCount
+            | Opcode::FfiBuf
+            | Opcode::FfiCall => {}
             Opcode::ChanBindEventfd => {
                 if let Some(b) = live.get_mut(frame.in_b as usize) {
                     *b = true;
@@ -5771,6 +5778,9 @@ fn run_tier0_func_thread(
                         SysEvalOutcome::Terminated => FuncStepAction::Terminated,
                     }
                 }
+                Opcode::FfiBuf | Opcode::FfiCall => {
+                    return Err(ExecError::UnsupportedOpcode(frame.opcode));
+                }
                 Opcode::ChanSend
                 | Opcode::ChanTrySend
                 | Opcode::ChanRecv
@@ -6664,6 +6674,9 @@ fn eval_structured_tier0_with_io<'a>(
                     }
                 }
             }
+            Opcode::FfiBuf | Opcode::FfiCall => {
+                return Err(ExecError::UnsupportedOpcode(frame.opcode));
+            }
             Opcode::ChanSend
             | Opcode::ChanTrySend
             | Opcode::ChanRecv
@@ -7247,7 +7260,9 @@ fn eval_node_tier0<'a>(
         | Opcode::TaskSpawn
         | Opcode::TaskJoin
         | Opcode::TaskSelf
-        | Opcode::SysCpuCount => Err(ExecError::UnsupportedInColumnarTier),
+        | Opcode::SysCpuCount
+        | Opcode::FfiBuf
+        | Opcode::FfiCall => Err(ExecError::UnsupportedInColumnarTier),
     }
 }
 
@@ -7971,7 +7986,9 @@ fn build_l1_tile_plan(program: &RulProgram, live: &[bool]) -> Option<L1TilePlan>
             | Opcode::TaskSpawn
             | Opcode::TaskJoin
             | Opcode::TaskSelf
-            | Opcode::SysCpuCount => return None,
+            | Opcode::SysCpuCount
+            | Opcode::FfiBuf
+            | Opcode::FfiCall => return None,
         };
         if let Some(slot) = phases.get_mut(idx) {
             *slot = phase;

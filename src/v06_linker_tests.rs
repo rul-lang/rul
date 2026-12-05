@@ -1006,6 +1006,7 @@ output $f0
         output_node: 1,
         const_data: Vec::new(),
         link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
     };
     assert_eq!(
         link_modules(&[columnar_mod], &LinkOptions::default()),

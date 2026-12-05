@@ -197,6 +197,12 @@ pub fn compile_to_elf64_bytes(
     let summary = verify_program(program).map_err(AotError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
+    if program.has_any_ffi_op() || !program.ffi_meta.is_empty() {
+        return Err(AotError::UnsupportedGraph(
+            "FFI opcodes (FfiBuf/FfiCall) and Section 5c ffi_meta are not yet supported in AOT codegen",
+        ));
+    }
+
     let t_cg = Instant::now();
     if program.uses_structured_control_or_locals() {
         return compile_structured_to_elf64_bytes(program, &summary, verify_ns, t_cg);
@@ -630,7 +636,9 @@ pub fn compile_to_elf64_bytes(
             | Opcode::TaskSpawn
             | Opcode::TaskJoin
             | Opcode::TaskSelf
-            | Opcode::SysCpuCount => {
+            | Opcode::SysCpuCount
+            | Opcode::FfiBuf
+            | Opcode::FfiCall => {
                 return Err(AotError::UnsupportedGraph(
                     "structured control-flow or region opcode reached columnar AOT pipeline",
                 ));
@@ -806,7 +814,9 @@ pub fn compile_to_elf64_bytes(
             | Opcode::TaskSpawn
             | Opcode::TaskJoin
             | Opcode::TaskSelf
-            | Opcode::SysCpuCount => {}
+            | Opcode::SysCpuCount
+            | Opcode::FfiBuf
+            | Opcode::FfiCall => {}
         }
     }
 
@@ -8617,6 +8627,7 @@ fn sc_analyze_unit(
                     scratch,
                 );
             }
+            Opcode::FfiBuf | Opcode::FfiCall => {}
             Opcode::ArenaInput
             | Opcode::ArenaSlice
             | Opcode::ArenaMutate
@@ -12222,6 +12233,11 @@ fn sc_emit_unit(
                     )?;
                     continue;
                 }
+                Opcode::FfiBuf | Opcode::FfiCall => {
+                    return Err(AotError::UnsupportedGraph(
+                        "FFI opcodes (FfiBuf/FfiCall) are not yet supported in AOT codegen",
+                    ));
+                }
                 Opcode::ArenaInput
                 | Opcode::ArenaSlice
                 | Opcode::ArenaMutate
@@ -15440,7 +15456,9 @@ fn emit_x86_64_machine_code(
                 | Opcode::TaskSpawn
                 | Opcode::TaskJoin
                 | Opcode::TaskSelf
-                | Opcode::SysCpuCount => {}
+                | Opcode::SysCpuCount
+                | Opcode::FfiBuf
+                | Opcode::FfiCall => {}
             }
         }
         for spec in reductions {
@@ -15834,7 +15852,9 @@ fn emit_x86_64_machine_code(
                 | Opcode::TaskSpawn
                 | Opcode::TaskJoin
                 | Opcode::TaskSelf
-                | Opcode::SysCpuCount => {}
+                | Opcode::SysCpuCount
+                | Opcode::FfiBuf
+                | Opcode::FfiCall => {}
             }
         }
 
@@ -16259,7 +16279,9 @@ fn emit_x86_64_machine_code(
             | Opcode::TaskSpawn
             | Opcode::TaskJoin
             | Opcode::TaskSelf
-            | Opcode::SysCpuCount => {}
+            | Opcode::SysCpuCount
+            | Opcode::FfiBuf
+            | Opcode::FfiCall => {}
         }
     }
 
@@ -17200,7 +17222,9 @@ fn compute_live_nodes(program: &RulProgram) -> Vec<bool> {
             | Opcode::TaskSpawn
             | Opcode::TaskJoin
             | Opcode::TaskSelf
-            | Opcode::SysCpuCount => {}
+            | Opcode::SysCpuCount
+            | Opcode::FfiBuf
+            | Opcode::FfiCall => {}
             Opcode::ArenaSlice
             | Opcode::Abs
             | Opcode::Sqrt

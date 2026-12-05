@@ -28,6 +28,7 @@ fn verify_rls(src: &str) -> Result<crate::verifier::VerifiedSummary, VerifyError
             output_node: 0,
             const_data: Vec::new(),
             link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
         }
     });
     assert!(
@@ -760,6 +761,7 @@ output $out
             output_node: 1,
             const_data: Vec::new(),
             link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
         }
     };
 
@@ -873,6 +875,7 @@ output $out
         output_node: 1,
         const_data: Vec::new(),
         link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
     };
     let (_, nested_work) =
         verify_program_with_join_work(&nested_prog).map_err(|e| e.to_string())?;
@@ -965,6 +968,7 @@ output $out
         output_node: 1,
         const_data: Vec::new(),
         link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
     };
     let (_, inter_work) = verify_program_with_join_work(&inter_prog).map_err(|e| e.to_string())?;
     assert_eq!(inter_work, (2 * d_nest) as u64);
@@ -1062,6 +1066,7 @@ output $out
         output_node: 0,
         const_data: Vec::new(),
         link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
     };
     let n_plus_a_b = (prog_b.nodes.len() + prog_b.arenas.len()) as u64;
     let t_b = std::time::Instant::now();
@@ -1174,6 +1179,7 @@ output $out
         output_node: 0,
         const_data: Vec::new(),
         link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
     };
     let n_plus_a_c = (prog_c.nodes.len() + prog_c.arenas.len()) as u64;
     let t_c = std::time::Instant::now();
@@ -1350,6 +1356,7 @@ output $out
             output_node: 0,
             const_data: Vec::new(),
             link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
         }
     };
     let prog_f_ok = build_shape_f(4_000, 4_000, None);

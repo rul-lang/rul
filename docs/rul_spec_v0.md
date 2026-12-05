@@ -25,7 +25,7 @@
 
 ## 2. Binary Layout of `.rl`
 
-A `.rl` file or memory buffer consists of 4 mandatory sections followed by optional `v0.6` Section 5a (`const_data`) and Section 5b (`link_meta`):
+A `.rl` file or memory buffer consists of 4 mandatory sections followed by optional `v0.6` Section 5a (`const_data`), Section 5b (`link_meta`), and `v0.9` Section 5c (`ffi_meta`):
 
 ```text
 +-----------------------------------------------------------------------+
@@ -41,24 +41,27 @@ A `.rl` file or memory buffer consists of 4 mandatory sections followed by optio
 +-----------------------------------------------------------------------+
 | 5b. Module Link Metadata (link_meta_bytes bytes, max 2 MiB) [v0.6]    |
 +-----------------------------------------------------------------------+
+| 5c. Foreign-Function Import Table (ffi_meta_bytes, max 2 MiB) [v0.9]  |
++-----------------------------------------------------------------------+
 ```
 
-When `const_data_bytes == 0` and `link_meta_bytes == 0`, the binary image and its 64-bit FNV-1a `graph_hash` are byte-for-byte identical to `v0.5.0`.
+When `const_data_bytes == 0`, `link_meta_bytes == 0`, and `ffi_meta_bytes == 0`, the binary image and its 64-bit FNV-1a `graph_hash` are byte-for-byte identical to `v0.5.0` (and `v0.8.0` whenever `ffi_meta_bytes == 0`).
 
 ### 2.1. `RulHeader` (64 bytes)
 
 | Byte Offset | Field | Type | Description |
 | :--- | :--- | :--- | :--- |
 | `0..8` | `magic` | `[u8; 8]` | Canonical magic bytes: `b"RUL\x00\x01\x00\x00\x00"` |
-| `8..16` | `graph_hash` | `u64` | 64-bit FNV-1a integrity hash over Sections 2–4; when Section 5a or 5b is non-empty, folds domain-separated `const_data_bytes`, `const_data`, `link_meta_bytes`, and `link_meta` |
-| `16..24` | `capability_mask` | `u64` | Hardware & OS capability bitmask (`CAP_NONE = 0x00`: pure compute with zero syscalls and deterministic `StaticCostSummary`; `CAP_NET_RING = 0x01`: hardware NIC ring; `CAP_STORAGE_DMA = 0x02`: StorageDMA; `CAP_GPU_DISPATCH = 0x04`: GpuDispatch; `CAP_DIVERGE = 0x08`: unbounded `Loop` & recursion; `CAP_FS_READ = 0x10`: read-only FS `SysOpenAt`/`SysRead`/`SysStat`/`SysClose`; `CAP_FS_WRITE = 0x20`: mutating FS `SysOpenAt`/`SysWrite`/`SysClose`; `CAP_NET = 0x40`: OS POSIX/BSD sockets & `epoll`, distinct from legacy `CAP_NET_RING = 0x01`; `CAP_CLOCK = 0x80`: `SysClockGettime`; `CAP_STDIO = 0x100`: `stdin`/`stdout`/`stderr`, `SysArgc`/`SysArgv`, and `SysExit`; `CAP_TASK = 0x200`: bounded MPMC channel primitives; `CAP_OS_IO_MASK = 0x1F0`) |
+| `8..16` | `graph_hash` | `u64` | 64-bit FNV-1a integrity hash over Sections 2–4; when Section 5a, 5b, or 5c is non-empty, folds domain-separated `0xD5` (`const_data`), `0xD6` (`link_meta`), and `0xD7` (`ffi_meta`) |
+| `16..24` | `capability_mask` | `u64` | Hardware & OS capability bitmask (`CAP_NONE = 0x00`: pure compute with zero syscalls and deterministic `StaticCostSummary`; `CAP_NET_RING = 0x01`: hardware NIC ring; `CAP_STORAGE_DMA = 0x02`: StorageDMA; `CAP_GPU_DISPATCH = 0x04`: GpuDispatch; `CAP_DIVERGE = 0x08`: unbounded `Loop` & recursion; `CAP_FS_READ = 0x10`: read-only FS `SysOpenAt`/`SysRead`/`SysStat`/`SysClose`; `CAP_FS_WRITE = 0x20`: mutating FS `SysOpenAt`/`SysWrite`/`SysClose`; `CAP_NET = 0x40`: OS POSIX/BSD sockets & `epoll`, distinct from legacy `CAP_NET_RING = 0x01`; `CAP_CLOCK = 0x80`: `SysClockGettime`; `CAP_STDIO = 0x100`: `stdin`/`stdout`/`stderr`, `SysArgc`/`SysArgv`, and `SysExit`; `CAP_TASK = 0x200`: bounded MPMC channel primitives; `CAP_FFI = 0x400`: C ABI foreign-function imports (`Section 5c`, `FfiBuf`, `FfiCall`); `CAP_OS_IO_MASK = 0x5F0`) |
 | `24..28` | `arena_count` | `u32` | Number of declared columnar `ArenaDescriptor` entries |
 | `28..32` | `proof_count` | `u32` | Number of refinement certificates in the `ProofEntry` sidecar table |
 | `32..36` | `node_count` | `u32` | Number of 128-bit instruction frames in the `NodeFrame` table |
 | `36..40` | `output_node` | `u32` | 0-based index of the primary output node (entry `Func` node in function programs) |
 | `40..44` | `const_data_bytes` | `u32` | Byte length of Section 5a (`const_data`, `<= MAX_CONST_DATA_BYTES = 8 MiB`) |
 | `44..48` | `link_meta_bytes` | `u32` | Byte length of Section 5b (`link_meta`, `<= MAX_LINK_META_BYTES = 2 MiB`) |
-| `48..64` | `reserved` | `[u8; 16]` | Reserved trailing header bytes (must be all zeros; non-zero fails closed with `InvalidReservedHeader`) |
+| `48..52` | `ffi_meta_bytes` | `u32` | Byte length of Section 5c (`ffi_meta`, `RLFF` v1, `<= MAX_FFI_META_BYTES = 2 MiB`) |
+| `52..64` | `reserved` | `[u8; 12]` | Reserved trailing header bytes (must be all zeros; non-zero fails closed with `InvalidReservedHeader`) |
 
 ### 2.2. `ArenaDescriptor` (16 bytes)
 
@@ -230,6 +233,9 @@ Byte:  8..11 (32-bit)                       12..15 (32-bit)
      - `0x8E` `TaskJoin`: Join worker task handle `in_a` (`in_b = 0`), reclaiming its stack, `worker_r15`, and un-dropped worker-local regions (`yields` worker `I64` result or `0` for `void`, or `-EINVAL`/`-ESRCH`/`-EDEADLK`; requires `CAP_TASK | CAP_DIVERGE = 0x208`).
      - `0x8F` `TaskSelf`: Read the current thread's handle (`0` on `main`, `(gen << 16) | slot` on a worker; `in_a = 0`, `in_b = 0`; yields `I64`; requires `CAP_TASK = 0x200`).
      - `0x90` `SysCpuCount`: Query available hardware CPU count `>= 1` (`in_a = 0`, `in_b = 0`; yields `I64`; requires `CAP_TASK = 0x200`).
+   - *Bounds- & Typestate-Checked C ABI FFI (`v0.9`, `0x91..=0x92`, `CAP_FFI = 0x400`; extends the `v0.8` 103-Opcode base to 105 opcodes)*:
+     - `0x91` `FfiBuf`: Construct a non-escaping region slice descriptor (`in_a = (slot: u16) | ((mode: u16) << 16)` where `0 = PtrRo`, `1 = PtrNul`, `2 = PtrMut`; `in_b = (off_node: u16) | ((len_node: u16) << 16)` both `Scalar I64`; `PtrRo`/`PtrNul` require `Leased` `U8`; `PtrMut` requires `Owned` unleased `Plain`/`Output` `U8` or `I64`; requires `CAP_FFI = 0x400`).
+     - `0x92` `FfiCall`: Invoke Section 5c foreign function `ffi_id` (`in_a = (ffi_id: u16) | ((arg0: u16) << 16)`, `in_b = (arg1: u16) | ((arg2: u16) << 16)` with `0xFFFF` sentinels; optional immediately preceding `CallArg` with `proof_idx = 1` packing `arg3..=arg5`; statically rejects mutable slot aliasing and transitive execution inside `TaskSpawn` workers; requires `CAP_FFI = 0x400`).
 2. **`type_lane (u8)`**:
    - High 4 bits (`ElemType`): `0x1 = F64`, `0x2 = I64`, `0x3 = BoolMask`, `0x5 = U8`.
    - Low 4 bits (`SimdWidth`): `0x1 = Scalar`, `0x4 = Lane4 (256-bit AVX2)`, `0x8 = Lane8 (512-bit AVX-512 / 8-way unrolled)`.

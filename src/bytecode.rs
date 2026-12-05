@@ -91,6 +91,30 @@ pub const MAX_LINK_ENTRIES: usize = 4096;
 /// Maximum permitted ASCII byte length of a single exported or imported symbol name.
 pub const MAX_LINK_NAME_LEN: usize = 128;
 
+/// Maximum permitted byte length of Section 5c (`ffi_meta`: `2 MiB`).
+pub const MAX_FFI_META_BYTES: u32 = 2 * 1024 * 1024;
+
+/// Magic header bytes identifying canonical Section 5c (`ffi_meta`) foreign-function import table.
+pub const FFI_META_MAGIC: [u8; 4] = *b"RLFF";
+
+/// Binary schema version of Section 5c (`ffi_meta`).
+pub const FFI_META_VERSION: u8 = 1;
+
+/// Maximum permitted number of deduplicated SONAME library entries in Section 5c (`ffi_meta`).
+pub const MAX_FFI_LIBS: usize = 4096;
+
+/// Maximum permitted number of foreign-function imports in Section 5c (`ffi_meta`).
+pub const MAX_FFI_IMPORTS: usize = 4096;
+
+/// Maximum permitted ASCII byte length of a single SONAME library name in Section 5c (`ffi_meta`).
+pub const MAX_FFI_LIB_NAME_LEN: usize = 128;
+
+/// Maximum permitted ASCII byte length of a single C symbol identifier in Section 5c (`ffi_meta`).
+pub const MAX_FFI_SYM_NAME_LEN: usize = 128;
+
+/// Maximum permitted parameter count (`0..=6`) for a System V AMD64 C ABI foreign function.
+pub const MAX_FFI_ARITY: usize = 6;
+
 /// Maximum permitted number of table entries in a [`ProofRuleKind::BrTableSpec`] or [`ProofRuleKind::CallTable`].
 pub const MAX_TABLE_ENTRIES: u32 = 4096;
 
@@ -163,8 +187,11 @@ pub const CAP_CLOCK: u64 = 0x80;
 pub const CAP_STDIO: u64 = 0x100;
 /// Capability bit: Concurrency primitives (bounded MPMC channels and structured task ops).
 pub const CAP_TASK: u64 = 0x200;
-/// Combined bitmask of all OS I/O & host-environment capability bits (`CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_STDIO`).
-pub const CAP_OS_IO_MASK: u64 = CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_STDIO;
+/// Capability bit: Foreign Function Interface (`FfiBuf`, `FfiCall`, and Section 5c `ffi_meta`).
+pub const CAP_FFI: u64 = 0x400;
+/// Combined bitmask of all OS I/O & host-environment capability bits (`CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_STDIO | CAP_FFI`).
+pub const CAP_OS_IO_MASK: u64 =
+    CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_STDIO | CAP_FFI;
 
 /// Linux `AT_FDCWD` sentinel (`-100`) for `SysOpenAt` and `SysStat`.
 pub const SYS_AT_FDCWD: i64 = -100;
@@ -475,6 +502,10 @@ pub enum Opcode {
     TaskSelf = 0x8F,
     /// Query available hardware CPU threads (`>= 1`) (`in_a = 0`, `in_b = 0`; requires [`CAP_TASK`]).
     SysCpuCount = 0x90,
+    /// Construct a non-escaping, bounds- and typestate-checked region slice descriptor for an [`Opcode::FfiCall`] argument (`in_a = (slot: u16, mode: u16)`, `in_b = (off_node: u16, len_node: u16)`; requires [`CAP_FFI`]).
+    FfiBuf = 0x91,
+    /// Invoke a statically declared Section 5c foreign C ABI function (`in_a = (ffi_id: u16, arg0: u16)`, `in_b = (arg1: u16, arg2: u16)`, optional preceding `CallArg(proof=1)` for `arg3..=arg5`; requires [`CAP_FFI`]).
+    FfiCall = 0x92,
 }
 
 impl Opcode {
@@ -587,6 +618,8 @@ impl Opcode {
             0x8E => Ok(Self::TaskJoin),
             0x8F => Ok(Self::TaskSelf),
             0x90 => Ok(Self::SysCpuCount),
+            0x91 => Ok(Self::FfiBuf),
+            0x92 => Ok(Self::FfiCall),
             other => Err(RulFormatError::UnknownOpcode(other)),
         }
     }
@@ -669,7 +702,15 @@ impl Opcode {
                 | Self::TaskJoin
                 | Self::TaskSelf
                 | Self::SysCpuCount
+                | Self::FfiBuf
+                | Self::FfiCall
         )
+    }
+
+    /// Returns `true` if this opcode belongs to the v0.9 Foreign Function Interface ISA (`0x91..=0x92`).
+    #[must_use]
+    pub const fn is_ffi_op(self) -> bool {
+        matches!(self, Self::FfiBuf | Self::FfiCall)
     }
 
     /// Returns `true` if this opcode belongs to the v0.8 bounded channel ISA (`0x85..=0x8A`, `0x8C`).
@@ -2006,6 +2047,494 @@ impl LinkMetadata {
     }
 }
 
+/// Validates a canonical Section 5c (`ffi_meta`) shared-library SONAME.
+///
+/// Permits `1..=128` ASCII characters in `[A-Za-z0-9._+-]`, forbidding leading `.`,
+/// path traversal (`..`), path separators (`/` / `\`), NUL, and whitespace.
+#[must_use]
+pub fn is_valid_ffi_lib_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_FFI_LIB_NAME_LEN {
+        return false;
+    }
+    if bytes.first() == Some(&b'.') || name.contains("..") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+}
+
+/// Validates a canonical Section 5c (`ffi_meta`) C ABI symbol identifier (`[A-Za-z_][A-Za-z0-9_]*`, `1..=128` bytes).
+#[must_use]
+pub fn is_valid_ffi_sym_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_FFI_SYM_NAME_LEN {
+        return false;
+    }
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Foreign-function parameter kind declared in Section 5c (`RLFF` v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FfiParamKind {
+    /// 64-bit signed integer or opaque handle (`int64_t` / `void*` handle).
+    I64 = 0,
+    /// 64-bit IEEE-754 floating-point value (`double`).
+    F64 = 1,
+    /// Read-only pointer into a `Leased` `U8` region slice (`const uint8_t*`).
+    PtrRo = 2,
+    /// Read-only NUL-terminated pointer copied/verified from a `Leased` `U8` region slice (`const char*`).
+    PtrNul = 3,
+    /// Mutable pointer into an `Owned`, unleased `Plain`/`Output` `U8` or `I64` region slice (`uint8_t*` / `int64_t*`).
+    PtrMut = 4,
+}
+
+impl FfiParamKind {
+    /// Decodes a raw byte into an [`FfiParamKind`].
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidFfiMetadata`] if the discriminant is invalid.
+    pub const fn from_u8(raw: u8) -> Result<Self, RulFormatError> {
+        match raw {
+            0 => Ok(Self::I64),
+            1 => Ok(Self::F64),
+            2 => Ok(Self::PtrRo),
+            3 => Ok(Self::PtrNul),
+            4 => Ok(Self::PtrMut),
+            _ => Err(RulFormatError::InvalidFfiMetadata(
+                "invalid FFI parameter kind discriminant",
+            )),
+        }
+    }
+}
+
+/// Foreign-function return kind declared in Section 5c (`RLFF` v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FfiRetKind {
+    /// No C return value; [`Opcode::FfiCall`] produces `I64` scalar `0`.
+    Void = 0,
+    /// 64-bit integer or opaque handle return (`rax` -> `I64` scalar).
+    I64 = 1,
+    /// 64-bit IEEE-754 float return (`xmm0` -> `F64` scalar).
+    F64 = 2,
+}
+
+impl FfiRetKind {
+    /// Decodes a raw byte into an [`FfiRetKind`].
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidFfiMetadata`] if the discriminant is invalid.
+    pub const fn from_u8(raw: u8) -> Result<Self, RulFormatError> {
+        match raw {
+            0 => Ok(Self::Void),
+            1 => Ok(Self::I64),
+            2 => Ok(Self::F64),
+            _ => Err(RulFormatError::InvalidFfiMetadata(
+                "invalid FFI return kind discriminant",
+            )),
+        }
+    }
+}
+
+/// Pointer slice access mode encoded in the high 16 bits of [`Opcode::FfiBuf`]'s `in_a` operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum FfiBufMode {
+    /// Read-only slice of a `Leased` `U8` region (`0`).
+    PtrRo = 0,
+    /// NUL-terminated read-only slice of a `Leased` `U8` region (`1`).
+    PtrNul = 1,
+    /// Mutable slice of an `Owned`, unleased `Plain`/`Output` `U8` or `I64` region (`2`).
+    PtrMut = 2,
+}
+
+impl FfiBufMode {
+    /// Decodes a raw `u16` mode discriminant into an [`FfiBufMode`].
+    #[must_use]
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            0 => Some(Self::PtrRo),
+            1 => Some(Self::PtrNul),
+            2 => Some(Self::PtrMut),
+            _ => None,
+        }
+    }
+
+    /// Maps this [`FfiBufMode`] to the matching [`FfiParamKind`].
+    #[must_use]
+    pub const fn to_param_kind(self) -> FfiParamKind {
+        match self {
+            Self::PtrRo => FfiParamKind::PtrRo,
+            Self::PtrNul => FfiParamKind::PtrNul,
+            Self::PtrMut => FfiParamKind::PtrMut,
+        }
+    }
+}
+
+/// Single foreign-function import entry in Section 5c (`RLFF` v1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FfiImport {
+    /// Index into [`FfiMetadata::libs`].
+    pub lib_idx: u16,
+    /// Foreign C ABI symbol identifier.
+    pub sym: String,
+    /// Number of parameters (`0..=6`).
+    pub arity: u8,
+    /// Parameter kinds (`0..arity` active; trailing `arity..6` canonically [`FfiParamKind::I64`]).
+    pub params: [FfiParamKind; MAX_FFI_ARITY],
+    /// Return kind (`Void`, `I64`, or `F64`).
+    pub ret: FfiRetKind,
+}
+
+/// Decoded Section 5c (`ffi_meta`, `RLFF` v1) foreign-function import table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FfiMetadata {
+    /// Deduplicated table of shared-library SONAMEs.
+    pub libs: Vec<String>,
+    /// Dense `0..N` table of foreign-function import signatures.
+    pub imports: Vec<FfiImport>,
+}
+
+impl FfiMetadata {
+    /// Encodes the foreign-function import table into canonical Section 5c bytes (`RLFF` v1).
+    ///
+    /// An empty table (`libs.is_empty() && imports.is_empty()`) encodes to `Vec::new()` to preserve
+    /// byte-for-byte `v0.8.0` `.rl` image and `graph_hash` compatibility.
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidFfiMetadata`] if counts, SONAMEs, C symbol identifiers,
+    /// arities, trailing parameter slots, duplicate `(lib, sym)` pairs, or total byte size are invalid.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, RulFormatError> {
+        if self.libs.is_empty() && self.imports.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.libs.is_empty() || self.imports.is_empty() {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "non-empty ffi_meta must declare at least one library and one import",
+            ));
+        }
+        if self.libs.len() > MAX_FFI_LIBS {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "ffi_meta library count exceeds 4096",
+            ));
+        }
+        if self.imports.len() > MAX_FFI_IMPORTS {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "ffi_meta import count exceeds 4096",
+            ));
+        }
+
+        let mut total_bytes: usize = 12;
+        let mut seen_libs = std::collections::HashSet::with_capacity(self.libs.len());
+        for lib in &self.libs {
+            if !is_valid_ffi_lib_name(lib) {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "invalid FFI library SONAME",
+                ));
+            }
+            if !seen_libs.insert(lib.as_str()) {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "duplicate library SONAME in ffi_meta",
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(2)
+                .and_then(|v| v.checked_add(lib.len()))
+                .ok_or(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta byte length overflow",
+                ))?;
+        }
+
+        let mut seen_imports = std::collections::HashSet::with_capacity(self.imports.len());
+        for imp in &self.imports {
+            if usize::from(imp.lib_idx) >= self.libs.len() {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta import lib_idx out of bounds",
+                ));
+            }
+            if usize::from(imp.arity) > MAX_FFI_ARITY {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta import arity exceeds 6",
+                ));
+            }
+            for &unused in imp.params.get(usize::from(imp.arity)..).unwrap_or(&[]) {
+                if unused != FfiParamKind::I64 {
+                    return Err(RulFormatError::InvalidFfiMetadata(
+                        "non-zero unused parameter slot in ffi_meta import",
+                    ));
+                }
+            }
+            if !is_valid_ffi_sym_name(&imp.sym) {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "invalid FFI C symbol identifier",
+                ));
+            }
+            if !seen_imports.insert((imp.lib_idx, imp.sym.as_str())) {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "duplicate (lib, sym) entry in ffi_meta",
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(12)
+                .and_then(|v| v.checked_add(imp.sym.len()))
+                .ok_or(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta byte length overflow",
+                ))?;
+        }
+
+        if total_bytes > (MAX_FFI_META_BYTES as usize) {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "ffi_meta exceeds MAX_FFI_META_BYTES (2 MiB)",
+            ));
+        }
+
+        let lib_count = u16::try_from(self.libs.len()).map_err(|_e| {
+            RulFormatError::InvalidFfiMetadata("ffi_meta library count exceeds u16::MAX")
+        })?;
+        let import_count = u16::try_from(self.imports.len()).map_err(|_e| {
+            RulFormatError::InvalidFfiMetadata("ffi_meta import count exceeds u16::MAX")
+        })?;
+
+        let mut out = Vec::with_capacity(total_bytes);
+        out.extend_from_slice(&FFI_META_MAGIC);
+        out.push(FFI_META_VERSION);
+        out.push(0);
+        out.extend_from_slice(&lib_count.to_le_bytes());
+        out.extend_from_slice(&import_count.to_le_bytes());
+        out.extend_from_slice(&[0u8; 2]);
+
+        for lib in &self.libs {
+            let len_u16 = u16::try_from(lib.len()).map_err(|_e| {
+                RulFormatError::InvalidFfiMetadata("ffi_meta library name exceeds 128 bytes")
+            })?;
+            out.extend_from_slice(&len_u16.to_le_bytes());
+            out.extend_from_slice(lib.as_bytes());
+        }
+
+        for imp in &self.imports {
+            let sym_len = u16::try_from(imp.sym.len()).map_err(|_e| {
+                RulFormatError::InvalidFfiMetadata("ffi_meta symbol name exceeds 128 bytes")
+            })?;
+            out.extend_from_slice(&imp.lib_idx.to_le_bytes());
+            out.push(imp.arity);
+            out.push(imp.ret as u8);
+            for p in imp.params {
+                out.push(p as u8);
+            }
+            out.extend_from_slice(&sym_len.to_le_bytes());
+            out.extend_from_slice(imp.sym.as_bytes());
+        }
+
+        Ok(out)
+    }
+
+    /// Decodes and validates canonical Section 5c (`ffi_meta`) bytes (`RLFF` v1).
+    ///
+    /// An empty byte slice decodes to an empty [`FfiMetadata`].
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidFfiMetadata`] if header fields, reserved bytes, bounds,
+    /// SONAMEs, C symbol identifiers, parameter kinds, return kind, duplicates, or trailing bytes are invalid.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, RulFormatError> {
+        if bytes.is_empty() {
+            return Ok(Self::default());
+        }
+        if bytes.len() > (MAX_FFI_META_BYTES as usize) {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "ffi_meta exceeds MAX_FFI_META_BYTES (2 MiB)",
+            ));
+        }
+        let header: &[u8; 12] = bytes.get(0..12).and_then(|s| s.try_into().ok()).ok_or(
+            RulFormatError::InvalidFfiMetadata("truncated ffi_meta header"),
+        )?;
+        if header[0..4] != FFI_META_MAGIC {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "invalid ffi_meta magic (expected RLFF)",
+            ));
+        }
+        if header[4] != FFI_META_VERSION {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "unsupported ffi_meta version (expected 1)",
+            ));
+        }
+        if header[5] != 0 || header[10] != 0 || header[11] != 0 {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "non-zero reserved bytes in ffi_meta header",
+            ));
+        }
+        let lib_count = usize::from(u16::from_le_bytes([header[6], header[7]]));
+        let import_count = usize::from(u16::from_le_bytes([header[8], header[9]]));
+        if lib_count == 0 || import_count == 0 {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "non-empty ffi_meta must declare at least one library and one import",
+            ));
+        }
+        if lib_count > MAX_FFI_LIBS {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "ffi_meta library count exceeds 4096",
+            ));
+        }
+        if import_count > MAX_FFI_IMPORTS {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "ffi_meta import count exceeds 4096",
+            ));
+        }
+
+        let mut offset: usize = 12;
+        let mut libs = Vec::with_capacity(lib_count);
+        let mut seen_libs = std::collections::HashSet::with_capacity(lib_count);
+        for _ in 0..lib_count {
+            let len_end = offset
+                .checked_add(2)
+                .ok_or(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta offset overflow",
+                ))?;
+            let len_bytes: &[u8; 2] = bytes
+                .get(offset..len_end)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(RulFormatError::InvalidFfiMetadata(
+                    "truncated ffi_meta library length",
+                ))?;
+            offset = len_end;
+
+            let name_len = usize::from(u16::from_le_bytes(*len_bytes));
+            if name_len == 0 || name_len > MAX_FFI_LIB_NAME_LEN {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta library name length must be in 1..=128",
+                ));
+            }
+            let name_end =
+                offset
+                    .checked_add(name_len)
+                    .ok_or(RulFormatError::InvalidFfiMetadata(
+                        "ffi_meta library name offset overflow",
+                    ))?;
+            let name_bytes =
+                bytes
+                    .get(offset..name_end)
+                    .ok_or(RulFormatError::InvalidFfiMetadata(
+                        "truncated ffi_meta library name",
+                    ))?;
+            offset = name_end;
+
+            let lib_str = std::str::from_utf8(name_bytes).map_err(|_e| {
+                RulFormatError::InvalidFfiMetadata("non-UTF8 ffi_meta library name")
+            })?;
+            if !is_valid_ffi_lib_name(lib_str) {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "invalid FFI library SONAME",
+                ));
+            }
+            if !seen_libs.insert(lib_str) {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "duplicate library SONAME in ffi_meta",
+                ));
+            }
+            libs.push(lib_str.to_owned());
+        }
+
+        let mut imports = Vec::with_capacity(import_count);
+        let mut seen_imports = std::collections::HashSet::with_capacity(import_count);
+        for _ in 0..import_count {
+            let fixed_end = offset
+                .checked_add(12)
+                .ok_or(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta import offset overflow",
+                ))?;
+            let fixed: &[u8; 12] = bytes
+                .get(offset..fixed_end)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(RulFormatError::InvalidFfiMetadata(
+                    "truncated ffi_meta import entry header",
+                ))?;
+            offset = fixed_end;
+
+            let lib_idx = u16::from_le_bytes([fixed[0], fixed[1]]);
+            if usize::from(lib_idx) >= lib_count {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta import lib_idx out of bounds",
+                ));
+            }
+            let arity = fixed[2];
+            if usize::from(arity) > MAX_FFI_ARITY {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta import arity exceeds 6",
+                ));
+            }
+            let ret = FfiRetKind::from_u8(fixed[3])?;
+            let mut params = [FfiParamKind::I64; MAX_FFI_ARITY];
+            for (idx, dst) in params.iter_mut().enumerate() {
+                let raw_p = fixed.get(4 + idx).copied().unwrap_or(0);
+                if idx < usize::from(arity) {
+                    *dst = FfiParamKind::from_u8(raw_p)?;
+                } else if raw_p != 0 {
+                    return Err(RulFormatError::InvalidFfiMetadata(
+                        "non-zero unused parameter slot in ffi_meta import",
+                    ));
+                }
+            }
+            let sym_len = usize::from(u16::from_le_bytes([fixed[10], fixed[11]]));
+            if sym_len == 0 || sym_len > MAX_FFI_SYM_NAME_LEN {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta symbol name length must be in 1..=128",
+                ));
+            }
+            let sym_end = offset
+                .checked_add(sym_len)
+                .ok_or(RulFormatError::InvalidFfiMetadata(
+                    "ffi_meta symbol name offset overflow",
+                ))?;
+            let sym_bytes =
+                bytes
+                    .get(offset..sym_end)
+                    .ok_or(RulFormatError::InvalidFfiMetadata(
+                        "truncated ffi_meta symbol name",
+                    ))?;
+            offset = sym_end;
+
+            let sym_str = std::str::from_utf8(sym_bytes).map_err(|_e| {
+                RulFormatError::InvalidFfiMetadata("non-UTF8 ffi_meta symbol name")
+            })?;
+            if !is_valid_ffi_sym_name(sym_str) {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "invalid FFI C symbol identifier",
+                ));
+            }
+            if !seen_imports.insert((lib_idx, sym_str)) {
+                return Err(RulFormatError::InvalidFfiMetadata(
+                    "duplicate (lib, sym) entry in ffi_meta",
+                ));
+            }
+            imports.push(FfiImport {
+                lib_idx,
+                sym: sym_str.to_owned(),
+                arity,
+                params,
+                ret,
+            });
+        }
+
+        if offset != bytes.len() {
+            return Err(RulFormatError::InvalidFfiMetadata(
+                "trailing bytes after ffi_meta entries",
+            ));
+        }
+
+        Ok(Self { libs, imports })
+    }
+}
+
 /// Complete in-memory representation of a `.rl` binary program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RulProgram {
@@ -2023,13 +2552,16 @@ pub struct RulProgram {
     pub const_data: Vec<u8>,
     /// Section 5b: reserved linker metadata section (`<= MAX_LINK_META_BYTES`).
     pub link_meta: Vec<u8>,
+    /// Section 5c: foreign-function import table (`RLFF` v1, `<= MAX_FFI_META_BYTES`).
+    pub ffi_meta: Vec<u8>,
 }
 
 impl RulProgram {
-    /// Returns `true` if any node, proof, or constant-data section uses structured control flow, functions, typed scalar ops, locals, declared regions, or constant data.
+    /// Returns `true` if any node, proof, or constant-data/FFI section uses structured control flow, functions, typed scalar ops, locals, declared regions, constant data, or FFI.
     #[must_use]
     pub fn uses_structured_control_or_locals(&self) -> bool {
         !self.const_data.is_empty()
+            || !self.ffi_meta.is_empty()
             || self.nodes.iter().any(|node| {
                 node.opcode.is_structured_or_local() || node.type_lane.elem == ElemType::U8
             })
@@ -2055,6 +2587,20 @@ impl RulProgram {
     /// Returns [`RulFormatError::InvalidLinkMetadata`] if `link_meta` is non-empty and does not match the `RLMK` v1 schema.
     pub fn decode_link_meta(&self) -> Result<LinkMetadata, RulFormatError> {
         LinkMetadata::from_bytes(&self.link_meta)
+    }
+
+    /// Decodes and validates Section 5c (`ffi_meta`) foreign-function import table declarations.
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidFfiMetadata`] if `ffi_meta` is non-empty and does not match the `RLFF` v1 schema.
+    pub fn decode_ffi_meta(&self) -> Result<FfiMetadata, RulFormatError> {
+        FfiMetadata::from_bytes(&self.ffi_meta)
+    }
+
+    /// Returns `true` if the program contains any v0.9 FFI opcode (`FfiBuf` or `FfiCall`).
+    #[must_use]
+    pub fn has_any_ffi_op(&self) -> bool {
+        self.nodes.iter().any(|node| node.opcode.is_ffi_op())
     }
 
     /// Returns `true` if Section 5b (`link_meta`) declares at least one unresolved `import`.
@@ -2158,9 +2704,9 @@ impl RulProgram {
 
     /// Computes the deterministic 64-bit FNV-1a content hash of the program body.
     ///
-    /// Byte-identical to `v0.5.0` when both `const_data` and `link_meta` are empty;
-    /// otherwise domain-separates Section 5a (`0xD5 || len_u64_le || bytes`) and
-    /// Section 5b (`0xD6 || len_u64_le || bytes`).
+    /// Byte-identical to `v0.5.0` when `const_data`, `link_meta`, and `ffi_meta` are empty;
+    /// otherwise domain-separates Section 5a (`0xD5 || len_u64_le || bytes`),
+    /// Section 5b (`0xD6 || len_u64_le || bytes`), and Section 5c (`0xD7 || len_u64_le || bytes`).
     #[must_use]
     pub fn compute_graph_hash(&self) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2192,6 +2738,12 @@ impl RulProgram {
             mix(&len.to_le_bytes());
             mix(&self.link_meta);
         }
+        if !self.ffi_meta.is_empty() {
+            mix(&[0xD7]);
+            let len = u64::try_from(self.ffi_meta.len()).unwrap_or(u64::MAX);
+            mix(&len.to_le_bytes());
+            mix(&self.ffi_meta);
+        }
         hash
     }
 
@@ -2201,7 +2753,8 @@ impl RulProgram {
         let total_bytes = RL_HEADER_SIZE
             + (self.arenas.len() + self.proofs.len() + self.nodes.len()) * RL_FRAME_SIZE
             + self.const_data.len()
-            + self.link_meta.len();
+            + self.link_meta.len()
+            + self.ffi_meta.len();
         let mut buf = Vec::with_capacity(total_bytes);
 
         let graph_hash = self.compute_graph_hash();
@@ -2210,6 +2763,7 @@ impl RulProgram {
         let node_count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
         let const_data_bytes = u32::try_from(self.const_data.len()).unwrap_or(u32::MAX);
         let link_meta_bytes = u32::try_from(self.link_meta.len()).unwrap_or(u32::MAX);
+        let ffi_meta_bytes = u32::try_from(self.ffi_meta.len()).unwrap_or(u32::MAX);
 
         buf.extend_from_slice(&RL_MAGIC);
         buf.extend_from_slice(&graph_hash.to_le_bytes());
@@ -2220,7 +2774,8 @@ impl RulProgram {
         buf.extend_from_slice(&self.output_node.to_le_bytes());
         buf.extend_from_slice(&const_data_bytes.to_le_bytes());
         buf.extend_from_slice(&link_meta_bytes.to_le_bytes());
-        buf.extend_from_slice(&[0u8; 16]);
+        buf.extend_from_slice(&ffi_meta_bytes.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 12]);
 
         for arena in &self.arenas {
             buf.extend_from_slice(&arena.to_bytes());
@@ -2233,6 +2788,7 @@ impl RulProgram {
         }
         buf.extend_from_slice(&self.const_data);
         buf.extend_from_slice(&self.link_meta);
+        buf.extend_from_slice(&self.ffi_meta);
         buf
     }
 
@@ -2264,8 +2820,9 @@ impl RulProgram {
         let output_node = u32::from_le_bytes([header[36], header[37], header[38], header[39]]);
         let const_data_bytes = u32::from_le_bytes([header[40], header[41], header[42], header[43]]);
         let link_meta_bytes = u32::from_le_bytes([header[44], header[45], header[46], header[47]]);
+        let ffi_meta_bytes = u32::from_le_bytes([header[48], header[49], header[50], header[51]]);
 
-        if header[48..64].iter().any(|&b| b != 0) {
+        if header[52..64].iter().any(|&b| b != 0) {
             return Err(RulFormatError::InvalidReservedHeader);
         }
 
@@ -2274,6 +2831,7 @@ impl RulProgram {
             || node_count > MAX_SECTION_ITEMS
             || const_data_bytes > MAX_CONST_DATA_BYTES
             || link_meta_bytes > MAX_LINK_META_BYTES
+            || ffi_meta_bytes > MAX_FFI_META_BYTES
         {
             return Err(RulFormatError::SectionTooLarge);
         }
@@ -2289,6 +2847,7 @@ impl RulProgram {
             .checked_add(frames_bytes)
             .and_then(|v| v.checked_add(const_data_bytes as usize))
             .and_then(|v| v.checked_add(link_meta_bytes as usize))
+            .and_then(|v| v.checked_add(ffi_meta_bytes as usize))
             .ok_or(RulFormatError::SectionTooLarge)?;
         if bytes.len() != expected_len {
             return Err(RulFormatError::LengthMismatch {
@@ -2337,6 +2896,13 @@ impl RulProgram {
             .get(offset..offset + link_len)
             .ok_or(RulFormatError::TruncatedSection("LinkMeta"))?
             .to_vec();
+        offset += link_len;
+
+        let ffi_len = ffi_meta_bytes as usize;
+        let ffi_meta = bytes
+            .get(offset..offset + ffi_len)
+            .ok_or(RulFormatError::TruncatedSection("FfiMeta"))?
+            .to_vec();
 
         let program = Self {
             capability_mask,
@@ -2346,6 +2912,7 @@ impl RulProgram {
             output_node,
             const_data,
             link_meta,
+            ffi_meta,
         };
         let actual_hash = program.compute_graph_hash();
         if actual_hash != expected_hash {
@@ -2392,10 +2959,12 @@ pub enum RulFormatError {
     InvalidTokenMode(u32),
     /// Unrecognized `ProofRuleKind` encoding.
     InvalidProofRule(u16),
-    /// Non-zero trailing reserved bytes in `RulHeader[48..64]`.
+    /// Non-zero trailing reserved bytes in `RulHeader[52..64]`.
     InvalidReservedHeader,
     /// Malformed or out-of-bounds Section 5b (`link_meta`) module metadata.
     InvalidLinkMetadata(&'static str),
+    /// Malformed or out-of-bounds Section 5c (`ffi_meta`) foreign-function import table.
+    InvalidFfiMetadata(&'static str),
 }
 
 impl fmt::Display for RulFormatError {
@@ -2422,10 +2991,13 @@ impl fmt::Display for RulFormatError {
             Self::InvalidTokenMode(raw) => write!(f, "invalid TokenOp encoding: {raw:#010x}"),
             Self::InvalidProofRule(rule) => write!(f, "invalid ProofRuleKind: {rule}"),
             Self::InvalidReservedHeader => {
-                write!(f, "non-zero reserved bytes in .rl header[48..64]")
+                write!(f, "non-zero reserved bytes in .rl header[52..64]")
             }
             Self::InvalidLinkMetadata(reason) => {
                 write!(f, "invalid Section 5b link_meta: {reason}")
+            }
+            Self::InvalidFfiMetadata(reason) => {
+                write!(f, "invalid Section 5c ffi_meta: {reason}")
             }
         }
     }

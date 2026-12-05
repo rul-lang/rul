@@ -9,12 +9,13 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
 use crate::bytecode::{
-    is_valid_link_symbol_name, ArenaDescriptor, ChanKind, ElemType, ExecPolicy, LinkDirection,
-    LinkMetadata, LinkSymbol, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind,
-    RegionRole, RegionState, RulProgram, ScheduleHint, SimdWidth, TokenMode, TokenOp, TypeLane,
-    CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FS_READ, CAP_FS_WRITE, CAP_GPU_DISPATCH,
-    CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_STORAGE_DMA, CAP_TASK, MAX_CHAN_SLOTS,
-    REGION_FOOTPRINT_NONE,
+    is_valid_ffi_lib_name, is_valid_ffi_sym_name, is_valid_link_symbol_name, ArenaDescriptor,
+    ChanKind, ElemType, ExecPolicy, FfiBufMode, FfiImport, FfiMetadata, FfiParamKind, FfiRetKind,
+    LinkDirection, LinkMetadata, LinkSymbol, LinkSymbolKind, NodeFrame, Opcode, ProofEntry,
+    ProofRuleKind, RegionRole, RegionState, RulProgram, ScheduleHint, SimdWidth, TokenMode,
+    TokenOp, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
+    CAP_FS_WRITE, CAP_GPU_DISPATCH, CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_STORAGE_DMA,
+    CAP_TASK, MAX_CHAN_SLOTS, MAX_FFI_ARITY, REGION_FOOTPRINT_NONE,
 };
 
 /// Error returned when resolving symbolic labels in [`SymbolicGraphBuilder`].
@@ -331,6 +332,7 @@ impl SymbolicGraphBuilder {
             output_node,
             const_data: Vec::new(),
             link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
         })
     }
 }
@@ -348,12 +350,29 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
     );
     let _ = writeln!(
         out,
-        "HEADER : Magic=\"RUL\\x00\\x01\\x00\\x00\\x00\" | Hash={hash:#018x} | CapMask={:#06x} | Output=Node({}) | ConstData={}B | LinkMeta={}B",
+        "HEADER : Magic=\"RUL\\x00\\x01\\x00\\x00\\x00\" | Hash={hash:#018x} | CapMask={:#06x} | Output=Node({}) | ConstData={}B | LinkMeta={}B | FfiMeta={}B",
         program.capability_mask,
         program.output_node,
         program.const_data.len(),
-        program.link_meta.len()
+        program.link_meta.len(),
+        program.ffi_meta.len()
     );
+
+    if let Ok(ffi_meta) = program.decode_ffi_meta() {
+        for (idx, imp) in ffi_meta.imports.iter().enumerate() {
+            let lib = ffi_meta
+                .libs
+                .get(usize::from(imp.lib_idx))
+                .map_or("<invalid>", String::as_str);
+            let params_s = format_ffi_params(imp.arity, &imp.params);
+            let ret_s = format_ffi_ret(imp.ret);
+            let _ = writeln!(
+                out,
+                "FFI[{idx}]: Lib=\"{lib}\" | Sym=\"{}\" | Params={params_s} | Ret={ret_s}",
+                imp.sym
+            );
+        }
+    }
 
     for arena in &program.arenas {
         let _ = writeln!(
@@ -433,37 +452,43 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
             let (arg0, arg1) = frame.decode_u16_pair();
             format!("func_id={}, arg0={arg0}, arg1={arg1}", frame.in_a)
         } else if frame.opcode == Opcode::CallArg {
-            match program.nodes.get(idx + 1).map(|f| f.opcode) {
-                Some(Opcode::SysOpenAt) => {
-                    let (p_off, p_len) = frame.decode_in_a_u16_pair();
-                    let (flags, mode) = frame.decode_u16_pair();
-                    format!("path_off={p_off}, path_len={p_len}, flags={flags}, mode={mode}")
+            if frame.proof_idx == 1 {
+                let (arg3, arg4) = frame.decode_in_a_u16_pair();
+                let (arg5, _extra) = frame.decode_u16_pair();
+                format!("arg3={arg3}, arg4={arg4}, arg5={arg5}")
+            } else {
+                match program.nodes.get(idx + 1).map(|f| f.opcode) {
+                    Some(Opcode::SysOpenAt) => {
+                        let (p_off, p_len) = frame.decode_in_a_u16_pair();
+                        let (flags, mode) = frame.decode_u16_pair();
+                        format!("path_off={p_off}, path_len={p_len}, flags={flags}, mode={mode}")
+                    }
+                    Some(Opcode::SysStat) => {
+                        let (p_off, p_len) = frame.decode_in_a_u16_pair();
+                        format!("path_off={p_off}, path_len={p_len}, flags={}", frame.in_b)
+                    }
+                    Some(Opcode::SysSendTo) => {
+                        let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
+                        format!(
+                            "addr_slot={addr_slot}, addr_off={addr_off}, addr_len={}",
+                            frame.in_b
+                        )
+                    }
+                    Some(Opcode::SysRecvFrom) => {
+                        let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
+                        format!(
+                            "addr_slot={addr_slot}, addr_off={addr_off}, addr_max_len={}",
+                            frame.in_b
+                        )
+                    }
+                    Some(Opcode::SysEpollCtl) => {
+                        format!("events={}, token={}", frame.in_a, frame.in_b)
+                    }
+                    Some(Opcode::SysEpollWait) => {
+                        format!("max_events={}, timeout_ms={}", frame.in_a, frame.in_b)
+                    }
+                    _ => format!("arg2={}, arg3={}", frame.in_a, frame.in_b),
                 }
-                Some(Opcode::SysStat) => {
-                    let (p_off, p_len) = frame.decode_in_a_u16_pair();
-                    format!("path_off={p_off}, path_len={p_len}, flags={}", frame.in_b)
-                }
-                Some(Opcode::SysSendTo) => {
-                    let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
-                    format!(
-                        "addr_slot={addr_slot}, addr_off={addr_off}, addr_len={}",
-                        frame.in_b
-                    )
-                }
-                Some(Opcode::SysRecvFrom) => {
-                    let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
-                    format!(
-                        "addr_slot={addr_slot}, addr_off={addr_off}, addr_max_len={}",
-                        frame.in_b
-                    )
-                }
-                Some(Opcode::SysEpollCtl) => {
-                    format!("events={}, token={}", frame.in_a, frame.in_b)
-                }
-                Some(Opcode::SysEpollWait) => {
-                    format!("max_events={}, timeout_ms={}", frame.in_a, frame.in_b)
-                }
-                _ => format!("arg2={}, arg3={}", frame.in_a, frame.in_b),
             }
         } else if frame.opcode == Opcode::SysArgc {
             "argc".to_owned()
@@ -556,6 +581,21 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
             "self".to_owned()
         } else if frame.opcode == Opcode::SysCpuCount {
             "cpu_count".to_owned()
+        } else if frame.opcode == Opcode::FfiBuf {
+            let (slot, mode_raw) = frame.decode_in_a_u16_pair();
+            let (off_node, len_node) = frame.decode_u16_pair();
+            let mode_s = u16::try_from(mode_raw)
+                .ok()
+                .and_then(FfiBufMode::from_u16)
+                .map_or_else(
+                    || mode_raw.to_string(),
+                    |m| format_ffi_buf_mode(m).to_owned(),
+                );
+            format!("slot={slot}, mode={mode_s}, off={off_node}, len={len_node}")
+        } else if frame.opcode == Opcode::FfiCall {
+            let (ffi_id, arg0) = frame.decode_in_a_u16_pair();
+            let (arg1, arg2) = frame.decode_u16_pair();
+            format!("ffi_id={ffi_id}, arg0={arg0}, arg1={arg1}, arg2={arg2}")
         } else if frame.opcode == Opcode::ConstDataLen {
             format!("seg={}", frame.in_a)
         } else if frame.opcode == Opcode::ConstDataLoad {
@@ -672,6 +712,32 @@ pub fn program_to_rls(program: &RulProgram) -> String {
             .is_some();
         if !emitted_structured {
             let _ = writeln!(out, "link_meta hex \"{}\"", encode_hex(&program.link_meta));
+        }
+    }
+    if !program.ffi_meta.is_empty() {
+        let emitted_structured = FfiMetadata::from_bytes(&program.ffi_meta)
+            .ok()
+            .filter(|meta| {
+                !meta.imports.is_empty()
+                    && ffi_libs_in_first_seen_order(meta)
+                    && meta.to_bytes().ok().as_deref() == Some(program.ffi_meta.as_slice())
+            })
+            .map(|meta| {
+                for (id, imp) in meta.imports.iter().enumerate() {
+                    if let Some(lib) = meta.libs.get(usize::from(imp.lib_idx)) {
+                        let params_s = format_ffi_params(imp.arity, &imp.params);
+                        let ret_s = format_ffi_ret(imp.ret);
+                        let _ = writeln!(
+                            out,
+                            "ffi {id} lib=\"{lib}\" sym=\"{}\" params={params_s} ret={ret_s}",
+                            imp.sym
+                        );
+                    }
+                }
+            })
+            .is_some();
+        if !emitted_structured {
+            let _ = writeln!(out, "ffi_meta hex \"{}\"", encode_hex(&program.ffi_meta));
         }
     }
 
@@ -1031,123 +1097,243 @@ pub fn program_to_rls(program: &RulProgram) -> String {
             );
         } else if frame.opcode == Opcode::CallArg {
             let sentinel = u32::from(CALL_ARG_SENTINEL);
-            match program.nodes.get(idx + 1).map(|f| f.opcode) {
-                Some(Opcode::SysOpenAt) => {
-                    let (p_off, p_len) = frame.decode_in_a_u16_pair();
-                    let (flags, mode) = frame.decode_u16_pair();
-                    let a_ref =
-                        format_node_ref(current_func_start, total_nodes, frame.opcode, true, p_off);
-                    let b_ref = format_node_ref(
+            if frame.proof_idx == 1 {
+                let (arg3, arg4) = frame.decode_in_a_u16_pair();
+                let (arg5, extra) = frame.decode_u16_pair();
+                let a_ref = if arg3 == sentinel {
+                    "none".to_owned()
+                } else {
+                    format_node_ref(current_func_start, total_nodes, frame.opcode, true, arg3)
+                };
+                let b_ref = if arg4 == sentinel {
+                    "none".to_owned()
+                } else {
+                    format_node_ref(current_func_start, total_nodes, frame.opcode, false, arg4)
+                };
+                let c_ref = if arg5 == sentinel {
+                    "none".to_owned()
+                } else {
+                    format_node_ref(current_func_start, total_nodes, frame.opcode, false, arg5)
+                };
+                if extra == sentinel {
+                    let _ = writeln!(
+                        out,
+                        "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={b_ref} c={c_ref}",
+                        frame.schedule.fusion_group, frame.proof_idx
+                    );
+                } else {
+                    let d_ref = format_node_ref(
                         current_func_start,
                         total_nodes,
                         frame.opcode,
                         false,
-                        p_len,
+                        extra,
                     );
-                    let c_ref =
-                        format_node_ref(current_func_start, total_nodes, frame.opcode, true, flags);
-                    let d_ref =
-                        format_node_ref(current_func_start, total_nodes, frame.opcode, false, mode);
                     let _ = writeln!(
                         out,
                         "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={b_ref} c={c_ref} d={d_ref}",
                         frame.schedule.fusion_group, frame.proof_idx
                     );
                 }
-                Some(Opcode::SysStat) => {
-                    let (p_off, p_len) = frame.decode_in_a_u16_pair();
-                    let a_ref = if p_off == sentinel {
-                        "none".to_owned()
-                    } else {
-                        format_node_ref(current_func_start, total_nodes, frame.opcode, true, p_off)
-                    };
-                    let b_ref = if p_len == sentinel {
-                        "none".to_owned()
-                    } else {
-                        format_node_ref(current_func_start, total_nodes, frame.opcode, false, p_len)
-                    };
-                    let c_ref = if frame.in_b == sentinel {
-                        "none".to_owned()
-                    } else {
-                        format_node_ref(
-                            current_func_start,
-                            total_nodes,
-                            frame.opcode,
-                            false,
-                            frame.in_b,
-                        )
-                    };
-                    let _ = writeln!(
-                        out,
-                        "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={b_ref} c={c_ref}",
-                        frame.schedule.fusion_group, frame.proof_idx
-                    );
-                }
-                Some(Opcode::SysSendTo | Opcode::SysRecvFrom) => {
-                    let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
-                    let a_str = if addr_slot == sentinel {
-                        "none".to_owned()
-                    } else {
-                        addr_slot.to_string()
-                    };
-                    let b_ref = if addr_off == sentinel {
-                        "none".to_owned()
-                    } else {
-                        format_node_ref(
-                            current_func_start,
-                            total_nodes,
-                            frame.opcode,
-                            false,
-                            addr_off,
-                        )
-                    };
-                    let c_ref = if frame.in_b == sentinel {
-                        "none".to_owned()
-                    } else {
-                        format_node_ref(
-                            current_func_start,
-                            total_nodes,
-                            frame.opcode,
-                            false,
-                            frame.in_b,
-                        )
-                    };
-                    let _ = writeln!(
-                        out,
-                        "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_str} b={b_ref} c={c_ref}",
-                        frame.schedule.fusion_group, frame.proof_idx
-                    );
-                }
-                _ => {
-                    let a_ref = if frame.in_a == sentinel {
-                        "none".to_owned()
-                    } else {
-                        format_node_ref(
+            } else {
+                match program.nodes.get(idx + 1).map(|f| f.opcode) {
+                    Some(Opcode::SysOpenAt) => {
+                        let (p_off, p_len) = frame.decode_in_a_u16_pair();
+                        let (flags, mode) = frame.decode_u16_pair();
+                        let a_ref = format_node_ref(
                             current_func_start,
                             total_nodes,
                             frame.opcode,
                             true,
-                            frame.in_a,
-                        )
-                    };
-                    let b_ref = if frame.in_b == sentinel {
-                        "none".to_owned()
-                    } else {
-                        format_node_ref(
+                            p_off,
+                        );
+                        let b_ref = format_node_ref(
                             current_func_start,
                             total_nodes,
                             frame.opcode,
                             false,
-                            frame.in_b,
-                        )
-                    };
-                    let _ = writeln!(
-                        out,
-                        "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={b_ref}",
-                        frame.schedule.fusion_group, frame.proof_idx
-                    );
+                            p_len,
+                        );
+                        let c_ref = format_node_ref(
+                            current_func_start,
+                            total_nodes,
+                            frame.opcode,
+                            true,
+                            flags,
+                        );
+                        let d_ref = format_node_ref(
+                            current_func_start,
+                            total_nodes,
+                            frame.opcode,
+                            false,
+                            mode,
+                        );
+                        let _ = writeln!(
+                            out,
+                            "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={b_ref} c={c_ref} d={d_ref}",
+                            frame.schedule.fusion_group, frame.proof_idx
+                        );
+                    }
+                    Some(Opcode::SysStat) => {
+                        let (p_off, p_len) = frame.decode_in_a_u16_pair();
+                        let a_ref = if p_off == sentinel {
+                            "none".to_owned()
+                        } else {
+                            format_node_ref(
+                                current_func_start,
+                                total_nodes,
+                                frame.opcode,
+                                true,
+                                p_off,
+                            )
+                        };
+                        let b_ref = if p_len == sentinel {
+                            "none".to_owned()
+                        } else {
+                            format_node_ref(
+                                current_func_start,
+                                total_nodes,
+                                frame.opcode,
+                                false,
+                                p_len,
+                            )
+                        };
+                        let c_ref = if frame.in_b == sentinel {
+                            "none".to_owned()
+                        } else {
+                            format_node_ref(
+                                current_func_start,
+                                total_nodes,
+                                frame.opcode,
+                                false,
+                                frame.in_b,
+                            )
+                        };
+                        let _ = writeln!(
+                            out,
+                            "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={b_ref} c={c_ref}",
+                            frame.schedule.fusion_group, frame.proof_idx
+                        );
+                    }
+                    Some(Opcode::SysSendTo | Opcode::SysRecvFrom) => {
+                        let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
+                        let a_str = if addr_slot == sentinel {
+                            "none".to_owned()
+                        } else {
+                            addr_slot.to_string()
+                        };
+                        let b_ref = if addr_off == sentinel {
+                            "none".to_owned()
+                        } else {
+                            format_node_ref(
+                                current_func_start,
+                                total_nodes,
+                                frame.opcode,
+                                false,
+                                addr_off,
+                            )
+                        };
+                        let c_ref = if frame.in_b == sentinel {
+                            "none".to_owned()
+                        } else {
+                            format_node_ref(
+                                current_func_start,
+                                total_nodes,
+                                frame.opcode,
+                                false,
+                                frame.in_b,
+                            )
+                        };
+                        let _ = writeln!(
+                            out,
+                            "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_str} b={b_ref} c={c_ref}",
+                            frame.schedule.fusion_group, frame.proof_idx
+                        );
+                    }
+                    _ => {
+                        let a_ref = if frame.in_a == sentinel {
+                            "none".to_owned()
+                        } else {
+                            format_node_ref(
+                                current_func_start,
+                                total_nodes,
+                                frame.opcode,
+                                true,
+                                frame.in_a,
+                            )
+                        };
+                        let b_ref = if frame.in_b == sentinel {
+                            "none".to_owned()
+                        } else {
+                            format_node_ref(
+                                current_func_start,
+                                total_nodes,
+                                frame.opcode,
+                                false,
+                                frame.in_b,
+                            )
+                        };
+                        let _ = writeln!(
+                            out,
+                            "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_ref} b={b_ref}",
+                            frame.schedule.fusion_group, frame.proof_idx
+                        );
+                    }
                 }
             }
+        } else if frame.opcode == Opcode::FfiBuf {
+            let (slot, mode_raw) = frame.decode_in_a_u16_pair();
+            let (off_node, len_node) = frame.decode_u16_pair();
+            let mode_s = u16::try_from(mode_raw)
+                .ok()
+                .and_then(FfiBufMode::from_u16)
+                .map_or_else(
+                    || mode_raw.to_string(),
+                    |m| format_ffi_buf_mode(m).to_owned(),
+                );
+            let c_ref = format_node_ref(
+                current_func_start,
+                total_nodes,
+                frame.opcode,
+                false,
+                off_node,
+            );
+            let d_ref = format_node_ref(
+                current_func_start,
+                total_nodes,
+                frame.opcode,
+                false,
+                len_node,
+            );
+            let _ = writeln!(
+                out,
+                "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={slot} b={mode_s} c={c_ref} d={d_ref}",
+                frame.schedule.fusion_group, frame.proof_idx
+            );
+        } else if frame.opcode == Opcode::FfiCall {
+            let sentinel = u32::from(CALL_ARG_SENTINEL);
+            let (ffi_id, arg0) = frame.decode_in_a_u16_pair();
+            let (arg1, arg2) = frame.decode_u16_pair();
+            let b_ref = if arg0 == sentinel {
+                "none".to_owned()
+            } else {
+                format_node_ref(current_func_start, total_nodes, frame.opcode, false, arg0)
+            };
+            let c_ref = if arg1 == sentinel {
+                "none".to_owned()
+            } else {
+                format_node_ref(current_func_start, total_nodes, frame.opcode, false, arg1)
+            };
+            let d_ref = if arg2 == sentinel {
+                "none".to_owned()
+            } else {
+                format_node_ref(current_func_start, total_nodes, frame.opcode, false, arg2)
+            };
+            let _ = writeln!(
+                out,
+                "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={ffi_id} b={b_ref} c={c_ref} d={d_ref}",
+                frame.schedule.fusion_group, frame.proof_idx
+            );
         } else if matches!(
             frame.opcode,
             Opcode::SysArgv
@@ -1446,6 +1632,11 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
     let mut link_meta: Vec<u8> = Vec::new();
     let mut link_entries: Vec<LinkSymbol> = Vec::new();
     let mut has_raw_link_meta = false;
+    let mut ffi_meta: Vec<u8> = Vec::new();
+    let mut ffi_libs: Vec<String> = Vec::new();
+    let mut ffi_lib_indices: HashMap<String, u16> = HashMap::new();
+    let mut ffi_imports: Vec<FfiImport> = Vec::new();
+    let mut has_raw_ffi_meta = false;
     let mut seg_symbols: HashMap<String, u16> = HashMap::new();
     let mut next_seg_id: u16 = 0;
     let mut global_symbols: HashMap<String, u32> = HashMap::new();
@@ -1523,6 +1714,32 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
                 let sym = parse_link_symbol_line(line_no, direction, parts)?;
                 link_entries.push(sym);
             }
+            "ffi_meta" => {
+                if !ffi_imports.is_empty() {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "cannot mix raw ffi_meta directive with ffi directives".to_owned(),
+                    });
+                }
+                has_raw_ffi_meta = true;
+                let bytes = parse_hex_section_line(line_no, line, "ffi_meta")?;
+                ffi_meta.extend_from_slice(&bytes);
+            }
+            "ffi" => {
+                if has_raw_ffi_meta {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "cannot mix ffi directives with raw ffi_meta directive".to_owned(),
+                    });
+                }
+                parse_ffi_line(
+                    line_no,
+                    line,
+                    &mut ffi_libs,
+                    &mut ffi_lib_indices,
+                    &mut ffi_imports,
+                )?;
+            }
             "br_table" => {
                 let proof = parse_br_table_line(line_no, parts, &mut const_data)?;
                 proofs.push(proof);
@@ -1582,6 +1799,18 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
         })?;
     }
 
+    if !ffi_imports.is_empty() {
+        ffi_meta = FfiMetadata {
+            libs: ffi_libs,
+            imports: ffi_imports,
+        }
+        .to_bytes()
+        .map_err(|e| RlsError::LineParse {
+            line: 0,
+            message: e.to_string(),
+        })?;
+    }
+
     let output_node = if let Some(sym) = explicit_output {
         resolve_sym_or_u32(0, &sym, &global_symbols)?
     } else {
@@ -1596,6 +1825,7 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
         output_node,
         const_data,
         link_meta,
+        ffi_meta,
     })
 }
 
@@ -2105,6 +2335,32 @@ fn parse_node_line<'a>(
                 })
             })?;
             NodeFrame::encode_u16_pair(table_id, idx16)
+        } else if opcode == Opcode::CallArg && proof_idx == 1 {
+            let a16 = match raw_a {
+                None | Some("none") => CALL_ARG_SENTINEL,
+                Some(a_str) => {
+                    let idx_val = resolve_sym_or_u32(line_no, a_str, active_symbols)?;
+                    u16::try_from(idx_val).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: a_str.to_owned(),
+                            node_idx: idx_val,
+                        })
+                    })?
+                }
+            };
+            let b16 = match raw_b {
+                None | Some("none") => CALL_ARG_SENTINEL,
+                Some(b_str) => {
+                    let idx_val = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
+                    u16::try_from(idx_val).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: b_str.to_owned(),
+                            node_idx: idx_val,
+                        })
+                    })?
+                }
+            };
+            NodeFrame::encode_u16_pair(a16, b16)
         } else if opcode == Opcode::CallArg && (raw_c.is_some() || raw_d.is_some()) {
             let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
                 line: line_no,
@@ -2223,6 +2479,43 @@ fn parse_node_line<'a>(
                 })?
             };
             NodeFrame::encode_u16_pair(a16, opt_slot16)
+        } else if opcode == Opcode::FfiBuf {
+            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
+            })?;
+            let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
+            })?;
+            let slot16 = a_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
+                line: line_no,
+                message: format!("expected numeric region slot for FfiBuf a=, got '{a_str}'"),
+            })?;
+            let mode16 = parse_ffi_buf_mode(line_no, b_str)?;
+            NodeFrame::encode_u16_pair(slot16, mode16)
+        } else if opcode == Opcode::FfiCall {
+            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: "FfiCall requires a=<ffi_id>".to_owned(),
+            })?;
+            let ffi_id = a_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
+                line: line_no,
+                message: format!("expected numeric FFI import id for FfiCall a=, got '{a_str}'"),
+            })?;
+            let arg0 = match raw_b {
+                None | Some("none") => CALL_ARG_SENTINEL,
+                Some(b_str) => {
+                    let b_idx = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
+                    u16::try_from(b_idx).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: b_str.to_owned(),
+                            node_idx: b_idx,
+                        })
+                    })?
+                }
+            };
+            NodeFrame::encode_u16_pair(ffi_id, arg0)
         } else if opcode == Opcode::RegionColumnStore {
             let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
                 line: line_no,
@@ -2374,6 +2667,58 @@ fn parse_node_line<'a>(
                 }
             };
             NodeFrame::encode_u16_pair(arg0, arg1)
+        } else if opcode == Opcode::CallArg && proof_idx == 1 {
+            let c16 = match raw_c {
+                None | Some("none") => CALL_ARG_SENTINEL,
+                Some(c_str) => {
+                    let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
+                    u16::try_from(c_idx).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: c_str.to_owned(),
+                            node_idx: c_idx,
+                        })
+                    })?
+                }
+            };
+            let d16 = match raw_d {
+                None | Some("none") => CALL_ARG_SENTINEL,
+                Some(d_str) => {
+                    let d_idx = resolve_sym_or_u32(line_no, d_str, active_symbols)?;
+                    u16::try_from(d_idx).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: d_str.to_owned(),
+                            node_idx: d_idx,
+                        })
+                    })?
+                }
+            };
+            NodeFrame::encode_u16_pair(c16, d16)
+        } else if opcode == Opcode::FfiCall {
+            let arg1 = match raw_c {
+                None | Some("none") => CALL_ARG_SENTINEL,
+                Some(c_str) => {
+                    let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
+                    u16::try_from(c_idx).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: c_str.to_owned(),
+                            node_idx: c_idx,
+                        })
+                    })?
+                }
+            };
+            let arg2 = match raw_d {
+                None | Some("none") => CALL_ARG_SENTINEL,
+                Some(d_str) => {
+                    let d_idx = resolve_sym_or_u32(line_no, d_str, active_symbols)?;
+                    u16::try_from(d_idx).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: d_str.to_owned(),
+                            node_idx: d_idx,
+                        })
+                    })?
+                }
+            };
+            NodeFrame::encode_u16_pair(arg1, arg2)
         } else if opcode == Opcode::CallArg {
             if let Some(d_str) = raw_d {
                 let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
@@ -2417,6 +2762,7 @@ fn parse_node_line<'a>(
                 | Opcode::SysGetsockname
                 | Opcode::SysSendTo
                 | Opcode::SysRecvFrom
+                | Opcode::FfiBuf
         ) {
             let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
                 line: line_no,
@@ -2691,6 +3037,7 @@ fn parse_cap_mask(raw: &str) -> Option<u64> {
             "clock" | "CLOCK" | "CAP_CLOCK" => CAP_CLOCK,
             "stdio" | "STDIO" | "CAP_STDIO" => CAP_STDIO,
             "task" | "TASK" | "CAP_TASK" => CAP_TASK,
+            "ffi" | "FFI" | "CAP_FFI" => CAP_FFI,
             other => parse_u64_auto(other)?,
         };
         mask |= bit;
@@ -2865,6 +3212,8 @@ fn format_opcode(op: Opcode) -> &'static str {
         Opcode::TaskJoin => "TaskJoin",
         Opcode::TaskSelf => "TaskSelf",
         Opcode::SysCpuCount => "SysCpuCount",
+        Opcode::FfiBuf => "FfiBuf",
+        Opcode::FfiCall => "FfiCall",
     }
 }
 
@@ -2995,6 +3344,8 @@ fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RlsError> {
         "TaskJoin" => Opcode::TaskJoin,
         "TaskSelf" => Opcode::TaskSelf,
         "SysCpuCount" => Opcode::SysCpuCount,
+        "FfiBuf" => Opcode::FfiBuf,
+        "FfiCall" => Opcode::FfiCall,
         _ => {
             return Err(RlsError::LineParse {
                 line: line_no,
@@ -3748,4 +4099,303 @@ fn parse_chan_line<'a>(
         })?,
     };
     Ok(ProofEntry::chan_decl(slot, cap, kind, elem, region_max_len))
+}
+
+fn format_ffi_buf_mode(mode: FfiBufMode) -> &'static str {
+    match mode {
+        FfiBufMode::PtrRo => "ptr_ro",
+        FfiBufMode::PtrNul => "ptr_nul",
+        FfiBufMode::PtrMut => "ptr_mut",
+    }
+}
+
+fn parse_ffi_buf_mode(line_no: usize, raw: &str) -> Result<u16, RlsError> {
+    match raw {
+        "ptr_ro" | "PtrRo" | "ptrro" => Ok(FfiBufMode::PtrRo as u16),
+        "ptr_nul" | "PtrNul" | "ptrnul" => Ok(FfiBufMode::PtrNul as u16),
+        "ptr_mut" | "PtrMut" | "ptrmut" => Ok(FfiBufMode::PtrMut as u16),
+        other => other.parse::<u16>().map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: format!(
+                "invalid FfiBuf mode '{other}' (expected ptr_ro, ptr_nul, ptr_mut, or u16)"
+            ),
+        }),
+    }
+}
+
+fn format_ffi_param(kind: FfiParamKind) -> &'static str {
+    match kind {
+        FfiParamKind::I64 => "i64",
+        FfiParamKind::F64 => "f64",
+        FfiParamKind::PtrRo => "ptr_ro",
+        FfiParamKind::PtrNul => "ptr_nul",
+        FfiParamKind::PtrMut => "ptr_mut",
+    }
+}
+
+fn parse_ffi_param(line_no: usize, raw: &str) -> Result<FfiParamKind, RlsError> {
+    match raw.trim() {
+        "i64" | "I64" => Ok(FfiParamKind::I64),
+        "f64" | "F64" => Ok(FfiParamKind::F64),
+        "ptr_ro" | "PtrRo" | "ptrro" => Ok(FfiParamKind::PtrRo),
+        "ptr_nul" | "PtrNul" | "ptrnul" => Ok(FfiParamKind::PtrNul),
+        "ptr_mut" | "PtrMut" | "ptrmut" => Ok(FfiParamKind::PtrMut),
+        other => Err(RlsError::LineParse {
+            line: line_no,
+            message: format!(
+                "invalid ffi parameter kind '{other}' (expected i64, f64, ptr_ro, ptr_nul, or ptr_mut)"
+            ),
+        }),
+    }
+}
+
+fn format_ffi_params(arity: u8, params: &[FfiParamKind; MAX_FFI_ARITY]) -> String {
+    if arity == 0 {
+        return "none".to_owned();
+    }
+    let mut s = String::new();
+    for i in 0..usize::from(arity) {
+        if i > 0 {
+            s.push(',');
+        }
+        if let Some(&p) = params.get(i) {
+            s.push_str(format_ffi_param(p));
+        }
+    }
+    s
+}
+
+fn format_ffi_ret(kind: FfiRetKind) -> &'static str {
+    match kind {
+        FfiRetKind::Void => "void",
+        FfiRetKind::I64 => "i64",
+        FfiRetKind::F64 => "f64",
+    }
+}
+
+fn parse_ffi_ret(line_no: usize, raw: &str) -> Result<FfiRetKind, RlsError> {
+    match raw.trim() {
+        "void" | "Void" => Ok(FfiRetKind::Void),
+        "i64" | "I64" => Ok(FfiRetKind::I64),
+        "f64" | "F64" => Ok(FfiRetKind::F64),
+        other => Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid ffi return kind '{other}' (expected void, i64, or f64)"),
+        }),
+    }
+}
+
+fn ffi_libs_in_first_seen_order(meta: &FfiMetadata) -> bool {
+    let mut expected_next: usize = 0;
+    let mut seen = vec![false; meta.libs.len()];
+    for imp in &meta.imports {
+        let idx = usize::from(imp.lib_idx);
+        let Some(flag) = seen.get_mut(idx) else {
+            return false;
+        };
+        if !*flag {
+            if idx != expected_next {
+                return false;
+            }
+            *flag = true;
+            expected_next = expected_next.saturating_add(1);
+        }
+    }
+    expected_next == meta.libs.len()
+}
+
+fn split_quote_aware_tokens(line_no: usize, s: &str) -> Result<Vec<&str>, RlsError> {
+    let bytes = s.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        while i < bytes.len() {
+            let Some(&b) = bytes.get(i) else {
+                break;
+            };
+            if b == b'"' {
+                in_quotes = !in_quotes;
+                i += 1;
+            } else if !in_quotes && b.is_ascii_whitespace() {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        if in_quotes {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: "unterminated double-quoted string in ffi directive".to_owned(),
+            });
+        }
+        if let Some(tok) = s.get(start..i) {
+            tokens.push(tok);
+        }
+    }
+    Ok(tokens)
+}
+
+fn parse_ffi_line(
+    line_no: usize,
+    line: &str,
+    ffi_libs: &mut Vec<String>,
+    ffi_lib_indices: &mut HashMap<String, u16>,
+    ffi_imports: &mut Vec<FfiImport>,
+) -> Result<(), RlsError> {
+    let tokens = split_quote_aware_tokens(line_no, line)?;
+    let mut iter = tokens.into_iter();
+    let _directive = iter.next();
+    let id_tok = iter.next().ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "ffi directive requires dense <id>".to_owned(),
+    })?;
+    let id = id_tok.parse::<u16>().map_err(|_e| RlsError::LineParse {
+        line: line_no,
+        message: format!("invalid ffi import id '{id_tok}'"),
+    })?;
+    if usize::from(id) != ffi_imports.len() {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!(
+                "ffi import id {id} must be dense and sequential (expected {})",
+                ffi_imports.len()
+            ),
+        });
+    }
+
+    let mut lib_val: Option<String> = None;
+    let mut sym_val: Option<String> = None;
+    let mut params_val: Option<(u8, [FfiParamKind; MAX_FFI_ARITY])> = None;
+    let mut ret_val: Option<FfiRetKind> = None;
+
+    for kv in iter {
+        let Some((k, v)) = kv.split_once('=') else {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("expected key=value in ffi directive, got '{kv}'"),
+            });
+        };
+        match k {
+            "lib" => {
+                let raw_bytes = parse_quoted_rls_string(line_no, v)?;
+                let lib_str = String::from_utf8(raw_bytes).map_err(|_e| RlsError::LineParse {
+                    line: line_no,
+                    message: "ffi lib SONAME must be valid ASCII/UTF-8".to_owned(),
+                })?;
+                if !is_valid_ffi_lib_name(&lib_str) {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid ffi library SONAME '{lib_str}'"),
+                    });
+                }
+                lib_val = Some(lib_str);
+            }
+            "sym" => {
+                let raw_bytes = parse_quoted_rls_string(line_no, v)?;
+                let sym_str = String::from_utf8(raw_bytes).map_err(|_e| RlsError::LineParse {
+                    line: line_no,
+                    message: "ffi C symbol name must be valid ASCII/UTF-8".to_owned(),
+                })?;
+                if !is_valid_ffi_sym_name(&sym_str) {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid ffi C symbol identifier '{sym_str}'"),
+                    });
+                }
+                sym_val = Some(sym_str);
+            }
+            "params" => {
+                let mut arr = [FfiParamKind::I64; MAX_FFI_ARITY];
+                if matches!(v, "none" | "void" | "0" | "") {
+                    params_val = Some((0, arr));
+                } else {
+                    let mut count = 0usize;
+                    for tok in v.split(',') {
+                        if count >= MAX_FFI_ARITY {
+                            return Err(RlsError::LineParse {
+                                line: line_no,
+                                message: "ffi directive supports at most 6 parameters".to_owned(),
+                            });
+                        }
+                        if let Some(dst) = arr.get_mut(count) {
+                            *dst = parse_ffi_param(line_no, tok)?;
+                        }
+                        count += 1;
+                    }
+                    let arity = u8::try_from(count).unwrap_or(0);
+                    params_val = Some((arity, arr));
+                }
+            }
+            "ret" => {
+                ret_val = Some(parse_ffi_ret(line_no, v)?);
+            }
+            _ => {
+                return Err(RlsError::LineParse {
+                    line: line_no,
+                    message: format!("unknown ffi attribute '{k}'"),
+                });
+            }
+        }
+    }
+
+    let lib = lib_val.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "ffi directive requires lib=\"<soname>\"".to_owned(),
+    })?;
+    let sym = sym_val.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "ffi directive requires sym=\"<c_symbol>\"".to_owned(),
+    })?;
+    let (arity, params) = params_val.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "ffi directive requires params=<none|p0,p1,...>".to_owned(),
+    })?;
+    let ret = ret_val.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "ffi directive requires ret=<void|i64|f64>".to_owned(),
+    })?;
+
+    let lib_idx = if let Some(&existing) = ffi_lib_indices.get(&lib) {
+        existing
+    } else {
+        let next_idx = u16::try_from(ffi_libs.len()).map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: "ffi library table exceeds u16::MAX".to_owned(),
+        })?;
+        ffi_libs.push(lib.clone());
+        ffi_lib_indices.insert(lib, next_idx);
+        next_idx
+    };
+
+    if ffi_imports
+        .iter()
+        .any(|existing| existing.lib_idx == lib_idx && existing.sym == sym)
+    {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!(
+                "duplicate ffi import ({}, {sym})",
+                ffi_libs
+                    .get(usize::from(lib_idx))
+                    .map_or("", String::as_str)
+            ),
+        });
+    }
+
+    ffi_imports.push(FfiImport {
+        lib_idx,
+        sym,
+        arity,
+        params,
+        ret,
+    });
+    Ok(())
 }
