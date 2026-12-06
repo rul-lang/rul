@@ -2570,11 +2570,8 @@ output $f1
         }
         #[cfg(target_arch = "aarch64")]
         {
-            let t0 = crate::engine::execute_tier0_interpreter(&prog_x0, &[])
-                .map_err(|e| format!("tier0 live_x0_rls: {e}"))?;
-            let aot_val = run_native_aarch64_scalar_i64(&prog_x0, "live_x0_rls")?;
-            assert_eq!(t0.scalar_output, RuntimeValue::I64(42));
-            assert_eq!(aot_val, 42);
+            let out = assert_aarch64_structured_parity("live_x0_rls", &prog_x0, b"")?;
+            assert_eq!(out, 42i64.to_le_bytes().to_vec());
         }
     }
 
