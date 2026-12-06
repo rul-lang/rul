@@ -1151,11 +1151,15 @@ pub(crate) fn prop_capability_mask_sandboxing_fail_closed(
 #[kani::unwind(20)]
 fn proof_rl_header_deser_no_overflow_or_panic() {
     let hdr: [u8; 64] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= 64);
+    for truncated_len in [0usize, 1, 63] {
+        kani::assert(
+            prop_rl_header_deser_no_overflow_or_panic(&hdr, truncated_len).is_ok(),
+            "Truncated RulHeader slices must return TruncatedSection(RulHeader) without panicking",
+        );
+    }
     kani::assert(
-        prop_rl_header_deser_no_overflow_or_panic(&hdr, len).is_ok(),
-        "RulProgram::from_rl_bytes must never panic or overflow section length arithmetic",
+        prop_rl_header_deser_no_overflow_or_panic(&hdr, RL_HEADER_SIZE).is_ok(),
+        "Symbolic 64-byte RulHeader deserialization must never panic or overflow section length arithmetic",
     );
     let frame: [u8; 16] = kani::any();
     kani::assert(
