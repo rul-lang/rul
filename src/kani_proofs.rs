@@ -27,14 +27,14 @@ use crate::verifier::{
     apply_region_move_bits, apply_region_new_bits, check_arena_token_requirement,
     check_opcode_capability_gate, check_region_join_bits, check_region_mutate_bits,
     validate_region_decl_bounds, verify_region_index_proof_on_slice, verify_slice_bounds_proof,
-    verify_token_transition_on_arenas, ArenaVersionTrie, ValueShape, VerifyDiagnostic,
+    verify_token_transition_on_arenas, SingleArenaVersionSlot, ValueShape, VerifyDiagnostic,
     VerifyErrorKind,
 };
 
 #[cfg(not(kani))]
 use crate::bytecode::{ScheduleHint, CAP_NONE};
 #[cfg(not(kani))]
-use crate::verifier::verify_program;
+use crate::verifier::{verify_program, ArenaVersionTrie};
 
 // ============================================================================
 // Theorem 1: Symbolic RulHeader + Bounded Payload Deserialization Soundness
@@ -263,13 +263,14 @@ pub(crate) fn prop_affine_token_linear_ownership_and_version_cap(
         }
     }
 
-    // Execute the exact production `ArenaVersionTrie` + `verify_token_transition_on_arenas` +
-    // `check_arena_token_requirement` kernel directly (zero 64-slot VerifierState loops in CBMC).
-    let mut arena_trie = ArenaVersionTrie::new(arenas.len());
+    // Execute the exact production `verify_token_transition_on_arenas` +
+    // `check_arena_token_requirement` kernel directly on a zero-allocation `SingleArenaVersionSlot`
+    // (avoiding `Vec`/`HashMap` heap allocations & `Drop` glue in CBMC).
+    let mut arena_slot = SingleArenaVersionSlot::default();
     let mut kernel_res: Result<(), VerifyDiagnostic> = Ok(());
     for (idx, is_mut, tok) in steps {
         if let Err(diag) =
-            verify_token_transition_on_arenas(&arenas, tok, idx, true, &mut arena_trie)
+            verify_token_transition_on_arenas(&arenas, tok, idx, true, &mut arena_slot)
         {
             kernel_res = Err(diag);
             break;
@@ -280,7 +281,7 @@ pub(crate) fn prop_affine_token_linear_ownership_and_version_cap(
         }
     }
 
-    let check_outcome = |actual: Result<(), VerifyDiagnostic>| -> Result<(), &'static str> {
+    let check_outcome = |actual: &Result<(), VerifyDiagnostic>| -> Result<(), &'static str> {
         match (expected_fail, actual) {
             (None, Ok(())) => Ok(()),
             (None, Err(_)) => Err("valid affine token sequence unexpectedly rejected"),
@@ -315,11 +316,29 @@ pub(crate) fn prop_affine_token_linear_ownership_and_version_cap(
         }
     };
 
-    check_outcome(kernel_res.clone())?;
+    check_outcome(&kernel_res)?;
 
-    // Cross-check end-to-end `verify_program(&prog)` equivalence under `cargo test`.
+    // Cross-check `ArenaVersionTrie` and end-to-end `verify_program(&prog)` equivalence under `cargo test`.
     #[cfg(not(kani))]
     {
+        let mut arena_trie = ArenaVersionTrie::new(arenas.len());
+        let mut trie_res: Result<(), VerifyDiagnostic> = Ok(());
+        for (idx, is_mut, tok) in steps {
+            if let Err(diag) =
+                verify_token_transition_on_arenas(&arenas, tok, idx, true, &mut arena_trie)
+            {
+                trie_res = Err(diag);
+                break;
+            }
+            if let Err(diag) = check_arena_token_requirement(idx, is_mut, 0, tok) {
+                trie_res = Err(diag);
+                break;
+            }
+        }
+        if trie_res != kernel_res {
+            return Err("ArenaVersionTrie disagreed with SingleArenaVersionSlot");
+        }
+
         let sched = ScheduleHint::UNFUSED;
         let prog = RulProgram {
             capability_mask: CAP_NONE,
@@ -363,7 +382,7 @@ pub(crate) fn prop_affine_token_linear_ownership_and_version_cap(
         if full_res != kernel_res {
             return Err("verify_program disagreed with extracted affine token kernel");
         }
-        check_outcome(full_res)?;
+        check_outcome(&full_res)?;
     }
 
     Ok(())
@@ -587,7 +606,7 @@ pub(crate) fn prop_region_typestate_transitions_and_branch_join(
         return Err("region typestate violated disjoint Owned/Leased bitmask invariant");
     }
 
-    let check_seq = |res: Result<(), VerifyDiagnostic>| -> Result<(), &'static str> {
+    let check_seq = |res: &Result<(), VerifyDiagnostic>| -> Result<(), &'static str> {
         match (expected_seq, res) {
             (ExpectedRegionOutcome::Ok, Ok(())) => Ok(()),
             (ExpectedRegionOutcome::Ok, Err(_)) => {
@@ -618,7 +637,7 @@ pub(crate) fn prop_region_typestate_transitions_and_branch_join(
         }
     };
 
-    check_seq(prod_seq.clone())?;
+    check_seq(&prod_seq)?;
     if prod_seq.is_ok() && (prod_owned != model_owned || prod_leased != model_leased) {
         return Err("production region bitmask state diverged from model");
     }
@@ -673,7 +692,7 @@ pub(crate) fn prop_region_typestate_transitions_and_branch_join(
 
     let join_expected_ok = then_owned == else_owned && then_leased == else_leased;
     let prod_join = check_region_join_bits(8, then_owned, then_leased, else_owned, else_leased);
-    match (join_expected_ok, prod_join.clone()) {
+    match (join_expected_ok, &prod_join) {
         (true, Ok(())) => {}
         (true, Err(_)) => return Err("matching If/Else region typestates unexpectedly rejected"),
         (false, Err(diag)) => {
@@ -713,7 +732,7 @@ pub(crate) fn prop_region_typestate_transitions_and_branch_join(
         if full_seq != prod_seq {
             return Err("verify_program disagreed with extracted region transition kernel");
         }
-        check_seq(full_seq)?;
+        check_seq(&full_seq)?;
 
         let noop = NodeFrame::const_i64(0, sched);
         let (then_n0, then_n1) = match then_op % 4 {

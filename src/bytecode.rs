@@ -2856,6 +2856,27 @@ impl RulProgram {
             });
         }
 
+        if bytes.len() <= RL_HEADER_SIZE {
+            let program = Self {
+                capability_mask,
+                arenas: Vec::new(),
+                proofs: Vec::new(),
+                nodes: Vec::new(),
+                output_node,
+                const_data: Vec::new(),
+                link_meta: Vec::new(),
+                ffi_meta: Vec::new(),
+            };
+            let actual_hash = program.compute_graph_hash();
+            if actual_hash != expected_hash {
+                return Err(RulFormatError::HashMismatch {
+                    expected: expected_hash,
+                    actual: actual_hash,
+                });
+            }
+            return Ok(program);
+        }
+
         let mut offset = RL_HEADER_SIZE;
         let mut arenas = Vec::with_capacity(arena_count as usize);
         for _ in 0..arena_count {

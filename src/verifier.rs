@@ -2611,12 +2611,48 @@ fn verify_program_core(
     ))
 }
 
-pub(crate) fn verify_token_transition_on_arenas(
+pub(crate) trait ArenaVersionStore {
+    fn get_version(&self, arena_id: u16, initial_ver: u16) -> u16;
+    fn set_live_version(&mut self, arena_id: u16, new_ver: u16, num_arenas: usize);
+}
+
+impl ArenaVersionStore for ArenaVersionTrie {
+    #[inline]
+    fn get_version(&self, arena_id: u16, initial_ver: u16) -> u16 {
+        Self::get_version(self, arena_id, initial_ver)
+    }
+
+    #[inline]
+    fn set_live_version(&mut self, arena_id: u16, new_ver: u16, num_arenas: usize) {
+        Self::set_live_version(self, arena_id, new_ver, num_arenas);
+    }
+}
+
+#[cfg(any(test, kani))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SingleArenaVersionSlot {
+    live: Option<u16>,
+}
+
+#[cfg(any(test, kani))]
+impl ArenaVersionStore for SingleArenaVersionSlot {
+    #[inline]
+    fn get_version(&self, _arena_id: u16, initial_ver: u16) -> u16 {
+        self.live.unwrap_or(initial_ver)
+    }
+
+    #[inline]
+    fn set_live_version(&mut self, _arena_id: u16, new_ver: u16, _num_arenas: usize) {
+        self.live = Some(new_ver);
+    }
+}
+
+pub(crate) fn verify_token_transition_on_arenas<S: ArenaVersionStore>(
     arenas: &[ArenaDescriptor],
     token_op: TokenOp,
     node_idx: u32,
     reachable: bool,
-    arena_state: &mut ArenaVersionTrie,
+    arena_state: &mut S,
 ) -> Result<(), VerifyDiagnostic> {
     match token_op.mode {
         TokenMode::PureValue => Ok(()),
