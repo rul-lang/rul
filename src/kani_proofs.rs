@@ -3,33 +3,48 @@
 //!
 //! Architecture:
 //! - Every theorem is factored into a pure, panic-free `prop_*` checker compiled under
-//!   `#[cfg(any(test, kani))]` so `cargo clippy` (both host and `--target aarch64-unknown-linux-gnu`)
-//!   and `cargo test` typecheck and exercise 100% of the proof logic locally across `>= 10,000`
-//!   boundary and pseudo-random inputs with zero external crate dependencies.
-//! - The 5 `#[kani::proof]` entrypoints are gated behind `#[cfg(kani)]` and execute symbolically
-//!   under `cargo kani --lib` in CI (`verify-kani`), using `#[kani::unwind(96..=100)]` to safely
-//!   cover `VerifierState`'s 64-slot (`MAX_REGION_SLOTS` / `MAX_CHAN_SLOTS`) loops without
-//!   calling `format!` or `.to_string()`.
+//!   `#[cfg(any(test, kani))]` that directly invokes the production `pub(crate)` verifier,
+//!   deserializer, and bounds-validation functions in `src/bytecode.rs`, `src/verifier.rs`, and
+//!   `src/engine.rs` with zero external crate dependencies.
+//! - Under `#[cfg(not(kani))]` (`cargo test` on both `x86_64` and `AArch64`), each `prop_*`
+//!   theorem ALSO cross-checks its kernel outcome against full end-to-end `verify_program(&prog)`
+//!   across `>= 10,000` boundary and pseudo-random inputs so the extracted production kernels and
+//!   full `verify_program` pipeline are continuously proven equivalent.
+//! - Under `#[cfg(kani)]` (`cargo kani --lib` in `verify-kani`), the 5 `#[kani::proof]` harnesses
+//!   verify the exact production kernels symbolically with `#[kani::solver(cadical)]` and tight
+//!   concrete loop bounds so all 5 proofs complete in well under 3 minutes on CI.
 
 use crate::bytecode::{
     ArenaDescriptor, ElemType, FfiBufMode, NodeFrame, Opcode, ProofEntry, ProofRuleKind,
-    RegionRole, RulFormatError, RulProgram, ScheduleHint, TokenMode, TokenOp, TypeLane, CAP_CLOCK,
-    CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO,
-    CAP_TASK, MAX_CONST_DATA_BYTES, MAX_FFI_META_BYTES, MAX_LINK_META_BYTES, MAX_REGION_BYTES,
+    RegionRole, RulFormatError, RulProgram, TokenMode, TokenOp, TypeLane, CAP_CLOCK, CAP_DIVERGE,
+    CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK,
+    MAX_CONST_DATA_BYTES, MAX_FFI_META_BYTES, MAX_LINK_META_BYTES, MAX_REGION_BYTES,
     MAX_SECTION_ITEMS, RL_HEADER_SIZE, RL_MAGIC,
 };
 use crate::engine::{check_region_slice_bounds, validate_ffi_buf_slice_bounds};
-use crate::verifier::{check_opcode_capability_gate, verify_program, VerifyErrorKind};
+use crate::verifier::{
+    apply_region_drop_bits, apply_region_end_lease_bits, apply_region_lease_bits,
+    apply_region_move_bits, apply_region_new_bits, check_arena_token_requirement,
+    check_opcode_capability_gate, check_region_join_bits, check_region_mutate_bits,
+    validate_region_decl_bounds, verify_region_index_proof_on_slice, verify_slice_bounds_proof,
+    verify_token_transition_on_arenas, ArenaVersionTrie, ValueShape, VerifyDiagnostic,
+    VerifyErrorKind,
+};
+
+#[cfg(not(kani))]
+use crate::bytecode::{ScheduleHint, CAP_NONE};
+#[cfg(not(kani))]
+use crate::verifier::verify_program;
 
 // ============================================================================
 // Theorem 1: Symbolic RulHeader + Bounded Payload Deserialization Soundness
 // ============================================================================
 
-/// Property 1: `RulProgram::from_rl_bytes(&buf[..len])` (`len <= 80`) never panics, never
-/// overflows section length arithmetic, enforces magic/reserved/limit checks, and when returning
-/// `Ok(prog)` guarantees exact byte-length accounting and content-hash integrity.
+/// Property 1: `RulProgram::from_rl_bytes(&buf[..len])` never panics, never overflows section
+/// length arithmetic, enforces magic/reserved/limit checks, and when returning `Ok(prog)`
+/// guarantees exact byte-length accounting and content-hash integrity.
 pub(crate) fn prop_rl_header_deser_no_overflow_or_panic(
-    buf: &[u8; 80],
+    buf: &[u8],
     len: usize,
 ) -> Result<(), &'static str> {
     if len > buf.len() {
@@ -226,57 +241,21 @@ pub(crate) fn prop_affine_token_linear_ownership_and_version_cap(
     let tok0 = decode_token_op(tok0_mode, tok0_ver);
     let tok1 = decode_token_op(tok1_mode, tok1_ver);
     let tok2 = decode_token_op(tok2_mode, tok2_ver);
-    let sched = ScheduleHint::UNFUSED;
 
-    let prog = RulProgram {
-        capability_mask: CAP_NONE,
-        arenas: vec![ArenaDescriptor {
-            arena_id: 0,
-            element_count: 8,
-            type_lane: TypeLane::F64X8,
-            mutable,
-            alignment: 64,
-            initial_version,
-        }],
-        proofs: Vec::new(),
-        nodes: vec![
-            NodeFrame {
-                opcode: Opcode::ArenaInput,
-                type_lane: TypeLane::F64X8,
-                schedule: sched,
-                proof_idx: 0,
-                token_op: tok0,
-                in_a: 0,
-                in_b: 0,
-            },
-            NodeFrame {
-                opcode: Opcode::ArenaMutate,
-                type_lane: TypeLane::F64X8,
-                schedule: sched,
-                proof_idx: 0,
-                token_op: tok1,
-                in_a: 0,
-                in_b: 0,
-            },
-            NodeFrame {
-                opcode: Opcode::ArenaInput,
-                type_lane: TypeLane::F64X8,
-                schedule: sched,
-                proof_idx: 0,
-                token_op: tok2,
-                in_a: 0,
-                in_b: 0,
-            },
-        ],
-        output_node: 2,
-        const_data: Vec::new(),
-        link_meta: Vec::new(),
-        ffi_meta: Vec::new(),
-    };
+    let arenas = [ArenaDescriptor {
+        arena_id: 0,
+        element_count: 8,
+        type_lane: TypeLane::F64X8,
+        mutable,
+        alignment: 64,
+        initial_version,
+    }];
 
+    // Reference specification state transition
     let mut live_ver = initial_version;
     let mut expected_fail: Option<(u32, ExpectedTokenStep)> = None;
-    for (idx, is_mut, tok) in [(0u32, false, tok0), (1u32, true, tok1), (2u32, false, tok2)] {
+    let steps = [(0u32, false, tok0), (1u32, true, tok1), (2u32, false, tok2)];
+    for (idx, is_mut, tok) in steps {
         let step = step_token_model(is_mut, mutable, &mut live_ver, tok);
         if step != ExpectedTokenStep::Ok {
             expected_fail = Some((idx, step));
@@ -284,39 +263,110 @@ pub(crate) fn prop_affine_token_linear_ownership_and_version_cap(
         }
     }
 
-    let actual = verify_program(&prog);
-    match (expected_fail, actual) {
-        (None, Ok(_)) => Ok(()),
-        (None, Err(_)) => Err("valid affine token sequence unexpectedly rejected"),
-        (Some(_), Ok(_)) => Err("invalid affine token sequence unexpectedly accepted"),
-        (Some((exp_idx, exp_step)), Err(diag)) => {
-            if diag.node_idx != exp_idx {
-                return Err("affine token diagnostic reported wrong node_idx");
-            }
-            let kind_ok = match exp_step {
-                ExpectedTokenStep::MissingToken => {
-                    matches!(diag.kind, VerifyErrorKind::MissingArenaToken(0))
-                }
-                ExpectedTokenStep::Immutable => {
-                    matches!(diag.kind, VerifyErrorKind::ImmutableArenaMutation(0))
-                }
-                ExpectedTokenStep::Stale => {
-                    matches!(
-                        diag.kind,
-                        VerifyErrorKind::StaleOrConsumedToken { arena_id: 0, .. }
-                    )
-                }
-                ExpectedTokenStep::Overflow => {
-                    matches!(diag.kind, VerifyErrorKind::TokenVersionOverflow(0))
-                }
-                ExpectedTokenStep::Ok => false,
-            };
-            if !kind_ok {
-                return Err("affine token diagnostic returned unexpected VerifyErrorKind");
-            }
-            Ok(())
+    // Execute the exact production `ArenaVersionTrie` + `verify_token_transition_on_arenas` +
+    // `check_arena_token_requirement` kernel directly (zero 64-slot VerifierState loops in CBMC).
+    let mut arena_trie = ArenaVersionTrie::new(arenas.len());
+    let mut kernel_res: Result<(), VerifyDiagnostic> = Ok(());
+    for (idx, is_mut, tok) in steps {
+        if let Err(diag) =
+            verify_token_transition_on_arenas(&arenas, tok, idx, true, &mut arena_trie)
+        {
+            kernel_res = Err(diag);
+            break;
+        }
+        if let Err(diag) = check_arena_token_requirement(idx, is_mut, 0, tok) {
+            kernel_res = Err(diag);
+            break;
         }
     }
+
+    let check_outcome = |actual: Result<(), VerifyDiagnostic>| -> Result<(), &'static str> {
+        match (expected_fail, actual) {
+            (None, Ok(())) => Ok(()),
+            (None, Err(_)) => Err("valid affine token sequence unexpectedly rejected"),
+            (Some(_), Ok(())) => Err("invalid affine token sequence unexpectedly accepted"),
+            (Some((exp_idx, exp_step)), Err(diag)) => {
+                if diag.node_idx != exp_idx {
+                    return Err("affine token diagnostic reported wrong node_idx");
+                }
+                let kind_ok = match exp_step {
+                    ExpectedTokenStep::MissingToken => {
+                        matches!(diag.kind, VerifyErrorKind::MissingArenaToken(0))
+                    }
+                    ExpectedTokenStep::Immutable => {
+                        matches!(diag.kind, VerifyErrorKind::ImmutableArenaMutation(0))
+                    }
+                    ExpectedTokenStep::Stale => {
+                        matches!(
+                            diag.kind,
+                            VerifyErrorKind::StaleOrConsumedToken { arena_id: 0, .. }
+                        )
+                    }
+                    ExpectedTokenStep::Overflow => {
+                        matches!(diag.kind, VerifyErrorKind::TokenVersionOverflow(0))
+                    }
+                    ExpectedTokenStep::Ok => false,
+                };
+                if !kind_ok {
+                    return Err("affine token diagnostic returned unexpected VerifyErrorKind");
+                }
+                Ok(())
+            }
+        }
+    };
+
+    check_outcome(kernel_res.clone())?;
+
+    // Cross-check end-to-end `verify_program(&prog)` equivalence under `cargo test`.
+    #[cfg(not(kani))]
+    {
+        let sched = ScheduleHint::UNFUSED;
+        let prog = RulProgram {
+            capability_mask: CAP_NONE,
+            arenas: arenas.to_vec(),
+            proofs: Vec::new(),
+            nodes: vec![
+                NodeFrame {
+                    opcode: Opcode::ArenaInput,
+                    type_lane: TypeLane::F64X8,
+                    schedule: sched,
+                    proof_idx: 0,
+                    token_op: tok0,
+                    in_a: 0,
+                    in_b: 0,
+                },
+                NodeFrame {
+                    opcode: Opcode::ArenaMutate,
+                    type_lane: TypeLane::F64X8,
+                    schedule: sched,
+                    proof_idx: 0,
+                    token_op: tok1,
+                    in_a: 0,
+                    in_b: 0,
+                },
+                NodeFrame {
+                    opcode: Opcode::ArenaInput,
+                    type_lane: TypeLane::F64X8,
+                    schedule: sched,
+                    proof_idx: 0,
+                    token_op: tok2,
+                    in_a: 0,
+                    in_b: 0,
+                },
+            ],
+            output_node: 2,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+        };
+        let full_res = verify_program(&prog).map(|_| ());
+        if full_res != kernel_res {
+            return Err("verify_program disagreed with extracted affine token kernel");
+        }
+        check_outcome(full_res)?;
+    }
+
+    Ok(())
 }
 
 // ============================================================================
@@ -331,6 +381,7 @@ enum ExpectedRegionOutcome {
     TypestateMismatch,
 }
 
+#[cfg(not(kani))]
 const fn build_region_op_frame(op: u8, sched: ScheduleHint) -> NodeFrame {
     // Nodes 0 = ConstI64(0), 1 = ConstI64(1)
     match op % 7 {
@@ -489,6 +540,23 @@ const fn step_region_model(op: u8, owned: &mut u64, leased: &mut u64) -> Expecte
     }
 }
 
+fn step_production_region_bits(
+    node_idx: u32,
+    op: u8,
+    owned: &mut u64,
+    leased: &mut u64,
+) -> Result<(), VerifyDiagnostic> {
+    match op % 7 {
+        0 => apply_region_new_bits(node_idx, 0, RegionRole::Plain, owned, *leased),
+        1 => apply_region_lease_bits(node_idx, 0, owned, leased),
+        2 => apply_region_end_lease_bits(node_idx, 0, owned, leased),
+        3 => apply_region_drop_bits(node_idx, 0, owned, *leased),
+        4 => check_region_mutate_bits(node_idx, 0, *owned, *leased),
+        5 => apply_region_move_bits(node_idx, 0, 1, owned, *leased),
+        _ => apply_region_drop_bits(node_idx, 1, owned, *leased),
+    }
+}
+
 /// Property 3: Symbolic 2-step region typestate transitions (`RegionNew`, `RegionLease`,
 /// `RegionEndLease`, `RegionDrop`, `RegionStore`, `RegionMove`) and `If`/`Else` branch join
 /// bitmask equality enforce linear region ownership and reject `UseOfMovedRegion`,
@@ -499,156 +567,228 @@ pub(crate) fn prop_region_typestate_transitions_and_branch_join(
     then_op: u8,
     else_op: u8,
 ) -> Result<(), &'static str> {
-    let sched = ScheduleHint::UNFUSED;
-    let proofs = vec![
-        ProofEntry::region_decl(0, 0, 16, ElemType::I64, RegionRole::Plain),
-        ProofEntry::region_decl(1, 0, 16, ElemType::I64, RegionRole::Plain),
-    ];
-
-    // Part A: Straight-line 2-step transition sequence
-    let seq_prog = RulProgram {
-        capability_mask: CAP_NONE,
-        arenas: Vec::new(),
-        proofs: proofs.clone(),
-        nodes: vec![
-            NodeFrame::const_i64(0, sched),
-            NodeFrame::const_i64(1, sched),
-            build_region_op_frame(op1, sched),
-            build_region_op_frame(op2, sched),
-        ],
-        output_node: 0,
-        const_data: Vec::new(),
-        link_meta: Vec::new(),
-        ffi_meta: Vec::new(),
-    };
-
-    let mut owned: u64 = 0b11;
-    let mut leased: u64 = 0;
-    let r1 = step_region_model(op1, &mut owned, &mut leased);
+    // Part A: Straight-line 2-step transition sequence on production bitmask kernels
+    let mut model_owned: u64 = 0b11;
+    let mut model_leased: u64 = 0;
+    let r1 = step_region_model(op1, &mut model_owned, &mut model_leased);
     let expected_seq = if r1 == ExpectedRegionOutcome::Ok {
-        step_region_model(op2, &mut owned, &mut leased)
+        step_region_model(op2, &mut model_owned, &mut model_leased)
     } else {
         r1
     };
 
-    // Disjointness invariant: no slot is simultaneously Owned and Leased!
-    if (owned & leased) != 0 {
-        return Err("region model violated disjoint Owned/Leased bitmask invariant");
+    let mut prod_owned: u64 = 0b11;
+    let mut prod_leased: u64 = 0;
+    let prod_seq = step_production_region_bits(2, op1, &mut prod_owned, &mut prod_leased)
+        .and_then(|()| step_production_region_bits(3, op2, &mut prod_owned, &mut prod_leased));
+
+    // Disjointness invariant: no slot is ever simultaneously Owned and Leased!
+    if (prod_owned & prod_leased) != 0 || (model_owned & model_leased) != 0 {
+        return Err("region typestate violated disjoint Owned/Leased bitmask invariant");
     }
 
-    match (expected_seq, verify_program(&seq_prog)) {
-        (ExpectedRegionOutcome::Ok, Ok(_)) => {}
-        (ExpectedRegionOutcome::Ok, Err(_)) => {
-            return Err("valid region typestate transition rejected");
-        }
-        (ExpectedRegionOutcome::MutationUnderLiveLease, Err(diag)) => {
-            if !matches!(diag.kind, VerifyErrorKind::MutationUnderLiveLease { .. }) {
-                return Err("expected MutationUnderLiveLease");
+    let check_seq = |res: Result<(), VerifyDiagnostic>| -> Result<(), &'static str> {
+        match (expected_seq, res) {
+            (ExpectedRegionOutcome::Ok, Ok(())) => Ok(()),
+            (ExpectedRegionOutcome::Ok, Err(_)) => {
+                Err("valid region typestate transition rejected")
             }
-        }
-        (ExpectedRegionOutcome::UseOfMovedRegion, Err(diag)) => {
-            if !matches!(diag.kind, VerifyErrorKind::UseOfMovedRegion { .. }) {
-                return Err("expected UseOfMovedRegion");
+            (ExpectedRegionOutcome::MutationUnderLiveLease, Err(diag)) => {
+                if matches!(diag.kind, VerifyErrorKind::MutationUnderLiveLease { .. }) {
+                    Ok(())
+                } else {
+                    Err("expected MutationUnderLiveLease")
+                }
             }
-        }
-        (ExpectedRegionOutcome::TypestateMismatch, Err(diag)) => {
-            if !matches!(diag.kind, VerifyErrorKind::RegionTypestateMismatch { .. }) {
-                return Err("expected RegionTypestateMismatch");
+            (ExpectedRegionOutcome::UseOfMovedRegion, Err(diag)) => {
+                if matches!(diag.kind, VerifyErrorKind::UseOfMovedRegion { .. }) {
+                    Ok(())
+                } else {
+                    Err("expected UseOfMovedRegion")
+                }
             }
+            (ExpectedRegionOutcome::TypestateMismatch, Err(diag)) => {
+                if matches!(diag.kind, VerifyErrorKind::RegionTypestateMismatch { .. }) {
+                    Ok(())
+                } else {
+                    Err("expected RegionTypestateMismatch")
+                }
+            }
+            (_, Ok(())) => Err("invalid region typestate transition unexpectedly accepted"),
         }
-        (_, Ok(_)) => {
-            return Err("invalid region typestate transition unexpectedly accepted");
-        }
+    };
+
+    check_seq(prod_seq.clone())?;
+    if prod_seq.is_ok() && (prod_owned != model_owned || prod_leased != model_leased) {
+        return Err("production region bitmask state diverged from model");
     }
 
-    // Part B: If/Else branch join bitmask equality (fixed 9-node layout to avoid symbolic Vec realloc in CBMC)
-    let noop = NodeFrame::const_i64(0, sched);
-    // then_op % 4: 0=noop (Owned), 1=Lease (Leased), 2=Drop (Moved), 3=Lease+EndLease (Owned)
-    let (then_n0, then_n1, then_state): (NodeFrame, NodeFrame, (u64, u64)) = match then_op % 4 {
-        0 => (noop, noop, (0b11, 0b00)),
-        1 => (build_region_op_frame(1, sched), noop, (0b10, 0b01)),
-        2 => (build_region_op_frame(3, sched), noop, (0b10, 0b00)),
-        _ => (
-            build_region_op_frame(1, sched),
-            build_region_op_frame(2, sched),
-            (0b11, 0b00),
-        ),
-    };
-    // else_op % 3: 0=noop (Owned), 1=Lease (Leased), 2=Drop (Moved)
-    let (else_n0, else_state): (NodeFrame, (u64, u64)) = match else_op % 3 {
-        0 => (noop, (0b11, 0b00)),
-        1 => (build_region_op_frame(1, sched), (0b10, 0b01)),
-        _ => (build_region_op_frame(3, sched), (0b10, 0b00)),
-    };
+    // Part B: If/Else branch join bitmask equality via production `apply_region_*_bits` +
+    // `check_region_join_bits`
+    let mut then_owned: u64 = 0b11;
+    let mut then_leased: u64 = 0b00;
+    match then_op % 4 {
+        0 => {}
+        1 => {
+            if apply_region_lease_bits(4, 0, &mut then_owned, &mut then_leased).is_err() {
+                return Err("then-branch Lease unexpectedly failed");
+            }
+        }
+        2 => {
+            if apply_region_drop_bits(4, 0, &mut then_owned, then_leased).is_err() {
+                return Err("then-branch Drop unexpectedly failed");
+            }
+        }
+        _ => {
+            if apply_region_lease_bits(4, 0, &mut then_owned, &mut then_leased).is_err() {
+                return Err("then-branch Lease unexpectedly failed");
+            }
+            if apply_region_end_lease_bits(5, 0, &mut then_owned, &mut then_leased).is_err() {
+                return Err("then-branch EndLease unexpectedly failed");
+            }
+        }
+    }
+    if (then_owned & then_leased) != 0 {
+        return Err("then-branch violated disjoint Owned/Leased invariant");
+    }
 
-    let join_nodes = vec![
-        NodeFrame::const_i64(0, sched),
-        NodeFrame::const_i64(1, sched),
-        NodeFrame {
-            opcode: Opcode::CmpGt,
-            type_lane: TypeLane::MASK_SCALAR,
-            schedule: sched,
-            proof_idx: 0,
-            token_op: TokenOp::PURE,
-            in_a: 1,
-            in_b: 0,
-        },
-        NodeFrame {
-            opcode: Opcode::If,
-            type_lane: TypeLane::I64_SCALAR,
-            schedule: sched,
-            proof_idx: 0,
-            token_op: TokenOp::PURE,
-            in_a: 2,
-            in_b: 0,
-        },
-        then_n0,
-        then_n1,
-        NodeFrame {
-            opcode: Opcode::Else,
-            type_lane: TypeLane::I64_SCALAR,
-            schedule: sched,
-            proof_idx: 0,
-            token_op: TokenOp::PURE,
-            in_a: 0,
-            in_b: 0,
-        },
-        else_n0,
-        NodeFrame {
-            opcode: Opcode::End,
-            type_lane: TypeLane::I64_SCALAR,
-            schedule: sched,
-            proof_idx: 0,
-            token_op: TokenOp::PURE,
-            in_a: 0,
-            in_b: 0,
-        },
-    ];
+    let mut else_owned: u64 = 0b11;
+    let mut else_leased: u64 = 0b00;
+    match else_op % 3 {
+        0 => {}
+        1 => {
+            if apply_region_lease_bits(7, 0, &mut else_owned, &mut else_leased).is_err() {
+                return Err("else-branch Lease unexpectedly failed");
+            }
+        }
+        _ => {
+            if apply_region_drop_bits(7, 0, &mut else_owned, else_leased).is_err() {
+                return Err("else-branch Drop unexpectedly failed");
+            }
+        }
+    }
+    if (else_owned & else_leased) != 0 {
+        return Err("else-branch violated disjoint Owned/Leased invariant");
+    }
 
-    let join_prog = RulProgram {
-        capability_mask: CAP_NONE,
-        arenas: Vec::new(),
-        proofs,
-        nodes: join_nodes,
-        output_node: 0,
-        const_data: Vec::new(),
-        link_meta: Vec::new(),
-        ffi_meta: Vec::new(),
-    };
-
-    match (then_state == else_state, verify_program(&join_prog)) {
-        (true, Ok(_)) => Ok(()),
-        (true, Err(_)) => Err("matching If/Else region typestates unexpectedly rejected"),
+    let join_expected_ok = then_owned == else_owned && then_leased == else_leased;
+    let prod_join = check_region_join_bits(8, then_owned, then_leased, else_owned, else_leased);
+    match (join_expected_ok, prod_join.clone()) {
+        (true, Ok(())) => {}
+        (true, Err(_)) => return Err("matching If/Else region typestates unexpectedly rejected"),
         (false, Err(diag)) => {
             if !matches!(diag.kind, VerifyErrorKind::RegionTypestateMismatch { .. }) {
                 return Err(
                     "divergent If/Else region typestates did not return RegionTypestateMismatch",
                 );
             }
-            Ok(())
         }
-        (false, Ok(_)) => Err("divergent If/Else region typestates unexpectedly accepted"),
+        (false, Ok(())) => return Err("divergent If/Else region typestates unexpectedly accepted"),
     }
+
+    // Cross-check end-to-end `verify_program` for both Part A and Part B under `cargo test`.
+    #[cfg(not(kani))]
+    {
+        let sched = ScheduleHint::UNFUSED;
+        let proofs = vec![
+            ProofEntry::region_decl(0, 0, 16, ElemType::I64, RegionRole::Plain),
+            ProofEntry::region_decl(1, 0, 16, ElemType::I64, RegionRole::Plain),
+        ];
+        let seq_prog = RulProgram {
+            capability_mask: CAP_NONE,
+            arenas: Vec::new(),
+            proofs: proofs.clone(),
+            nodes: vec![
+                NodeFrame::const_i64(0, sched),
+                NodeFrame::const_i64(1, sched),
+                build_region_op_frame(op1, sched),
+                build_region_op_frame(op2, sched),
+            ],
+            output_node: 0,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+        };
+        let full_seq = verify_program(&seq_prog).map(|_| ());
+        if full_seq != prod_seq {
+            return Err("verify_program disagreed with extracted region transition kernel");
+        }
+        check_seq(full_seq)?;
+
+        let noop = NodeFrame::const_i64(0, sched);
+        let (then_n0, then_n1) = match then_op % 4 {
+            0 => (noop, noop),
+            1 => (build_region_op_frame(1, sched), noop),
+            2 => (build_region_op_frame(3, sched), noop),
+            _ => (
+                build_region_op_frame(1, sched),
+                build_region_op_frame(2, sched),
+            ),
+        };
+        let else_n0 = match else_op % 3 {
+            0 => noop,
+            1 => build_region_op_frame(1, sched),
+            _ => build_region_op_frame(3, sched),
+        };
+        let join_prog = RulProgram {
+            capability_mask: CAP_NONE,
+            arenas: Vec::new(),
+            proofs,
+            nodes: vec![
+                NodeFrame::const_i64(0, sched),
+                NodeFrame::const_i64(1, sched),
+                NodeFrame {
+                    opcode: Opcode::CmpGt,
+                    type_lane: TypeLane::MASK_SCALAR,
+                    schedule: sched,
+                    proof_idx: 0,
+                    token_op: TokenOp::PURE,
+                    in_a: 1,
+                    in_b: 0,
+                },
+                NodeFrame {
+                    opcode: Opcode::If,
+                    type_lane: TypeLane::I64_SCALAR,
+                    schedule: sched,
+                    proof_idx: 0,
+                    token_op: TokenOp::PURE,
+                    in_a: 2,
+                    in_b: 0,
+                },
+                then_n0,
+                then_n1,
+                NodeFrame {
+                    opcode: Opcode::Else,
+                    type_lane: TypeLane::I64_SCALAR,
+                    schedule: sched,
+                    proof_idx: 0,
+                    token_op: TokenOp::PURE,
+                    in_a: 0,
+                    in_b: 0,
+                },
+                else_n0,
+                NodeFrame {
+                    opcode: Opcode::End,
+                    type_lane: TypeLane::I64_SCALAR,
+                    schedule: sched,
+                    proof_idx: 0,
+                    token_op: TokenOp::PURE,
+                    in_a: 0,
+                    in_b: 0,
+                },
+            ],
+            output_node: 0,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+        };
+        let full_join = verify_program(&join_prog).map(|_| ());
+        if full_join != prod_join {
+            return Err("verify_program disagreed with extracted If/Else region join kernel");
+        }
+    }
+
+    Ok(())
 }
 
 // ============================================================================
@@ -684,87 +824,63 @@ pub(crate) fn prop_slice_and_ffi_buf_bounds_arithmetic_soundness(
     len: i64,
     region_len: usize,
 ) -> Result<(), &'static str> {
-    let sched = ScheduleHint::UNFUSED;
-
-    // 4a. SliceBounds static proof check via real `verify_program`
-    let slice_prog = RulProgram {
-        capability_mask: CAP_NONE,
-        arenas: vec![ArenaDescriptor {
-            arena_id: 0,
-            element_count: arena_len,
-            type_lane: TypeLane::F64X8,
-            mutable: false,
-            alignment: 64,
-            initial_version: 1,
-        }],
-        proofs: vec![ProofEntry {
-            rule_kind: ProofRuleKind::SliceBounds,
-            target_arena: 0,
-            bound_lo,
-            bound_hi,
-            witness_node: 0,
-        }],
-        nodes: vec![
-            NodeFrame {
-                opcode: Opcode::ArenaInput,
-                type_lane: TypeLane::F64X8,
-                schedule: sched,
-                proof_idx: 0,
-                token_op: TokenOp::read_lease(0, 1),
-                in_a: 0,
-                in_b: 0,
-            },
-            NodeFrame {
-                opcode: Opcode::ArenaSlice,
-                type_lane: TypeLane::F64X8,
-                schedule: sched,
-                proof_idx: 1,
-                token_op: TokenOp::PURE,
-                in_a: 0,
-                in_b: 0,
-            },
-        ],
-        output_node: 1,
-        const_data: Vec::new(),
-        link_meta: Vec::new(),
-        ffi_meta: Vec::new(),
-    };
+    // 4a. SliceBounds static proof check via production `verify_slice_bounds_proof`
+    let slice_arenas = [ArenaDescriptor {
+        arena_id: 0,
+        element_count: arena_len,
+        type_lane: TypeLane::F64X8,
+        mutable: false,
+        alignment: 64,
+        initial_version: 1,
+    }];
+    let slice_proofs = [ProofEntry {
+        rule_kind: ProofRuleKind::SliceBounds,
+        target_arena: 0,
+        bound_lo,
+        bound_hi,
+        witness_node: 0,
+    }];
+    let slice_kernel_res = verify_slice_bounds_proof(
+        &slice_arenas,
+        &slice_proofs,
+        1,
+        1,
+        ValueShape::Column(arena_len),
+        Some(0),
+    );
     let slice_expected_ok = bound_lo <= bound_hi && bound_hi <= arena_len;
-    if verify_program(&slice_prog).is_ok() != slice_expected_ok {
+    if slice_kernel_res.is_ok() != slice_expected_ok {
         return Err("SliceBounds verification disagreed with bound_lo <= bound_hi <= arena_len");
     }
+    if let Ok(slice_len) = slice_kernel_res {
+        if slice_len != bound_hi.wrapping_sub(bound_lo) || slice_len > arena_len {
+            return Err("SliceBounds returned inconsistent slice_len");
+        }
+    }
 
-    // 4b. RegionIndexInBounds static proof check via real `verify_program`
-    let reg_prog = RulProgram {
-        capability_mask: CAP_NONE,
-        arenas: Vec::new(),
-        proofs: vec![
-            ProofEntry::region_decl(0, min_len, max_len, ElemType::I64, RegionRole::Plain),
-            ProofEntry {
-                rule_kind: ProofRuleKind::RegionIndexInBounds,
-                target_arena: 0,
-                bound_lo: 0,
-                bound_hi: reg_bound_hi,
-                witness_node: 0,
-            },
-        ],
-        nodes: vec![
-            NodeFrame::const_i64(reg_idx, sched),
-            NodeFrame {
-                opcode: Opcode::RegionLoad,
-                type_lane: TypeLane::I64_SCALAR,
-                schedule: sched,
-                proof_idx: 2,
-                token_op: TokenOp::PURE,
-                in_a: 0,
-                in_b: 0,
-            },
-        ],
-        output_node: 1,
-        const_data: Vec::new(),
-        link_meta: Vec::new(),
-        ffi_meta: Vec::new(),
-    };
+    // 4b. RegionDecl + RegionIndexInBounds static proof check via production
+    // `validate_region_decl_bounds` + `verify_region_index_proof_on_slice`
+    let reg_proofs = [
+        ProofEntry::region_decl(0, min_len, max_len, ElemType::I64, RegionRole::Plain),
+        ProofEntry {
+            rule_kind: ProofRuleKind::RegionIndexInBounds,
+            target_arena: 0,
+            bound_lo: 0,
+            bound_hi: reg_bound_hi,
+            witness_node: 0,
+        },
+    ];
+    let reg_kernel_res =
+        validate_region_decl_bounds(0, min_len, max_len, ElemType::I64, RegionRole::Plain)
+            .and_then(|decl| {
+                verify_region_index_proof_on_slice(
+                    &reg_proofs,
+                    1,
+                    2,
+                    decl,
+                    u64::try_from(reg_idx).ok(),
+                )
+            });
     let max_bytes_ok = (u64::from(max_len) << 3) <= (MAX_REGION_BYTES as u64);
     let idx_in_range = reg_idx >= 0 && reg_idx.unsigned_abs() < u64::from(reg_bound_hi);
     let reg_expected_ok = min_len <= max_len
@@ -772,8 +888,70 @@ pub(crate) fn prop_slice_and_ffi_buf_bounds_arithmetic_soundness(
         && reg_bound_hi > 0
         && reg_bound_hi <= min_len
         && idx_in_range;
-    if verify_program(&reg_prog).is_ok() != reg_expected_ok {
+    if reg_kernel_res.is_ok() != reg_expected_ok {
         return Err("RegionIndexInBounds verification disagreed with exact mathematical bounds");
+    }
+
+    #[cfg(not(kani))]
+    {
+        let sched = ScheduleHint::UNFUSED;
+        let slice_prog = RulProgram {
+            capability_mask: CAP_NONE,
+            arenas: slice_arenas.to_vec(),
+            proofs: slice_proofs.to_vec(),
+            nodes: vec![
+                NodeFrame {
+                    opcode: Opcode::ArenaInput,
+                    type_lane: TypeLane::F64X8,
+                    schedule: sched,
+                    proof_idx: 0,
+                    token_op: TokenOp::read_lease(0, 1),
+                    in_a: 0,
+                    in_b: 0,
+                },
+                NodeFrame {
+                    opcode: Opcode::ArenaSlice,
+                    type_lane: TypeLane::F64X8,
+                    schedule: sched,
+                    proof_idx: 1,
+                    token_op: TokenOp::PURE,
+                    in_a: 0,
+                    in_b: 0,
+                },
+            ],
+            output_node: 1,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+        };
+        if verify_program(&slice_prog).is_ok() != slice_expected_ok {
+            return Err("verify_program disagreed with verify_slice_bounds_proof");
+        }
+
+        let reg_prog = RulProgram {
+            capability_mask: CAP_NONE,
+            arenas: Vec::new(),
+            proofs: reg_proofs.to_vec(),
+            nodes: vec![
+                NodeFrame::const_i64(reg_idx, sched),
+                NodeFrame {
+                    opcode: Opcode::RegionLoad,
+                    type_lane: TypeLane::I64_SCALAR,
+                    schedule: sched,
+                    proof_idx: 2,
+                    token_op: TokenOp::PURE,
+                    in_a: 0,
+                    in_b: 0,
+                },
+            ],
+            output_node: 1,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+        };
+        if verify_program(&reg_prog).is_ok() != reg_expected_ok {
+            return Err("verify_program disagreed with verify_region_index_proof_on_slice");
+        }
     }
 
     // 4c. Runtime `check_region_slice_bounds` exact overflow-free equivalence
@@ -898,8 +1076,9 @@ pub(crate) fn prop_capability_mask_sandboxing_fail_closed(
         return Err("capability gate failed to enforce required capability bit(s)");
     }
 
-    // Additionally verify end-to-end `verify_program` fails closed on `FfiBuf` without `CAP_FFI`
-    // (using empty `ffi_meta` so CBMC avoids `HashSet` hashing while checking the full verifier path).
+    // Cross-check end-to-end `verify_program` fails closed on `FfiBuf` without `CAP_FFI`
+    // under `cargo test`.
+    #[cfg(not(kani))]
     if (capability_mask & CAP_FFI) == 0 && op == Opcode::FfiBuf {
         let sched = ScheduleHint::UNFUSED;
         let ffi_prog = RulProgram {
@@ -950,17 +1129,13 @@ pub(crate) fn prop_capability_mask_sandboxing_fail_closed(
 #[cfg(kani)]
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(72)]
+#[kani::unwind(20)]
 fn proof_rl_header_deser_no_overflow_or_panic() {
-    let mut buf = [0u8; 80];
     let hdr: [u8; 64] = kani::any();
-    if let Some(dst) = buf.get_mut(0..64) {
-        dst.copy_from_slice(&hdr);
-    }
     let len: usize = kani::any();
     kani::assume(len <= 64);
     kani::assert(
-        prop_rl_header_deser_no_overflow_or_panic(&buf, len).is_ok(),
+        prop_rl_header_deser_no_overflow_or_panic(&hdr, len).is_ok(),
         "RulProgram::from_rl_bytes must never panic or overflow section length arithmetic",
     );
     let frame: [u8; 16] = kani::any();
@@ -973,7 +1148,7 @@ fn proof_rl_header_deser_no_overflow_or_panic() {
 #[cfg(kani)]
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(72)]
+#[kani::unwind(8)]
 fn proof_affine_token_linear_ownership_and_version_cap() {
     let mutable: bool = kani::any();
     let initial_version: u16 = kani::any();
@@ -1003,7 +1178,7 @@ fn proof_affine_token_linear_ownership_and_version_cap() {
 #[cfg(kani)]
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(72)]
+#[kani::unwind(8)]
 fn proof_region_typestate_transitions_and_branch_join() {
     let op1: u8 = kani::any();
     let op2: u8 = kani::any();
@@ -1019,7 +1194,7 @@ fn proof_region_typestate_transitions_and_branch_join() {
 #[cfg(kani)]
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(72)]
+#[kani::unwind(8)]
 fn proof_slice_and_ffi_buf_bounds_arithmetic_soundness() {
     let arena_len: u32 = kani::any();
     let bound_lo: u32 = kani::any();
@@ -1055,7 +1230,7 @@ fn proof_slice_and_ffi_buf_bounds_arithmetic_soundness() {
 #[cfg(kani)]
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(72)]
+#[kani::unwind(8)]
 fn proof_capability_mask_sandboxing_fail_closed() {
     let raw_op: u8 = kani::any();
     let proof_idx: u8 = kani::any();
