@@ -2383,7 +2383,7 @@ fn compile_aarch64_columnar(
         asm.mov_x(X25, X0); // x25 = fd
 
         // Verify file size >= `total_arena_bytes` via `SYS_newfstatat(fd, "", statbuf=sp, AT_EMPTY_PATH=0x1000)`
-        // before `SYS_mmap` so a short/truncated arena file exits cleanly with code 71 (`AOT_EXIT_GATHER_OOB`).
+        // before `SYS_mmap` so a short/truncated arena file exits cleanly with code 66 (matching x86_64).
         asm.str_x_uoff(XZR, SP, AARCH64_STAT_SIZE); // NUL-terminated "" at [sp + 128]
         asm.mov_x(X0, X25);
         asm.add_imm(X1, SP, AARCH64_STAT_SIZE as u16);
@@ -2393,17 +2393,17 @@ fn compile_aarch64_columnar(
         asm.svc0();
         asm.cmp_imm(X0, 0);
         asm.b_cond_insns(CC_EQ, 4);
-        asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+        asm.sys_exit_group(66);
 
         // Load `st_size` from `[sp + 48]` and compare against `total_arena_bytes`.
         asm.ldr_x_uoff(X9, SP, AARCH64_STAT_ST_SIZE_OFF);
         asm.cmp_imm(X9, 0);
         asm.b_cond_insns(CC_GE, 4);
-        asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+        asm.sys_exit_group(66);
         asm.mov_imm64(X10, total_arena_bytes);
         asm.cmp_x(X9, X10);
         asm.b_cond_insns(CC_HS, 4);
-        asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+        asm.sys_exit_group(66);
 
         // SYS_mmap(NULL, total_arena_bytes, PROT_READ=1, MAP_PRIVATE=2, fd=x25, offset=0)
         asm.movz(X0, 0, 0);
@@ -2416,7 +2416,7 @@ fn compile_aarch64_columnar(
         asm.svc0();
         asm.cmn_imm(X0, 4095);
         asm.b_cond_insns(CC_LO, 4);
-        asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+        asm.sys_exit_group(66);
         asm.mov_x(X19, X0); // x19 = mmap arena base pointer
 
         // SYS_close(fd=x25)

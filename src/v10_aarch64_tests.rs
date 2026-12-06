@@ -1263,7 +1263,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
 
         #[cfg(target_arch = "aarch64")]
         {
-            // Short arena file -> exit(71).
+            // Short arena file -> exit(66) matching x86_64.
             let exe_path = tmp_path("short_arena", "_exe");
             let data_path = tmp_path("short_arena", ".bin");
             let _ = compile_rl_to_executable_for_target(&prog, &exe_path, AotTarget::AArch64Linux)
@@ -1272,7 +1272,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
             let (code, _) = run_columnar_exe_status(&exe_path, &data_path)?;
             let _ = fs::remove_file(&exe_path);
             let _ = fs::remove_file(&data_path);
-            assert_eq!(code, AOT_EXIT_GATHER_OOB, "short_arena: expected exit 71");
+            assert_eq!(code, 66, "short_arena: expected exit 66");
         }
     }
 
