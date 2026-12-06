@@ -126,3 +126,125 @@ output $s
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
+
+#[test]
+fn test_install_sh_clean_extraction_and_sha256_verification() -> Result<(), String> {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let install_sh = repo_root.join("install.sh");
+    let work = tmp_dir("install_sh");
+    let stage = work.join("stage");
+    let dist = work.join("dist");
+    let install_dir = work.join("bin");
+    fs::create_dir_all(&stage).map_err(|e| format!("create stage: {e}"))?;
+    fs::create_dir_all(&dist).map_err(|e| format!("create dist: {e}"))?;
+
+    let tarball_name = if cfg!(target_arch = "aarch64") {
+        "rul-linux-aarch64.tar.gz"
+    } else {
+        "rul-linux-x86_64.tar.gz"
+    };
+
+    // Populate mock release archive matching `.github/workflows/release.yml`
+    for bin_name in ["rul", "rul-mcp", "rul-bench"] {
+        let p = stage.join(bin_name);
+        fs::write(&p, format!("#!/usr/bin/env sh\necho {bin_name}-ok\n"))
+            .map_err(|e| format!("write {bin_name}: {e}"))?;
+    }
+    for doc_name in ["LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "README.md"] {
+        fs::write(stage.join(doc_name), format!("{doc_name} content\n"))
+            .map_err(|e| format!("write {doc_name}: {e}"))?;
+    }
+
+    let tarball_path = dist.join(tarball_name);
+    let tar_status = Command::new("tar")
+        .arg("-C")
+        .arg(&stage)
+        .arg("-czf")
+        .arg(&tarball_path)
+        .args([
+            "rul",
+            "rul-mcp",
+            "rul-bench",
+            "LICENSE-MIT",
+            "LICENSE-APACHE",
+            "NOTICE",
+            "README.md",
+        ])
+        .status()
+        .map_err(|e| format!("run tar: {e}"))?;
+    assert!(tar_status.success(), "tar packaging failed");
+
+    let sha_out = Command::new("sha256sum")
+        .current_dir(&dist)
+        .arg(tarball_name)
+        .output()
+        .map_err(|e| format!("run sha256sum: {e}"))?;
+    assert!(sha_out.status.success(), "sha256sum failed");
+    let sha_path = dist.join(format!("{tarball_name}.sha256"));
+    fs::write(&sha_path, &sha_out.stdout).map_err(|e| format!("write .sha256: {e}"))?;
+
+    let base_url = format!("file://{}", dist.display());
+
+    // 1. Happy path: valid tarball + valid .sha256 installs ONLY the 3 executables
+    let ok_out = Command::new("sh")
+        .arg(&install_sh)
+        .env("RUL_INSTALL_DIR", &install_dir)
+        .env("RUL_RELEASE_BASE_URL", &base_url)
+        .output()
+        .map_err(|e| format!("run install.sh happy path: {e}"))?;
+    if !ok_out.status.success() {
+        let _ = fs::remove_dir_all(&work);
+        return Err(format!(
+            "install.sh failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        ));
+    }
+
+    for bin_name in ["rul", "rul-mcp", "rul-bench"] {
+        let installed = install_dir.join(bin_name);
+        assert!(installed.is_file(), "missing installed binary {bin_name}");
+        let out = Command::new(&installed)
+            .output()
+            .map_err(|e| format!("exec installed {bin_name}: {e}"))?;
+        assert!(out.status.success(), "installed {bin_name} not executable");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("{bin_name}-ok")
+        );
+    }
+    // Verify documentation/license files from the tarball NEVER pollute `$INSTALL_DIR`
+    for doc_name in ["LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "README.md"] {
+        assert!(
+            !install_dir.join(doc_name).exists(),
+            "{doc_name} must not pollute INSTALL_DIR"
+        );
+    }
+
+    // 2. Tampered .sha256 MUST fail closed before installing
+    fs::write(
+        &sha_path,
+        format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  {tarball_name}\n"
+        ),
+    )
+    .map_err(|e| format!("tamper .sha256: {e}"))?;
+    let bad_dir = work.join("bad_bin");
+    let bad_out = Command::new("sh")
+        .arg(&install_sh)
+        .env("RUL_INSTALL_DIR", &bad_dir)
+        .env("RUL_RELEASE_BASE_URL", &base_url)
+        .output()
+        .map_err(|e| format!("run install.sh tampered checksum: {e}"))?;
+    assert!(
+        !bad_out.status.success(),
+        "install.sh must fail closed on tampered .sha256"
+    );
+    assert!(
+        !bad_dir.join("rul").exists(),
+        "tampered archive must not install rul"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}

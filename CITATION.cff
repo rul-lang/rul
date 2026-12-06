@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 title: "Rul (.rl): A 128-Bit Schedule- and Proof-Carrying Binary SSA-DAG Programming Language and Execution Engine for Autonomous AI Agents"
-message: "If you use Rul (.rl), its binary specification, O(N) linear verifier, or execution engine in your research or software, please cite it using the metadata below."
+message: "If you use Rul (.rl), its frozen v1.0 binary specification, O(N) linear verifier, Kani proofs, or dual-architecture x86_64/AArch64 ELF64 AOT compiler in your research or software, please cite it using the metadata below."
 type: software
 authors:
   - family-names: "Tran"
@@ -12,9 +12,9 @@ url: "https://github.com/rul-lang/rul"
 license:
   - MIT
   - Apache-2.0
-version: "0.4.0"
+version: "1.0.0"
 doi: "10.5281/zenodo.23722094"
-date-released: "2026-10-28"
+date-released: "2026-12-06"
 keywords:
   - "AI Agents"
   - "Programming Language"
@@ -24,14 +24,19 @@ keywords:
   - "Affine Types"
   - "SIMD Kernel Fusion"
   - "Columnar Execution Engine"
+  - "AArch64"
+  - "Formal Verification"
 abstract: >-
   Traditional programming languages (C, Go, Rust, Python) are designed around human biological constraints:
   low-bandwidth keyboard input and visual ASCII source reading, which impose a massive serialization,
-  parsing, type-inference, and LLVM optimization tax on autonomous AI Agents. Rul (.rl) eliminates textual
-  source code as the primary representation, replacing it with a memory-mapped flat binary topological
-  SSA-DAG where every instruction is a fixed 128-bit (16-byte) NodeFrame encoding Algorithm + ScheduleHint + ProofIdx + AffineToken/ReadLease.
-  Because the AI Agent emits explicit schedule hints and safety witnesses alongside the algorithm, the Rul
-  compiler performs zero type inference and zero search: a single-pass O(N) linear verifier mathematically
-  guarantees 100% absence of memory aliasing, use-after-consume, buffer overflows, and sandbox capability
-  violations in under 1 millisecond, while the 3-tier execution engine and direct x86_64 ELF64 AOT compiler
-  fuse multi-stage columnar pipelines into single-pass register loops.
+  parsing, type-inference, and LLVM optimization tax on autonomous AI Agents. Rul (.rl) v1.0 eliminates textual
+  source code as the primary representation, replacing it with a frozen memory-mapped flat binary topological
+  SSA-DAG where every instruction is a fixed 128-bit (16-byte) NodeFrame encoding Algorithm + ScheduleHint +
+  ProofIdx + AffineToken/ReadLease across a 105-opcode ISA supporting columnar SIMD, structured control flow,
+  typestate-tracked growable regions, verified module linking, capability-gated Linux OS I/O, share-nothing
+  thread-per-core MPMC concurrency, and C ABI FFI. Because the AI Agent emits explicit schedule hints and safety
+  witnesses alongside the algorithm, the zero-dependency, zero-unsafe Rul compiler performs zero type inference
+  and zero backtracking: a Kani-verified single-pass O(N) linear verifier guarantees absence of aliasing,
+  use-after-consume, buffer overflows, and capability violations in microseconds, while dual zero-LLVM Linux
+  x86_64 (AVX2/SSE2) and AArch64 (NEON/ARM64) static and dynamic ELF64 AOT backends compile verified programs
+  directly to compact native executables.

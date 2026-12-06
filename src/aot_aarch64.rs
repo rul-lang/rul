@@ -3407,8 +3407,13 @@ struct A64CtrlFrame {
 
 struct A64RegAllocState {
     free_gpr_mask: u32,
+    live_gpr_mask: u32,
     free_fp_mask: u32,
+    live_fp_mask: u32,
     used_callee_saved_mask: u32,
+    min_gpr_expire: u32,
+    min_fp_expire: u32,
+    min_spill_expire: u32,
     gpr_end: [u32; 32],
     fp_end: [u32; 32],
     next_spill_slot: u32,
@@ -3418,41 +3423,70 @@ impl A64RegAllocState {
     fn new(free_gpr_mask: u32, free_fp_mask: u32, used_callee_saved_mask: u32) -> Self {
         Self {
             free_gpr_mask,
+            live_gpr_mask: 0,
             free_fp_mask,
+            live_fp_mask: 0,
             used_callee_saved_mask,
+            min_gpr_expire: u32::MAX,
+            min_fp_expire: u32::MAX,
+            min_spill_expire: u32::MAX,
             gpr_end: [u32::MAX; 32],
             fp_end: [u32::MAX; 32],
             next_spill_slot: 0,
         }
     }
 
+    #[inline]
     fn expire_at(&mut self, idx: usize, scratch: &mut ScUnitScratch) {
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-        for &r in &A64_ALL_GPRS_ORDER {
-            let ri = usize::from(r);
-            if let Some(end) = self.gpr_end.get_mut(ri) {
-                if *end <= idx_u32 {
-                    *end = u32::MAX;
-                    self.free_gpr_mask |= 1u32 << r;
+        if idx_u32 >= self.min_gpr_expire {
+            let mut next_min = u32::MAX;
+            let mut mask = self.live_gpr_mask;
+            while mask != 0 {
+                let r = u8::try_from(mask.trailing_zeros()).unwrap_or(0);
+                mask &= mask - 1;
+                if let Some(end) = self.gpr_end.get_mut(usize::from(r)) {
+                    let v = *end;
+                    if v <= idx_u32 {
+                        *end = u32::MAX;
+                        self.free_gpr_mask |= 1u32 << r;
+                        self.live_gpr_mask &= !(1u32 << r);
+                    } else if v < next_min {
+                        next_min = v;
+                    }
                 }
             }
+            self.min_gpr_expire = next_min;
         }
-        for d in 4..=27usize {
-            if let Some(end) = self.fp_end.get_mut(d) {
-                if *end <= idx_u32 {
-                    *end = u32::MAX;
-                    self.free_fp_mask |= 1u32 << d;
+        if idx_u32 >= self.min_fp_expire {
+            let mut next_min = u32::MAX;
+            let mut mask = self.live_fp_mask;
+            while mask != 0 {
+                let d = u8::try_from(mask.trailing_zeros()).unwrap_or(0);
+                mask &= mask - 1;
+                if let Some(end) = self.fp_end.get_mut(usize::from(d)) {
+                    let v = *end;
+                    if v <= idx_u32 {
+                        *end = u32::MAX;
+                        self.free_fp_mask |= 1u32 << d;
+                        self.live_fp_mask &= !(1u32 << d);
+                    } else if v < next_min {
+                        next_min = v;
+                    }
                 }
             }
+            self.min_fp_expire = next_min;
         }
-        if let Some(head) = scratch.spill_expire_head.get_mut(idx) {
-            let mut cur = std::mem::replace(head, u32::MAX);
-            while cur != u32::MAX {
-                if let Some(&(slot, next)) = scratch.spill_entries.get(cur as usize) {
-                    scratch.free_spill_slots.push(slot);
-                    cur = next;
-                } else {
-                    break;
+        if idx_u32 >= self.min_spill_expire {
+            if let Some(head) = scratch.spill_expire_head.get_mut(idx) {
+                let mut cur = std::mem::replace(head, u32::MAX);
+                while cur != u32::MAX {
+                    if let Some(&(slot, next)) = scratch.spill_entries.get(cur as usize) {
+                        scratch.free_spill_slots.push(slot);
+                        cur = next;
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -3472,11 +3506,16 @@ impl A64RegAllocState {
                 let prev = *head;
                 *head = entry_idx;
                 scratch.spill_entries.push((slot, prev));
+                let lu_u32 = u32::try_from(eff_lu).unwrap_or(u32::MAX);
+                if lu_u32 < self.min_spill_expire {
+                    self.min_spill_expire = lu_u32;
+                }
             }
         }
         ScHome::Spill(slot)
     }
 
+    #[inline]
     fn alloc_home(
         &mut self,
         elem: ElemType,
@@ -3489,35 +3528,41 @@ impl A64RegAllocState {
             if !spans_bar && self.free_fp_mask != 0 {
                 let d = self.free_fp_mask.trailing_zeros() as u8;
                 self.free_fp_mask &= !(1u32 << d);
+                self.live_fp_mask |= 1u32 << d;
                 if let Some(e) = self.fp_end.get_mut(usize::from(d)) {
                     *e = end_u32;
+                }
+                if end_u32 < self.min_fp_expire {
+                    self.min_fp_expire = end_u32;
                 }
                 return ScHome::Xmm(d);
             }
             return self.alloc_spill(eff_lu, scratch);
         }
-        let pool: &[u8] = if spans_bar {
-            &A64_CALLEE_SAVED_GPRS
+        let cand = if spans_bar {
+            self.free_gpr_mask & A64_CALLEE_SAVED_MASK
         } else {
-            &A64_ALL_GPRS_ORDER
+            self.free_gpr_mask
         };
-        if let Some(reg) = pool
-            .iter()
-            .copied()
-            .find(|&r| (self.free_gpr_mask & (1u32 << r)) != 0)
-        {
+        if cand != 0 {
+            let reg = cand.trailing_zeros() as u8;
             self.free_gpr_mask &= !(1u32 << reg);
+            self.live_gpr_mask |= 1u32 << reg;
             if (A64_CALLEE_SAVED_MASK & (1u32 << reg)) != 0 {
                 self.used_callee_saved_mask |= 1u32 << reg;
             }
             if let Some(e) = self.gpr_end.get_mut(usize::from(reg)) {
                 *e = end_u32;
             }
+            if end_u32 < self.min_gpr_expire {
+                self.min_gpr_expire = end_u32;
+            }
             return ScHome::Gpr(reg);
         }
         self.alloc_spill(eff_lu, scratch)
     }
 
+    #[inline]
     fn try_reuse_gpr(
         &mut self,
         op_idx: usize,
@@ -3536,12 +3581,18 @@ impl A64RegAllocState {
         if spans_bar && (A64_CALLEE_SAVED_MASK & (1u32 << r)) == 0 {
             return None;
         }
+        let end_u32 = u32::try_from(eff_lu).unwrap_or(u32::MAX);
+        self.live_gpr_mask |= 1u32 << r;
         if let Some(e) = self.gpr_end.get_mut(usize::from(r)) {
-            *e = u32::try_from(eff_lu).unwrap_or(u32::MAX);
+            *e = end_u32;
+        }
+        if end_u32 < self.min_gpr_expire {
+            self.min_gpr_expire = end_u32;
         }
         Some(ScHome::Gpr(r))
     }
 
+    #[inline]
     fn try_reuse_fp(
         &mut self,
         op_idx: usize,
@@ -3560,8 +3611,13 @@ impl A64RegAllocState {
         if scratch.eff_last_use(op_idx) > cur_idx {
             return None;
         }
+        let end_u32 = u32::try_from(eff_lu).unwrap_or(u32::MAX);
+        self.live_fp_mask |= 1u32 << d;
         if let Some(e) = self.fp_end.get_mut(usize::from(d)) {
-            *e = u32::try_from(eff_lu).unwrap_or(u32::MAX);
+            *e = end_u32;
+        }
+        if end_u32 < self.min_fp_expire {
+            self.min_fp_expire = end_u32;
         }
         Some(ScHome::Xmm(d))
     }
@@ -8586,7 +8642,25 @@ fn sc_emit_unit_aarch64(
     let spill_base_slot = fixed_slots;
 
     let mut alloc = A64RegAllocState::new(free_gpr_mask, free_fp_mask, used_callee_saved_mask);
-    let mut body = Arm64Asm::with_capacity(len.saturating_mul(16));
+    thread_local! {
+        static A64_BODY_TLS: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut body_buf = A64_BODY_TLS
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .ok()
+                .map(|mut v| std::mem::take(&mut *v))
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    body_buf.clear();
+    let desired_body_cap = len.saturating_mul(8);
+    if body_buf.capacity() < desired_body_cap {
+        body_buf.reserve(desired_body_cap.saturating_sub(body_buf.capacity()));
+    }
+    let mut body = Arm64Asm { code: body_buf };
     let mut ctrl_stack: Vec<A64CtrlFrame> = Vec::new();
     let mut epilogue_patches: Vec<usize> = Vec::new();
     let mut pending_call_args: Option<(u32, u32)> = None;
@@ -10842,6 +10916,15 @@ fn sc_emit_unit_aarch64(
 
     let body_base = asm.pos();
     asm.code.extend_from_slice(&body.code);
+    let mut recycled_body = body.code;
+    recycled_body.clear();
+    let _ = A64_BODY_TLS.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            if recycled_body.capacity() > slot.capacity() {
+                *slot = recycled_body;
+            }
+        }
+    });
 
     // Relocate all patch offsets recorded inside `body` by `body_base`.
     if let Some(slice) = patches.call_patches.get_mut(body_call_start..) {
@@ -12846,7 +12929,7 @@ fn compile_aarch64_structured(
         ELF_BASE_VADDR.saturating_add(code_offset as u64)
     };
 
-    let mut asm = Arm64Asm::with_capacity(512 + program.nodes.len().saturating_mul(16));
+    let mut asm = Arm64Asm::with_capacity(512 + program.nodes.len().saturating_mul(6));
     let mut patches = A64PatchLists {
         call_patches: Vec::new(),
         func_addr_patches: Vec::new(),
@@ -12858,7 +12941,37 @@ fn compile_aarch64_structured(
         br_tables: Vec::new(),
     };
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
-    let mut scratch = ScUnitScratch::new(flags);
+    thread_local! {
+        static A64_SCRATCH_TLS: std::cell::RefCell<Option<ScUnitScratch>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    struct A64ScratchGuard(Option<ScUnitScratch>);
+    impl Drop for A64ScratchGuard {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.take() {
+                let _ = A64_SCRATCH_TLS.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        *slot = Some(s);
+                    }
+                });
+            }
+        }
+    }
+    let taken_scratch = A64_SCRATCH_TLS
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut s| s.take()))
+        .ok()
+        .flatten();
+    let mut scratch_guard = A64ScratchGuard(Some(match taken_scratch {
+        Some(mut s) => {
+            s.configure(flags);
+            s
+        }
+        None => ScUnitScratch::new(flags),
+    }));
+    let scratch = scratch_guard
+        .0
+        .as_mut()
+        .ok_or(AotError::UnsupportedGraph("missing scratch pool"))?;
     let mut any_simd_vectorized = false;
 
     if flags.func_mode {
@@ -12972,7 +13085,7 @@ fn compile_aarch64_structured(
                     Some(sig),
                     output_region_slot,
                     &mut patches,
-                    &mut scratch,
+                    scratch,
                 )?;
             }
             covered_nodes = fn_end + 1;
@@ -12994,7 +13107,7 @@ fn compile_aarch64_structured(
             None,
             output_region_slot,
             &mut patches,
-            &mut scratch,
+            scratch,
         )?;
     }
 

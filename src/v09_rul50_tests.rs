@@ -117,8 +117,8 @@ enum TestCase {
 }
 
 #[derive(Debug, Clone)]
-struct Rul50Task {
-    id: &'static str,
+pub(crate) struct Rul50Task {
+    pub(crate) id: &'static str,
     tier: Tier,
     title: &'static str,
     prompt: &'static str,
@@ -145,14 +145,14 @@ fn scalar_i64(rv: &RuntimeValue) -> Result<i64, String> {
 }
 
 #[derive(Debug)]
-enum EvalOutcome {
+pub(crate) enum EvalOutcome {
     Pass,
     AssembleErr { raw: String, diag_json: String },
     VerifyErr { raw: String, diag_json: String },
     RuntimeErr(String),
 }
 
-fn evaluate_rls_on_task(rls_src: &str, task: &Rul50Task) -> EvalOutcome {
+pub(crate) fn evaluate_rls_on_task(rls_src: &str, task: &Rul50Task) -> EvalOutcome {
     let prog = match assemble_rls(rls_src) {
         Ok(p) => p,
         Err(e) => {
@@ -464,7 +464,7 @@ fn fnv1a_64_i64(bytes: &[u8]) -> i64 {
     clippy::too_many_lines,
     reason = "Defines all 50 stratified Rul-50 benchmark tasks across Tiers A-E with >= 3 deterministic test vectors each"
 )]
-fn build_rul50_tasks() -> Vec<Rul50Task> {
+pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
     let sha_empty: Vec<u8> = vec![
         0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9,
         0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52,
