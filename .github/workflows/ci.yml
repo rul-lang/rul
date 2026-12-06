@@ -36,11 +36,16 @@ jobs:
         run: cargo build --release --bins
 
   verify-aarch64:
-    name: Native AArch64 Format, Clippy & ELF64 Execution Suite
+    name: Native AArch64 Format, Clippy & Full ELF64 Test Suite
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install native AArch64 runtime and disassembly dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-0 libssl3 python3 llvm
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -53,14 +58,8 @@ jobs:
       - name: Run Clippy with warnings denied
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Execute native AArch64 columnar and bridged kernel suite
-        run: cargo test --lib test_v10_aarch64_columnar_and_bridge -- --nocapture
-
-      - name: Execute native AArch64 structured core and v0.5/v0.6 exit suite
-        run: cargo test --lib test_v10_aarch64_structured_and_v05_v06_exits -- --nocapture
-
-      - name: Run AArch64 CLI integration tests
-        run: cargo test --test cli_aarch64_v10
+      - name: Run full native AArch64 test suite (all 105 opcodes, exit programs & FFI)
+        run: cargo test --all-targets -- --test-threads=2
 
       - name: Build release binaries on AArch64
         run: cargo build --release --bins

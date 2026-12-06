@@ -1,16 +1,19 @@
-//! Milestone 6a (`v1.0` Slice 1): Zero-LLVM Linux `AArch64` (`EM_AARCH64 = 183`)
-//! Static `ELF64` Backend Test Suite (70 Opcodes: `v0.4` Columnar `NEON` SIMD,
+//! Milestone 6a + 6b (`v1.0`): Zero-LLVM Linux `AArch64` (`EM_AARCH64 = 183`)
+//! Full 105-Opcode Static & Dynamic `ELF64` Backend Test Suite (`v0.4` Columnar `NEON` SIMD,
 //! `v0.5` Structured Core, `v0.6` Ownership / `const_data` / `BrTable` / `CallIndirect`,
-//! and `v0.7` `RegionColumn` / `RegionColumnStore` Bridged `NEON` Kernels).
+//! `v0.7` Bridged `NEON` Kernels + 21 OS Syscalls / Sockets / `epoll`, `v0.8` Weak-Memory
+//! MPMC Channels / `TaskSpawn` / `TaskJoin` / `eventfd`, and `v0.9` Dynamic `ELF64` `CAP_FFI`
+//! + Out-of-Process `Tier 0` FFI Bridge Worker).
 //!
-//! On `x86_64` hosts this suite validates ELF64 structure, W^X segment permissions,
-//! `AotCompileReport` metadata, MCP `"target"` dispatch, fail-closed rejection of
-//! `Sys*`/`Chan*`/`Task*`/`Ffi*`, and full `llvm-objdump --arch=aarch64 -d`
-//! disassembly with zero `<unknown>` or `udf` instructions.
+//! On `x86_64` hosts this suite validates static and dynamic ELF64 structure, W^X segment
+//! permissions, 64 KiB `p_align` congruence, `PT_INTERP = "/lib/ld-linux-aarch64.so.1"`,
+//! `R_AARCH64_GLOB_DAT = 1025`, `AotCompileReport` metadata, MCP `"target"` dispatch, and
+//! full `llvm-objdump --arch=aarch64 -d` disassembly with zero `<unknown>` or `udf`
+//! instructions (including `svc #0` and `ldar`/`stlr`/`ldaxr`/`stlxr` verification).
 //! On native `aarch64` Linux hosts (`#[cfg(target_arch = "aarch64")]`, e.g. GitHub Actions
 //! `ubuntu-24.04-arm`), every emitted binary is executed natively and verified against
 //! `Tier 0` across all 10 `suite10` pipelines, `BM-HORNER-50`, bridged kernels,
-//! all 8 `v0.5`+`v0.6` exit programs, and exact trap exit codes `70..=76`.
+//! exit programs, trap exit codes `70..=76`, and `v0.7`/`v0.8`/`v0.9` native execution.
 
 use std::fs;
 use std::io::Write as _;
@@ -21,14 +24,14 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::aot::{
-    compile_rl_to_executable_for_target, compile_to_elf64_bytes_for_target,
-    run_compiled_executable, write_arena_data_file, AotError, AotTarget, AOT_EXIT_CAST_ERR,
-    AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
+    compile_ffi_bridge_worker_elf64_for_target, compile_rl_to_executable_for_target,
+    compile_to_elf64_bytes_for_target, run_compiled_executable, write_arena_data_file, AotTarget,
+    AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
     AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW,
 };
 use crate::bytecode::{
-    Opcode, ProofEntry, ProofRuleKind, RulProgram, ScheduleHint, TypeLane, CAP_DIVERGE,
-    CAP_NET_RING, CAP_NONE,
+    Opcode, ProofEntry, ProofRuleKind, RulProgram, ScheduleHint, TypeLane, CAP_DIVERGE, CAP_FFI,
+    CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_TASK,
 };
 use crate::engine::{
     execute_tier0_interpreter, execute_tier0_interpreter_with_input, ExecError, RuntimeValue,
@@ -36,7 +39,7 @@ use crate::engine::{
 use crate::linker::{link_modules, LinkOptions};
 use crate::mcp::handle_mcp_request;
 use crate::transpiler::{assemble_rls, SymbolicGraphBuilder};
-use crate::verifier::verify_program;
+use crate::verifier::{verify_module, verify_program};
 
 static V10_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
@@ -204,6 +207,262 @@ fn verify_aarch64_elf_and_objdump(
         if line.contains("<unknown>") || line.contains("\tudf\t") || line.ends_with("\tudf") {
             return Err(format!(
                 "{tag}: illegal/unknown AArch64 instruction in objdump: {line}"
+            ));
+        }
+    }
+    Ok(disasm)
+}
+
+fn read_cstr_from(buf: &[u8], off: usize) -> Result<String, String> {
+    let tail = buf
+        .get(off..)
+        .ok_or_else(|| format!("dynstr offset {off} out of bounds"))?;
+    let end = tail
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| format!("unterminated string at dynstr offset {off}"))?;
+    let bytes = tail
+        .get(..end)
+        .ok_or_else(|| format!("invalid cstr slice at {off}"))?;
+    String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid utf8 in dynstr: {e}"))
+}
+
+/// Validates dynamic Linux `AArch64` `ELF64` headers (`ET_EXEC`, `EM_AARCH64 = 183`,
+/// `PT_PHDR`, `PT_INTERP = "/lib/ld-linux-aarch64.so.1\0"`, `PT_LOAD` 64 KiB `p_align`
+/// congruence, `PT_DYNAMIC`, `PT_GNU_STACK`, `DT_NEEDED`, `.dynsym`, `R_AARCH64_GLOB_DAT = 1025`)
+/// and disassembles the pure executable code segment with `llvm-objdump --arch=aarch64 -d`,
+/// verifying zero `<unknown>` and zero `udf` instructions.
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive ELF64 dynamic header, relocation, and llvm-objdump verification helper"
+)]
+fn verify_aarch64_dynamic_elf_and_objdump(
+    elf: &[u8],
+    expect_rodata: bool,
+    expected_sonames: &[&str],
+    expected_import_count: usize,
+    tag: &str,
+) -> Result<String, String> {
+    if elf.len() < 120 {
+        return Err(format!(
+            "{tag}: dynamic ELF too small ({} bytes)",
+            elf.len()
+        ));
+    }
+    if elf.get(0..4) != Some(&[0x7F, b'E', b'L', b'F']) {
+        return Err(format!("{tag}: invalid ELF magic"));
+    }
+    if elf.get(4).copied() != Some(2) || elf.get(5).copied() != Some(1) {
+        return Err(format!("{tag}: expected ELFCLASS64 little-endian"));
+    }
+    let e_type = read_u16_le(elf, 16)?;
+    let e_machine = read_u16_le(elf, 18)?;
+    let e_entry = read_u64_le(elf, 24)?;
+    let e_phoff = read_u64_le(elf, 32)?;
+    let e_phentsize = read_u16_le(elf, 54)?;
+    let e_phnum = usize::from(read_u16_le(elf, 56)?);
+
+    if e_type != 2 || e_machine != 183 {
+        return Err(format!(
+            "{tag}: expected ET_EXEC(2)/EM_AARCH64(183), got type={e_type} machine={e_machine}"
+        ));
+    }
+    if e_phoff != 64 || e_phentsize != 56 {
+        return Err(format!(
+            "{tag}: unexpected phdr layout phoff={e_phoff} phentsize={e_phentsize}"
+        ));
+    }
+    let expected_phnum = if expect_rodata { 8 } else { 7 };
+    if e_phnum != expected_phnum {
+        return Err(format!(
+            "{tag}: expected {expected_phnum} Phdrs (rodata={expect_rodata}), got {e_phnum}"
+        ));
+    }
+
+    let mut interp_slice: Option<(usize, usize)> = None;
+    let mut dynamic_slice: Option<(usize, usize)> = None;
+    let mut rx_range: Option<(u64, u64)> = None;
+    let mut rw_range: Option<(u64, u64)> = None;
+    let mut load_count = 0usize;
+    let mut has_phdr = false;
+    let mut has_gnu_stack = false;
+    for i in 0..e_phnum {
+        let base = 64 + i * 56;
+        let p_type = read_u32_le(elf, base)?;
+        let p_flags = read_u32_le(elf, base + 4)?;
+        let p_offset = usize::try_from(read_u64_le(elf, base + 8)?).map_err(|e| e.to_string())?;
+        let p_vaddr = read_u64_le(elf, base + 16)?;
+        let p_filesz = usize::try_from(read_u64_le(elf, base + 32)?).map_err(|e| e.to_string())?;
+        let p_align = read_u64_le(elf, base + 48)?;
+        match p_type {
+            6 => has_phdr = true,
+            3 => interp_slice = Some((p_offset, p_filesz)),
+            2 => dynamic_slice = Some((p_offset, p_filesz)),
+            0x6474_E551 => {
+                has_gnu_stack = true;
+                if p_flags != 6 {
+                    return Err(format!("{tag}: PT_GNU_STACK must be RW (6), got {p_flags}"));
+                }
+            }
+            1 => {
+                load_count += 1;
+                if p_align != 0x1_0000 {
+                    return Err(format!(
+                        "{tag}: PT_LOAD#{load_count} p_align expected 0x10000, got {p_align:#x}"
+                    ));
+                }
+                if (p_vaddr & 0xFFFF) != ((p_offset as u64) & 0xFFFF) {
+                    return Err(format!(
+                        "{tag}: PT_LOAD#{load_count} 64K congruence violated (off={p_offset:#x}, vaddr={p_vaddr:#x})"
+                    ));
+                }
+                if p_offset.saturating_add(p_filesz) > elf.len() {
+                    return Err(format!("{tag}: PT_LOAD#{load_count} exceeds file size"));
+                }
+                if p_flags == 5 {
+                    if p_offset % 4 != 0 || p_filesz % 4 != 0 {
+                        return Err(format!(
+                            "{tag}: RX text segment not 4-byte aligned (off={p_offset}, len={p_filesz})"
+                        ));
+                    }
+                    rx_range = Some((p_vaddr, p_vaddr.saturating_add(p_filesz as u64)));
+                } else if p_flags == 6 {
+                    rw_range = Some((p_vaddr, p_vaddr.saturating_add(p_filesz as u64)));
+                }
+            }
+            other => return Err(format!("{tag}: unexpected p_type {other:#x}")),
+        }
+    }
+    if !has_phdr || !has_gnu_stack {
+        return Err(format!("{tag}: missing PT_PHDR or PT_GNU_STACK"));
+    }
+    let expected_loads = if expect_rodata { 4 } else { 3 };
+    if load_count != expected_loads {
+        return Err(format!(
+            "{tag}: expected {expected_loads} PT_LOAD segments, got {load_count}"
+        ));
+    }
+    let (rx_lo, rx_hi) = rx_range.ok_or_else(|| format!("{tag}: missing RX PT_LOAD"))?;
+    if e_entry < rx_lo || e_entry >= rx_hi || e_entry % 4 != 0 {
+        return Err(format!(
+            "{tag}: e_entry {e_entry:#x} invalid for RX PT_LOAD [{rx_lo:#x}, {rx_hi:#x})"
+        ));
+    }
+
+    let (ioff, ilen) = interp_slice.ok_or_else(|| format!("{tag}: missing PT_INTERP"))?;
+    if elf.get(ioff..ioff + ilen) != Some(b"/lib/ld-linux-aarch64.so.1\0".as_slice()) {
+        return Err(format!("{tag}: unexpected PT_INTERP"));
+    }
+
+    let (doff, dlen) = dynamic_slice.ok_or_else(|| format!("{tag}: missing PT_DYNAMIC"))?;
+    let mut dt_needed = Vec::new();
+    let mut dt_strtab: Option<u64> = None;
+    let mut dt_strsz: Option<u64> = None;
+    let mut dt_rela: Option<u64> = None;
+    let mut dt_relasz: Option<u64> = None;
+    let mut dt_relaent: Option<u64> = None;
+    let mut dt_syment: Option<u64> = None;
+    let mut saw_null = false;
+    let mut cur = doff;
+    while cur < doff + dlen {
+        let k = read_u64_le(elf, cur)?;
+        let v = read_u64_le(elf, cur + 8)?;
+        cur += 16;
+        match k {
+            0 => {
+                saw_null = true;
+                break;
+            }
+            1 => dt_needed.push(v),
+            5 => dt_strtab = Some(v),
+            7 => dt_rela = Some(v),
+            8 => dt_relasz = Some(v),
+            9 => dt_relaent = Some(v),
+            10 => dt_strsz = Some(v),
+            11 => dt_syment = Some(v),
+            _ => {}
+        }
+    }
+    if !saw_null || dt_syment != Some(24) || dt_relaent != Some(24) {
+        return Err(format!("{tag}: malformed PT_DYNAMIC table"));
+    }
+    let expected_relasz = (expected_import_count as u64).saturating_mul(24);
+    if dt_relasz != Some(expected_relasz) {
+        return Err(format!(
+            "{tag}: expected DT_RELASZ={expected_relasz}, got {dt_relasz:?}"
+        ));
+    }
+    let base_vaddr = 0x0040_0000u64;
+    let strtab_off =
+        usize::try_from(dt_strtab.ok_or_else(|| format!("{tag}: missing DT_STRTAB"))? - base_vaddr)
+            .map_err(|e| e.to_string())?;
+    let strsz = usize::try_from(dt_strsz.ok_or_else(|| format!("{tag}: missing DT_STRSZ"))?)
+        .map_err(|e| e.to_string())?;
+    let dynstr = elf
+        .get(strtab_off..strtab_off + strsz)
+        .ok_or_else(|| format!("{tag}: .dynstr OOB"))?;
+    let mut actual_sonames = Vec::new();
+    for off in dt_needed {
+        actual_sonames.push(read_cstr_from(
+            dynstr,
+            usize::try_from(off).map_err(|e| e.to_string())?,
+        )?);
+    }
+    for exp in expected_sonames {
+        if !actual_sonames.iter().any(|s| s == exp) {
+            return Err(format!(
+                "{tag}: missing DT_NEEDED '{exp}' in {actual_sonames:?}"
+            ));
+        }
+    }
+    let rela_off =
+        usize::try_from(dt_rela.ok_or_else(|| format!("{tag}: missing DT_RELA"))? - base_vaddr)
+            .map_err(|e| e.to_string())?;
+    let (rw_lo, rw_hi) = rw_range.ok_or_else(|| format!("{tag}: missing RW PT_LOAD"))?;
+    for k in 0..expected_import_count {
+        let entry = rela_off + k * 24;
+        let r_offset = read_u64_le(elf, entry)?;
+        let r_info = read_u64_le(elf, entry + 8)?;
+        if r_offset < rw_lo || r_offset + 8 > rw_hi {
+            return Err(format!(
+                "{tag}: relocation#{k} r_offset={r_offset:#x} outside RW [{rw_lo:#x}, {rw_hi:#x})"
+            ));
+        }
+        if (r_info & 0xFFFF_FFFF) != 1025 {
+            return Err(format!(
+                "{tag}: relocation#{k} expected R_AARCH64_GLOB_DAT (1025), got {}",
+                r_info & 0xFFFF_FFFF
+            ));
+        }
+    }
+
+    if !has_llvm_objdump() {
+        return Ok(String::new());
+    }
+
+    let path = tmp_path(tag, ".elf");
+    fs::write(&path, elf).map_err(|e| format!("{tag}: write temp dynamic ELF: {e}"))?;
+    let output = Command::new("llvm-objdump")
+        .arg("--arch=aarch64")
+        .arg("-d")
+        .arg(&path)
+        .output();
+    let _ = fs::remove_file(&path);
+    let output = output.map_err(|e| format!("{tag}: invoke llvm-objdump: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{tag}: llvm-objdump failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let disasm = String::from_utf8_lossy(&output.stdout).into_owned();
+    if disasm.trim().is_empty() {
+        return Err(format!("{tag}: llvm-objdump produced empty disassembly"));
+    }
+    for line in disasm.lines() {
+        if line.contains("<unknown>") || line.contains("\tudf\t") || line.ends_with("\tudf") {
+            return Err(format!(
+                "{tag}: illegal/unknown AArch64 instruction in dynamic objdump: {line}"
             ));
         }
     }
@@ -1492,7 +1751,8 @@ output $f2
         let _ = (sample_in, expected_out);
     }
 
-    // 4. Fail-closed checks for unsupported `v0.7`–`v0.9` opcodes (`Sys*`/`Chan*`/`Task*`/`Ffi*`).
+    // 4. Smoke-verify that `v0.7` (`Sys*`), `v0.8` (`Chan*`), and `v0.9` (`Ffi*`)
+    //    now compile cleanly on `AArch64` (Slice 2 full 105-opcode parity).
     {
         let sys_rls = "\
 cap CLOCK
@@ -1502,13 +1762,17 @@ output $t
 ";
         let sys_prog = assemble_rls(sys_rls).map_err(|e| format!("sys assemble: {e:?}"))?;
         verify_program(&sys_prog).map_err(|e| format!("sys verify: {e}"))?;
-        assert!(
-            matches!(
-                compile_to_elf64_bytes_for_target(&sys_prog, AotTarget::AArch64Linux),
-                Err(AotError::UnsupportedGraph(_))
-            ),
-            "expected UnsupportedGraph for SysClockGettime on AArch64 Slice 1"
-        );
+        let (sys_elf, sys_rep) =
+            compile_to_elf64_bytes_for_target(&sys_prog, AotTarget::AArch64Linux)
+                .map_err(|e| format!("sys compile aarch64: {e}"))?;
+        assert_eq!(sys_rep.target, AotTarget::AArch64Linux);
+        let sys_disasm = verify_aarch64_elf_and_objdump(&sys_elf, false, "slice2_sys_clock")?;
+        if has_llvm_objdump() {
+            assert!(
+                sys_disasm.contains("svc\t#0") || sys_disasm.contains("svc #0"),
+                "SysClockGettime AArch64 disassembly must contain svc #0"
+            );
+        }
 
         let chan_rls = "\
 cap TASK
@@ -1519,13 +1783,20 @@ output $r
 ";
         let chan_prog = assemble_rls(chan_rls).map_err(|e| format!("chan assemble: {e:?}"))?;
         verify_program(&chan_prog).map_err(|e| format!("chan verify: {e}"))?;
-        assert!(
-            matches!(
-                compile_to_elf64_bytes_for_target(&chan_prog, AotTarget::AArch64Linux),
-                Err(AotError::UnsupportedGraph(_))
-            ),
-            "expected UnsupportedGraph for ChanTrySend on AArch64 Slice 1"
-        );
+        let (chan_elf, chan_rep) =
+            compile_to_elf64_bytes_for_target(&chan_prog, AotTarget::AArch64Linux)
+                .map_err(|e| format!("chan compile aarch64: {e}"))?;
+        assert_eq!(chan_rep.target, AotTarget::AArch64Linux);
+        let chan_disasm = verify_aarch64_elf_and_objdump(&chan_elf, false, "slice2_chan_send")?;
+        if has_llvm_objdump() {
+            assert!(
+                chan_disasm.contains("ldar")
+                    && chan_disasm.contains("stlr")
+                    && chan_disasm.contains("ldaxr")
+                    && chan_disasm.contains("stlxr"),
+                "ChanTrySend AArch64 disassembly must contain acquire/release atomics"
+            );
+        }
 
         let ffi_rls = "\
 cap FFI
@@ -1536,13 +1807,17 @@ output $res
 ";
         let ffi_prog = assemble_rls(ffi_rls).map_err(|e| format!("ffi assemble: {e:?}"))?;
         verify_program(&ffi_prog).map_err(|e| format!("ffi verify: {e}"))?;
-        assert!(
-            matches!(
-                compile_to_elf64_bytes_for_target(&ffi_prog, AotTarget::AArch64Linux),
-                Err(AotError::UnsupportedGraph(_))
-            ),
-            "expected UnsupportedGraph for FfiCall on AArch64 Slice 1"
-        );
+        let (ffi_elf, ffi_rep) =
+            compile_to_elf64_bytes_for_target(&ffi_prog, AotTarget::AArch64Linux)
+                .map_err(|e| format!("ffi compile aarch64: {e}"))?;
+        assert_eq!(ffi_rep.target, AotTarget::AArch64Linux);
+        let _ = verify_aarch64_dynamic_elf_and_objdump(
+            &ffi_elf,
+            false,
+            &["libc.so.6"],
+            1,
+            "slice2_ffi_abs",
+        )?;
     }
 
     // 5. Exact trap exit code matrix (`70..=76`): verified & disassembled on all hosts,
@@ -1775,6 +2050,531 @@ output $f1
             }
             #[cfg(not(target_arch = "aarch64"))]
             let _ = (stdin_bytes, expected_exit);
+        }
+    }
+
+    Ok(())
+}
+
+fn load_and_verify_repo_module(rel_path: &str) -> Result<RulProgram, String> {
+    let prog = load_repo_rls(rel_path)?;
+    verify_module(&prog).map_err(|e| format!("verify_module {rel_path}: {e}"))?;
+    Ok(prog)
+}
+
+/// Milestone 6b (`v1.0` Slice 2) AC-1: Full 105-opcode `AArch64` parity across all `v0.7`
+/// (`Sys*` + sockets + `epoll`), `v0.8` (`Chan*` + `Task*` + `eventfd` + `SysCpuCount`),
+/// and `v0.9` (`FfiBuf` + `FfiCall` + out-of-process `Tier 0` FFI bridge worker) opcodes,
+/// plus all linked exit programs (`cat`, `wc`, `grep`, `csv_agg`, `http_kv_server <= 64 KiB`,
+/// `sqlite_service <= 64 KiB`) with `llvm-objdump --arch=aarch64 -d` verification.
+#[expect(
+    clippy::too_many_lines,
+    reason = "AC-1 exercises all v0.7/v0.8/v0.9 opcodes, FFI bridge worker, and all 6 linked exit programs on AArch64"
+)]
+#[test]
+fn test_v10_aarch64_sys_task_ffi_and_exit_programs() -> Result<(), String> {
+    // 1. All 21 `v0.7` OS syscall, socket, and `epoll` opcodes in one verified program.
+    {
+        let sys_all_rls = "\
+cap FS_READ|FS_WRITE|NET|CLOCK|STDIO
+proof 1 rule=region_decl target=0 lo=128 hi=4096 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=128 hi=4096 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=128 hi=4096 witness=i64:plain
+proof 4 rule=func_sig target=0 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $c2 = ConstI64 i64x1 const_i64=2
+node $c4 = ConstI64 i64x1 const_i64=4
+node $c16 = ConstI64 i64x1 const_i64=16
+node $c28 = ConstI64 i64x1 const_i64=28
+node $c64 = ConstI64 i64x1 const_i64=64
+node $at_fdcwd = ConstI64 i64x1 const_i64=-100
+node $o_dir = ConstI64 i64x1 const_i64=65536
+node $argc = SysArgc i64x1 a=0 b=0
+node $argv = SysArgv i64x1 a=$z b=0 c=$z d=$c64
+node $l0 = RegionLease u8x1 a=0 b=0
+node $ca_open = CallArg i64x1 a=$z b=$c4 c=$o_dir d=$z
+node $ofd = SysOpenAt i64x1 a=$at_fdcwd b=0
+node $ca_stat_p = CallArg i64x1 a=$z b=$c4 c=$z
+node $st_p = SysStat i64x1 a=$at_fdcwd b=0 c=2 d=$z
+node $u0 = RegionEndLease u8x1 a=0 b=0
+node $ca_stat_f = CallArg i64x1 a=none b=none c=$z
+node $st_f = SysStat i64x1 a=$ofd b=none c=2 d=$z
+node $rd = SysRead i64x1 a=$ofd b=1 c=$z d=$c16
+node $l1 = RegionLease u8x1 a=1 b=0
+node $wr = SysWrite i64x1 a=$c1 b=1 c=$z d=$c4
+node $u1 = RegionEndLease u8x1 a=1 b=0
+node $cl1 = SysClose i64x1 a=$ofd b=0
+node $clk = SysClockGettime i64x1 a=$c1 b=0
+node $sk = SysSocket i64x1 a=$c2 b=$c1 c=$z
+node $so = SysSetsockopt i64x1 a=$sk b=$c1 c=$c2
+node $ls0 = RegionLease u8x1 a=0 b=0
+node $bn = SysBind i64x1 a=$sk b=0 c=$z d=$c16
+node $cn = SysConnect i64x1 a=$sk b=0 c=$z d=$c16
+node $us0 = RegionEndLease u8x1 a=0 b=0
+node $li = SysListen i64x1 a=$sk b=$c16
+node $ac = SysAccept i64x1 a=$sk b=1 c=$z d=$z
+node $gn = SysGetsockname i64x1 a=$sk b=1 c=$z d=$c28
+node $ls1 = RegionLease u8x1 a=1 b=0
+node $ca_s1 = CallArg i64x1 a=1 b=$c64 c=$c16
+node $snt = SysSendTo i64x1 a=$sk b=1 c=$z d=$c4
+node $us1 = RegionEndLease u8x1 a=1 b=0
+node $ca_r1 = CallArg i64x1 a=1 b=$z c=$c28
+node $rcv = SysRecvFrom i64x1 a=$sk b=0 c=$z d=$c16
+node $ep = SysEpollCreate i64x1 a=$z b=0
+node $ca_ctl = CallArg i64x1 a=$c1 b=$sk
+node $ec = SysEpollCtl i64x1 a=$ep b=$c1 c=$sk
+node $ca_wt = CallArg i64x1 a=$c4 b=$z
+node $ew = SysEpollWait i64x1 a=$ep b=2 c=$z
+node $cl2 = SysClose i64x1 a=$ac b=0
+node $cl3 = SysClose i64x1 a=$ep b=0
+node $cl4 = SysClose i64x1 a=$sk b=0
+node $sum0 = Add i64x1 a=$argc b=$argv
+node $sum1 = Add i64x1 a=$sum0 b=$st_p
+node $sum2 = Add i64x1 a=$sum1 b=$st_f
+node $sum3 = Add i64x1 a=$sum2 b=$rd
+node $sum4 = Add i64x1 a=$sum3 b=$wr
+node $sum5 = Add i64x1 a=$sum4 b=$cl1
+node $sum6 = Add i64x1 a=$sum5 b=$clk
+node $sum7 = Add i64x1 a=$sum6 b=$so
+node $sum8 = Add i64x1 a=$sum7 b=$bn
+node $sum9 = Add i64x1 a=$sum8 b=$cn
+node $sum10 = Add i64x1 a=$sum9 b=$li
+node $sum11 = Add i64x1 a=$sum10 b=$gn
+node $sum12 = Add i64x1 a=$sum11 b=$snt
+node $sum13 = Add i64x1 a=$sum12 b=$rcv
+node $sum14 = Add i64x1 a=$sum13 b=$ec
+node $sum15 = Add i64x1 a=$sum14 b=$ew
+node $sum16 = Add i64x1 a=$sum15 b=$cl2
+node $sum17 = Add i64x1 a=$sum16 b=$cl3
+node $sum18 = Add i64x1 a=$sum17 b=$cl4
+node $is_neg = CmpLt maskx1 a=$sum18 b=$c28
+node $if0 = If i64x1 a=$is_neg b=0
+node $ex = SysExit i64x1 a=$z b=0
+node $ei0 = End i64x1 a=0 b=0
+node $ret = Return i64x1 a=$sum18 b=0
+node $end = End i64x1 a=0 b=0
+output $f0
+";
+        let prog = assemble_rls(sys_all_rls).map_err(|e| format!("sys_all assemble: {e:?}"))?;
+        verify_program(&prog).map_err(|e| format!("sys_all verify: {e}"))?;
+        let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
+            .map_err(|e| format!("sys_all aarch64 compile: {e}"))?;
+        assert_eq!(report.target, AotTarget::AArch64Linux);
+        let disasm = verify_aarch64_elf_and_objdump(&elf, false, "v07_all_21_syscalls")?;
+        if has_llvm_objdump() {
+            assert!(
+                disasm.contains("svc\t#0") || disasm.contains("svc #0"),
+                "v0.7 syscall disassembly must contain svc #0"
+            );
+            assert!(
+                disasm.contains("ldaxr") && disasm.contains("stlxr"),
+                "v0.7 VFD table disassembly must contain ldaxr/stlxr"
+            );
+        }
+    }
+
+    // 2. All 12 `v0.8` concurrency opcodes (`ChanSend`, `ChanRecv`, `ChanTrySend`, `ChanTryRecv`,
+    //    `ChanRecvVal`, `ChanClose`, `SysEventfd`, `ChanBindEventfd`, `TaskSpawn`, `TaskJoin`,
+    //    `TaskSelf`, `SysCpuCount`), including linear region-channel ownership transfer.
+    {
+        let conc_all_rls = "\
+cap TASK|NET|DIVERGE
+chan 0 cap=4 kind=i64
+chan 1 cap=4 kind=region:i64 max=16
+proof 1 rule=region_decl target=0 lo=0 hi=16 witness=i64:plain
+proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 3 rule=func_sig target=1 lo=0 hi=none witness=i64
+proof 4 rule=func_sig target=2 lo=0 hi=none witness=i64
+proof 5 rule=func_region_effect func=0 slot=0 pre=moved post=moved
+proof 6 rule=func_region_effect func=1 slot=0 pre=moved post=moved
+node $p_fn = Func i64x1 a=0 b=0
+node $p_arg = LocalGet i64x1 a=0 b=0
+node $p_z = ConstI64 i64x1 const_i64=0
+node $p_c4 = ConstI64 i64x1 const_i64=4
+node $p_c42 = ConstI64 i64x1 const_i64=42
+node $p_rn = RegionNew i64x1 a=0 b=$p_c4
+node $p_rs = RegionStore i64x1 a=0 b=$p_z c=$p_c42
+node $p_sr = ChanSend i64x1 a=1 b=0
+node $p_sum = Add i64x1 a=$p_arg b=$p_sr
+node $p_ret = Return i64x1 a=$p_sum b=0
+node $p_end = End i64x1 a=0 b=0
+node $w_fn = Func i64x1 a=1 b=0
+node $w_self = TaskSelf i64x1 a=0 b=0
+node $w_z = ConstI64 i64x1 const_i64=0
+node $w_r0 = ChanRecv i64x1 a=0 b=0
+node $w_v = ChanRecvVal i64x1 a=0 b=0
+node $w_rr = ChanRecv i64x1 a=1 b=0
+node $w_el = RegionLoad i64x1 a=0 b=$w_z
+node $w_dr = RegionDrop i64x1 a=0 b=0
+node $w_s0 = Add i64x1 a=$w_v b=$w_el
+node $w_s1 = Add i64x1 a=$w_s0 b=$w_r0
+node $w_s2 = Add i64x1 a=$w_s1 b=$w_rr
+node $w_s3 = Add i64x1 a=$w_s2 b=$w_self
+node $w_ret = Return i64x1 a=$w_s3 b=0
+node $w_end = End i64x1 a=0 b=0
+node $m_fn = Func i64x1 a=2 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $c7 = ConstI64 i64x1 const_i64=7
+node $c42 = ConstI64 i64x1 const_i64=42
+node $cpus = SysCpuCount i64x1 a=0 b=0
+node $efd = SysEventfd i64x1 a=$z b=$z
+node $bnd = ChanBindEventfd i64x1 a=0 b=$efd
+node $s_ok = ChanSend i64x1 a=0 b=$c42
+node $ts_ok = ChanTrySend i64x1 a=0 b=$c7
+node $tr_ok = ChanTryRecv i64x1 a=0 b=0
+node $tr_v = ChanRecvVal i64x1 a=0 b=0
+node $tp = TaskSpawn i64x1 a=0 b=$c1 c=none
+node $tw = TaskSpawn i64x1 a=1 b=none c=none
+node $jp = TaskJoin i64x1 a=$tp b=0
+node $jw = TaskJoin i64x1 a=$tw b=0
+node $cc0 = ChanClose i64x1 a=0 b=0
+node $cc1 = ChanClose i64x1 a=1 b=0
+node $m_self = TaskSelf i64x1 a=0 b=0
+node $a0 = Add i64x1 a=$cpus b=$bnd
+node $a1 = Add i64x1 a=$a0 b=$s_ok
+node $a2 = Add i64x1 a=$a1 b=$ts_ok
+node $a3 = Add i64x1 a=$a2 b=$tr_ok
+node $a4 = Add i64x1 a=$a3 b=$tr_v
+node $a5 = Add i64x1 a=$a4 b=$jp
+node $a6 = Add i64x1 a=$a5 b=$jw
+node $a7 = Add i64x1 a=$a6 b=$cc0
+node $a8 = Add i64x1 a=$a7 b=$cc1
+node $a9 = Add i64x1 a=$a8 b=$m_self
+node $m_ret = Return i64x1 a=$a9 b=0
+node $m_end = End i64x1 a=0 b=0
+output $m_fn
+";
+        let prog = assemble_rls(conc_all_rls).map_err(|e| format!("conc_all assemble: {e:?}"))?;
+        verify_program(&prog).map_err(|e| format!("conc_all verify: {e}"))?;
+        let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
+            .map_err(|e| format!("conc_all aarch64 compile: {e}"))?;
+        assert_eq!(report.target, AotTarget::AArch64Linux);
+        let disasm = verify_aarch64_elf_and_objdump(&elf, false, "v08_all_12_concurrency")?;
+        if has_llvm_objdump() {
+            for mnemonic in ["svc", "ldar", "stlr", "ldaxr", "stlxr", "dmb"] {
+                assert!(
+                    disasm.contains(mnemonic),
+                    "v0.8 concurrency AArch64 disassembly missing '{mnemonic}'"
+                );
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = assert_aarch64_structured_parity("v08_conc_all_native", &prog, b"")?;
+        }
+    }
+
+    // 3. `v0.9` dynamic `ELF64` `CAP_FFI` across `libc.so.6`, `libm.so.6`, `libcrypto.so.3`,
+    //    and `libsqlite3.so.0` + out-of-process `Tier 0` FFI bridge worker binary for `AArch64`.
+    {
+        let ffi_all_rls = "\
+cap FFI
+data seg 0 \"hello\\0\"
+ffi 0 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_nul ret=i64
+ffi 1 lib=\"libm.so.6\" sym=\"hypot\" params=f64,f64 ret=f64
+ffi 2 lib=\"libcrypto.so.3\" sym=\"SHA256\" params=ptr_ro,i64,ptr_mut ret=void
+ffi 3 lib=\"libsqlite3.so.0\" sym=\"sqlite3_libversion_number\" params=none ret=i64
+proof 1 rule=region_decl target=0 lo=6 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=32 hi=64 witness=u8:plain
+proof 3 rule=func_sig target=0 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $n5 = ConstI64 i64x1 const_i64=5
+node $n6 = ConstI64 i64x1 const_i64=6
+node $n32 = ConstI64 i64x1 const_i64=32
+node $i0 = ConstI64 i64x1 const_i64=0
+node $i1 = ConstI64 i64x1 const_i64=1
+node $i2 = ConstI64 i64x1 const_i64=2
+node $i3 = ConstI64 i64x1 const_i64=3
+node $i4 = ConstI64 i64x1 const_i64=4
+node $i5 = ConstI64 i64x1 const_i64=5
+node $c0 = ConstDataLoad u8x1 a=0 b=$i0
+node $c1 = ConstDataLoad u8x1 a=0 b=$i1
+node $c2 = ConstDataLoad u8x1 a=0 b=$i2
+node $c3 = ConstDataLoad u8x1 a=0 b=$i3
+node $c4 = ConstDataLoad u8x1 a=0 b=$i4
+node $c5 = ConstDataLoad u8x1 a=0 b=$i5
+node $w0 = RegionStore u8x1 a=0 b=$i0 c=$c0
+node $w1 = RegionStore u8x1 a=0 b=$i1 c=$c1
+node $w2 = RegionStore u8x1 a=0 b=$i2 c=$c2
+node $w3 = RegionStore u8x1 a=0 b=$i3 c=$c3
+node $w4 = RegionStore u8x1 a=0 b=$i4 c=$c4
+node $w5 = RegionStore u8x1 a=0 b=$i5 c=$c5
+node $l0 = RegionLease u8x1 a=0 b=0
+node $b0 = FfiBuf i64x1 a=0 b=ptr_nul c=$z d=$n6
+node $slen = FfiCall i64x1 a=0 b=$b0 c=none d=none
+node $b1 = FfiBuf i64x1 a=0 b=ptr_ro c=$z d=$n5
+node $b2 = FfiBuf i64x1 a=1 b=ptr_mut c=$z d=$n32
+node $sha = FfiCall i64x1 a=2 b=$b1 c=$n5 d=$b2
+node $u0 = RegionEndLease u8x1 a=0 b=0
+node $f3 = ConstF64 f64x1 const=3.0
+node $f4 = ConstF64 f64x1 const=4.0
+node $hyp = FfiCall f64x1 a=1 b=$f3 c=$f4 d=none
+node $hyp_i = Cast i64x1 a=$hyp b=0
+node $sqlv = FfiCall i64x1 a=3 b=none c=none d=none
+node $sql_pos = CmpGt maskx1 a=$sqlv b=$z
+node $sql_ok = Cast i64x1 a=$sql_pos b=0
+node $d0 = RegionLoad u8x1 a=1 b=$z
+node $d0_i = Cast i64x1 a=$d0 b=0
+node $s0 = Add i64x1 a=$slen b=$hyp_i
+node $s1 = Add i64x1 a=$s0 b=$sql_ok
+node $s2 = Add i64x1 a=$s1 b=$d0_i
+node $ret = Return i64x1 a=$s2 b=0
+node $end = End i64x1 a=0 b=0
+output $f0
+";
+        let prog = assemble_rls(ffi_all_rls).map_err(|e| format!("ffi_all assemble: {e:?}"))?;
+        verify_program(&prog).map_err(|e| format!("ffi_all verify: {e}"))?;
+        let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
+            .map_err(|e| format!("ffi_all aarch64 compile: {e}"))?;
+        assert_eq!(report.target, AotTarget::AArch64Linux);
+        let _ = verify_aarch64_dynamic_elf_and_objdump(
+            &elf,
+            true,
+            &[
+                "libc.so.6",
+                "libm.so.6",
+                "libcrypto.so.3",
+                "libsqlite3.so.0",
+            ],
+            4,
+            "v09_ffi_all_4_libs",
+        )?;
+
+        // Also compile and disassemble the AArch64 out-of-process Tier 0 FFI bridge worker.
+        let decoded_ffi = prog
+            .decode_ffi_meta()
+            .map_err(|e| format!("decode ffi_meta: {e:?}"))?;
+        let worker_elf =
+            compile_ffi_bridge_worker_elf64_for_target(&decoded_ffi, AotTarget::AArch64Linux)
+                .map_err(|e| format!("ffi worker aarch64 compile: {e}"))?;
+        let worker_disasm = verify_aarch64_dynamic_elf_and_objdump(
+            &worker_elf,
+            true,
+            &[
+                "libc.so.6",
+                "libm.so.6",
+                "libcrypto.so.3",
+                "libsqlite3.so.0",
+            ],
+            4,
+            "v09_ffi_bridge_worker_a64",
+        )?;
+        if has_llvm_objdump() {
+            assert!(
+                worker_disasm.contains("svc\t#0") || worker_disasm.contains("svc #0"),
+                "AArch64 FFI bridge worker must invoke Linux syscalls via svc #0"
+            );
+            assert!(
+                worker_disasm.contains("blr\tx16") || worker_disasm.contains("blr x16"),
+                "AArch64 FFI bridge worker must dispatch GOT imports via blr x16"
+            );
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = assert_aarch64_structured_parity("v09_ffi_all_native", &prog, b"")?;
+        }
+    }
+
+    // 4. All 6 linked `v0.7` / `v0.8` / `v0.9` exit programs on `AotTarget::AArch64Linux`.
+    let m_io = load_and_verify_repo_module("stdlib/io.rls")?;
+    let m_http = load_and_verify_repo_module("stdlib/http.rls")?;
+    let m_sqlite = load_and_verify_repo_module("stdlib/sqlite.rls")?;
+
+    // 4a. `v0.7` exit programs: `cat`, `wc`, `grep`, `csv_agg` (all static ELF64).
+    let v07_specs: [(&str, &[&str], &str, bool); 4] = [
+        ("cat", &["perf/v0_7_exit/cat.rls"], "cat::main", false),
+        ("wc", &["perf/v0_7_exit/wc.rls"], "wc::main", false),
+        ("grep", &["perf/v0_7_exit/grep.rls"], "grep::main", false),
+        (
+            "csv_agg",
+            &[
+                "perf/v0_7_exit/csv_kernel.rls",
+                "perf/v0_7_exit/csv_agg.rls",
+            ],
+            "csv_agg::main",
+            true,
+        ),
+    ];
+    for (name, extra_mods, entry, expect_simd) in v07_specs {
+        let mut mods = vec![m_io.clone()];
+        for path in extra_mods {
+            mods.push(load_and_verify_repo_module(path)?);
+        }
+        let linked = link_modules(
+            &mods,
+            &LinkOptions {
+                entry_export: Some(entry.to_owned()),
+                capability_mask: None,
+            },
+        )
+        .map_err(|e| format!("link v0.7 {name}: {e}"))?;
+        verify_program(&linked.program).map_err(|e| format!("verify v0.7 {name}: {e}"))?;
+        let (elf, report) =
+            compile_to_elf64_bytes_for_target(&linked.program, AotTarget::AArch64Linux)
+                .map_err(|e| format!("compile v0.7 {name} aarch64: {e}"))?;
+        assert_eq!(report.target, AotTarget::AArch64Linux);
+        if expect_simd {
+            assert!(
+                report.simd_vectorized,
+                "linked v0.7 {name} must be NEON SIMD-vectorized on AArch64"
+            );
+            assert!(!report.avx2_vectorized);
+        }
+        let disasm = verify_aarch64_elf_and_objdump(
+            &elf,
+            !linked.program.const_data.is_empty(),
+            &format!("v07_exit_{name}"),
+        )?;
+        if has_llvm_objdump() {
+            assert!(
+                disasm.contains("svc\t#0") || disasm.contains("svc #0"),
+                "v0.7 {name} AArch64 binary must contain svc #0"
+            );
+        }
+    }
+
+    // 4b. `v0.8` exit program: `http_kv_server` (static ELF64 <= 64 KiB).
+    {
+        let m_srv = load_and_verify_repo_module("perf/v0_8_exit/http_kv_server.rls")?;
+        let cap = CAP_TASK | CAP_STDIO | CAP_NET | CAP_DIVERGE;
+        let linked = link_modules(
+            &[m_io.clone(), m_http.clone(), m_srv],
+            &LinkOptions {
+                entry_export: Some("http_kv::main".to_owned()),
+                capability_mask: Some(cap),
+            },
+        )
+        .map_err(|e| format!("link http_kv_server: {e}"))?;
+        verify_program(&linked.program).map_err(|e| format!("verify http_kv_server: {e}"))?;
+        let (elf, report) =
+            compile_to_elf64_bytes_for_target(&linked.program, AotTarget::AArch64Linux)
+                .map_err(|e| format!("compile http_kv_server aarch64: {e}"))?;
+        assert_eq!(report.target, AotTarget::AArch64Linux);
+        assert!(
+            elf.len() <= 65_536,
+            "http_kv_server AArch64 static ELF64 {} B exceeds 65,536 B (64 KiB)",
+            elf.len()
+        );
+        let disasm = verify_aarch64_elf_and_objdump(
+            &elf,
+            !linked.program.const_data.is_empty(),
+            "v08_exit_http_kv_server",
+        )?;
+        if has_llvm_objdump() {
+            for mnemonic in ["svc", "ldar", "stlr", "ldaxr", "stlxr"] {
+                assert!(
+                    disasm.contains(mnemonic),
+                    "http_kv_server AArch64 disassembly missing '{mnemonic}'"
+                );
+            }
+        }
+    }
+
+    // 4c. `v0.9` exit program: `sqlite_service` (dynamic ELF64 <= 64 KiB).
+    {
+        let m_svc = load_and_verify_repo_module("perf/v0_9_exit/sqlite_service.rls")?;
+        let cap = CAP_FFI | CAP_STDIO | CAP_NET | CAP_DIVERGE;
+        let linked = link_modules(
+            &[m_io, m_http, m_sqlite, m_svc],
+            &LinkOptions {
+                entry_export: Some("sqlite_svc::main".to_owned()),
+                capability_mask: Some(cap),
+            },
+        )
+        .map_err(|e| format!("link sqlite_service: {e}"))?;
+        verify_program(&linked.program).map_err(|e| format!("verify sqlite_service: {e}"))?;
+        let (elf, report) =
+            compile_to_elf64_bytes_for_target(&linked.program, AotTarget::AArch64Linux)
+                .map_err(|e| format!("compile sqlite_service aarch64: {e}"))?;
+        assert_eq!(report.target, AotTarget::AArch64Linux);
+        assert!(
+            elf.len() <= 65_536,
+            "sqlite_service AArch64 dynamic ELF64 {} B exceeds 65,536 B (64 KiB)",
+            elf.len()
+        );
+        let svc_ffi = linked
+            .program
+            .decode_ffi_meta()
+            .map_err(|e| format!("decode sqlite_service ffi_meta: {e:?}"))?;
+        let disasm = verify_aarch64_dynamic_elf_and_objdump(
+            &elf,
+            !linked.program.const_data.is_empty(),
+            &["libsqlite3.so.0", "libc.so.6", "libcrypto.so.3"],
+            svc_ffi.imports.len(),
+            "v09_exit_sqlite_service",
+        )?;
+        if has_llvm_objdump() {
+            assert!(
+                disasm.contains("svc\t#0") || disasm.contains("svc #0"),
+                "sqlite_service AArch64 disassembly must contain svc #0"
+            );
+            assert!(
+                disasm.contains("blr\tx16") || disasm.contains("blr x16"),
+                "sqlite_service AArch64 disassembly must call GOT imports via blr x16"
+            );
+        }
+    }
+
+    // 5. Live-`X0` preservation across non-barrier `ChanRecvVal` and `TaskSelf`:
+    //    `ChanRecvVal` and `TaskSelf` do not record call/syscall barriers, so `X0` may hold
+    //    a live SSA value (`$ok` from `ChanTryRecv` or `arg0` pinned to `X0` in a `Func`).
+    {
+        let live_x0_rls = "\
+cap TASK
+chan 0 cap=4 kind=i64
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $arg0 = LocalGet i64x1 a=0 b=0
+node $me = TaskSelf i64x1 a=0 b=0
+node $fsum = Add i64x1 a=$arg0 b=$me
+node $f0_ret = Return i64x1 a=$fsum b=0
+node $f0_end = End i64x1 a=0 b=0
+node $f1 = Func i64x1 a=1 b=0
+node $v = ConstI64 i64x1 const_i64=41
+node $s = ChanTrySend i64x1 a=0 b=$v
+node $ok = ChanTryRecv i64x1 a=0 b=0
+node $val = ChanRecvVal i64x1 a=0 b=0
+node $csum = Add i64x1 a=$ok b=$val
+node $fres = Call i64x1 a=0 b=$csum c=none
+node $f1_ret = Return i64x1 a=$fres b=0
+node $f1_end = End i64x1 a=0 b=0
+output $f1
+";
+        let prog_x0 =
+            assemble_rls(live_x0_rls).map_err(|e| format!("assemble live_x0_rls: {e}"))?;
+        verify_program(&prog_x0).map_err(|e| format!("verify live_x0_rls: {e}"))?;
+        let (elf_x0, _rep_x0) =
+            compile_to_elf64_bytes_for_target(&prog_x0, AotTarget::AArch64Linux)
+                .map_err(|e| format!("compile live_x0_rls aarch64: {e}"))?;
+        let disasm_x0 =
+            verify_aarch64_elf_and_objdump(&elf_x0, false, "v10_live_x0_chan_taskself")?;
+        if has_llvm_objdump() {
+            // Neither `A64_LAST_CHAN_VAL_OFF (0x8a0)` nor `A64_TASK_SELF_OFF (0x8a8)` may load into `x0`
+            // when `x0` already holds live `$ok` / `$arg0`.
+            assert!(
+                !disasm_x0.contains("ldr\tx0, [x28, #0x8a0]")
+                    && !disasm_x0.contains("ldr x0, [x28, #0x8a0]"),
+                "ChanRecvVal must not clobber live x0:\n{disasm_x0}"
+            );
+            assert!(
+                !disasm_x0.contains("ldr\tx0, [x28, #0x8a8]")
+                    && !disasm_x0.contains("ldr x0, [x28, #0x8a8]"),
+                "TaskSelf must not clobber live x0:\n{disasm_x0}"
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let t0 = crate::engine::execute_tier0_interpreter(&prog_x0, &[])
+                .map_err(|e| format!("tier0 live_x0_rls: {e}"))?;
+            let aot_val = run_native_aarch64_scalar_i64(&prog_x0, "live_x0_rls")?;
+            assert_eq!(t0.scalar_output, RuntimeValue::I64(42));
+            assert_eq!(aot_val, 42);
         }
     }
 

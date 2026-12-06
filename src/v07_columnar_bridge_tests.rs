@@ -640,9 +640,15 @@ output $f1
     let report = compile_rl_to_executable(&linked, &exe_path)
         .map_err(|e| format!("linked AOT compile: {e}"))?;
     assert!(
-        report.avx2_vectorized,
-        "linked Columnar Kernel must set avx2_vectorized == true"
+        report.simd_vectorized,
+        "linked Columnar Kernel must set simd_vectorized == true"
     );
+    if cfg!(target_arch = "x86_64") {
+        assert!(
+            report.avx2_vectorized,
+            "linked Columnar Kernel must set avx2_vectorized == true on x86_64"
+        );
+    }
     let aot_res = run_compiled_scalar_executable(&exe_path);
     let _ = std::fs::remove_file(&exe_path);
     let aot_val = aot_res.map_err(|e| format!("linked AOT exec: {e}"))?;
@@ -914,9 +920,15 @@ fn test_v07_columnar_bridge_tier0_vs_aot_avx2() -> Result<(), String> {
         let report = compile_rl_to_executable(&prog_leased, &exe_path)
             .map_err(|e| format!("leased(n={n}) AOT compile: {e}"))?;
         assert!(
-            report.avx2_vectorized,
-            "leased(n={n}) must set avx2_vectorized == true"
+            report.simd_vectorized,
+            "leased(n={n}) must set simd_vectorized == true"
         );
+        if cfg!(target_arch = "x86_64") {
+            assert!(
+                report.avx2_vectorized,
+                "leased(n={n}) must set avx2_vectorized == true on x86_64"
+            );
+        }
         let aot_res = run_compiled_scalar_executable(&exe_path);
         let _ = std::fs::remove_file(&exe_path);
         let aot_val = aot_res.map_err(|e| format!("leased(n={n}) AOT exec: {e}"))?;
@@ -937,9 +949,15 @@ fn test_v07_columnar_bridge_tier0_vs_aot_avx2() -> Result<(), String> {
         let rep_i = compile_rl_to_executable(&prog_inplace, &exe_i)
             .map_err(|e| format!("inplace(n={n}) AOT compile: {e}"))?;
         assert!(
-            rep_i.avx2_vectorized,
-            "inplace(n={n}) must set avx2_vectorized == true (from f0 AVX2 transform kernel)"
+            rep_i.simd_vectorized,
+            "inplace(n={n}) must set simd_vectorized == true (from f0 SIMD transform kernel)"
         );
+        if cfg!(target_arch = "x86_64") {
+            assert!(
+                rep_i.avx2_vectorized,
+                "inplace(n={n}) must set avx2_vectorized == true on x86_64"
+            );
+        }
         let aot_i_res = run_compiled_scalar_executable(&exe_i);
         let _ = std::fs::remove_file(&exe_i);
         let aot_i_val = aot_i_res.map_err(|e| format!("inplace(n={n}) AOT exec: {e}"))?;
@@ -962,9 +980,15 @@ fn test_v07_columnar_bridge_tier0_vs_aot_avx2() -> Result<(), String> {
         let rep_m = compile_rl_to_executable(&prog_math, &exe_m)
             .map_err(|e| format!("math(n={n}) AOT compile: {e}"))?;
         assert!(
-            rep_m.avx2_vectorized,
-            "math(n={n}) must set avx2_vectorized == true"
+            rep_m.simd_vectorized,
+            "math(n={n}) must set simd_vectorized == true"
         );
+        if cfg!(target_arch = "x86_64") {
+            assert!(
+                rep_m.avx2_vectorized,
+                "math(n={n}) must set avx2_vectorized == true on x86_64"
+            );
+        }
         let aot_m_res = run_compiled_scalar_executable(&exe_m);
         let _ = std::fs::remove_file(&exe_m);
         let aot_m_val = aot_m_res.map_err(|e| format!("math(n={n}) AOT exec: {e}"))?;
@@ -1361,13 +1385,23 @@ output $f2
     let (_elf_b, rep_b) =
         compile_to_elf64_bytes(&bridged_prog).map_err(|e| format!("compile bridged bytes: {e}"))?;
     assert!(
-        rep_s.avx2_vectorized,
-        "standalone binary must be AVX2 vectorized"
+        rep_s.simd_vectorized,
+        "standalone binary must be SIMD vectorized"
     );
     assert!(
-        rep_b.avx2_vectorized,
-        "bridged binary must report avx2_vectorized == true in AotCompileReport"
+        rep_b.simd_vectorized,
+        "bridged binary must report simd_vectorized == true in AotCompileReport"
     );
+    if cfg!(target_arch = "x86_64") {
+        assert!(
+            rep_s.avx2_vectorized,
+            "standalone binary must be AVX2 vectorized on x86_64"
+        );
+        assert!(
+            rep_b.avx2_vectorized,
+            "bridged binary must report avx2_vectorized == true on x86_64"
+        );
+    }
 
     let exe_standalone = test_tmp_path("perf_standalone", "");
     let exe_bridged = test_tmp_path("perf_bridged", "");

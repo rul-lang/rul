@@ -952,15 +952,44 @@ output $sum
     let val_nb = assert_tier0_eq_aot_scalar(&prog_nb, "scalar_nonblocking")?;
     assert_eq!(val_nb, 68);
 
-    // 4. Verify `emit_sys_exit` uses `SYS_exit_group (231 = 0xE7)` in ELF64 output.
-    let (elf_bytes, _report) =
-        compile_to_elf64_bytes(&prog_top).map_err(|e| format!("elf64 bytes: {e}"))?;
+    // 4. Verify `emit_sys_exit` uses `SYS_exit_group` (`231 = 0xE7` on x86_64, `94 = 0x5E` on AArch64)
+    //    across both explicit targets and host-default `compile_to_elf64_bytes`.
+    let (elf_x64, _rep_x64) = crate::aot::compile_to_elf64_bytes_for_target(
+        &prog_top,
+        crate::aot::AotTarget::X86_64Linux,
+    )
+    .map_err(|e| format!("elf64 x86_64 bytes: {e}"))?;
+    assert!(
+        elf_x64
+            .windows(7)
+            .any(|w| w == [0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05]),
+        "expected x86_64 SYS_exit_group (231 / 0xE7) in compiled ELF64 binary"
+    );
+    let (elf_a64, _rep_a64) = crate::aot::compile_to_elf64_bytes_for_target(
+        &prog_top,
+        crate::aot::AotTarget::AArch64Linux,
+    )
+    .map_err(|e| format!("elf64 aarch64 bytes: {e}"))?;
+    assert!(
+        elf_a64
+            .windows(8)
+            .any(|w| w == [0xC8, 0x0B, 0x80, 0xD2, 0x01, 0x00, 0x00, 0xD4]),
+        "expected AArch64 SYS_exit_group (movz x8, #94; svc #0) in compiled ELF64 binary"
+    );
+    let (elf_bytes, host_report) =
+        compile_to_elf64_bytes(&prog_top).map_err(|e| format!("elf64 host bytes: {e}"))?;
+    assert_eq!(host_report.target, crate::aot::AotTarget::host());
+    #[cfg(target_arch = "aarch64")]
+    let has_exit_group = elf_bytes
+        .windows(8)
+        .any(|w| w == [0xC8, 0x0B, 0x80, 0xD2, 0x01, 0x00, 0x00, 0xD4]);
+    #[cfg(not(target_arch = "aarch64"))]
     let has_exit_group = elf_bytes
         .windows(7)
         .any(|w| w == [0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05]);
     assert!(
         has_exit_group,
-        "expected SYS_exit_group (231 / 0xE7) in compiled ELF64 binary"
+        "expected host SYS_exit_group in compiled ELF64 binary"
     );
 
     Ok(())

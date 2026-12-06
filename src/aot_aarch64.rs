@@ -1,60 +1,156 @@
 //! Zero-LLVM Standalone Native Linux `AArch64` (`EM_AARCH64 = 183`) `ELF64` AOT Backend.
 //!
-//! Compiles verified `.rl` binary instruction graphs directly into standalone,
-//! statically-linked Linux `AArch64` `ELF64` executables in a single linear pass —
-//! requiring **zero LLVM**, **zero `libc`**, and **zero Rul runtime** at execution time.
+//! Compiles verified `.rl` binary instruction graphs directly into standalone Linux `AArch64`
+//! `ELF64` executables in a single linear pass — requiring **zero LLVM** and **zero Rul runtime**
+//! at execution time (static `ET_EXEC` with zero `libc` when `ffi_meta` is empty; dynamic `ELF64`
+//! with `PT_INTERP = "/lib/ld-linux-aarch64.so.1"` and `R_AARCH64_GLOB_DAT` when `CAP_FFI` is used).
 //!
-//! Milestone 6a (Slice 1) covers all 70 pure/structured/bridged opcodes:
+//! Full 105-opcode ISA parity (`v0.4`..`v0.9`):
 //! - `v0.4` Columnar Dataflow (30 opcodes): 128-bit `NEON` `v*.2d` SIMD + `fmla` + vectorized `Ln`/`Exp`
 //!   + canonical 8-lane `acc[k & 7]` `ReduceSum`.
 //! - `v0.5` Turing-Complete Core (30 opcodes): single-pass linear-scan GPR + `NEON` scalar `d`
 //!   register allocation, 16-byte stack alignment, private guarded `mmap` stack, packed `x27`
 //!   call-depth/stack-unit guard, and exact trap exit codes `70..=76`.
 //! - `v0.6` Ownership, W^X `PF_R` `const_data`, `BrTable`, and `CallIndirect` (8 opcodes).
-//! - `v0.7` `RegionColumn` / `RegionColumnStore` bridged `NEON` SIMD kernels (2 opcodes).
+//! - `v0.7` `RegionColumn`/`RegionColumnStore` bridged `NEON` SIMD kernels (2 opcodes) +
+//!   capability-gated OS syscalls, sockets, and `epoll` over the 1,024-entry Virtual FD Table (21 opcodes).
+//! - `v0.8` Weak-memory-safe ARM64 MPMC bounded channels, `eventfd`, `SYS_clone` 1:1 worker tasks,
+//!   and `SysCpuCount` (12 opcodes).
+//! - `v0.9` Dynamic `ELF64` `CAP_FFI` (`FfiBuf`, `FfiCall`, AAPCS64 `x0..x5`/`d0..d5`) and
+//!   out-of-process `Tier 0` `AArch64` FFI bridge worker emission (2 opcodes).
 
 use std::time::Instant;
 
 use crate::aot::{
     align_up_4096, analyze_columnar_program, sc_analyze_unit, sc_region_off, AotBrTable,
-    AotCallTable, AotColMeta, AotCompileReport, AotConstSeg, AotDispatchTables, AotError,
-    AotNodePhase, AotReduction, AotRegionDecl, AotTarget, ColumnarAnalysis, ScHome, ScLocalHome,
-    ScProgramFlags, ScUnitMeta, ScUnitScratch, AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED,
-    AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM,
-    AOT_EXIT_STACK_OVERFLOW, ELF_BASE_VADDR, ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE,
-    FLAG_SCOPE_HAS_RESULT, MATH_CONST_TABLE, MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11,
-    MATH_EXP_C12, MATH_EXP_C3, MATH_EXP_C4, MATH_EXP_C5, MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8,
-    MATH_EXP_C9, MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO, MATH_EXP_MASK, MATH_FIFTY_FOUR,
-    MATH_HALF_EXP, MATH_LG1, MATH_LG2, MATH_LG3, MATH_LG4, MATH_LG5, MATH_LG6, MATH_LG7,
-    MATH_LN2_HI, MATH_LN2_LO, MATH_LOG2_E, MATH_MANT_MASK, MATH_NEG_INF, MATH_ONE, MATH_QNAN,
-    MATH_SQRT_HALF, MATH_TWO52_BITS, MATH_TWO52_PLUS_1022, MATH_TWO52_PLUS_1023, MATH_TWO54,
-    MATH_ZERO, SC_INIT_RSP_OFF, SC_R15_SAVE_OFF, SC_SCRATCH_IO_OFF,
+    AotCallTable, AotChanDecl, AotColMeta, AotCompileReport, AotConstSeg, AotDispatchTables,
+    AotError, AotNodePhase, AotReduction, AotRegionDecl, AotTarget, ColumnarAnalysis, ScHome,
+    ScLocalHome, ScProgramFlags, ScUnitMeta, ScUnitScratch, AOT_EXIT_CAST_ERR,
+    AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
+    AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW, ELF_BASE_VADDR,
+    ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT, MATH_CONST_TABLE,
+    MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3, MATH_EXP_C4, MATH_EXP_C5,
+    MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9, MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO,
+    MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1, MATH_LG2, MATH_LG3, MATH_LG4,
+    MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO, MATH_LOG2_E, MATH_MANT_MASK,
+    MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF, MATH_TWO52_BITS, MATH_TWO52_PLUS_1022,
+    MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO, SC_INIT_RSP_OFF, SC_R15_SAVE_OFF,
+    SC_SCRATCH_IO_OFF,
 };
 use crate::bytecode::{
-    columnar_func_frame_units, func_frame_units, ElemType, FfiMetadata, FuncSigInfo, NodeFrame,
-    Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, CALL_ARG_SENTINEL, MAX_CALL_DEPTH,
-    MAX_CHAN_SLOTS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
+    chan_block_bytes, columnar_func_frame_units, func_frame_units, ChanDeclInfo, ChanKind,
+    ElemType, FfiBufMode, FfiImport, FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, NodeFrame,
+    Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS,
+    ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
+    ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
+    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
+    SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC,
+    SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
 };
 use crate::verifier::{ValueShape, VerifiedSummary};
 
 // =========================================================================
-// Linux AArch64 Syscall Numbers (`asm-generic/unistd.h`)
+// Linux AArch64 Syscall Numbers (`asm-generic/unistd.h`) & ABI Constants
 // =========================================================================
+const SYS_EVENTFD2: u64 = 19;
+const SYS_EPOLL_CREATE1: u64 = 20;
+const SYS_EPOLL_CTL: u64 = 21;
+const SYS_EPOLL_PWAIT: u64 = 22;
+const SYS_FCNTL: u64 = 25;
 const SYS_OPENAT: u64 = 56;
 const SYS_CLOSE: u64 = 57;
 const SYS_READ: u64 = 63;
 const SYS_WRITE: u64 = 64;
+const SYS_PPOLL: u64 = 73;
 const SYS_NEWFSTATAT: u64 = 79;
+const SYS_FSTAT: u64 = 80;
+const SYS_EXIT: u64 = 93;
 const SYS_EXIT_GROUP: u64 = 94;
+const SYS_FUTEX: u64 = 98;
+const SYS_CLOCK_GETTIME: u64 = 113;
+const SYS_SCHED_GETAFFINITY: u64 = 123;
+const SYS_SOCKET: u64 = 198;
+const SYS_BIND: u64 = 200;
+const SYS_LISTEN: u64 = 201;
+const SYS_CONNECT: u64 = 203;
+const SYS_GETSOCKNAME: u64 = 204;
+const SYS_SENDTO: u64 = 206;
+const SYS_RECVFROM: u64 = 207;
+const SYS_SETSOCKOPT: u64 = 208;
+const SYS_GETSOCKOPT: u64 = 209;
 const SYS_MUNMAP: u64 = 215;
 const SYS_MREMAP: u64 = 216;
+const SYS_CLONE: u64 = 220;
 const SYS_MMAP: u64 = 222;
 const SYS_MPROTECT: u64 = 226;
+const SYS_ACCEPT4: u64 = 242;
 
 const AT_FDCWD_U64: u64 = (-100_i64).cast_unsigned();
 const AT_EMPTY_PATH: u64 = 0x1000;
 const AARCH64_STAT_SIZE: u32 = 128;
 const AARCH64_STAT_ST_SIZE_OFF: u32 = 48;
+/// Linux `AArch64` `O_DIRECTORY` bit (`040000` octal = `0x4000`), translated from Rul's canonical `0x10000`.
+const AARCH64_O_DIRECTORY: u64 = 0x4000;
+/// `AArch64` SysV ABI `ELF_MAXPAGESIZE` (64 KiB) for 4K/16K/64K ARM64 kernel + `ld-linux-aarch64.so.1` compatibility.
+const A64_ELF_PAGE_ALIGN: u64 = 0x1_0000;
+/// Linux `AArch64` dynamic linker interpreter path.
+const A64_ELF_INTERP_PATH: &[u8] = b"/lib/ld-linux-aarch64.so.1\0";
+/// `R_AARCH64_GLOB_DAT` dynamic relocation type (`1025`).
+const R_AARCH64_GLOB_DAT: u64 = 1025;
+
+// =========================================================================
+// AArch64 `[x28 + ...]` Metadata / VFD / Concurrency Scratch Layout
+// (Note: `SC_R15_SAVE_OFF = 2080` saves `x19..=x26` + `x30` = 72 bytes `2080..2152`.)
+// =========================================================================
+const A64_SHARED_CONC_OFF: u32 = 2048;
+const A64_VFD_BASE_OFF: u32 = 2056;
+const A64_SYS_ARG0_OFF: u32 = 2160;
+const A64_SYS_ARG1_OFF: u32 = 2168;
+const A64_SYS_ARG2_OFF: u32 = 2176;
+const A64_SYS_ARG3_OFF: u32 = 2184;
+const A64_SYS_ARG4_OFF: u32 = 2192;
+const A64_LAST_CHAN_VAL_OFF: u32 = 2208;
+const A64_TASK_SELF_OFF: u32 = 2216;
+const A64_SYS_STRUCT_OFF: u32 = 2224; // 128B (`struct stat` / `cpu_set_t` / `timespec`) -> 2224..2352
+const A64_NET_SCRATCH_OFF: u32 = 2368; // 64B (`setsockopt` / `pollfd` / `epoll_event` / `socklen_t`) -> 2368..2432
+const A64_EPOLL_EVENTS_OFF: u32 = 2432; // 64 * 16B = 1024B -> 2432..3456
+const A64_EPOLL_BATCH_MAX: u64 = 64;
+const A64_PATH_SCRATCH_OFF: u32 = 4096;
+const A64_VFD_TABLE_OFF: u32 = 8192;
+const A64_VFD_MAX_FDS: u64 = 1024;
+
+const A64_VFD_KIND_FILE: u32 = 1;
+const A64_VFD_KIND_SOCKET: u32 = 2;
+const A64_VFD_KIND_EPOLL: u32 = 3;
+const A64_VFD_KIND_EVENTFD: u32 = 4;
+const A64_VFD_CAN_READ: u32 = 0x10;
+const A64_VFD_CAN_WRITE: u32 = 0x20;
+const A64_VFD_SOCK_IPV6: u32 = 0x40;
+const A64_VFD_TAG_CLAIMING: u32 = 0x8000_0000;
+
+const A64_CHAN_OFF_CLOSED: u32 = 4;
+const A64_CHAN_OFF_HEAD: u32 = 8;
+const A64_CHAN_OFF_TAIL: u32 = 12;
+const A64_CHAN_OFF_COUNT: u32 = 16;
+const A64_CHAN_OFF_CAP: u32 = 20;
+const A64_CHAN_OFF_NOT_EMPTY_SEQ: u32 = 24;
+const A64_CHAN_OFF_NOT_FULL_SEQ: u32 = 28;
+const A64_CHAN_OFF_WAKEUP_FD: u32 = 32;
+const A64_CHAN_OFF_ELEM_BYTES: u32 = 36;
+
+const A64_TASK_SLOT_BYTES: u64 = 64;
+const A64_TASK_STATE_FREE: u64 = 0;
+const A64_TASK_STATE_SPAWNING: u64 = 3;
+const A64_TASK_OFF_GEN: u32 = 4;
+const A64_TASK_OFF_KERNEL_TID: u32 = 8;
+const A64_TASK_OFF_RET_VAL: u32 = 16;
+const A64_TASK_OFF_STACK_BASE: u32 = 24;
+const A64_TASK_OFF_STACK_LEN: u32 = 32;
+const A64_TASK_OFF_X28_BASE: u32 = 40;
+const A64_TASK_OFF_X28_LEN: u32 = 48;
+
+/// `AArch64` AAPCS64 C ABI integer argument registers (`x0..=x5`).
+const A64_FFI_INT_ARG_GPRS: [u8; 6] = [X0, X1, X2, X3, X4, X5];
 
 // =========================================================================
 // AArch64 Register Constants & Structured ABI Contract
@@ -70,6 +166,7 @@ const X9: u8 = 9;
 const X10: u8 = 10;
 const X11: u8 = 11;
 const X12: u8 = 12;
+const X13: u8 = 13;
 const X14: u8 = 14;
 const X15: u8 = 15;
 const X16: u8 = 16;
@@ -118,6 +215,7 @@ const CC_LS: u8 = 0x9; // unsigned <=
 const CC_GE: u8 = 0xA; // signed >= (or FP ordered >=)
 const CC_LT: u8 = 0xB; // signed <  (or FP < or NaN)
 const CC_GT: u8 = 0xC; // signed >  (or FP ordered >)
+const CC_LE: u8 = 0xD; // signed <=
 
 // =========================================================================
 // Compact AArch64 Machine Code Emitter (`Arm64Asm`)
@@ -238,6 +336,20 @@ impl Arm64Asm {
     fn cbnz_insns(&mut self, rt: u8, insns: i32) {
         let imm19 = (insns as u32) & 0x7_FFFF;
         self.emit(0xB500_0000 | (imm19 << 5) | u32::from(rt & 31));
+    }
+
+    #[inline]
+    fn cbz_w_placeholder(&mut self, rt: u8) -> usize {
+        let p = self.pos();
+        self.emit(0x3400_0000 | u32::from(rt & 31));
+        p
+    }
+
+    #[inline]
+    fn cbnz_w_placeholder(&mut self, rt: u8) -> usize {
+        let p = self.pos();
+        self.emit(0x3500_0000 | u32::from(rt & 31));
+        p
     }
 
     fn patch_b(&mut self, patch_pos: usize, target_pos: usize) -> Result<(), AotError> {
@@ -480,6 +592,97 @@ impl Arm64Asm {
     #[inline]
     fn cmp_x(&mut self, rn: u8, rm: u8) {
         self.subs_x(XZR, rn, rm);
+    }
+
+    #[inline]
+    fn adds_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0xAB00_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    #[inline]
+    fn tst_x(&mut self, rn: u8, rm: u8) {
+        self.emit(0xEA00_001F | (u32::from(rm & 31) << 16) | (u32::from(rn & 31) << 5));
+    }
+
+    #[inline]
+    fn bic_x(&mut self, rd: u8, rn: u8, rm: u8) {
+        self.emit(
+            0x8A20_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// `ORR Xd, Xn, #(1 << bit)` (`0..=63`).
+    #[inline]
+    fn orr_x_imm_bit(&mut self, rd: u8, rn: u8, bit: u8) {
+        let immr = u32::from(64u8.wrapping_sub(bit) & 63);
+        self.emit(0xB240_0000 | (immr << 16) | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// `SXTW Xd, Wn` (`SBFM Xd, Xn, #0, #31`).
+    #[inline]
+    fn sxtw(&mut self, rd: u8, rn: u8) {
+        self.emit(0x9340_7C00 | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// 32-bit `ADD Wd, Wn, #imm12`.
+    #[inline]
+    fn add_w_imm(&mut self, rd: u8, rn: u8, imm12: u16) {
+        self.emit(
+            0x1100_0000
+                | (u32::from(imm12 & 0xFFF) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// 32-bit `SUB Wd, Wn, #imm12`.
+    #[inline]
+    fn sub_w_imm(&mut self, rd: u8, rn: u8, imm12: u16) {
+        self.emit(
+            0x5100_0000
+                | (u32::from(imm12 & 0xFFF) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
+    }
+
+    /// 32-bit `CMP Wn, #imm12`.
+    #[inline]
+    fn cmp_w_imm(&mut self, rn: u8, imm12: u16) {
+        self.emit(0x7100_001F | (u32::from(imm12 & 0xFFF) << 10) | (u32::from(rn & 31) << 5));
+    }
+
+    /// 32-bit `CMP Wn, Wm`.
+    #[inline]
+    fn cmp_w(&mut self, rn: u8, rm: u8) {
+        self.emit(0x6B00_001F | (u32::from(rm & 31) << 16) | (u32::from(rn & 31) << 5));
+    }
+
+    /// 32-bit `AND Wd, Wn, #((1 << bits) - 1)` for `bits` in `1..=31`.
+    #[inline]
+    fn and_w_low_bits(&mut self, rd: u8, rn: u8, bits: u8) {
+        let imms = u32::from(bits.saturating_sub(1) & 31);
+        self.emit(0x1200_0000 | (imms << 10) | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// 32-bit `CSEL Wd, Wn, Wm, cond`.
+    #[inline]
+    fn csel_w(&mut self, rd: u8, rn: u8, rm: u8, cond: u8) {
+        self.emit(
+            0x1A80_0000
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(cond & 15) << 12)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        );
     }
 
     #[inline]
@@ -962,6 +1165,138 @@ impl Arm64Asm {
         self.emit(0x3800_141F | (u32::from(rn & 31) << 5));
     }
 
+    /// `LDR Wt, [Xn, #off]` (32-bit zero-extending load, `off` multiple of 4).
+    fn ldr_w_uoff(&mut self, wt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(4) && (off / 4) <= 0xFFF {
+            let imm12 = off / 4;
+            self.emit(0xB940_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0xB940_0000 | (u32::from(X14) << 5) | u32::from(wt & 31));
+        }
+    }
+
+    /// `STR Wt, [Xn, #off]` (32-bit store, `off` multiple of 4).
+    fn str_w_uoff(&mut self, wt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(4) && (off / 4) <= 0xFFF {
+            let imm12 = off / 4;
+            self.emit(0xB900_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0xB900_0000 | (u32::from(X14) << 5) | u32::from(wt & 31));
+        }
+    }
+
+    /// `LDRSW Xt, [Xn, #off]` (sign-extending 32-bit load, `off` multiple of 4).
+    fn ldrsw_uoff(&mut self, xt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(4) && (off / 4) <= 0xFFF {
+            let imm12 = off / 4;
+            self.emit(0xB980_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(xt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0xB980_0000 | (u32::from(X14) << 5) | u32::from(xt & 31));
+        }
+    }
+
+    /// `LDRH Wt, [Xn, #off]` (`off` multiple of 2).
+    fn ldrh_uoff(&mut self, wt: u8, rn: u8, off: u32) {
+        if off.is_multiple_of(2) && (off / 2) <= 0xFFF {
+            let imm12 = off / 2;
+            self.emit(0x7940_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0x7940_0000 | (u32::from(X14) << 5) | u32::from(wt & 31));
+        }
+    }
+
+    /// `LDRB Wt, [Xn, #off]`.
+    fn ldrb_uoff(&mut self, wt: u8, rn: u8, off: u32) {
+        if off <= 0xFFF {
+            self.emit(0x3940_0000 | (off << 10) | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0x3940_0000 | (u32::from(X14) << 5) | u32::from(wt & 31));
+        }
+    }
+
+    // ---- ARMv8-A Weak-Memory Atomics & Barriers ----
+
+    /// `LDAR Wt, [Xn]` (32-bit load-acquire).
+    #[inline]
+    fn ldar_w(&mut self, wt: u8, rn: u8) {
+        self.emit(0x88DF_FC00 | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+    }
+
+    /// `LDAR Xt, [Xn]` (64-bit load-acquire).
+    #[inline]
+    fn ldar_x(&mut self, xt: u8, rn: u8) {
+        self.emit(0xC8DF_FC00 | (u32::from(rn & 31) << 5) | u32::from(xt & 31));
+    }
+
+    /// `STLR Wt, [Xn]` (32-bit store-release).
+    #[inline]
+    fn stlr_w(&mut self, wt: u8, rn: u8) {
+        self.emit(0x889F_FC00 | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+    }
+
+    /// `STLR Xt, [Xn]` (64-bit store-release).
+    #[inline]
+    fn stlr_x(&mut self, xt: u8, rn: u8) {
+        self.emit(0xC89F_FC00 | (u32::from(rn & 31) << 5) | u32::from(xt & 31));
+    }
+
+    /// `LDAXR Wt, [Xn]` (32-bit load-acquire exclusive).
+    #[inline]
+    fn ldaxr_w(&mut self, wt: u8, rn: u8) {
+        self.emit(0x885F_FC00 | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+    }
+
+    /// `LDAXR Xt, [Xn]` (64-bit load-acquire exclusive).
+    #[inline]
+    fn ldaxr_x(&mut self, xt: u8, rn: u8) {
+        self.emit(0xC85F_FC00 | (u32::from(rn & 31) << 5) | u32::from(xt & 31));
+    }
+
+    /// `STLXR Ws, Wt, [Xn]` (32-bit store-release exclusive; `ws != wt && ws != rn`).
+    #[inline]
+    fn stlxr_w(&mut self, ws: u8, wt: u8, rn: u8) {
+        self.emit(
+            0x8800_FC00
+                | (u32::from(ws & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(wt & 31),
+        );
+    }
+
+    /// `STLXR Ws, Xt, [Xn]` (64-bit store-release exclusive; `ws != xt && ws != rn`).
+    #[inline]
+    fn stlxr_x(&mut self, ws: u8, xt: u8, rn: u8) {
+        self.emit(
+            0xC800_FC00
+                | (u32::from(ws & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(xt & 31),
+        );
+    }
+
+    /// `DMB ISH` (inner-shareable full data memory barrier).
+    #[inline]
+    fn dmb_ish(&mut self) {
+        self.emit(0xD503_3BBF);
+    }
+
+    /// `YIELD` (spin-wait hint).
+    #[inline]
+    fn yield_insn(&mut self) {
+        self.emit(0xD503_203F);
+    }
+
+    /// `CLREX` (clear local exclusive monitor).
+    #[inline]
+    fn clrex(&mut self) {
+        self.emit(0xD503_3F5F);
+    }
+
     // ---- Scalar Floating-Point (`f64` / `D`) ----
 
     #[inline]
@@ -1387,6 +1722,14 @@ impl Arm64Asm {
         self.svc0();
     }
 
+    /// Emits single-thread `SYS_exit(status)` (`93`, triggers `CLONE_CHILD_CLEARTID` + `FUTEX_WAKE`).
+    #[inline]
+    fn sys_exit_thread(&mut self, status: u32) {
+        self.movz(X0, status as u16, 0);
+        self.movz(X8, SYS_EXIT as u16, 0);
+        self.svc0();
+    }
+
     /// Emits `SYS_mmap(NULL, x1=len, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=0x22, -1, 0)`
     /// and traps with exit `74` (`AOT_EXIT_REGION_OOM`) on kernel error (`x0 >= -4095`).
     fn sys_mmap_anon_x1(&mut self) {
@@ -1536,13 +1879,24 @@ fn patch_b_cond_in_buf(
     Ok(())
 }
 
-fn patch_adrp_add_in_buf(
+#[inline]
+const fn align_up_64k(v: u64) -> u64 {
+    (v.saturating_add(A64_ELF_PAGE_ALIGN - 1)) & !(A64_ELF_PAGE_ALIGN - 1)
+}
+
+/// Computes the next 64 KiB-congruent virtual address (`p_vaddr % 64K == p_offset % 64K`)
+/// placed strictly after `prev_vaddr_end` with zero extra file padding.
+#[inline]
+const fn a64_next_seg_vaddr(prev_vaddr_end: u64, file_off: u64) -> u64 {
+    align_up_64k(prev_vaddr_end).saturating_add(file_off & (A64_ELF_PAGE_ALIGN - 1))
+}
+
+fn patch_adrp_add_vaddr(
     buf: &mut [u8],
     adrp_file_pos: usize,
-    target_file_pos: usize,
+    pc_vaddr: u64,
+    tgt_vaddr: u64,
 ) -> Result<(), AotError> {
-    let pc_vaddr = ELF_BASE_VADDR.saturating_add(adrp_file_pos as u64);
-    let tgt_vaddr = ELF_BASE_VADDR.saturating_add(target_file_pos as u64);
     let pc_page = pc_vaddr & !0xFFF;
     let tgt_page = tgt_vaddr & !0xFFF;
     let page_delta = (tgt_page as i64 - pc_page as i64) >> 12;
@@ -1588,7 +1942,7 @@ fn write_aarch64_elf64_headers(
     buf: &mut Vec<u8>,
     code_offset: usize,
     machine_code_bytes: usize,
-    rodata_segment: Option<(u64, u64)>,
+    rodata_segment: Option<(u64, u64, u64)>,
 ) {
     let entry_vaddr = ELF_BASE_VADDR + (code_offset as u64);
     let phnum: u16 = if rodata_segment.is_some() { 2 } else { 1 };
@@ -1626,12 +1980,11 @@ fn write_aarch64_elf64_headers(
     buf.extend_from_slice(&entry_vaddr.to_le_bytes()); // p_paddr
     buf.extend_from_slice(&(machine_code_bytes as u64).to_le_bytes()); // p_filesz
     buf.extend_from_slice(&(machine_code_bytes as u64).to_le_bytes()); // p_memsz
-    buf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align = 4096
+    buf.extend_from_slice(&A64_ELF_PAGE_ALIGN.to_le_bytes()); // p_align = 64 KiB
 
     // 3. Optional Elf64_Phdr #1 (56 bytes) — Non-executable `PF_R` read-only data (W^X):
     //    holds `const_data`, `BrTable`/`CallTable` displacement tables, and `Ln`/`Exp` constants.
-    if let Some((rodata_offset, rodata_len)) = rodata_segment {
-        let rodata_vaddr = ELF_BASE_VADDR.saturating_add(rodata_offset);
+    if let Some((rodata_offset, rodata_vaddr, rodata_len)) = rodata_segment {
         buf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD (1)
         buf.extend_from_slice(&4u32.to_le_bytes()); // p_flags = PF_R (4, non-executable)
         buf.extend_from_slice(&rodata_offset.to_le_bytes());
@@ -1639,7 +1992,7 @@ fn write_aarch64_elf64_headers(
         buf.extend_from_slice(&rodata_vaddr.to_le_bytes());
         buf.extend_from_slice(&rodata_len.to_le_bytes());
         buf.extend_from_slice(&rodata_len.to_le_bytes());
-        buf.extend_from_slice(&0x1000u64.to_le_bytes());
+        buf.extend_from_slice(&A64_ELF_PAGE_ALIGN.to_le_bytes()); // p_align = 64 KiB
     }
 }
 
@@ -2927,19 +3280,23 @@ fn compile_aarch64_columnar(
     elf.extend_from_slice(&asm.code);
 
     let rodata_segment = if has_rodata {
+        let text_vaddr_end = ELF_BASE_VADDR.saturating_add(elf.len() as u64);
         let rodata_file_offset =
             usize::try_from(align_up_4096(elf.len() as u64)).map_err(|_e| {
                 AotError::UnsupportedGraph("AArch64 rodata offset exceeds address space")
             })?;
+        let rodata_vaddr = a64_next_seg_vaddr(text_vaddr_end, rodata_file_offset as u64);
         elf.resize(rodata_file_offset, 0);
         let mut rodata = Vec::with_capacity(600);
         let math_rel = append_math_const_table(&mut rodata);
-        let math_file_pos = rodata_file_offset.saturating_add(math_rel);
+        let math_vaddr = rodata_vaddr.saturating_add(math_rel as u64);
         for p in math_adrp_patches {
-            patch_adrp_add_in_buf(&mut elf, code_offset.saturating_add(p), math_file_pos)?;
+            let adrp_file_pos = code_offset.saturating_add(p);
+            let pc_vaddr = ELF_BASE_VADDR.saturating_add(adrp_file_pos as u64);
+            patch_adrp_add_vaddr(&mut elf, adrp_file_pos, pc_vaddr, math_vaddr)?;
         }
         elf.extend_from_slice(&rodata);
-        Some((rodata_file_offset as u64, rodata.len() as u64))
+        Some((rodata_file_offset as u64, rodata_vaddr, rodata.len() as u64))
     } else {
         None
     };
@@ -2978,9 +3335,20 @@ enum A64StubKind {
     NeonLn = 4,
     NeonExp = 5,
     StackOverflow75 = 6,
+    SysRead = 7,
+    SysWrite = 8,
+    SysClose = 9,
+    SysSetsockopt = 10,
+    SysEpollCtl = 11,
+    ChanSendRegion = 12,
+    ChanTrySendRegion = 13,
+    ChanRecvRegion = 14,
+    ChanTryRecvRegion = 15,
+    ChanBindEventfd = 16,
+    ChanClose = 17,
 }
 
-const A64_STUB_COUNT: usize = 7;
+const A64_STUB_COUNT: usize = 18;
 
 enum A64BrTableEntry {
     /// Already-resolved target byte offset inside `asm.code` (e.g. `Loop` header).
@@ -2997,12 +3365,18 @@ struct A64PendingBrTable {
 struct A64PatchLists {
     /// `(bl_pos, target_func_id)`
     call_patches: Vec<(usize, usize)>,
+    /// `(adrp_pos, target_func_id)` for `TaskSpawn` worker function address materialization.
+    func_addr_patches: Vec<(usize, usize)>,
     /// `(adrp_pos, call_table_id)`
     call_table_patches: Vec<(usize, usize)>,
     /// `(adrp_pos, byte_offset_inside_const_data)`
     const_data_patches: Vec<(usize, u32)>,
     /// `(branch_pos, stub_kind, is_cond_branch)`
     stub_patches: Vec<(usize, A64StubKind, bool)>,
+    /// `cbz_pos` sites jumping to the shared `TaskSpawn` child-thread worker trampoline.
+    worker_trampoline_patches: Vec<usize>,
+    /// `(adrp_pos, ffi_id)` sites loading `.got[ffi_id]` for `FfiCall`.
+    got_patches: Vec<(usize, u16)>,
     /// Collected `BrTable`s to serialize into `PF_R` rodata.
     br_tables: Vec<A64PendingBrTable>,
 }
@@ -3987,6 +4361,4073 @@ fn emit_a64_region_move(asm: &mut Arm64Asm, src_slot: usize, dst_slot: usize) {
 }
 
 // =========================================================================
+// v0.7 OS Syscall, Socket, Virtual FD Table & Epoll Emitters (AArch64)
+// =========================================================================
+
+fn a64_patch_branch_list(
+    asm: &mut Arm64Asm,
+    patches: &[(usize, bool)],
+    target: usize,
+) -> Result<(), AotError> {
+    for &(pos, is_cond) in patches {
+        if is_cond {
+            asm.patch_b_cond(pos, target)?;
+        } else {
+            asm.patch_b(pos, target)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_a64_error_stubs(
+    asm: &mut Arm64Asm,
+    blocks: &[(&[(usize, bool)], i64)],
+    done_patches: &mut Vec<(usize, bool)>,
+) -> Result<(), AotError> {
+    for &(plist, errno) in blocks {
+        if !plist.is_empty() {
+            let pos = asm.pos();
+            a64_patch_branch_list(asm, plist, pos)?;
+            asm.mov_imm64(X0, errno.cast_unsigned());
+            let p = asm.b_placeholder();
+            done_patches.push((p, false));
+        }
+    }
+    Ok(())
+}
+
+/// Maps the program-global `x28` metadata/scratch buffer (`4096`, `8192`, or `16384` bytes)
+/// and initializes `[x28 + A64_VFD_BASE_OFF]` when `needs_vfd_table` is `true`.
+fn emit_a64_map_x28(asm: &mut Arm64Asm, needs_path_scratch: bool, needs_vfd_table: bool) {
+    let x28_len: u64 = if needs_vfd_table {
+        16384
+    } else if needs_path_scratch {
+        8192
+    } else {
+        4096
+    };
+    asm.mov_imm64(X1, x28_len);
+    asm.sys_mmap_anon_x1();
+    asm.mov_x(X28_META, X0);
+    if needs_vfd_table {
+        asm.addr_uoff(X9, X28_META, A64_VFD_TABLE_OFF);
+        asm.str_x_uoff(X9, X28_META, A64_VFD_BASE_OFF);
+    }
+}
+
+/// Fail-closed region slice validation (`off >= 0 && len >= 0 && off + len <= region.len`),
+/// trapping with `exit(71)` on any violation.
+/// Expects `off` in `X20`, `len` in `X21`; loads `region.base` into `X19`.
+fn emit_a64_check_region_slice_x20_x21(asm: &mut Arm64Asm, slot_opt: Option<usize>) {
+    if let Some(slot) = slot_opt {
+        asm.ldr_x_uoff(X19, X28_META, sc_region_off(slot, 0) as u32);
+        asm.ldr_x_uoff(X9, X28_META, sc_region_off(slot, 8) as u32);
+    } else {
+        asm.ldr_x_uoff(X10, X28_META, A64_SYS_ARG3_OFF);
+        asm.add_x(X10, X28_META, X10);
+        asm.ldr_x_uoff(X19, X10, 0);
+        asm.ldr_x_uoff(X9, X10, 8);
+    }
+    // off >= 0
+    asm.cmp_imm(X20, 0);
+    asm.b_cond_insns(CC_GE, 4);
+    asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+    // len >= 0
+    asm.cmp_imm(X21, 0);
+    asm.b_cond_insns(CC_GE, 4);
+    asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+    // off + len (check unsigned overflow via carry clear `CC_LO`)
+    asm.adds_x(X10, X20, X21);
+    asm.b_cond_insns(CC_LO, 4);
+    asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+    // off + len <= region.len
+    asm.cmp_x(X10, X9);
+    asm.b_cond_insns(CC_LS, 4);
+    asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+}
+
+/// Copies and validates a Rul `U8` path slice (`base = X19`, `off = X20`, `len = X21`)
+/// into `[X28_META + A64_PATH_SCRATCH_OFF..]` with trailing NUL byte.
+fn emit_a64_copy_validate_path(
+    asm: &mut Arm64Asm,
+    enoent_patches: &mut Vec<(usize, bool)>,
+    enametoolong_patches: &mut Vec<(usize, bool)>,
+    einval_patches: &mut Vec<(usize, bool)>,
+) -> Result<(), AotError> {
+    let p_empty = asm.cbz_placeholder(X21);
+    enoent_patches.push((p_empty, true));
+    asm.movz(X9, 4096, 0);
+    asm.cmp_x(X21, X9);
+    let p_long = asm.b_cond_placeholder(CC_HS);
+    enametoolong_patches.push((p_long, true));
+
+    asm.add_x(X10, X19, X20); // src = base + off
+    asm.addr_uoff(X11, X28_META, A64_PATH_SCRATCH_OFF); // dst
+    asm.movz(X12, 0, 0); // idx = 0
+
+    let loop_pos = asm.pos();
+    asm.cmp_x(X12, X21);
+    let done_p = asm.b_cond_placeholder(CC_HS);
+    asm.ldrb_reg(X9, X10, X12);
+    let nul_p = asm.cbz_w_placeholder(X9);
+    einval_patches.push((nul_p, true));
+    asm.strb_reg(X9, X11, X12);
+    asm.add_imm(X12, X12, 1);
+    asm.b_to(loop_pos)?;
+
+    let done_pos = asm.pos();
+    asm.patch_b_cond(done_p, done_pos)?;
+    asm.strb_reg(XZR, X11, X12);
+    Ok(())
+}
+
+/// Atomically scans `[X28_META + A64_VFD_BASE_OFF]` (`vfd = 3..1024`) for the lowest free slot
+/// (`tag_flags == 0`), claims it with `A64_VFD_TAG_CLAIMING` via `ldar` + `ldaxr`/`stlxr`, and
+/// leaves `vfd` in `X24` (callee-saved across syscalls).
+fn emit_a64_vfd_alloc_slot_x24(
+    asm: &mut Arm64Asm,
+    emfile_patches: &mut Vec<(usize, bool)>,
+) -> Result<(), AotError> {
+    asm.movz(X24, 3, 0);
+    asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+    asm.add_imm(X10, X10, 24); // &vfd_table[3]
+    asm.mov_imm64(X11, u64::from(A64_VFD_TAG_CLAIMING));
+
+    let scan_loop = asm.pos();
+    asm.add_imm(X12, X10, 4); // &entry.tag_flags
+    asm.ldar_w(X9, X12);
+    let next_p1 = asm.cbnz_w_placeholder(X9);
+    asm.ldaxr_w(X9, X12);
+    let next_clrex_p = asm.cbnz_w_placeholder(X9);
+    asm.stlxr_w(X13, X11, X12);
+    let retry_p = asm.cbnz_w_placeholder(X13);
+    asm.patch_b_cond(retry_p, scan_loop)?;
+    let found_p = asm.b_placeholder();
+
+    let next_clrex_pos = asm.pos();
+    asm.patch_b_cond(next_clrex_p, next_clrex_pos)?;
+    asm.clrex();
+
+    let next_pos = asm.pos();
+    asm.patch_b_cond(next_p1, next_pos)?;
+    asm.add_imm(X10, X10, 8);
+    asm.add_imm(X24, X24, 1);
+    asm.cmp_imm(X24, A64_VFD_MAX_FDS as u16);
+    asm.b_cond_to(CC_LO, scan_loop)?;
+
+    let emfile_p = asm.b_placeholder();
+    emfile_patches.push((emfile_p, false));
+
+    let found_pos = asm.pos();
+    asm.patch_b(found_p, found_pos)
+}
+
+/// Releases a previously claimed VFD slot in `X24` (`tag_flags = 0`) with release semantics,
+/// preserving `X0` (negative `-errno`).
+fn emit_a64_vfd_release_x24(asm: &mut Arm64Asm) {
+    asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+    asm.add_x_lsl(X10, X10, X24, 3);
+    asm.add_imm(X10, X10, 4);
+    asm.stlr_w(XZR, X10);
+}
+
+/// Publishes `(os_fd_reg, tag_reg)` into VFD slot `X24` with release semantics (`stlr w`),
+/// ensuring any concurrent reader observing `tag_flags` via `ldar` sees `os_fd`.
+fn emit_a64_vfd_publish_x24(asm: &mut Arm64Asm, os_fd_reg: u8, tag_reg: u8) {
+    asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+    asm.add_x_lsl(X10, X10, X24, 3);
+    asm.str_w_uoff(os_fd_reg, X10, 0);
+    asm.add_imm(X11, X10, 4);
+    asm.stlr_w(tag_reg, X11);
+}
+
+/// Relocates kernel `os_fd` in `X0` to `>= 3` via `SYS_fcntl(F_DUPFD_CLOEXEC=1030, 3)` +
+/// `SYS_close(old)` when parent closed stdio, preserving `X19..=X26` and `X28`.
+fn emit_a64_relocate_os_fd_ge3(
+    asm: &mut Arm64Asm,
+    fail_patches: &mut Vec<(usize, bool)>,
+) -> Result<(), AotError> {
+    asm.cmp_imm(X0, 3);
+    let ok_p = asm.b_cond_placeholder(CC_HS);
+    asm.mov_x(X10, X0); // save old_fd
+    asm.movz(X1, 1030, 0); // F_DUPFD_CLOEXEC
+    asm.movz(X2, 3, 0);
+    asm.movz(X8, SYS_FCNTL as u16, 0);
+    asm.svc0();
+    asm.mov_x(X11, X0); // save new_fd
+    asm.mov_x(X0, X10);
+    asm.movz(X8, SYS_CLOSE as u16, 0);
+    asm.svc0();
+    asm.mov_x(X0, X11);
+    asm.cmp_imm(X0, 0);
+    let fail_p = asm.b_cond_placeholder(CC_LT);
+    fail_patches.push((fail_p, true));
+
+    let ok_pos = asm.pos();
+    asm.patch_b_cond(ok_p, ok_pos)
+}
+
+/// Resolves guest `dirfd` in `X0` against the VFD table for relative paths (`byte [X1] != '/'`),
+/// leaving host `os_dirfd` in `X0` and preserving `X1`, `X19..=X26`, `X28`.
+fn emit_a64_resolve_relative_dirfd(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    ebadf_patches: &mut Vec<(usize, bool)>,
+    enotdir_patches: &mut Vec<(usize, bool)>,
+) -> Result<(), AotError> {
+    asm.ldrb_uoff(X9, X1, 0);
+    asm.cmp_w_imm(X9, u16::from(b'/'));
+    let abs_p = asm.b_cond_placeholder(CC_EQ);
+    asm.cmn_imm(X0, 100); // AT_FDCWD (-100)
+    let fdcwd_p = asm.b_cond_placeholder(CC_EQ);
+    asm.cmp_imm(X0, 0);
+    let neg_p = asm.b_cond_placeholder(CC_LT);
+    ebadf_patches.push((neg_p, true));
+    asm.cmp_imm(X0, 2);
+    let std_p = asm.b_cond_placeholder(CC_LS);
+    enotdir_patches.push((std_p, true));
+
+    if !has_vfd_table {
+        let p = asm.b_placeholder();
+        ebadf_patches.push((p, false));
+    } else {
+        asm.cmp_imm(X0, A64_VFD_MAX_FDS as u16);
+        let hi_p = asm.b_cond_placeholder(CC_HS);
+        ebadf_patches.push((hi_p, true));
+
+        asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+        asm.add_x_lsl(X10, X10, X0, 3);
+        asm.add_imm(X11, X10, 4);
+        asm.ldar_w(X9, X11);
+        asm.cmp_w_imm(X9, 0);
+        let closed_p = asm.b_cond_placeholder(CC_LE);
+        ebadf_patches.push((closed_p, true));
+        asm.and_w_low_bits(X11, X9, 4);
+        asm.cmp_w_imm(X11, A64_VFD_KIND_FILE as u16);
+        let kind_p = asm.b_cond_placeholder(CC_NE);
+        enotdir_patches.push((kind_p, true));
+        asm.ldrsw_uoff(X0, X10, 0);
+    }
+
+    let ok_pos = asm.pos();
+    asm.patch_b_cond(abs_p, ok_pos)?;
+    asm.patch_b_cond(fdcwd_p, ok_pos)
+}
+
+/// Resolves guest socket `vfd` in `X22` through the VFD table.
+/// Leaves `os_fd` in `X0`, `tag_flags` in `X9` (`w9`), and entry pointer in `X10`.
+fn emit_a64_resolve_socket_vfd(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    ebadf_patches: &mut Vec<(usize, bool)>,
+    enotsock_patches: &mut Vec<(usize, bool)>,
+) {
+    asm.cmp_imm(X22, 0);
+    let p1 = asm.b_cond_placeholder(CC_LT);
+    ebadf_patches.push((p1, true));
+    asm.cmp_imm(X22, 2);
+    let p2 = asm.b_cond_placeholder(CC_LS);
+    enotsock_patches.push((p2, true));
+
+    if !has_vfd_table {
+        let p3 = asm.b_placeholder();
+        ebadf_patches.push((p3, false));
+    } else {
+        asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
+        let p4 = asm.b_cond_placeholder(CC_HS);
+        ebadf_patches.push((p4, true));
+        asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+        asm.add_x_lsl(X10, X10, X22, 3);
+        asm.add_imm(X11, X10, 4);
+        asm.ldar_w(X9, X11);
+        asm.cmp_w_imm(X9, 0);
+        let p5 = asm.b_cond_placeholder(CC_LE);
+        ebadf_patches.push((p5, true));
+        asm.and_w_low_bits(X11, X9, 4);
+        asm.cmp_w_imm(X11, A64_VFD_KIND_SOCKET as u16);
+        let p6 = asm.b_cond_placeholder(CC_NE);
+        enotsock_patches.push((p6, true));
+        asm.ldrsw_uoff(X0, X10, 0);
+    }
+}
+
+/// Resolves guest epoll `epfd` in `X22` through the VFD table. Leaves `os_epfd` in `X0`.
+fn emit_a64_resolve_epoll_vfd(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    ebadf_patches: &mut Vec<(usize, bool)>,
+    einval_patches: &mut Vec<(usize, bool)>,
+) {
+    asm.cmp_imm(X22, 0);
+    let p1 = asm.b_cond_placeholder(CC_LT);
+    ebadf_patches.push((p1, true));
+    asm.cmp_imm(X22, 2);
+    let p2 = asm.b_cond_placeholder(CC_LS);
+    einval_patches.push((p2, true));
+
+    if !has_vfd_table {
+        let p3 = asm.b_placeholder();
+        ebadf_patches.push((p3, false));
+    } else {
+        asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
+        let p4 = asm.b_cond_placeholder(CC_HS);
+        ebadf_patches.push((p4, true));
+        asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+        asm.add_x_lsl(X10, X10, X22, 3);
+        asm.add_imm(X11, X10, 4);
+        asm.ldar_w(X9, X11);
+        asm.cmp_w_imm(X9, 0);
+        let p5 = asm.b_cond_placeholder(CC_LE);
+        ebadf_patches.push((p5, true));
+        asm.and_w_low_bits(X11, X9, 4);
+        asm.cmp_w_imm(X11, A64_VFD_KIND_EPOLL as u16);
+        let p6 = asm.b_cond_placeholder(CC_NE);
+        einval_patches.push((p6, true));
+        asm.ldrsw_uoff(X0, X10, 0);
+    }
+}
+
+/// Validates `sockaddr` byte length (`X2`) and `sa_family` (`u16 [X1]`) against socket `tag_reg`
+/// (`A64_VFD_SOCK_IPV6` = bit 6). Clobbers `X11`.
+fn emit_a64_validate_sockaddr_x1_x2(
+    asm: &mut Arm64Asm,
+    tag_reg: u8,
+    einval_patches: &mut Vec<(usize, bool)>,
+) -> Result<(), AotError> {
+    asm.tst_bit(tag_reg, 6); // A64_VFD_SOCK_IPV6 = 0x40
+    let v6_p = asm.b_cond_placeholder(CC_NE);
+    // IPv4: len == 16 && sa_family == 2 (AF_INET)
+    asm.cmp_imm(X2, 16);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrh_uoff(X11, X1, 0);
+    asm.cmp_w_imm(X11, 2);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    let ok_p = asm.b_placeholder();
+
+    let v6_pos = asm.pos();
+    asm.patch_b_cond(v6_p, v6_pos)?;
+    // IPv6: len == 28 && sa_family == 10 (AF_INET6)
+    asm.cmp_imm(X2, 28);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrh_uoff(X11, X1, 0);
+    asm.cmp_w_imm(X11, 10);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+
+    let ok_pos = asm.pos();
+    asm.patch_b(ok_p, ok_pos)
+}
+
+/// Emits `SysArgc` into `X0`: returns `max(0, argc - 1)` from saved initial `_start` `sp`.
+fn emit_a64_sys_argc(asm: &mut Arm64Asm) {
+    asm.ldr_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
+    asm.ldr_x_uoff(X0, X9, 0);
+    asm.sub_imm(X0, X0, 1);
+    asm.cmp_imm(X0, 0);
+    asm.csel_x(X0, XZR, X0, CC_LT);
+}
+
+/// Emits `SysArgv(arg_idx, dst_slot, dst_off, max_len)` leaving result in `X0`.
+fn emit_a64_sys_argv(
+    asm: &mut Arm64Asm,
+    dst_slot: usize,
+    arg_idx_home: ScHome,
+    dst_off_home: ScHome,
+    max_len_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, arg_idx_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, dst_off_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+    a64_load_home_gpr(asm, X16, max_len_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF); // dst_off
+    asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF); // max_len
+    emit_a64_check_region_slice_x20_x21(asm, Some(dst_slot)); // X19 = base
+
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut erange_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    // X22 = init_sp; X9 = user_argc = max(0, argc - 1)
+    asm.ldr_x_uoff(X22, X28_META, SC_INIT_RSP_OFF as u32);
+    asm.ldr_x_uoff(X9, X22, 0);
+    asm.sub_imm(X9, X9, 1);
+    asm.cmp_imm(X9, 0);
+    asm.csel_x(X9, XZR, X9, CC_LT);
+
+    // Validate 0 <= arg_idx < user_argc
+    asm.ldr_x_uoff(X10, X28_META, A64_SYS_ARG0_OFF);
+    asm.cmp_imm(X10, 0);
+    einval_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    asm.cmp_x(X10, X9);
+    einval_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+    // X11 = argv[arg_idx + 1] = [init_sp + (arg_idx + 2) * 8]
+    asm.add_imm(X10, X10, 2);
+    asm.ldr_x_reg_lsl3(X11, X22, X10);
+
+    // X12 = strlen(X11)
+    asm.movz(X12, 0, 0);
+    let sloop = asm.pos();
+    asm.ldrb_reg(X9, X11, X12);
+    let sdone_p = asm.cbz_w_placeholder(X9);
+    asm.add_imm(X12, X12, 1);
+    asm.b_to(sloop)?;
+
+    let sdone_pos = asm.pos();
+    asm.patch_b_cond(sdone_p, sdone_pos)?;
+
+    // if arg_len > max_len -> -ERANGE (-34)
+    asm.cmp_x(X12, X21);
+    erange_patches.push((asm.b_cond_placeholder(CC_HI), true));
+
+    // Copy X12 bytes from X11 to X19 + X20
+    asm.add_x(X13, X19, X20);
+    asm.movz(X14, 0, 0);
+    let cloop = asm.pos();
+    asm.cmp_x(X14, X12);
+    let cdone_p = asm.b_cond_placeholder(CC_HS);
+    asm.ldrb_reg(X9, X11, X14);
+    asm.strb_reg(X9, X13, X14);
+    asm.add_imm(X14, X14, 1);
+    asm.b_to(cloop)?;
+
+    let cdone_pos = asm.pos();
+    asm.patch_b_cond(cdone_p, cdone_pos)?;
+    asm.mov_x(X0, X12);
+    done_patches.push((asm.b_placeholder(), false));
+
+    emit_a64_error_stubs(
+        asm,
+        &[(&einval_patches, -22), (&erange_patches, -34)],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysOpenAt(dirfd, path_slot, path_off, path_len, flags, mode)` with `AArch64`
+/// `O_DIRECTORY` (`0x10000 -> 0x4000`) flag translation and VFD table allocation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete self-contained AArch64 SysOpenAt emitter"
+)]
+fn emit_a64_sys_openat(
+    asm: &mut Arm64Asm,
+    cap: u64,
+    path_slot: usize,
+    dirfd_home: ScHome,
+    path_off_home: ScHome,
+    path_len_home: ScHome,
+    flags_home: ScHome,
+    mode_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, dirfd_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, path_off_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+    a64_load_home_gpr(asm, X16, path_len_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+    a64_load_home_gpr(asm, X16, flags_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG3_OFF);
+    a64_load_home_gpr(asm, X16, mode_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG4_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
+    asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF);
+    emit_a64_check_region_slice_x20_x21(asm, Some(path_slot)); // X19 = base
+
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut eperm_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enoent_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enametoolong_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enotdir_patches: Vec<(usize, bool)> = Vec::new();
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut emfile_patches: Vec<(usize, bool)> = Vec::new();
+
+    // Load canonical flags -> X22; check disallowed bits and (flags & 3) != 3.
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG3_OFF);
+    asm.mov_imm64(X9, (!ALLOWED_OPEN_FLAGS).cast_unsigned());
+    asm.tst_x(X22, X9);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+
+    asm.and_low_bits(X9, X22, 2); // acc = flags & 3
+    asm.cmp_imm(X9, 3);
+    einval_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+
+    if (cap & CAP_FS_READ) == 0 {
+        // Reject O_RDONLY (0) and O_RDWR (2): (acc & 1) == 0 -> -EPERM.
+        asm.tst_bit(X9, 0);
+        eperm_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+    }
+    if (cap & CAP_FS_WRITE) == 0 {
+        // Reject O_WRONLY (1), O_RDWR (2), O_CREAT, O_TRUNC, O_APPEND -> -EPERM.
+        eperm_patches.push((asm.cbnz_placeholder(X9), true));
+        let write_bits = (SYS_O_CREAT | SYS_O_TRUNC | SYS_O_APPEND).cast_unsigned();
+        asm.mov_imm64(X10, write_bits);
+        asm.tst_x(X22, X10);
+        eperm_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    }
+
+    emit_a64_copy_validate_path(
+        asm,
+        &mut enoent_patches,
+        &mut enametoolong_patches,
+        &mut einval_patches,
+    )?;
+
+    // Resolve guest dirfd BEFORE claiming a VFD slot. Save resolved os_dirfd in X23.
+    asm.ldr_x_uoff(X0, X28_META, A64_SYS_ARG0_OFF);
+    asm.addr_uoff(X1, X28_META, A64_PATH_SCRATCH_OFF);
+    emit_a64_resolve_relative_dirfd(asm, true, &mut ebadf_patches, &mut enotdir_patches)?;
+    asm.mov_x(X23, X0); // os_dirfd
+
+    // Claim lowest free VFD slot in X24.
+    emit_a64_vfd_alloc_slot_x24(asm, &mut emfile_patches)?;
+
+    // Translate canonical Rul open flags -> Linux AArch64 open flags in X25:
+    //   `SYS_O_DIRECTORY (0x10000)` -> `AARCH64_O_DIRECTORY (0x4000)` + always OR `SYS_O_CLOEXEC (0x80000)`.
+    asm.mov_x(X25, X22);
+    asm.tst_bit(X22, 16); // SYS_O_DIRECTORY = 1 << 16
+    let no_dir_p = asm.b_cond_placeholder(CC_EQ);
+    asm.mov_imm64(X9, SYS_O_DIRECTORY.cast_unsigned());
+    asm.bic_x(X25, X25, X9);
+    asm.mov_imm64(X9, AARCH64_O_DIRECTORY);
+    asm.orr_x(X25, X25, X9);
+    let no_dir_pos = asm.pos();
+    asm.patch_b_cond(no_dir_p, no_dir_pos)?;
+    asm.mov_imm64(X9, SYS_O_CLOEXEC.cast_unsigned());
+    asm.orr_x(X25, X25, X9);
+
+    // mode & 0o7777 in X26
+    asm.ldr_x_uoff(X26, X28_META, A64_SYS_ARG4_OFF);
+    asm.and_low_bits(X26, X26, 12);
+
+    let retry_pos = asm.pos();
+    asm.mov_x(X0, X23);
+    asm.addr_uoff(X1, X28_META, A64_PATH_SCRATCH_OFF);
+    asm.mov_x(X2, X25);
+    asm.mov_x(X3, X26);
+    asm.movz(X8, SYS_OPENAT as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4); // -EINTR
+    asm.b_cond_to(CC_EQ, retry_pos)?;
+
+    let mut release_fail_patches: Vec<(usize, bool)> = Vec::new();
+    asm.cmp_imm(X0, 0);
+    release_fail_patches.push((asm.b_cond_placeholder(CC_LT), true));
+
+    emit_a64_relocate_os_fd_ge3(asm, &mut release_fail_patches)?;
+
+    // Build tag_flags in X9: FILE | (CAN_READ if (acc & 1) == 0) | (CAN_WRITE if acc != 0).
+    asm.movz(X9, A64_VFD_KIND_FILE as u16, 0);
+    asm.and_low_bits(X10, X22, 2);
+    asm.tst_bit(X10, 0);
+    asm.b_cond_insns(CC_NE, 2);
+    asm.orr_x_imm_bit(X9, X9, 4); // A64_VFD_CAN_READ = 0x10 = 1 << 4
+    asm.cbz_insns(X10, 2);
+    asm.orr_x_imm_bit(X9, X9, 5); // A64_VFD_CAN_WRITE = 0x20 = 1 << 5
+
+    emit_a64_vfd_publish_x24(asm, X0, X9);
+    asm.mov_x(X0, X24);
+    let mut done_patches = vec![(asm.b_placeholder(), false)];
+
+    let release_fail_pos = asm.pos();
+    a64_patch_branch_list(asm, &release_fail_patches, release_fail_pos)?;
+    emit_a64_vfd_release_x24(asm);
+    done_patches.push((asm.b_placeholder(), false));
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&einval_patches, -22),
+            (&eperm_patches, -1),
+            (&enoent_patches, -2),
+            (&enametoolong_patches, -36),
+            (&enotdir_patches, -20),
+            (&ebadf_patches, -9),
+            (&emfile_patches, -24),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Shared body for `SysRead(fd, dst_slot, dst_off, len)`.
+/// Expects `SC_SYS_ARG0=fd`, `ARG1=dst_off`, `ARG2=len`, and (when `dst_slot_opt` is `None`) `ARG3=slot_off`.
+fn emit_a64_sys_read_body(
+    asm: &mut Arm64Asm,
+    cap: u64,
+    has_vfd_table: bool,
+    dst_slot_opt: Option<usize>,
+) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF); // dst_off
+    asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF); // len
+    emit_a64_check_region_slice_x20_x21(asm, dst_slot_opt); // X19 = base
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut eperm_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut do_syscall_patch: Option<usize> = None;
+
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF); // fd
+    asm.cmp_imm(X22, 0);
+    ebadf_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    asm.cmp_imm(X22, 1);
+    ebadf_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+    asm.cmp_imm(X22, 2);
+    ebadf_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+
+    let fd_ge3_p = asm.cbnz_placeholder(X22);
+    if (cap & CAP_STDIO) == 0 {
+        eperm_patches.push((asm.b_placeholder(), false));
+    } else {
+        asm.movz(X23, 0, 0); // os_fd = 0 (stdin)
+        do_syscall_patch = Some(asm.b_placeholder());
+    }
+
+    let fd_ge3_pos = asm.pos();
+    asm.patch_b_cond(fd_ge3_p, fd_ge3_pos)?;
+    if (cap & (CAP_FS_READ | CAP_NET)) == 0 {
+        eperm_patches.push((asm.b_placeholder(), false));
+    } else if !has_vfd_table {
+        ebadf_patches.push((asm.b_placeholder(), false));
+    } else {
+        asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+        asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+        asm.add_x_lsl(X10, X10, X22, 3);
+        asm.add_imm(X11, X10, 4);
+        asm.ldar_w(X9, X11);
+        asm.cmp_w_imm(X9, 0);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_LE), true));
+
+        asm.and_w_low_bits(X11, X9, 4);
+        if (cap & CAP_FS_READ) == 0 {
+            asm.cmp_w_imm(X11, A64_VFD_KIND_FILE as u16);
+            eperm_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+        }
+        if (cap & CAP_NET) == 0 {
+            asm.cmp_w_imm(X11, A64_VFD_KIND_SOCKET as u16);
+            eperm_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+            asm.cmp_w_imm(X11, A64_VFD_KIND_EVENTFD as u16);
+            eperm_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+        }
+        asm.cmp_w_imm(X11, A64_VFD_KIND_EPOLL as u16);
+        let ep_p = asm.b_cond_placeholder(CC_EQ);
+        if (cap & CAP_NET) == 0 {
+            eperm_patches.push((ep_p, true));
+        } else {
+            einval_patches.push((ep_p, true));
+        }
+
+        asm.tst_bit(X9, 4); // A64_VFD_CAN_READ = 0x10
+        ebadf_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+        asm.ldrsw_uoff(X23, X10, 0); // os_fd
+    }
+
+    if let Some(p) = do_syscall_patch {
+        let pos = asm.pos();
+        asm.patch_b(p, pos)?;
+    }
+
+    let retry_pos = asm.pos();
+    asm.mov_x(X0, X23);
+    asm.add_x(X1, X19, X20);
+    asm.mov_x(X2, X21);
+    asm.movz(X8, SYS_READ as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4); // -EINTR
+    asm.b_cond_to(CC_EQ, retry_pos)?;
+    let mut done_patches = vec![(asm.b_placeholder(), false)];
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&ebadf_patches, -9),
+            (&einval_patches, -22),
+            (&eperm_patches, -1),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Shared body for `SysWrite(fd, src_slot, src_off, len)`.
+/// Routes socket VFDs to `SYS_sendto(..., MSG_NOSIGNAL, NULL, 0)` to return `-EPIPE` instead of `SIGPIPE`.
+fn emit_a64_sys_write_body(
+    asm: &mut Arm64Asm,
+    cap: u64,
+    has_vfd_table: bool,
+    src_slot_opt: Option<usize>,
+) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF); // src_off
+    asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF); // len
+    emit_a64_check_region_slice_x20_x21(asm, src_slot_opt); // X19 = base
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut eperm_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut do_syscall_patch: Option<usize> = None;
+
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF); // fd
+    asm.cmp_imm(X22, 0);
+    ebadf_patches.push((asm.b_cond_placeholder(CC_LE), true));
+
+    asm.cmp_imm(X22, 2);
+    let fd_ge3_p = asm.b_cond_placeholder(CC_GT);
+    if (cap & CAP_STDIO) == 0 {
+        eperm_patches.push((asm.b_placeholder(), false));
+    } else {
+        asm.mov_x(X23, X22); // os_fd = 1 or 2
+        do_syscall_patch = Some(asm.b_placeholder());
+    }
+
+    let fd_ge3_pos = asm.pos();
+    asm.patch_b_cond(fd_ge3_p, fd_ge3_pos)?;
+    let mut socket_sendto_patch: Option<usize> = None;
+    if (cap & (CAP_FS_WRITE | CAP_NET)) == 0 {
+        eperm_patches.push((asm.b_placeholder(), false));
+    } else if !has_vfd_table {
+        ebadf_patches.push((asm.b_placeholder(), false));
+    } else {
+        asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+        asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+        asm.add_x_lsl(X10, X10, X22, 3);
+        asm.add_imm(X11, X10, 4);
+        asm.ldar_w(X9, X11);
+        asm.cmp_w_imm(X9, 0);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_LE), true));
+
+        asm.and_w_low_bits(X11, X9, 4);
+        if (cap & CAP_FS_WRITE) == 0 {
+            asm.cmp_w_imm(X11, A64_VFD_KIND_FILE as u16);
+            eperm_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+        }
+        if (cap & CAP_NET) == 0 {
+            asm.cmp_w_imm(X11, A64_VFD_KIND_SOCKET as u16);
+            eperm_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+            asm.cmp_w_imm(X11, A64_VFD_KIND_EVENTFD as u16);
+            eperm_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+        }
+        asm.cmp_w_imm(X11, A64_VFD_KIND_EPOLL as u16);
+        let ep_p = asm.b_cond_placeholder(CC_EQ);
+        if (cap & CAP_NET) == 0 {
+            eperm_patches.push((ep_p, true));
+        } else {
+            einval_patches.push((ep_p, true));
+        }
+
+        asm.tst_bit(X9, 5); // A64_VFD_CAN_WRITE = 0x20
+        ebadf_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+        asm.ldrsw_uoff(X23, X10, 0); // os_fd
+
+        if (cap & CAP_NET) != 0 {
+            asm.cmp_w_imm(X11, A64_VFD_KIND_SOCKET as u16);
+            socket_sendto_patch = Some(asm.b_cond_placeholder(CC_EQ));
+        }
+    }
+
+    if let Some(p) = do_syscall_patch {
+        let pos = asm.pos();
+        asm.patch_b(p, pos)?;
+    }
+    let retry_pos = asm.pos();
+    asm.mov_x(X0, X23);
+    asm.add_x(X1, X19, X20);
+    asm.mov_x(X2, X21);
+    asm.movz(X8, SYS_WRITE as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4);
+    asm.b_cond_to(CC_EQ, retry_pos)?;
+    let mut done_patches = vec![(asm.b_placeholder(), false)];
+
+    if let Some(p) = socket_sendto_patch {
+        let sendto_pos = asm.pos();
+        asm.patch_b_cond(p, sendto_pos)?;
+        let sendto_retry = asm.pos();
+        asm.mov_x(X0, X23);
+        asm.add_x(X1, X19, X20);
+        asm.mov_x(X2, X21);
+        asm.movz(X3, 0x4000, 0); // MSG_NOSIGNAL
+        asm.movz(X4, 0, 0);
+        asm.movz(X5, 0, 0);
+        asm.movz(X8, SYS_SENDTO as u16, 0);
+        asm.svc0();
+        asm.cmn_imm(X0, 4);
+        asm.b_cond_to(CC_EQ, sendto_retry)?;
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&ebadf_patches, -9),
+            (&einval_patches, -22),
+            (&eperm_patches, -1),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Shared body for `SysClose(fd)` (expects guest `fd` in `X0`, returns status in `X0`).
+/// Atomically claims and clears `[os_fd, tag_flags]` via 64-bit `ldaxr`/`stlxr` so concurrent
+/// worker threads cannot double-close. Clears any matching channel `WAKEUP_FD` under each channel
+/// spinlock BEFORE `SYS_close` when closing an `EVENTFD`.
+fn emit_a64_sys_close_body(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    has_chan_bind_eventfd: bool,
+    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+    asm.mov_x(X19, X0); // guest fd
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut eperm_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    asm.cmp_imm(X19, 0);
+    ebadf_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    asm.cmp_imm(X19, 2);
+    eperm_patches.push((asm.b_cond_placeholder(CC_LS), true));
+
+    if !has_vfd_table {
+        ebadf_patches.push((asm.b_placeholder(), false));
+    } else {
+        asm.cmp_imm(X19, A64_VFD_MAX_FDS as u16);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+        asm.ldr_x_uoff(X20, X28_META, A64_VFD_BASE_OFF);
+        asm.add_x_lsl(X20, X20, X19, 3); // X20 = &vfd_table[vfd]
+
+        // 64-bit atomic claim & zero: `ldaxr x9, [x20]` -> check signed tag_flags > 0 -> `stlxr w11, xzr, [x20]`.
+        let cas_retry = asm.pos();
+        asm.ldaxr_x(X9, X20);
+        asm.asr_imm(X10, X9, 32); // signed tag_flags
+        asm.cmp_imm(X10, 0);
+        let ebadf_clrex = asm.b_cond_placeholder(CC_LE);
+        asm.stlxr_x(X11, XZR, X20);
+        let retry_p = asm.cbnz_w_placeholder(X11);
+        asm.patch_b_cond(retry_p, cas_retry)?;
+        let claimed_p = asm.b_placeholder();
+
+        let ebadf_clrex_pos = asm.pos();
+        asm.patch_b_cond(ebadf_clrex, ebadf_clrex_pos)?;
+        asm.clrex();
+        ebadf_patches.push((asm.b_placeholder(), false));
+
+        let claimed_pos = asm.pos();
+        asm.patch_b(claimed_p, claimed_pos)?;
+        asm.sxtw(X21, X9); // X21 = os_fd (sign-extended i32)
+
+        if has_chan_bind_eventfd && chans.iter().any(Option::is_some) {
+            asm.and_w_low_bits(X11, X10, 4);
+            asm.cmp_w_imm(X11, A64_VFD_KIND_EVENTFD as u16);
+            let skip_unbind_p = asm.b_cond_placeholder(CC_NE);
+            for decl in chans.iter().flatten() {
+                emit_a64_chan_load_base(asm, X22, *decl);
+                emit_a64_chan_lock(asm, X22)?;
+                asm.ldrsw_uoff(X9, X22, A64_CHAN_OFF_WAKEUP_FD);
+                asm.cmp_x(X9, X21);
+                asm.b_cond_insns(CC_NE, 3);
+                asm.movn(X10, 0, 0); // -1
+                asm.str_w_uoff(X10, X22, A64_CHAN_OFF_WAKEUP_FD);
+                emit_a64_chan_unlock(asm, X22);
+            }
+            let skip_unbind_pos = asm.pos();
+            asm.patch_b_cond(skip_unbind_p, skip_unbind_pos)?;
+        }
+
+        asm.mov_x(X0, X21);
+        asm.movz(X8, SYS_CLOSE as u16, 0);
+        asm.svc0();
+        // Treat -EINTR (-4) as 0 per Linux close(2) semantics.
+        asm.cmn_imm(X0, 4);
+        asm.csel_x(X0, XZR, X0, CC_EQ);
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[(&ebadf_patches, -9), (&eperm_patches, -1)],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysStat` (fd-mode `SYS_fstat = 80` and path-mode `SYS_newfstatat = 79`), unpacking
+/// Linux `AArch64` `asm-generic/stat.h` 128-byte `struct stat` into 8 canonical `I64` fields.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete self-contained AArch64 SysStat emitter for fd and path modes"
+)]
+fn emit_a64_sys_stat(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    fd_or_dirfd_home: ScHome,
+    path_slot_opt: Option<usize>,
+    path_off_home: Option<ScHome>,
+    path_len_home: Option<ScHome>,
+    flags_home: Option<ScHome>,
+    out_slot: usize,
+    out_off_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, fd_or_dirfd_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, out_off_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+    if let Some(h) = path_off_home {
+        a64_load_home_gpr(asm, X16, h, spill_base);
+        asm.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+    }
+    if let Some(h) = path_len_home {
+        a64_load_home_gpr(asm, X16, h, spill_base);
+        asm.str_x_uoff(X16, X28_META, A64_SYS_ARG3_OFF);
+    }
+    if let Some(h) = flags_home {
+        a64_load_home_gpr(asm, X16, h, spill_base);
+        asm.str_x_uoff(X16, X28_META, A64_SYS_ARG4_OFF);
+    }
+
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enoent_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enametoolong_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enotdir_patches: Vec<(usize, bool)> = Vec::new();
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+
+    // 1. Validate path slice bounds (if path-mode) BEFORE host syscall.
+    if let Some(path_slot) = path_slot_opt {
+        asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG2_OFF);
+        asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG3_OFF);
+        emit_a64_check_region_slice_x20_x21(asm, Some(path_slot));
+    }
+
+    // 2. Validate output I64 region slice bounds (`out_off >= 0 && out_off + 8 <= out.len`).
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
+    asm.movz(X21, 8, 0);
+    emit_a64_check_region_slice_x20_x21(asm, Some(out_slot));
+
+    // 3. Execute `SYS_newfstatat (79)` or `SYS_fstat (80)` into `[X28_META + A64_SYS_STRUCT_OFF]`.
+    if let Some(path_slot) = path_slot_opt {
+        asm.ldr_x_uoff(X19, X28_META, sc_region_off(path_slot, 0) as u32);
+        asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG2_OFF);
+        asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG3_OFF);
+        asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG4_OFF); // flags
+
+        asm.mov_imm64(X9, (!ALLOWED_STAT_FLAGS).cast_unsigned());
+        asm.tst_x(X22, X9);
+        einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+
+        emit_a64_copy_validate_path(
+            asm,
+            &mut enoent_patches,
+            &mut enametoolong_patches,
+            &mut einval_patches,
+        )?;
+
+        asm.ldr_x_uoff(X0, X28_META, A64_SYS_ARG0_OFF);
+        asm.addr_uoff(X1, X28_META, A64_PATH_SCRATCH_OFF);
+        emit_a64_resolve_relative_dirfd(
+            asm,
+            has_vfd_table,
+            &mut ebadf_patches,
+            &mut enotdir_patches,
+        )?;
+        asm.mov_x(X23, X0); // os_dirfd
+
+        let retry_pos = asm.pos();
+        asm.mov_x(X0, X23);
+        asm.addr_uoff(X1, X28_META, A64_PATH_SCRATCH_OFF);
+        asm.addr_uoff(X2, X28_META, A64_SYS_STRUCT_OFF);
+        asm.mov_x(X3, X22);
+        asm.movz(X8, SYS_NEWFSTATAT as u16, 0);
+        asm.svc0();
+        asm.cmn_imm(X0, 4);
+        asm.b_cond_to(CC_EQ, retry_pos)?;
+    } else {
+        if flags_home.is_some() {
+            asm.ldr_x_uoff(X9, X28_META, A64_SYS_ARG4_OFF);
+            einval_patches.push((asm.cbnz_placeholder(X9), true));
+        }
+        asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF); // fd
+        asm.cmp_imm(X22, 3);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_LT), true));
+
+        if !has_vfd_table {
+            ebadf_patches.push((asm.b_placeholder(), false));
+        } else {
+            asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
+            ebadf_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+            asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+            asm.add_x_lsl(X10, X10, X22, 3);
+            asm.add_imm(X11, X10, 4);
+            asm.ldar_w(X9, X11);
+            asm.cmp_w_imm(X9, 0);
+            ebadf_patches.push((asm.b_cond_placeholder(CC_LE), true));
+            asm.and_w_low_bits(X11, X9, 4);
+            asm.cmp_w_imm(X11, A64_VFD_KIND_FILE as u16);
+            ebadf_patches.push((asm.b_cond_placeholder(CC_NE), true));
+            asm.ldrsw_uoff(X23, X10, 0);
+
+            let retry_pos = asm.pos();
+            asm.mov_x(X0, X23);
+            asm.addr_uoff(X1, X28_META, A64_SYS_STRUCT_OFF);
+            asm.movz(X8, SYS_FSTAT as u16, 0);
+            asm.svc0();
+            asm.cmn_imm(X0, 4);
+            asm.b_cond_to(CC_EQ, retry_pos)?;
+        }
+    }
+
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+    // On kernel error (`x0 < 0`), return `-errno` without mutating `out_region`.
+    asm.cmp_imm(X0, 0);
+    done_patches.push((asm.b_cond_placeholder(CC_LT), true));
+
+    // Unpack Linux AArch64 `asm-generic/stat.h` 128-byte `struct stat` into `out_slot[out_off..+8]`:
+    //   +0: st_dev (u64), +8: st_ino (u64), +16: st_mode (u32), +20: st_nlink (u32),
+    //   +24: st_uid (u32), +28: st_gid (u32), +48: st_size (i64), +88: st_mtime (i64), +96: st_mtime_nsec (u64)
+    asm.ldr_x_uoff(X9, X28_META, sc_region_off(out_slot, 0) as u32);
+    asm.ldr_x_uoff(X10, X28_META, A64_SYS_ARG1_OFF);
+    asm.add_x_lsl(X11, X9, X10, 3); // dst = &out[out_off]
+    asm.addr_uoff(X12, X28_META, A64_SYS_STRUCT_OFF); // &statbuf
+
+    asm.ldr_x_uoff(X9, X12, 48); // [0] = st_size
+    asm.str_x_uoff(X9, X11, 0);
+    asm.ldr_w_uoff(X9, X12, 16); // [1] = st_mode (u32 zero-extended)
+    asm.str_x_uoff(X9, X11, 8);
+    asm.ldr_x_uoff(X9, X12, 88); // [2] = st_mtime
+    asm.str_x_uoff(X9, X11, 16);
+    asm.ldr_x_uoff(X9, X12, 96); // [3] = st_mtime_nsec
+    asm.str_x_uoff(X9, X11, 24);
+    asm.ldr_x_uoff(X9, X12, 8); // [4] = st_ino
+    asm.str_x_uoff(X9, X11, 32);
+    asm.ldr_x_uoff(X9, X12, 0); // [5] = st_dev
+    asm.str_x_uoff(X9, X11, 40);
+    asm.ldr_w_uoff(X9, X12, 20); // [6] = st_nlink (u32 zero-extended on AArch64!)
+    asm.str_x_uoff(X9, X11, 48);
+    asm.ldr_w_uoff(X9, X12, 24); // st_uid
+    asm.ldr_w_uoff(X10, X12, 28); // st_gid
+    asm.orr_x_lsl(X9, X10, X9, 32); // [7] = (st_uid << 32) | st_gid
+    asm.str_x_uoff(X9, X11, 56);
+    asm.movz(X0, 0, 0);
+    done_patches.push((asm.b_placeholder(), false));
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&einval_patches, -22),
+            (&enoent_patches, -2),
+            (&enametoolong_patches, -36),
+            (&enotdir_patches, -20),
+            (&ebadf_patches, -9),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysClockGettime(clock_id)` via `SYS_clock_gettime (113)` returning nanoseconds in `X0`.
+fn emit_a64_sys_clock_gettime(
+    asm: &mut Arm64Asm,
+    clock_id_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X0, clock_id_home, spill_base);
+    asm.cmp_imm(X0, 1);
+    let einval_p = asm.b_cond_placeholder(CC_HI);
+
+    asm.addr_uoff(X1, X28_META, A64_SYS_STRUCT_OFF);
+    asm.movz(X8, SYS_CLOCK_GETTIME as u16, 0);
+    asm.svc0();
+    asm.cmp_imm(X0, 0);
+    let err_done_p = asm.b_cond_placeholder(CC_LT);
+
+    asm.ldr_x_uoff(X0, X28_META, A64_SYS_STRUCT_OFF);
+    asm.mov_imm64(X9, 1_000_000_000);
+    asm.mul_x(X0, X0, X9);
+    asm.ldr_x_uoff(X9, X28_META, A64_SYS_STRUCT_OFF + 8);
+    asm.add_x(X0, X0, X9);
+    let ok_done_p = asm.b_placeholder();
+
+    let einval_pos = asm.pos();
+    asm.patch_b_cond(einval_p, einval_pos)?;
+    asm.mov_imm64(X0, (-22_i64).cast_unsigned());
+
+    let done_pos = asm.pos();
+    asm.patch_b_cond(err_done_p, done_pos)?;
+    asm.patch_b(ok_done_p, done_pos)
+}
+
+/// Emits `SysExit(code)` clamping `code` to `0..=63` and invoking `SYS_exit_group (94)`.
+fn emit_a64_sys_exit_clamped(asm: &mut Arm64Asm, code_home: ScHome, spill_base: u32) {
+    a64_load_home_gpr(asm, X0, code_home, spill_base);
+    asm.cmp_imm(X0, 0);
+    asm.csel_x(X0, XZR, X0, CC_LT);
+    asm.movz(X9, 63, 0);
+    asm.cmp_x(X0, X9);
+    asm.csel_x(X0, X9, X0, CC_GT);
+    asm.movz(X8, SYS_EXIT_GROUP as u16, 0);
+    asm.svc0();
+}
+
+/// Emits `SysSocket(domain, sock_type, flags)` via `SYS_socket (198)` with VFD allocation.
+fn emit_a64_sys_socket(
+    asm: &mut Arm64Asm,
+    domain_home: ScHome,
+    type_home: ScHome,
+    flags_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, domain_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, type_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+    a64_load_home_gpr(asm, X16, flags_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut eafnosupport_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut emfile_patches: Vec<(usize, bool)> = Vec::new();
+
+    // 1. domain in {2 (AF_INET), 10 (AF_INET6)} -> else -97 (-EAFNOSUPPORT).
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG0_OFF);
+    asm.cmp_imm(X20, 2);
+    let dom_ok_p = asm.b_cond_placeholder(CC_EQ);
+    asm.cmp_imm(X20, 10);
+    eafnosupport_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    let dom_ok_pos = asm.pos();
+    asm.patch_b_cond(dom_ok_p, dom_ok_pos)?;
+
+    // 2. flags subset of ALLOWED_SOCK_FLAGS.
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG2_OFF);
+    asm.mov_imm64(X9, (!ALLOWED_SOCK_FLAGS).cast_unsigned());
+    asm.tst_x(X22, X9);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+
+    // 3. base_type = sock_type & !ALLOWED_SOCK_FLAGS in {1, 2}.
+    asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG1_OFF);
+    asm.and_x(X19, X21, X9);
+    asm.cmp_imm(X19, 1);
+    let type_ok_p = asm.b_cond_placeholder(CC_EQ);
+    asm.cmp_imm(X19, 2);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    let type_ok_pos = asm.pos();
+    asm.patch_b_cond(type_ok_p, type_ok_pos)?;
+
+    // 4. Claim VFD slot in X24.
+    emit_a64_vfd_alloc_slot_x24(asm, &mut emfile_patches)?;
+
+    // 5. SYS_socket(domain, sock_type | flags | SOCK_CLOEXEC, 0).
+    asm.mov_x(X0, X20);
+    asm.orr_x(X1, X21, X22);
+    asm.mov_imm64(X9, SYS_SOCK_CLOEXEC.cast_unsigned());
+    asm.orr_x(X1, X1, X9);
+    asm.movz(X2, 0, 0);
+    asm.movz(X8, SYS_SOCKET as u16, 0);
+    asm.svc0();
+
+    let mut release_fail_patches: Vec<(usize, bool)> = Vec::new();
+    asm.cmp_imm(X0, 0);
+    release_fail_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    emit_a64_relocate_os_fd_ge3(asm, &mut release_fail_patches)?;
+
+    // tag_flags = SOCKET | CAN_READ | CAN_WRITE | (IPV6 if domain == 10) | (DGRAM if base_type == 2)
+    asm.movz(
+        X9,
+        (A64_VFD_KIND_SOCKET | A64_VFD_CAN_READ | A64_VFD_CAN_WRITE) as u16,
+        0,
+    );
+    asm.cmp_imm(X20, 10);
+    asm.b_cond_insns(CC_NE, 2);
+    asm.orr_x_imm_bit(X9, X9, 6); // IPV6 = 0x40
+    asm.cmp_imm(X19, 2);
+    asm.b_cond_insns(CC_NE, 2);
+    asm.orr_x_imm_bit(X9, X9, 7); // DGRAM = 0x80
+
+    emit_a64_vfd_publish_x24(asm, X0, X9);
+    asm.mov_x(X0, X24);
+    let mut done_patches = vec![(asm.b_placeholder(), false)];
+
+    let release_fail_pos = asm.pos();
+    a64_patch_branch_list(asm, &release_fail_patches, release_fail_pos)?;
+    emit_a64_vfd_release_x24(asm);
+    done_patches.push((asm.b_placeholder(), false));
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&eafnosupport_patches, -97),
+            (&einval_patches, -22),
+            (&emfile_patches, -24),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Shared body for `SysSetsockopt(fd, opt_kind, val)` via `SYS_setsockopt (208)`.
+fn emit_a64_sys_setsockopt_body(asm: &mut Arm64Asm, has_vfd_table: bool) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enotsock_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enoprotoopt_patches: Vec<(usize, bool)> = Vec::new();
+    let mut eopnotsupp_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF);
+    emit_a64_resolve_socket_vfd(
+        asm,
+        has_vfd_table,
+        &mut ebadf_patches,
+        &mut enotsock_patches,
+    );
+    if has_vfd_table {
+        asm.mov_x(X21, X9); // save tag_flags
+        asm.ldr_x_uoff(X10, X28_META, A64_SYS_ARG1_OFF); // opt_kind
+
+        asm.cmp_imm(X10, 1);
+        let check_nodelay_p = asm.b_cond_placeholder(CC_NE);
+        asm.movz(X1, 1, 0); // SOL_SOCKET
+        asm.movz(X2, 2, 0); // SO_REUSEADDR
+        let do_opt_p1 = asm.b_placeholder();
+
+        let check_nodelay_pos = asm.pos();
+        asm.patch_b_cond(check_nodelay_p, check_nodelay_pos)?;
+        asm.cmp_imm(X10, 2);
+        let check_reuseport_p = asm.b_cond_placeholder(CC_NE);
+        // Reject TCP_NODELAY on UDP sockets with -95 (-EOPNOTSUPP).
+        asm.tst_bit(X21, 7); // A64_VFD_SOCK_DGRAM = 0x80
+        eopnotsupp_patches.push((asm.b_cond_placeholder(CC_NE), true));
+        asm.movz(X1, 6, 0); // IPPROTO_TCP
+        asm.movz(X2, 1, 0); // TCP_NODELAY
+        let do_opt_p2 = asm.b_placeholder();
+
+        let check_reuseport_pos = asm.pos();
+        asm.patch_b_cond(check_reuseport_p, check_reuseport_pos)?;
+        asm.cmp_imm(X10, 3);
+        enoprotoopt_patches.push((asm.b_cond_placeholder(CC_NE), true));
+        asm.movz(X1, 1, 0); // SOL_SOCKET
+        asm.movz(X2, 15, 0); // SO_REUSEPORT
+
+        let do_opt_pos = asm.pos();
+        asm.patch_b(do_opt_p1, do_opt_pos)?;
+        asm.patch_b(do_opt_p2, do_opt_pos)?;
+        asm.ldr_x_uoff(X11, X28_META, A64_SYS_ARG2_OFF);
+        asm.cmp_imm(X11, 0);
+        asm.cset_x(X11, CC_NE);
+        asm.addr_uoff(X3, X28_META, A64_NET_SCRATCH_OFF);
+        asm.str_w_uoff(X11, X3, 0);
+        asm.movz(X4, 4, 0);
+        asm.movz(X8, SYS_SETSOCKOPT as u16, 0);
+        asm.svc0();
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&ebadf_patches, -9),
+            (&enotsock_patches, -88),
+            (&enoprotoopt_patches, -92),
+            (&eopnotsupp_patches, -95),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysBind` (`SYS_bind = 200`) or `SysConnect` (`SYS_connect = 203` + `SYS_ppoll = 73` +
+/// `SYS_getsockopt = 209` on `-EINPROGRESS`) with region bounds check and sockaddr validation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete self-contained AArch64 SysBind/SysConnect emitter"
+)]
+fn emit_a64_sys_bind_or_connect(
+    asm: &mut Arm64Asm,
+    is_connect: bool,
+    has_vfd_table: bool,
+    addr_slot: usize,
+    fd_home: ScHome,
+    addr_off_home: ScHome,
+    addr_len_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, fd_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, addr_off_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+    a64_load_home_gpr(asm, X16, addr_len_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
+    asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF);
+    emit_a64_check_region_slice_x20_x21(asm, Some(addr_slot)); // X19 = base
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enotsock_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF);
+    emit_a64_resolve_socket_vfd(
+        asm,
+        has_vfd_table,
+        &mut ebadf_patches,
+        &mut enotsock_patches,
+    );
+    if has_vfd_table {
+        asm.mov_x(X23, X0); // os_fd
+        asm.add_x(X1, X19, X20); // addr_ptr
+        asm.mov_x(X2, X21); // addr_len
+        emit_a64_validate_sockaddr_x1_x2(asm, X9, &mut einval_patches)?;
+
+        let retry_pos = asm.pos();
+        asm.mov_x(X0, X23);
+        asm.add_x(X1, X19, X20);
+        asm.mov_x(X2, X21);
+        asm.movz(
+            X8,
+            if is_connect { SYS_CONNECT } else { SYS_BIND } as u16,
+            0,
+        );
+        asm.svc0();
+        if is_connect {
+            asm.cmn_imm(X0, 4); // -EINTR
+            asm.b_cond_to(CC_EQ, retry_pos)?;
+
+            // On -EINPROGRESS (-115) for non-blocking TCP sockets, wait via SYS_ppoll(fds, 1, NULL, NULL, 8)
+            // and fetch SO_ERROR via SYS_getsockopt(os_fd, SOL_SOCKET=1, SO_ERROR=4, ...).
+            asm.cmn_imm(X0, 115);
+            done_patches.push((asm.b_cond_placeholder(CC_NE), true));
+
+            asm.addr_uoff(X24, X28_META, A64_NET_SCRATCH_OFF);
+            asm.str_w_uoff(X23, X24, 0); // pollfd.fd
+            asm.movz(X9, 4, 0); // events = POLLOUT(4), revents = 0
+            asm.str_w_uoff(X9, X24, 4);
+            let poll_retry = asm.pos();
+            asm.mov_x(X0, X24);
+            asm.movz(X1, 1, 0); // nfds = 1
+            asm.movz(X2, 0, 0); // timeout = NULL (infinite)
+            asm.movz(X3, 0, 0); // sigmask = NULL
+            asm.movz(X4, 8, 0); // sigsetsize = 8
+            asm.movz(X8, SYS_PPOLL as u16, 0);
+            asm.svc0();
+            asm.cmn_imm(X0, 4);
+            asm.b_cond_to(CC_EQ, poll_retry)?;
+            asm.cmp_imm(X0, 0);
+            done_patches.push((asm.b_cond_placeholder(CC_LT), true));
+
+            asm.mov_x(X0, X23);
+            asm.movz(X1, 1, 0); // SOL_SOCKET
+            asm.movz(X2, 4, 0); // SO_ERROR
+            asm.add_imm(X3, X24, 8); // &optval
+            asm.add_imm(X4, X24, 12); // &optlen
+            asm.str_w_uoff(XZR, X3, 0);
+            asm.movz(X9, 4, 0);
+            asm.str_w_uoff(X9, X4, 0);
+            asm.movz(X8, SYS_GETSOCKOPT as u16, 0);
+            asm.svc0();
+            asm.cmp_imm(X0, 0);
+            done_patches.push((asm.b_cond_placeholder(CC_LT), true));
+            asm.ldrsw_uoff(X0, X24, 8);
+            asm.neg_x(X0, X0);
+        }
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&ebadf_patches, -9),
+            (&enotsock_patches, -88),
+            (&einval_patches, -22),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysListen(fd, backlog)` via `SYS_listen (201)`.
+fn emit_a64_sys_listen(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    fd_home: ScHome,
+    backlog_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, fd_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, backlog_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enotsock_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF);
+    emit_a64_resolve_socket_vfd(
+        asm,
+        has_vfd_table,
+        &mut ebadf_patches,
+        &mut enotsock_patches,
+    );
+    if has_vfd_table {
+        asm.ldr_x_uoff(X1, X28_META, A64_SYS_ARG1_OFF);
+        asm.movz(X8, SYS_LISTEN as u16, 0);
+        asm.svc0();
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[(&ebadf_patches, -9), (&enotsock_patches, -88)],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysAccept(fd, addr_slot_opt, addr_off_opt, flags)` via `SYS_accept4 (242)`.
+fn emit_a64_sys_accept(
+    asm: &mut Arm64Asm,
+    fd_home: ScHome,
+    addr_slot_opt: Option<usize>,
+    addr_off_home: Option<ScHome>,
+    flags_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, fd_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    if let Some(h) = addr_off_home {
+        a64_load_home_gpr(asm, X16, h, spill_base);
+        asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+    }
+    a64_load_home_gpr(asm, X16, flags_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    if let Some(addr_slot) = addr_slot_opt {
+        asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
+        asm.movz(X21, 28, 0);
+        emit_a64_check_region_slice_x20_x21(asm, Some(addr_slot));
+        asm.add_x(X19, X19, X20); // X19 = addr_ptr
+    }
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enotsock_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut emfile_patches: Vec<(usize, bool)> = Vec::new();
+
+    // 1. Validate flags subset of ALLOWED_SOCK_FLAGS.
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG2_OFF);
+    asm.mov_imm64(X9, (!ALLOWED_SOCK_FLAGS).cast_unsigned());
+    asm.tst_x(X20, X9);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+
+    // 2. Resolve listening socket VFD.
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF);
+    emit_a64_resolve_socket_vfd(asm, true, &mut ebadf_patches, &mut enotsock_patches);
+    asm.mov_x(X23, X0); // listener os_fd
+    asm.mov_x(X21, X9); // listener tag_flags
+
+    // 3. Allocate lowest free VFD in X24.
+    emit_a64_vfd_alloc_slot_x24(asm, &mut emfile_patches)?;
+
+    // 4. SYS_accept4(os_fd, addr_ptr_or_0, addrlen_ptr_or_0, flags | SOCK_CLOEXEC).
+    asm.mov_imm64(X9, SYS_SOCK_CLOEXEC.cast_unsigned());
+    asm.orr_x(X25, X20, X9); // flags | SOCK_CLOEXEC
+    let retry_pos = asm.pos();
+    asm.mov_x(X0, X23);
+    if addr_slot_opt.is_some() {
+        asm.mov_x(X1, X19);
+        asm.addr_uoff(X2, X28_META, A64_NET_SCRATCH_OFF);
+        asm.movz(X9, 28, 0);
+        asm.str_w_uoff(X9, X2, 0);
+    } else {
+        asm.movz(X1, 0, 0);
+        asm.movz(X2, 0, 0);
+    }
+    asm.mov_x(X3, X25);
+    asm.movz(X8, SYS_ACCEPT4 as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4);
+    asm.b_cond_to(CC_EQ, retry_pos)?;
+
+    let mut release_fail_patches: Vec<(usize, bool)> = Vec::new();
+    asm.cmp_imm(X0, 0);
+    release_fail_patches.push((asm.b_cond_placeholder(CC_LT), true));
+
+    if addr_slot_opt.is_some() {
+        // Zero trailing 12 bytes [16..28) when kernel wrote < 28 bytes (AF_INET).
+        asm.ldr_w_uoff(X9, X28_META, A64_NET_SCRATCH_OFF);
+        asm.cmp_w_imm(X9, 28);
+        asm.b_cond_insns(CC_HS, 3);
+        asm.str_x_uoff(XZR, X19, 16);
+        asm.str_w_uoff(XZR, X19, 24);
+    }
+
+    emit_a64_relocate_os_fd_ge3(asm, &mut release_fail_patches)?;
+
+    // Child tag_flags inherits parent's IPv6 bit.
+    asm.movz(X9, A64_VFD_SOCK_IPV6 as u16, 0);
+    asm.and_x(X9, X21, X9);
+    asm.movz(
+        X10,
+        (A64_VFD_KIND_SOCKET | A64_VFD_CAN_READ | A64_VFD_CAN_WRITE) as u16,
+        0,
+    );
+    asm.orr_x(X9, X9, X10);
+    emit_a64_vfd_publish_x24(asm, X0, X9);
+    asm.mov_x(X0, X24);
+    let mut done_patches = vec![(asm.b_placeholder(), false)];
+
+    let release_fail_pos = asm.pos();
+    a64_patch_branch_list(asm, &release_fail_patches, release_fail_pos)?;
+    emit_a64_vfd_release_x24(asm);
+    done_patches.push((asm.b_placeholder(), false));
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&ebadf_patches, -9),
+            (&enotsock_patches, -88),
+            (&einval_patches, -22),
+            (&emfile_patches, -24),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysGetsockname(fd, addr_slot, addr_off, max_len)` via `SYS_getsockname (204)`.
+fn emit_a64_sys_getsockname(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    addr_slot: usize,
+    fd_home: ScHome,
+    addr_off_home: ScHome,
+    max_len_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, fd_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, addr_off_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+    a64_load_home_gpr(asm, X16, max_len_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
+    asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF);
+    emit_a64_check_region_slice_x20_x21(asm, Some(addr_slot)); // X19 = base
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enotsock_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF);
+    emit_a64_resolve_socket_vfd(
+        asm,
+        has_vfd_table,
+        &mut ebadf_patches,
+        &mut enotsock_patches,
+    );
+    if has_vfd_table {
+        asm.movz(X10, 16, 0);
+        asm.movz(X11, 28, 0);
+        asm.tst_bit(X9, 6); // IPV6
+        asm.csel_x(X10, X11, X10, CC_NE);
+        asm.cmp_x(X21, X10);
+        einval_patches.push((asm.b_cond_placeholder(CC_LO), true));
+
+        asm.add_x(X1, X19, X20);
+        asm.addr_uoff(X2, X28_META, A64_NET_SCRATCH_OFF);
+        asm.str_w_uoff(X10, X2, 0);
+        asm.movz(X8, SYS_GETSOCKNAME as u16, 0);
+        asm.svc0();
+        asm.cmp_imm(X0, 0);
+        done_patches.push((asm.b_cond_placeholder(CC_LT), true));
+        asm.ldr_w_uoff(X0, X28_META, A64_NET_SCRATCH_OFF);
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&ebadf_patches, -9),
+            (&enotsock_patches, -88),
+            (&einval_patches, -22),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysSendTo` (`SYS_sendto = 206`) or `SysRecvFrom` (`SYS_recvfrom = 207`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete self-contained AArch64 SysSendTo/SysRecvFrom emitter"
+)]
+fn emit_a64_sys_sendto_or_recvfrom(
+    asm: &mut Arm64Asm,
+    is_send: bool,
+    has_vfd_table: bool,
+    buf_slot: usize,
+    fd_home: ScHome,
+    buf_off_home: ScHome,
+    buf_len_home: ScHome,
+    addr_slot_opt: Option<usize>,
+    addr_off_home: Option<ScHome>,
+    addr_len_home: Option<ScHome>,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, fd_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, buf_off_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+    a64_load_home_gpr(asm, X16, buf_len_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+    if let Some(h) = addr_off_home {
+        a64_load_home_gpr(asm, X16, h, spill_base);
+        asm.str_x_uoff(X16, X28_META, A64_SYS_ARG3_OFF);
+    }
+    if let Some(h) = addr_len_home {
+        a64_load_home_gpr(asm, X16, h, spill_base);
+        asm.str_x_uoff(X16, X28_META, A64_SYS_ARG4_OFF);
+    }
+
+    emit_a64_save_callee_to_x28(asm);
+
+    // 1. Payload slice bounds check.
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
+    asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF);
+    emit_a64_check_region_slice_x20_x21(asm, Some(buf_slot));
+
+    // 2. Optional sockaddr slice bounds check.
+    if let Some(addr_slot) = addr_slot_opt {
+        asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG3_OFF);
+        asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG4_OFF);
+        emit_a64_check_region_slice_x20_x21(asm, Some(addr_slot));
+    }
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut enotsock_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF);
+    emit_a64_resolve_socket_vfd(
+        asm,
+        has_vfd_table,
+        &mut ebadf_patches,
+        &mut enotsock_patches,
+    );
+    if has_vfd_table {
+        asm.mov_x(X23, X0); // os_fd
+        if let Some(addr_slot) = addr_slot_opt {
+            asm.ldr_x_uoff(X1, X28_META, sc_region_off(addr_slot, 0) as u32);
+            asm.ldr_x_uoff(X10, X28_META, A64_SYS_ARG3_OFF);
+            asm.add_x(X1, X1, X10); // addr_ptr
+            asm.ldr_x_uoff(X2, X28_META, A64_SYS_ARG4_OFF); // addr_len or addr_max_len
+            if is_send {
+                emit_a64_validate_sockaddr_x1_x2(asm, X9, &mut einval_patches)?;
+                asm.mov_x(X24, X1);
+                asm.mov_x(X25, X2);
+            } else {
+                asm.movz(X10, 16, 0);
+                asm.movz(X11, 28, 0);
+                asm.tst_bit(X9, 6);
+                asm.csel_x(X10, X11, X10, CC_NE);
+                asm.cmp_x(X2, X10);
+                einval_patches.push((asm.b_cond_placeholder(CC_LO), true));
+                asm.mov_x(X24, X1);
+                asm.addr_uoff(X25, X28_META, A64_NET_SCRATCH_OFF);
+                asm.str_w_uoff(X10, X25, 0);
+            }
+        } else {
+            asm.movz(X24, 0, 0);
+            asm.movz(X25, 0, 0);
+        }
+
+        asm.ldr_x_uoff(X19, X28_META, sc_region_off(buf_slot, 0) as u32);
+        asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
+        asm.add_x(X19, X19, X20); // buf_ptr
+        asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF); // buf_len
+
+        let retry_pos = asm.pos();
+        asm.mov_x(X0, X23);
+        asm.mov_x(X1, X19);
+        asm.mov_x(X2, X21);
+        if is_send {
+            asm.movz(X3, 0x4000, 0); // MSG_NOSIGNAL
+        } else {
+            asm.movz(X3, 0, 0);
+        }
+        asm.mov_x(X4, X24);
+        asm.mov_x(X5, X25);
+        asm.movz(
+            X8,
+            if is_send { SYS_SENDTO } else { SYS_RECVFROM } as u16,
+            0,
+        );
+        asm.svc0();
+        asm.cmn_imm(X0, 4);
+        asm.b_cond_to(CC_EQ, retry_pos)?;
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&ebadf_patches, -9),
+            (&enotsock_patches, -88),
+            (&einval_patches, -22),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysEpollCreate(flags)` via `SYS_epoll_create1 (20)`.
+fn emit_a64_sys_epoll_create(
+    asm: &mut Arm64Asm,
+    flags_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, flags_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut emfile_patches: Vec<(usize, bool)> = Vec::new();
+
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF);
+    asm.mov_imm64(X9, (!ALLOWED_EPOLL_CREATE_FLAGS).cast_unsigned());
+    asm.tst_x(X22, X9);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+
+    emit_a64_vfd_alloc_slot_x24(asm, &mut emfile_patches)?;
+
+    asm.mov_imm64(X9, SYS_EPOLL_CLOEXEC.cast_unsigned());
+    asm.orr_x(X0, X22, X9);
+    asm.movz(X8, SYS_EPOLL_CREATE1 as u16, 0);
+    asm.svc0();
+
+    let mut release_fail_patches: Vec<(usize, bool)> = Vec::new();
+    asm.cmp_imm(X0, 0);
+    release_fail_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    emit_a64_relocate_os_fd_ge3(asm, &mut release_fail_patches)?;
+
+    asm.movz(X9, A64_VFD_KIND_EPOLL as u16, 0);
+    emit_a64_vfd_publish_x24(asm, X0, X9);
+    asm.mov_x(X0, X24);
+    let mut done_patches = vec![(asm.b_placeholder(), false)];
+
+    let release_fail_pos = asm.pos();
+    a64_patch_branch_list(asm, &release_fail_patches, release_fail_pos)?;
+    emit_a64_vfd_release_x24(asm);
+    done_patches.push((asm.b_placeholder(), false));
+
+    emit_a64_error_stubs(
+        asm,
+        &[(&einval_patches, -22), (&emfile_patches, -24)],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Shared body for `SysEpollCtl(epfd, op, fd, events, token)` via `SYS_epoll_ctl (21)`.
+/// Uses Linux `AArch64` 16-byte `struct epoll_event` (`u32 events` at `+0`, `u32 _pad` at `+4`, `u64 data` at `+8`).
+fn emit_a64_sys_epoll_ctl_body(asm: &mut Arm64Asm, has_vfd_table: bool) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    // 1. Resolve epfd (EPOLL).
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF);
+    emit_a64_resolve_epoll_vfd(asm, has_vfd_table, &mut ebadf_patches, &mut einval_patches);
+    if has_vfd_table {
+        asm.mov_x(X23, X0); // os_epfd
+        asm.mov_x(X20, X22); // guest epfd
+
+        // 2. Validate target fd: <0 -> EBADF; 0..=2 or ==epfd -> EINVAL; >=1024/empty -> EBADF; kind in {SOCKET, EVENTFD}.
+        asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG2_OFF);
+        asm.cmp_imm(X22, 0);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_LT), true));
+        asm.cmp_imm(X22, 2);
+        einval_patches.push((asm.b_cond_placeholder(CC_LS), true));
+        asm.cmp_x(X22, X20);
+        einval_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+        asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+        asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+        asm.add_x_lsl(X10, X10, X22, 3);
+        asm.add_imm(X11, X10, 4);
+        asm.ldar_w(X9, X11);
+        asm.cmp_w_imm(X9, 0);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_LE), true));
+
+        asm.and_w_low_bits(X11, X9, 4);
+        asm.cmp_w_imm(X11, A64_VFD_KIND_SOCKET as u16);
+        let kind_ok_p = asm.b_cond_placeholder(CC_EQ);
+        asm.cmp_w_imm(X11, A64_VFD_KIND_EVENTFD as u16);
+        einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+        let kind_ok_pos = asm.pos();
+        asm.patch_b_cond(kind_ok_p, kind_ok_pos)?;
+        asm.ldrsw_uoff(X2, X10, 0); // os_target_fd
+
+        // 3. Validate op in {1, 2, 3}.
+        asm.ldr_x_uoff(X1, X28_META, A64_SYS_ARG1_OFF);
+        asm.cmp_imm(X1, 1);
+        einval_patches.push((asm.b_cond_placeholder(CC_LT), true));
+        asm.cmp_imm(X1, 3);
+        einval_patches.push((asm.b_cond_placeholder(CC_GT), true));
+
+        // 4. For DEL (2): X3 = NULL; for ADD/MOD: stage 16-byte AArch64 struct epoll_event.
+        asm.cmp_imm(X1, 2);
+        let is_del_p = asm.b_cond_placeholder(CC_EQ);
+        asm.ldr_x_uoff(X9, X28_META, A64_SYS_ARG3_OFF); // events
+        asm.mov_imm64(X10, (!ALLOWED_EPOLL_EVENTS).cast_unsigned());
+        asm.tst_x(X9, X10);
+        einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+        asm.addr_uoff(X3, X28_META, A64_NET_SCRATCH_OFF);
+        asm.str_w_uoff(X9, X3, 0); // events: u32 at +0
+        asm.str_w_uoff(XZR, X3, 4); // _pad: u32 at +4
+        asm.ldr_x_uoff(X10, X28_META, A64_SYS_ARG4_OFF); // token
+        asm.str_x_uoff(X10, X3, 8); // data: u64 at +8
+        let do_ctl_p = asm.b_placeholder();
+
+        let is_del_pos = asm.pos();
+        asm.patch_b_cond(is_del_p, is_del_pos)?;
+        asm.movz(X3, 0, 0);
+
+        let do_ctl_pos = asm.pos();
+        asm.patch_b(do_ctl_p, do_ctl_pos)?;
+        asm.mov_x(X0, X23);
+        asm.movz(X8, SYS_EPOLL_CTL as u16, 0);
+        asm.svc0();
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[(&ebadf_patches, -9), (&einval_patches, -22)],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysEpollWait(epfd, out_slot, out_off, max_events, timeout_ms)` via `SYS_epoll_pwait (22)`,
+/// staging up to 64 16-byte `AArch64` `struct epoll_event` records at `[X28_META + 2432..3456)` and
+/// unpacking `[events_mask: i64, user_token: i64]` pairs into `out_slot[out_off..]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete self-contained AArch64 SysEpollWait emitter"
+)]
+fn emit_a64_sys_epoll_wait(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    out_slot: usize,
+    epfd_home: ScHome,
+    out_off_home: ScHome,
+    max_events_home: ScHome,
+    timeout_ms_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, epfd_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, out_off_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+    a64_load_home_gpr(asm, X16, max_events_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+    a64_load_home_gpr(asm, X16, timeout_ms_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG3_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    // 1. Validate 1 <= max_events <= 1024 -> else -EINVAL.
+    asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF);
+    asm.cmp_imm(X21, 1);
+    einval_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    asm.cmp_imm(X21, SYS_EPOLL_MAX_EVENTS as u16);
+    einval_patches.push((asm.b_cond_placeholder(CC_GT), true));
+
+    // 2. Fail-closed bounds check on `out_slot[out_off .. out_off + 2 * max_events]` (`exit(71)`).
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
+    asm.lsl_imm(X21, X21, 1);
+    emit_a64_check_region_slice_x20_x21(asm, Some(out_slot)); // X19 = out.base
+
+    // 3. Resolve epfd.
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF);
+    emit_a64_resolve_epoll_vfd(asm, has_vfd_table, &mut ebadf_patches, &mut einval_patches);
+    if has_vfd_table {
+        asm.mov_x(X23, X0); // os_epfd
+                            // X24 = min(max_events, 64)
+        asm.ldr_x_uoff(X24, X28_META, A64_SYS_ARG2_OFF);
+        asm.movz(X9, A64_EPOLL_BATCH_MAX as u16, 0);
+        asm.cmp_x(X24, X9);
+        asm.csel_x(X24, X9, X24, CC_GT);
+
+        // X25 = clamp(timeout_ms, -1, i32::MAX)
+        asm.ldr_x_uoff(X25, X28_META, A64_SYS_ARG3_OFF);
+        asm.movn(X9, 0, 0); // -1
+        asm.cmp_x(X25, X9);
+        asm.csel_x(X25, X9, X25, CC_LT);
+        asm.mov_imm64(X9, i32::MAX as u64);
+        asm.cmp_x(X25, X9);
+        asm.csel_x(X25, X9, X25, CC_GT);
+
+        let retry_pos = asm.pos();
+        asm.mov_x(X0, X23);
+        asm.addr_uoff(X1, X28_META, A64_EPOLL_EVENTS_OFF);
+        asm.mov_x(X2, X24);
+        asm.mov_x(X3, X25);
+        asm.movz(X4, 0, 0); // sigmask = NULL
+        asm.movz(X5, 8, 0); // sigsetsize = 8
+        asm.movz(X8, SYS_EPOLL_PWAIT as u16, 0);
+        asm.svc0();
+        asm.cmn_imm(X0, 4);
+        asm.b_cond_to(CC_EQ, retry_pos)?;
+
+        // If X0 <= 0 (0 ready or negative -errno), jump straight to done.
+        asm.cmp_imm(X0, 0);
+        done_patches.push((asm.b_cond_placeholder(CC_LE), true));
+
+        // Unpack `X0` (`n_ready`) 16-byte AArch64 `epoll_event` records into `out_slot[out_off..]`.
+        asm.add_x_lsl(X10, X19, X20, 3); // dst = &out[out_off]
+        asm.addr_uoff(X11, X28_META, A64_EPOLL_EVENTS_OFF); // src
+        asm.movz(X12, 0, 0); // idx
+
+        let unpack_loop = asm.pos();
+        asm.cmp_x(X12, X0);
+        let unpack_done_p = asm.b_cond_placeholder(CC_HS);
+        asm.ldr_w_uoff(X9, X11, 0); // zero-extended u32 events
+        asm.str_x_uoff(X9, X10, 0);
+        asm.ldr_x_uoff(X9, X11, 8); // u64 token at +8 on AArch64!
+        asm.str_x_uoff(X9, X10, 8);
+        asm.add_imm(X11, X11, 16);
+        asm.add_imm(X10, X10, 16);
+        asm.add_imm(X12, X12, 1);
+        asm.b_to(unpack_loop)?;
+
+        let unpack_done_pos = asm.pos();
+        asm.patch_b_cond(unpack_done_p, unpack_done_pos)?;
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[(&ebadf_patches, -9), (&einval_patches, -22)],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+// =========================================================================
+// v0.8 Weak-Memory MPMC Channels, Eventfd, 1:1 Worker Tasks & SysCpuCount
+// =========================================================================
+
+/// Maps the process-shared concurrency arena (`total_chan_bytes` page-aligned, containing
+/// declared bounded channels followed by an optional 64-slot `TaskSlot` table), initializes
+/// channel headers and `TaskSlot.gen = 1`, and executes `dmb ish`.
+fn emit_a64_chan_startup(
+    asm: &mut Arm64Asm,
+    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    task_table_offset: u64,
+    has_task_table: bool,
+    total_chan_bytes: u64,
+) -> Result<(), AotError> {
+    if total_chan_bytes == 0 {
+        return Ok(());
+    }
+    asm.mov_imm64(X1, total_chan_bytes);
+    asm.sys_mmap_anon_x1();
+    asm.str_x_uoff(X0, X28_META, A64_SHARED_CONC_OFF);
+    asm.mov_x(X19, X0); // base
+
+    for decl in chans.iter().flatten() {
+        if decl.byte_offset > 0 {
+            asm.mov_imm64(X9, decl.byte_offset);
+            asm.add_x(X10, X19, X9);
+        } else {
+            asm.mov_x(X10, X19);
+        }
+        asm.mov_imm64(X9, u64::from(decl.capacity));
+        asm.str_w_uoff(X9, X10, A64_CHAN_OFF_CAP);
+        asm.movn(X9, 0, 0); // -1
+        asm.str_w_uoff(X9, X10, A64_CHAN_OFF_WAKEUP_FD);
+        let eb = u32::try_from(decl.elem.region_elem_bytes()).unwrap_or(8);
+        asm.movz(X9, eb as u16, 0);
+        asm.str_w_uoff(X9, X10, A64_CHAN_OFF_ELEM_BYTES);
+    }
+
+    if has_task_table {
+        if task_table_offset > 0 {
+            asm.mov_imm64(X9, task_table_offset);
+            asm.add_x(X10, X19, X9);
+        } else {
+            asm.mov_x(X10, X19);
+        }
+        asm.movz(X11, MAX_LIVE_TASKS as u16, 0);
+        asm.movz(X9, 1, 0);
+        let init_loop = asm.pos();
+        asm.str_w_uoff(X9, X10, A64_TASK_OFF_GEN);
+        asm.add_imm(X10, X10, A64_TASK_SLOT_BYTES as u16);
+        asm.sub_imm(X11, X11, 1);
+        let loop_p = asm.cbnz_placeholder(X11);
+        asm.patch_b_cond(loop_p, init_loop)?;
+    }
+
+    asm.dmb_ish();
+    Ok(())
+}
+
+/// Loads the 64-byte-aligned channel header address for `chan` into `dst_reg`.
+fn emit_a64_chan_load_base(asm: &mut Arm64Asm, dst_reg: u8, chan: AotChanDecl) {
+    asm.ldr_x_uoff(dst_reg, X28_META, A64_SHARED_CONC_OFF);
+    if chan.byte_offset > 0 {
+        asm.mov_imm64(X9, chan.byte_offset);
+        asm.add_x(dst_reg, dst_reg, X9);
+    }
+}
+
+/// Acquires the per-channel atomic spinlock at `[base_reg + 0]` using ARMv8-A `ldar` +
+/// `ldaxr`/`stlxr` + `yield` (safe on weak-memory multi-core ARM64). Clobbers `X9, X10, X11`.
+fn emit_a64_chan_lock(asm: &mut Arm64Asm, base_reg: u8) -> Result<(), AotError> {
+    let spin_pos = asm.pos();
+    asm.ldar_w(X9, base_reg);
+    let busy_p1 = asm.cbnz_w_placeholder(X9);
+    asm.ldaxr_w(X9, base_reg);
+    let busy_clrex_p = asm.cbnz_w_placeholder(X9);
+    asm.movz(X10, 1, 0);
+    asm.stlxr_w(X11, X10, base_reg);
+    let retry_p = asm.cbnz_w_placeholder(X11);
+    asm.patch_b_cond(retry_p, spin_pos)?;
+    let locked_p = asm.b_placeholder();
+
+    let busy_clrex_pos = asm.pos();
+    asm.patch_b_cond(busy_clrex_p, busy_clrex_pos)?;
+    asm.clrex();
+
+    let yield_pos = asm.pos();
+    asm.patch_b_cond(busy_p1, yield_pos)?;
+    asm.yield_insn();
+    asm.b_to(spin_pos)?;
+
+    let locked_pos = asm.pos();
+    asm.patch_b(locked_p, locked_pos)
+}
+
+/// Releases the per-channel lock at `[base_reg + 0]` with `stlr wzr` + `dmb ish`.
+fn emit_a64_chan_unlock(asm: &mut Arm64Asm, base_reg: u8) {
+    asm.stlr_w(XZR, base_reg);
+    asm.dmb_ish();
+}
+
+/// Invokes `SYS_futex(base_reg + seq_off, FUTEX_WAIT_PRIVATE = 128, expected_seq_reg, 0, 0, 0)`.
+fn emit_a64_chan_futex_wait(asm: &mut Arm64Asm, base_reg: u8, seq_off: u32, expected_seq_reg: u8) {
+    asm.add_imm(X0, base_reg, seq_off as u16);
+    asm.movz(X1, 128, 0); // FUTEX_WAIT_PRIVATE
+    asm.mov_w(X2, expected_seq_reg);
+    asm.movz(X3, 0, 0);
+    asm.movz(X4, 0, 0);
+    asm.movz(X5, 0, 0);
+    asm.movz(X8, SYS_FUTEX as u16, 0);
+    asm.svc0();
+}
+
+/// Invokes `SYS_futex(base_reg + seq_off, FUTEX_WAKE_PRIVATE = 129, wake_count, 0, 0, 0)`.
+fn emit_a64_chan_futex_wake(asm: &mut Arm64Asm, base_reg: u8, seq_off: u32, wake_count: u32) {
+    asm.add_imm(X0, base_reg, seq_off as u16);
+    asm.movz(X1, 129, 0); // FUTEX_WAKE_PRIVATE
+    asm.mov_imm64(X2, u64::from(wake_count));
+    asm.movz(X3, 0, 0);
+    asm.movz(X4, 0, 0);
+    asm.movz(X5, 0, 0);
+    asm.movz(X8, SYS_FUTEX as u16, 0);
+    asm.svc0();
+}
+
+/// If `fd_reg >= 0`, writes `1u64` to the bound `eventfd` OS descriptor via `SYS_write (64)`.
+fn emit_a64_chan_wakeup_eventfd(asm: &mut Arm64Asm, fd_reg: u8) -> Result<(), AotError> {
+    asm.cmp_imm(fd_reg, 0);
+    let skip_p = asm.b_cond_placeholder(CC_LT);
+    asm.movz(X9, 1, 0);
+    asm.str_x_uoff(X9, X28_META, SC_SCRATCH_IO_OFF as u32);
+    asm.mov_x(X0, fd_reg);
+    asm.addr_uoff(X1, X28_META, SC_SCRATCH_IO_OFF as u32);
+    asm.movz(X2, 8, 0);
+    asm.movz(X8, SYS_WRITE as u16, 0);
+    asm.svc0();
+    let skip_pos = asm.pos();
+    asm.patch_b_cond(skip_p, skip_pos)
+}
+
+/// Emits `ChanSend` (`is_blocking = true`) or `ChanTrySend` (`is_blocking = false`) inline,
+/// leaving status in `X0`.
+fn emit_a64_chan_send_or_trysend(
+    asm: &mut Arm64Asm,
+    chan: AotChanDecl,
+    is_blocking: bool,
+    val_home: ScHome,
+    src_region_slot: usize,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    if chan.kind == ChanKind::Scalar {
+        a64_load_home_gpr(asm, X16, val_home, spill_base);
+        asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    }
+    emit_a64_save_callee_to_x28(asm);
+    if chan.kind == ChanKind::Scalar {
+        asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG0_OFF);
+    }
+    emit_a64_chan_load_base(asm, X19, chan);
+
+    let retry_pos = asm.pos();
+    emit_a64_chan_lock(asm, X19)?;
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_CLOSED);
+    let closed_p = asm.cbnz_w_placeholder(X9);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+    asm.ldr_w_uoff(X10, X19, A64_CHAN_OFF_CAP);
+    asm.cmp_w(X9, X10);
+    let has_space_p = asm.b_cond_placeholder(CC_LO);
+
+    // Full path
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+    if is_blocking {
+        asm.ldr_w_uoff(X21, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+        emit_a64_chan_unlock(asm, X19);
+        emit_a64_chan_futex_wait(asm, X19, A64_CHAN_OFF_NOT_FULL_SEQ, X21);
+        asm.b_to(retry_pos)?;
+    } else {
+        emit_a64_chan_unlock(asm, X19);
+        asm.mov_imm64(X0, (-11_i64).cast_unsigned());
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    let has_space_pos = asm.pos();
+    asm.patch_b_cond(has_space_p, has_space_pos)?;
+
+    // X9 = tail; X11 = chan_base + 64 + tail * 32
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_TAIL);
+    asm.add_imm(X11, X19, 64);
+    asm.add_x_lsl(X11, X11, X9, 5);
+    match chan.kind {
+        ChanKind::Scalar => {
+            asm.str_x_uoff(X20, X11, 0);
+            asm.str_x_uoff(XZR, X11, 8);
+            asm.str_x_uoff(XZR, X11, 16);
+        }
+        ChanKind::Region => {
+            let off_base = sc_region_off(src_region_slot, 0) as u32;
+            let off_len = sc_region_off(src_region_slot, 8) as u32;
+            let off_cap = sc_region_off(src_region_slot, 16) as u32;
+            asm.ldr_x_uoff(X10, X28_META, off_base);
+            asm.ldr_x_uoff(X12, X28_META, off_len);
+            asm.ldr_x_uoff(X13, X28_META, off_cap);
+            asm.str_x_uoff(X10, X11, 0);
+            asm.str_x_uoff(X12, X11, 8);
+            asm.str_x_uoff(X13, X11, 16);
+            asm.str_x_uoff(XZR, X28_META, off_base);
+            asm.str_x_uoff(XZR, X28_META, off_len);
+            asm.str_x_uoff(XZR, X28_META, off_cap);
+        }
+    }
+
+    // tail = (tail + 1 == cap) ? 0 : tail + 1; count += 1; not_empty_seq += 1
+    asm.add_w_imm(X9, X9, 1);
+    asm.ldr_w_uoff(X10, X19, A64_CHAN_OFF_CAP);
+    asm.cmp_w(X9, X10);
+    asm.csel_w(X9, XZR, X9, CC_EQ);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_TAIL);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+    asm.add_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+    asm.add_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+
+    // Signal bound eventfd while still holding the channel lock.
+    asm.ldrsw_uoff(X21, X19, A64_CHAN_OFF_WAKEUP_FD);
+    emit_a64_chan_wakeup_eventfd(asm, X21)?;
+    emit_a64_chan_unlock(asm, X19);
+    emit_a64_chan_futex_wake(asm, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ, 1);
+    asm.movz(X0, 0, 0);
+    done_patches.push((asm.b_placeholder(), false));
+
+    let closed_pos = asm.pos();
+    asm.patch_b_cond(closed_p, closed_pos)?;
+    emit_a64_chan_unlock(asm, X19);
+    if is_blocking && chan.kind == ChanKind::Region {
+        let off_base = sc_region_off(src_region_slot, 0) as u32;
+        let off_len = sc_region_off(src_region_slot, 8) as u32;
+        let off_cap = sc_region_off(src_region_slot, 16) as u32;
+        asm.ldr_x_uoff(X1, X28_META, off_cap);
+        let skip_unmap_p = asm.cbz_placeholder(X1);
+        asm.ldr_x_uoff(X0, X28_META, off_base);
+        asm.sys_munmap_x0_x1();
+        let skip_unmap_pos = asm.pos();
+        asm.patch_b_cond(skip_unmap_p, skip_unmap_pos)?;
+        asm.str_x_uoff(XZR, X28_META, off_base);
+        asm.str_x_uoff(XZR, X28_META, off_len);
+        asm.str_x_uoff(XZR, X28_META, off_cap);
+    }
+    asm.mov_imm64(X0, (-32_i64).cast_unsigned());
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Shared out-of-line stub for `ChanSend` / `ChanTrySend` on `ChanKind::Region` channels.
+/// Calling convention: `X0 = chan.byte_offset`, `X1 = slot_off`, returns `X0`.
+fn emit_a64_chan_send_region_stub(asm: &mut Arm64Asm, is_blocking: bool) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+    asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
+    asm.add_x(X19, X19, X0); // chan_base
+    asm.add_x(X20, X28_META, X1); // &region_desc
+
+    let retry_pos = asm.pos();
+    emit_a64_chan_lock(asm, X19)?;
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_CLOSED);
+    let closed_p = asm.cbnz_w_placeholder(X9);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+    asm.ldr_w_uoff(X10, X19, A64_CHAN_OFF_CAP);
+    asm.cmp_w(X9, X10);
+    let has_space_p = asm.b_cond_placeholder(CC_LO);
+
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+    if is_blocking {
+        asm.ldr_w_uoff(X21, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+        emit_a64_chan_unlock(asm, X19);
+        emit_a64_chan_futex_wait(asm, X19, A64_CHAN_OFF_NOT_FULL_SEQ, X21);
+        asm.b_to(retry_pos)?;
+    } else {
+        emit_a64_chan_unlock(asm, X19);
+        asm.mov_imm64(X0, (-11_i64).cast_unsigned());
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    let has_space_pos = asm.pos();
+    asm.patch_b_cond(has_space_p, has_space_pos)?;
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_TAIL);
+    asm.add_imm(X11, X19, 64);
+    asm.add_x_lsl(X11, X11, X9, 5);
+    asm.ldr_x_uoff(X10, X20, 0);
+    asm.ldr_x_uoff(X12, X20, 8);
+    asm.ldr_x_uoff(X13, X20, 16);
+    asm.str_x_uoff(X10, X11, 0);
+    asm.str_x_uoff(X12, X11, 8);
+    asm.str_x_uoff(X13, X11, 16);
+    asm.str_x_uoff(XZR, X20, 0);
+    asm.str_x_uoff(XZR, X20, 8);
+    asm.str_x_uoff(XZR, X20, 16);
+
+    asm.add_w_imm(X9, X9, 1);
+    asm.ldr_w_uoff(X10, X19, A64_CHAN_OFF_CAP);
+    asm.cmp_w(X9, X10);
+    asm.csel_w(X9, XZR, X9, CC_EQ);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_TAIL);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+    asm.add_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+    asm.add_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+
+    asm.ldrsw_uoff(X21, X19, A64_CHAN_OFF_WAKEUP_FD);
+    emit_a64_chan_wakeup_eventfd(asm, X21)?;
+    emit_a64_chan_unlock(asm, X19);
+    emit_a64_chan_futex_wake(asm, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ, 1);
+    asm.movz(X0, 0, 0);
+    done_patches.push((asm.b_placeholder(), false));
+
+    let closed_pos = asm.pos();
+    asm.patch_b_cond(closed_p, closed_pos)?;
+    emit_a64_chan_unlock(asm, X19);
+    if is_blocking {
+        asm.ldr_x_uoff(X1, X20, 16);
+        let skip_unmap_p = asm.cbz_placeholder(X1);
+        asm.ldr_x_uoff(X0, X20, 0);
+        asm.sys_munmap_x0_x1();
+        let skip_unmap_pos = asm.pos();
+        asm.patch_b_cond(skip_unmap_p, skip_unmap_pos)?;
+        asm.str_x_uoff(XZR, X20, 0);
+        asm.str_x_uoff(XZR, X20, 8);
+        asm.str_x_uoff(XZR, X20, 16);
+    }
+    asm.mov_imm64(X0, (-32_i64).cast_unsigned());
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    asm.ret();
+    Ok(())
+}
+
+/// Emits `ChanRecv` (`is_blocking = true`) or `ChanTryRecv` (`is_blocking = false`) inline,
+/// leaving status in `X0`.
+fn emit_a64_chan_recv_or_tryrecv(
+    asm: &mut Arm64Asm,
+    chan: AotChanDecl,
+    is_blocking: bool,
+    dst_region_slot: usize,
+) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+    emit_a64_chan_load_base(asm, X19, chan);
+
+    let retry_pos = asm.pos();
+    emit_a64_chan_lock(asm, X19)?;
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+    let has_item_p = asm.cbnz_w_placeholder(X9);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_CLOSED);
+    let closed_empty_p = asm.cbnz_w_placeholder(X9);
+
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+    if is_blocking {
+        asm.ldr_w_uoff(X21, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+        emit_a64_chan_unlock(asm, X19);
+        emit_a64_chan_futex_wait(asm, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ, X21);
+        asm.b_to(retry_pos)?;
+    } else {
+        emit_a64_chan_unlock(asm, X19);
+        match chan.kind {
+            ChanKind::Scalar => asm.str_x_uoff(XZR, X28_META, A64_LAST_CHAN_VAL_OFF),
+            ChanKind::Region => {
+                asm.str_x_uoff(XZR, X28_META, sc_region_off(dst_region_slot, 0) as u32);
+                asm.str_x_uoff(XZR, X28_META, sc_region_off(dst_region_slot, 8) as u32);
+                asm.str_x_uoff(XZR, X28_META, sc_region_off(dst_region_slot, 16) as u32);
+            }
+        }
+        asm.mov_imm64(X0, (-11_i64).cast_unsigned());
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    let closed_empty_pos = asm.pos();
+    asm.patch_b_cond(closed_empty_p, closed_empty_pos)?;
+    emit_a64_chan_unlock(asm, X19);
+    match chan.kind {
+        ChanKind::Scalar => asm.str_x_uoff(XZR, X28_META, A64_LAST_CHAN_VAL_OFF),
+        ChanKind::Region => {
+            asm.str_x_uoff(XZR, X28_META, sc_region_off(dst_region_slot, 0) as u32);
+            asm.str_x_uoff(XZR, X28_META, sc_region_off(dst_region_slot, 8) as u32);
+            asm.str_x_uoff(XZR, X28_META, sc_region_off(dst_region_slot, 16) as u32);
+        }
+    }
+    asm.movz(X0, 0, 0);
+    done_patches.push((asm.b_placeholder(), false));
+
+    let has_item_pos = asm.pos();
+    asm.patch_b_cond(has_item_p, has_item_pos)?;
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_HEAD);
+    asm.add_imm(X11, X19, 64);
+    asm.add_x_lsl(X11, X11, X9, 5);
+    match chan.kind {
+        ChanKind::Scalar => {
+            asm.ldr_x_uoff(X10, X11, 0);
+            asm.str_x_uoff(X10, X28_META, A64_LAST_CHAN_VAL_OFF);
+        }
+        ChanKind::Region => {
+            asm.ldr_x_uoff(X10, X11, 0);
+            asm.ldr_x_uoff(X12, X11, 8);
+            asm.ldr_x_uoff(X13, X11, 16);
+            asm.str_x_uoff(X10, X28_META, sc_region_off(dst_region_slot, 0) as u32);
+            asm.str_x_uoff(X12, X28_META, sc_region_off(dst_region_slot, 8) as u32);
+            asm.str_x_uoff(X13, X28_META, sc_region_off(dst_region_slot, 16) as u32);
+        }
+    }
+
+    asm.add_w_imm(X9, X9, 1);
+    asm.ldr_w_uoff(X10, X19, A64_CHAN_OFF_CAP);
+    asm.cmp_w(X9, X10);
+    asm.csel_w(X9, XZR, X9, CC_EQ);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_HEAD);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+    asm.sub_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+    asm.add_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+
+    emit_a64_chan_unlock(asm, X19);
+    emit_a64_chan_futex_wake(asm, X19, A64_CHAN_OFF_NOT_FULL_SEQ, 1);
+    asm.movz(X0, 1, 0);
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Shared out-of-line stub for `ChanRecv` / `ChanTryRecv` on `ChanKind::Region` channels.
+/// Calling convention: `X0 = chan.byte_offset`, `X1 = slot_off`, returns `X0`.
+fn emit_a64_chan_recv_region_stub(asm: &mut Arm64Asm, is_blocking: bool) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+    asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
+    asm.add_x(X19, X19, X0); // chan_base
+    asm.add_x(X20, X28_META, X1); // &dst_desc
+
+    let retry_pos = asm.pos();
+    emit_a64_chan_lock(asm, X19)?;
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+    let has_item_p = asm.cbnz_w_placeholder(X9);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_CLOSED);
+    let closed_empty_p = asm.cbnz_w_placeholder(X9);
+
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+    if is_blocking {
+        asm.ldr_w_uoff(X21, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+        emit_a64_chan_unlock(asm, X19);
+        emit_a64_chan_futex_wait(asm, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ, X21);
+        asm.b_to(retry_pos)?;
+    } else {
+        emit_a64_chan_unlock(asm, X19);
+        asm.str_x_uoff(XZR, X20, 0);
+        asm.str_x_uoff(XZR, X20, 8);
+        asm.str_x_uoff(XZR, X20, 16);
+        asm.mov_imm64(X0, (-11_i64).cast_unsigned());
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    let closed_empty_pos = asm.pos();
+    asm.patch_b_cond(closed_empty_p, closed_empty_pos)?;
+    emit_a64_chan_unlock(asm, X19);
+    asm.str_x_uoff(XZR, X20, 0);
+    asm.str_x_uoff(XZR, X20, 8);
+    asm.str_x_uoff(XZR, X20, 16);
+    asm.movz(X0, 0, 0);
+    done_patches.push((asm.b_placeholder(), false));
+
+    let has_item_pos = asm.pos();
+    asm.patch_b_cond(has_item_p, has_item_pos)?;
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_HEAD);
+    asm.add_imm(X11, X19, 64);
+    asm.add_x_lsl(X11, X11, X9, 5);
+    asm.ldr_x_uoff(X10, X11, 0);
+    asm.ldr_x_uoff(X12, X11, 8);
+    asm.ldr_x_uoff(X13, X11, 16);
+    asm.str_x_uoff(X10, X20, 0);
+    asm.str_x_uoff(X12, X20, 8);
+    asm.str_x_uoff(X13, X20, 16);
+
+    asm.add_w_imm(X9, X9, 1);
+    asm.ldr_w_uoff(X10, X19, A64_CHAN_OFF_CAP);
+    asm.cmp_w(X9, X10);
+    asm.csel_w(X9, XZR, X9, CC_EQ);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_HEAD);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+    asm.sub_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_COUNT);
+
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+    asm.add_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+
+    emit_a64_chan_unlock(asm, X19);
+    emit_a64_chan_futex_wake(asm, X19, A64_CHAN_OFF_NOT_FULL_SEQ, 1);
+    asm.movz(X0, 1, 0);
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    asm.ret();
+    Ok(())
+}
+
+/// Shared body for `ChanClose` (`X0 = chan.byte_offset`, returns `X0 = 0`).
+fn emit_a64_chan_close_body(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+    asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
+    asm.add_x(X19, X19, X0);
+    emit_a64_chan_lock(asm, X19)?;
+    asm.movz(X9, 1, 0);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_CLOSED);
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+    asm.add_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+    asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+    asm.add_w_imm(X9, X9, 1);
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+    asm.ldrsw_uoff(X21, X19, A64_CHAN_OFF_WAKEUP_FD);
+    emit_a64_chan_wakeup_eventfd(asm, X21)?;
+    emit_a64_chan_unlock(asm, X19);
+    emit_a64_chan_futex_wake(asm, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ, i32::MAX as u32);
+    emit_a64_chan_futex_wake(asm, X19, A64_CHAN_OFF_NOT_FULL_SEQ, i32::MAX as u32);
+    asm.movz(X0, 0, 0);
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysEventfd(initval, flags)` via `SYS_eventfd2 (19)` with VFD allocation.
+fn emit_a64_sys_eventfd(
+    asm: &mut Arm64Asm,
+    initval_home: ScHome,
+    flags_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, initval_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X16, flags_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut emfile_patches: Vec<(usize, bool)> = Vec::new();
+
+    // 1. Validate 0 <= initval <= u32::MAX.
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG0_OFF);
+    asm.lsr_imm(X9, X20, 32);
+    einval_patches.push((asm.cbnz_placeholder(X9), true));
+
+    // 2. Validate flags subset of ALLOWED_EVENTFD_FLAGS.
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG1_OFF);
+    asm.mov_imm64(X9, (!ALLOWED_EVENTFD_FLAGS).cast_unsigned());
+    asm.tst_x(X22, X9);
+    einval_patches.push((asm.b_cond_placeholder(CC_NE), true));
+
+    // 3. Claim VFD slot in X24.
+    emit_a64_vfd_alloc_slot_x24(asm, &mut emfile_patches)?;
+
+    // 4. SYS_eventfd2(initval, flags | EFD_CLOEXEC).
+    asm.mov_x(X0, X20);
+    asm.mov_imm64(X9, SYS_EFD_CLOEXEC.cast_unsigned());
+    asm.orr_x(X1, X22, X9);
+    asm.movz(X8, SYS_EVENTFD2 as u16, 0);
+    asm.svc0();
+
+    let mut release_fail_patches: Vec<(usize, bool)> = Vec::new();
+    asm.cmp_imm(X0, 0);
+    release_fail_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    emit_a64_relocate_os_fd_ge3(asm, &mut release_fail_patches)?;
+
+    asm.movz(
+        X9,
+        (A64_VFD_KIND_EVENTFD | A64_VFD_CAN_READ | A64_VFD_CAN_WRITE) as u16,
+        0,
+    );
+    emit_a64_vfd_publish_x24(asm, X0, X9);
+    asm.mov_x(X0, X24);
+    let mut done_patches = vec![(asm.b_placeholder(), false)];
+
+    let release_fail_pos = asm.pos();
+    a64_patch_branch_list(asm, &release_fail_patches, release_fail_pos)?;
+    emit_a64_vfd_release_x24(asm);
+    done_patches.push((asm.b_placeholder(), false));
+
+    emit_a64_error_stubs(
+        asm,
+        &[(&einval_patches, -22), (&emfile_patches, -24)],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Shared body for `ChanBindEventfd(chan, evfd)`.
+/// Expects `[X28_META + A64_SYS_ARG0_OFF] = evfd`, `[X28_META + A64_SYS_ARG1_OFF] = chan.byte_offset`.
+fn emit_a64_chan_bind_eventfd_body(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    asm.ldr_x_uoff(X22, X28_META, A64_SYS_ARG0_OFF); // evfd
+    asm.cmn_imm(X22, 1); // evfd == -1 (unbind)
+    let check_vfd_p = asm.b_cond_placeholder(CC_NE);
+
+    asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
+    asm.ldr_x_uoff(X9, X28_META, A64_SYS_ARG1_OFF);
+    asm.add_x(X19, X19, X9);
+    emit_a64_chan_lock(asm, X19)?;
+    asm.movn(X9, 0, 0); // -1
+    asm.str_w_uoff(X9, X19, A64_CHAN_OFF_WAKEUP_FD);
+    emit_a64_chan_unlock(asm, X19);
+    asm.movz(X0, 0, 0);
+    done_patches.push((asm.b_placeholder(), false));
+
+    let check_vfd_pos = asm.pos();
+    asm.patch_b_cond(check_vfd_p, check_vfd_pos)?;
+    asm.cmp_imm(X22, 0);
+    ebadf_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    asm.cmp_imm(X22, 2);
+    einval_patches.push((asm.b_cond_placeholder(CC_LS), true));
+
+    if !has_vfd_table {
+        ebadf_patches.push((asm.b_placeholder(), false));
+    } else {
+        asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
+        ebadf_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+        // Lock channel BEFORE acquiring VFD slot with 64-bit `ldar` so concurrent SysClose(evfd)
+        // cannot leave a stale closed OS fd stored in CHAN_OFF_WAKEUP_FD.
+        asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
+        asm.ldr_x_uoff(X9, X28_META, A64_SYS_ARG1_OFF);
+        asm.add_x(X19, X19, X9);
+        emit_a64_chan_lock(asm, X19)?;
+
+        asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+        asm.add_x_lsl(X10, X10, X22, 3);
+        asm.ldar_x(X9, X10); // atomic 64-bit acquire load: w9 = os_fd, high32 = tag_flags
+        asm.asr_imm(X11, X9, 32); // signed tag_flags
+        asm.cmp_imm(X11, 0);
+        let unlock_ebadf_p = asm.b_cond_placeholder(CC_LE);
+        asm.and_w_low_bits(X12, X11, 4);
+        asm.cmp_w_imm(X12, A64_VFD_KIND_EVENTFD as u16);
+        let unlock_einval_p = asm.b_cond_placeholder(CC_NE);
+
+        asm.str_w_uoff(X9, X19, A64_CHAN_OFF_WAKEUP_FD);
+        emit_a64_chan_unlock(asm, X19);
+        asm.movz(X0, 0, 0);
+        done_patches.push((asm.b_placeholder(), false));
+
+        let unlock_ebadf_pos = asm.pos();
+        asm.patch_b_cond(unlock_ebadf_p, unlock_ebadf_pos)?;
+        emit_a64_chan_unlock(asm, X19);
+        ebadf_patches.push((asm.b_placeholder(), false));
+
+        let unlock_einval_pos = asm.pos();
+        asm.patch_b_cond(unlock_einval_p, unlock_einval_pos)?;
+        emit_a64_chan_unlock(asm, X19);
+        einval_patches.push((asm.b_placeholder(), false));
+    }
+
+    emit_a64_error_stubs(
+        asm,
+        &[(&ebadf_patches, -9), (&einval_patches, -22)],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `SysCpuCount` via `SYS_sched_getaffinity (123)` into `[X28_META + A64_SYS_STRUCT_OFF..+128)`,
+/// counting set CPU bits and clamping the result to `>= 1`.
+fn emit_a64_sys_cpu_count(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    emit_a64_save_callee_to_x28(asm);
+
+    // Zero 128 bytes (16 qwords).
+    asm.addr_uoff(X9, X28_META, A64_SYS_STRUCT_OFF);
+    asm.movz(X10, 16, 0);
+    let zloop = asm.pos();
+    asm.str_xzr_post8(X9);
+    asm.sub_imm(X10, X10, 1);
+    let zp = asm.cbnz_placeholder(X10);
+    asm.patch_b_cond(zp, zloop)?;
+
+    // SYS_sched_getaffinity(0, 128, &buf)
+    asm.movz(X0, 0, 0);
+    asm.movz(X1, 128, 0);
+    asm.addr_uoff(X2, X28_META, A64_SYS_STRUCT_OFF);
+    asm.movz(X8, SYS_SCHED_GETAFFINITY as u16, 0);
+    asm.svc0();
+
+    asm.cmp_imm(X0, 0);
+    let fallback_p = asm.b_cond_placeholder(CC_LE);
+
+    asm.addr_uoff(X9, X28_META, A64_SYS_STRUCT_OFF);
+    asm.movz(X0, 0, 0); // total count
+    asm.movz(X10, 16, 0); // qword counter
+    let qloop = asm.pos();
+    asm.ldr_x_uoff(X11, X9, 0);
+    let bloop = asm.pos();
+    let next_q_p = asm.cbz_placeholder(X11);
+    asm.sub_imm(X12, X11, 1);
+    asm.and_x(X11, X11, X12);
+    asm.add_imm(X0, X0, 1);
+    asm.b_to(bloop)?;
+
+    let next_q_pos = asm.pos();
+    asm.patch_b_cond(next_q_p, next_q_pos)?;
+    asm.add_imm(X9, X9, 8);
+    asm.sub_imm(X10, X10, 1);
+    let qp = asm.cbnz_placeholder(X10);
+    asm.patch_b_cond(qp, qloop)?;
+
+    // Clamp >= 1
+    asm.movz(X9, 1, 0);
+    asm.cmp_imm(X0, 1);
+    asm.csel_x(X0, X9, X0, CC_LT);
+    let done_p = asm.b_placeholder();
+
+    let fallback_pos = asm.pos();
+    asm.patch_b_cond(fallback_p, fallback_pos)?;
+    asm.movz(X0, 1, 0);
+
+    let done_pos = asm.pos();
+    asm.patch_b(done_p, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits the shared child-thread entry trampoline jumped to by `SYS_clone (220)` when `X0 == 0`.
+/// Expects a 64-byte startup frame at `[sp..sp+64)`:
+/// `[0] func_entry_addr`, `[8] task_slot_ptr`, `[16] worker_x28_base`, `[24] is_void_flag`,
+/// `[32..64) arg0..arg3`.
+fn emit_a64_worker_trampoline(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    asm.ldr_x_uoff(X28_META, SP, 16);
+    asm.ldr_x_uoff(X19, SP, 8); // task_slot_ptr
+    asm.ldr_x_uoff(X20, SP, 24); // is_void_flag
+
+    // Atomically publish `(Spawning | gen) -> (Running | gen)` via 64-bit `ldaxr`/`stlxr` CAS.
+    asm.ldr_x_uoff(X9, X28_META, A64_TASK_SELF_OFF);
+    asm.lsr_imm(X9, X9, 16); // gen
+    asm.lsl_imm(X9, X9, 32); // gen << 32
+    asm.orr_x_imm_bit(X10, X9, 0); // gen<<32 | 1 (Running)
+    asm.movz(X11, A64_TASK_STATE_SPAWNING as u16, 0);
+    asm.orr_x(X9, X9, X11); // expected: gen<<32 | 3 (Spawning)
+
+    let cas_loop = asm.pos();
+    asm.ldaxr_x(X12, X19);
+    asm.cmp_x(X12, X9);
+    let cas_skip_p = asm.b_cond_placeholder(CC_NE);
+    asm.stlxr_x(X13, X10, X19);
+    let cas_retry_p = asm.cbnz_w_placeholder(X13);
+    asm.patch_b_cond(cas_retry_p, cas_loop)?;
+    let cas_done_p = asm.b_placeholder();
+
+    let cas_skip_pos = asm.pos();
+    asm.patch_b_cond(cas_skip_p, cas_skip_pos)?;
+    asm.clrex();
+
+    let cas_done_pos = asm.pos();
+    asm.patch_b(cas_done_p, cas_done_pos)?;
+
+    // Load target function pointer + arg0..arg3, pop 64-byte frame, initialize `X27_BUDGET`, and call.
+    asm.ldr_x_uoff(X16, SP, 0);
+    asm.ldr_x_uoff(X0, SP, 32);
+    asm.ldr_x_uoff(X1, SP, 40);
+    asm.ldr_x_uoff(X2, SP, 48);
+    asm.ldr_x_uoff(X3, SP, 56);
+    asm.add_sp(64); // 16-byte aligned stack_top
+    asm.movz(X29_FP, 0, 0);
+    let init_budget = (u64::from(MAX_CALL_DEPTH) << 22) | u64::from(MAX_STACK_UNITS);
+    asm.mov_imm64(X27_BUDGET, init_budget);
+    asm.blr(X16);
+
+    // Normalize void worker return value to 0 and store `ret_val` at `[X19 + A64_TASK_OFF_RET_VAL]`.
+    asm.cmp_imm(X20, 0);
+    asm.csel_x(X0, XZR, X0, CC_NE);
+    asm.str_x_uoff(X0, X19, A64_TASK_OFF_RET_VAL);
+
+    // Unmap any un-dropped worker-local Owned regions in `[X28_META + 0..2048)` before exit.
+    asm.mov_x(X21, X28_META);
+    asm.addr_uoff(X22, X28_META, 2048);
+    let uloop = asm.pos();
+    asm.cmp_x(X21, X22);
+    let udone_p = asm.b_cond_placeholder(CC_HS);
+    asm.ldr_x_uoff(X1, X21, 16); // cap_bytes
+    let skip1_p = asm.cbz_placeholder(X1);
+    asm.ldr_x_uoff(X0, X21, 0); // base_ptr
+    let skip2_p = asm.cbz_placeholder(X0);
+    asm.sys_munmap_x0_x1();
+    let unext_pos = asm.pos();
+    asm.patch_b_cond(skip1_p, unext_pos)?;
+    asm.patch_b_cond(skip2_p, unext_pos)?;
+    asm.add_imm(X21, X21, 32);
+    asm.b_to(uloop)?;
+
+    let udone_pos = asm.pos();
+    asm.patch_b_cond(udone_p, udone_pos)?;
+    // Publish `ret_val` before single-thread `SYS_exit(0)` triggers `CLONE_CHILD_CLEARTID` + `FUTEX_WAKE`.
+    asm.dmb_ish();
+    asm.sys_exit_thread(0);
+    Ok(())
+}
+
+/// Emits `TaskSpawn(target_func_id, arg0..arg3)` using Linux `AArch64` `SYS_clone (220)`
+/// with `(flags, child_sp, ptid, tls = 0, ctid)` argument order and weak-memory-safe `TaskSlot` CAS.
+fn emit_a64_task_spawn(
+    asm: &mut Arm64Asm,
+    target_func_id: usize,
+    is_void_return: bool,
+    arg_homes: &[Option<ScHome>; 4],
+    task_table_offset: u64,
+    spill_base: u32,
+    patches: &mut A64PatchLists,
+) -> Result<(), AotError> {
+    for (i, opt_home) in arg_homes.iter().enumerate() {
+        if let Some(h) = *opt_home {
+            a64_load_home_gpr(asm, X16, h, spill_base);
+        } else {
+            asm.movz(X16, 0, 0);
+        }
+        asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF + (i as u32) * 8);
+    }
+
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut eagain_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    // 1. Scan 64 TaskSlots and atomically claim a free slot (`state: 0 -> 3` Spawning) via `ldaxr`/`stlxr`.
+    asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
+    if task_table_offset > 0 {
+        asm.mov_imm64(X9, task_table_offset);
+        asm.add_x(X19, X19, X9);
+    }
+    asm.movz(X20, 0, 0); // slot_idx
+    asm.movz(X11, A64_TASK_STATE_SPAWNING as u16, 0);
+
+    let claim_loop = asm.pos();
+    asm.ldar_w(X9, X19);
+    let next_p1 = asm.cbnz_w_placeholder(X9);
+    asm.ldaxr_w(X9, X19);
+    let next_clrex_p = asm.cbnz_w_placeholder(X9);
+    asm.stlxr_w(X12, X11, X19);
+    let retry_p = asm.cbnz_w_placeholder(X12);
+    asm.patch_b_cond(retry_p, claim_loop)?;
+    let claimed_p = asm.b_placeholder();
+
+    let next_clrex_pos = asm.pos();
+    asm.patch_b_cond(next_clrex_p, next_clrex_pos)?;
+    asm.clrex();
+
+    let next_pos = asm.pos();
+    asm.patch_b_cond(next_p1, next_pos)?;
+    asm.add_imm(X19, X19, A64_TASK_SLOT_BYTES as u16);
+    asm.add_imm(X20, X20, 1);
+    asm.cmp_imm(X20, MAX_LIVE_TASKS as u16);
+    asm.b_cond_to(CC_LO, claim_loop)?;
+    eagain_patches.push((asm.b_placeholder(), false));
+
+    let claimed_pos = asm.pos();
+    asm.patch_b(claimed_p, claimed_pos)?;
+
+    // Zero `slot.kernel_tid` while in Spawning (3) before `SYS_clone` sets it via `CLONE_PARENT_SETTID`.
+    asm.str_w_uoff(XZR, X19, A64_TASK_OFF_KERNEL_TID);
+
+    // 2. Compute generation-tagged handle `(gen << 16) | (slot_idx + 1)` in `X21`.
+    asm.ldr_w_uoff(X21, X19, A64_TASK_OFF_GEN);
+    asm.lsl_imm(X21, X21, 16);
+    asm.add_imm(X9, X20, 1);
+    asm.orr_x(X21, X21, X9);
+
+    // 3. Map private guarded worker stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` page.
+    let stack_total_bytes = u64::from(MAX_STACK_UNITS)
+        .saturating_mul(8)
+        .saturating_add(4096);
+    asm.mov_imm64(X1, stack_total_bytes);
+    asm.sys_mmap_anon_x1();
+    asm.mov_x(X22, X0); // stack_mmap_base
+    asm.str_x_uoff(X22, X19, A64_TASK_OFF_STACK_BASE);
+    asm.mov_imm64(X9, stack_total_bytes);
+    asm.str_x_uoff(X9, X19, A64_TASK_OFF_STACK_LEN);
+    asm.mov_x(X0, X22);
+    asm.movz(X1, 4096, 0);
+    asm.movz(X2, 0, 0); // PROT_NONE
+    asm.movz(X8, SYS_MPROTECT as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4095);
+    asm.b_cond_insns(CC_LO, 4);
+    asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+    // 4. Map private 8192-byte `worker_x28` (zeroed `[0..2048)` regions + private scratch + path scratch).
+    asm.movz(X1, 8192, 0);
+    asm.sys_mmap_anon_x1();
+    asm.mov_x(X23, X0); // worker_x28_base
+    asm.str_x_uoff(X23, X19, A64_TASK_OFF_X28_BASE);
+    asm.movz(X9, 8192, 0);
+    asm.str_x_uoff(X9, X19, A64_TASK_OFF_X28_LEN);
+
+    // Populate shared pointers and `TaskSelf` handle in `worker_x28`.
+    asm.ldr_x_uoff(X9, X28_META, A64_SHARED_CONC_OFF);
+    asm.str_x_uoff(X9, X23, A64_SHARED_CONC_OFF);
+    asm.ldr_x_uoff(X9, X28_META, A64_VFD_BASE_OFF);
+    asm.str_x_uoff(X9, X23, A64_VFD_BASE_OFF);
+    asm.ldr_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
+    asm.str_x_uoff(X9, X23, SC_INIT_RSP_OFF as u32);
+    asm.str_x_uoff(X21, X23, A64_TASK_SELF_OFF);
+
+    // 5. Build 64-byte startup frame at `X1 = stack_mmap_base + stack_total_bytes - 64` (16-byte aligned).
+    asm.mov_imm64(X9, stack_total_bytes - 64);
+    asm.add_x(X24, X22, X9); // child_sp
+    let adrp_fn = asm.adrp_add_placeholder(X9);
+    patches.func_addr_patches.push((adrp_fn, target_func_id));
+    asm.str_x_uoff(X9, X24, 0); // func_entry_addr
+    asm.str_x_uoff(X19, X24, 8); // task_slot_ptr
+    asm.str_x_uoff(X23, X24, 16); // worker_x28_base
+    asm.movz(X9, u16::from(is_void_return), 0);
+    asm.str_x_uoff(X9, X24, 24); // is_void_flag
+    for i in 0..4u32 {
+        asm.ldr_x_uoff(X9, X28_META, A64_SYS_ARG0_OFF + i * 8);
+        asm.str_x_uoff(X9, X24, 32 + i * 8);
+    }
+
+    // Ensure startup frame and worker_x28 are visible to the child before `SYS_clone`.
+    asm.dmb_ish();
+
+    // 6. Linux AArch64 `SYS_clone(flags, child_sp, ptid, tls = 0, ctid)` (`w8 = 220`).
+    //    NOTE: On AArch64 (`CONFIG_CLONE_BACKWARDS`), `tls` is arg 4 (`X3`) and `ctid` is arg 5 (`X4`)!
+    asm.mov_imm64(X0, 0x0035_0F00);
+    asm.mov_x(X1, X24);
+    asm.add_imm(X2, X19, A64_TASK_OFF_KERNEL_TID as u16); // ptid
+    asm.movz(X3, 0, 0); // tls = 0
+    asm.mov_x(X4, X2); // ctid = &slot.kernel_tid
+    asm.movz(X8, SYS_CLONE as u16, 0);
+    asm.svc0();
+
+    // Child (`X0 == 0`) branches to shared worker trampoline.
+    let child_p = asm.cbz_placeholder(X0);
+    patches.worker_trampoline_patches.push(child_p);
+
+    // Clone error (`X0 < 0`) cleans up mappings and returns `-EAGAIN (-11)`.
+    asm.cmp_imm(X0, 0);
+    let clone_fail_p = asm.b_cond_placeholder(CC_LT);
+
+    // Parent success: atomically CAS `(Spawning | gen) -> (Running | gen)` via 64-bit `ldaxr`/`stlxr`.
+    asm.lsr_imm(X9, X21, 16);
+    asm.lsl_imm(X9, X9, 32);
+    asm.orr_x_imm_bit(X10, X9, 0); // desired: Running | gen
+    asm.movz(X11, A64_TASK_STATE_SPAWNING as u16, 0);
+    asm.orr_x(X9, X9, X11); // expected: Spawning | gen
+
+    let pcas_loop = asm.pos();
+    asm.ldaxr_x(X12, X19);
+    asm.cmp_x(X12, X9);
+    let pcas_skip_p = asm.b_cond_placeholder(CC_NE);
+    asm.stlxr_x(X13, X10, X19);
+    let pcas_retry_p = asm.cbnz_w_placeholder(X13);
+    asm.patch_b_cond(pcas_retry_p, pcas_loop)?;
+    let pcas_done_p = asm.b_placeholder();
+
+    let pcas_skip_pos = asm.pos();
+    asm.patch_b_cond(pcas_skip_p, pcas_skip_pos)?;
+    asm.clrex();
+
+    let pcas_done_pos = asm.pos();
+    asm.patch_b(pcas_done_p, pcas_done_pos)?;
+    asm.mov_x(X0, X21);
+    done_patches.push((asm.b_placeholder(), false));
+
+    // Clone failed: unmap worker_x28 + stack, release slot to Free (0).
+    let clone_fail_pos = asm.pos();
+    asm.patch_b_cond(clone_fail_p, clone_fail_pos)?;
+    asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_X28_BASE);
+    asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_X28_LEN);
+    asm.sys_munmap_x0_x1();
+    asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_STACK_BASE);
+    asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_STACK_LEN);
+    asm.sys_munmap_x0_x1();
+    asm.movz(X9, A64_TASK_STATE_FREE as u16, 0);
+    asm.stlr_w(X9, X19);
+    asm.dmb_ish();
+
+    let eagain_pos = asm.pos();
+    a64_patch_branch_list(asm, &eagain_patches, eagain_pos)?;
+    asm.mov_imm64(X0, (-11_i64).cast_unsigned());
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+/// Emits `TaskJoin(handle)` validating `(gen << 16) | slot`, checking self-join (`-35`),
+/// atomically transitioning `(Running, gen) -> (Joining, gen)` via 64-bit `ldaxr`/`stlxr`,
+/// waiting on `SYS_futex(FUTEX_WAIT = 0)` until kernel `CLONE_CHILD_CLEARTID` clears `kernel_tid == 0`,
+/// unmapping stack + `worker_x28`, incrementing `gen`, freeing slot via `stlr`, and returning `ret_val`.
+fn emit_a64_task_join(
+    asm: &mut Arm64Asm,
+    handle_home: ScHome,
+    task_table_offset: u64,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, handle_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+
+    emit_a64_save_callee_to_x28(asm);
+
+    let mut einval_patches: Vec<(usize, bool)> = Vec::new();
+    let mut edeadlk_patches: Vec<(usize, bool)> = Vec::new();
+    let mut esrch_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG0_OFF); // handle
+    asm.cmp_imm(X20, 0);
+    einval_patches.push((asm.b_cond_placeholder(CC_LE), true));
+
+    asm.lsr_imm(X9, X20, 48);
+    einval_patches.push((asm.cbnz_placeholder(X9), true));
+
+    asm.and_low_bits(X10, X20, 16); // slot = handle & 0xFFFF
+    asm.cmp_imm(X10, 1);
+    einval_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_imm(X10, MAX_LIVE_TASKS as u16);
+    einval_patches.push((asm.b_cond_placeholder(CC_HI), true));
+
+    asm.lsr_imm(X21, X20, 16); // expected_gen
+    einval_patches.push((asm.cbz_w_placeholder(X21), true));
+
+    // Self-join check -> -EDEADLK (-35).
+    asm.ldr_x_uoff(X9, X28_META, A64_TASK_SELF_OFF);
+    asm.cmp_x(X20, X9);
+    edeadlk_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+
+    // X19 = shared_conc + task_table_offset + (slot - 1) * 64.
+    asm.sub_imm(X10, X10, 1);
+    asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
+    if task_table_offset > 0 {
+        asm.mov_imm64(X9, task_table_offset);
+        asm.add_x(X19, X19, X9);
+    }
+    asm.add_x_lsl(X19, X19, X10, 6);
+
+    // Atomically verify `(Running | gen)` and transition to `(Joining | gen)` via 64-bit `ldaxr`/`stlxr`.
+    asm.lsl_imm(X9, X21, 32);
+    asm.orr_x_imm_bit(X10, X9, 1); // desired: (gen << 32) | 2 (Joining)
+    asm.orr_x_imm_bit(X9, X9, 0); // expected: (gen << 32) | 1 (Running)
+    let jcas_loop = asm.pos();
+    asm.ldaxr_x(X11, X19);
+    asm.cmp_x(X11, X9);
+    let esrch_clrex_p = asm.b_cond_placeholder(CC_NE);
+    asm.stlxr_x(X12, X10, X19);
+    let jcas_retry_p = asm.cbnz_w_placeholder(X12);
+    asm.patch_b_cond(jcas_retry_p, jcas_loop)?;
+    let joined_p = asm.b_placeholder();
+
+    let esrch_clrex_pos = asm.pos();
+    asm.patch_b_cond(esrch_clrex_p, esrch_clrex_pos)?;
+    asm.clrex();
+    esrch_patches.push((asm.b_placeholder(), false));
+
+    let joined_pos = asm.pos();
+    asm.patch_b(joined_p, joined_pos)?;
+
+    // Wait on `SYS_futex(&slot.kernel_tid, FUTEX_WAIT = 0, observed_tid, NULL)` until `kernel_tid == 0`.
+    asm.add_imm(X22, X19, A64_TASK_OFF_KERNEL_TID as u16);
+    let wait_tid_pos = asm.pos();
+    asm.ldar_w(X2, X22);
+    let tid_exited_p = asm.cbz_w_placeholder(X2);
+    asm.mov_x(X0, X22);
+    asm.movz(X1, 0, 0); // FUTEX_WAIT = 0 (shared bucket matching kernel clear_child_tid!)
+    asm.movz(X3, 0, 0);
+    asm.movz(X4, 0, 0);
+    asm.movz(X5, 0, 0);
+    asm.movz(X8, SYS_FUTEX as u16, 0);
+    asm.svc0();
+    asm.b_to(wait_tid_pos)?;
+
+    let tid_exited_pos = asm.pos();
+    asm.patch_b_cond(tid_exited_p, tid_exited_pos)?;
+    asm.dmb_ish();
+
+    // Child thread terminated; read `ret_val`, unmap stack + `worker_x28`, advance `gen`, free slot.
+    asm.ldr_x_uoff(X20, X19, A64_TASK_OFF_RET_VAL);
+    asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_STACK_BASE);
+    asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_STACK_LEN);
+    asm.sys_munmap_x0_x1();
+    asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_X28_BASE);
+    asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_X28_LEN);
+    asm.sys_munmap_x0_x1();
+
+    // Advance 32-bit generation (wrapping 0 -> 1) and publish `(Free | next_gen)` with `stlr`.
+    asm.add_w_imm(X21, X21, 1);
+    asm.movz(X9, 1, 0);
+    asm.cmp_w_imm(X21, 0);
+    asm.csel_w(X21, X9, X21, CC_EQ);
+    asm.lsl_imm(X9, X21, 32); // state = 0 in low 32, next_gen in high 32
+    asm.stlr_x(X9, X19);
+    asm.dmb_ish();
+
+    asm.mov_x(X0, X20);
+    done_patches.push((asm.b_placeholder(), false));
+
+    emit_a64_error_stubs(
+        asm,
+        &[
+            (&einval_patches, -22),
+            (&edeadlk_patches, -35),
+            (&esrch_patches, -3),
+        ],
+        &mut done_patches,
+    )?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)?;
+    emit_a64_restore_callee_from_x28(asm);
+    Ok(())
+}
+
+// =========================================================================
+// v0.9 Dynamic `ELF64` `CAP_FFI` (`FfiBuf`, `FfiCall`) & FFI Bridge Worker
+// =========================================================================
+
+struct A64ElfPhdrSpec {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+fn push_a64_elf64_phdr(buf: &mut Vec<u8>, spec: A64ElfPhdrSpec) {
+    buf.extend_from_slice(&spec.p_type.to_le_bytes());
+    buf.extend_from_slice(&spec.p_flags.to_le_bytes());
+    buf.extend_from_slice(&spec.p_offset.to_le_bytes());
+    buf.extend_from_slice(&spec.p_vaddr.to_le_bytes());
+    buf.extend_from_slice(&spec.p_vaddr.to_le_bytes());
+    buf.extend_from_slice(&spec.p_filesz.to_le_bytes());
+    buf.extend_from_slice(&spec.p_memsz.to_le_bytes());
+    buf.extend_from_slice(&spec.p_align.to_le_bytes());
+}
+
+fn push_a64_elf64_dyn(buf: &mut Vec<u8>, tag: u64, val: u64) {
+    buf.extend_from_slice(&tag.to_le_bytes());
+    buf.extend_from_slice(&val.to_le_bytes());
+}
+
+struct A64DynamicElfPrep {
+    phnum: u16,
+    interp_off: usize,
+    hash_off: usize,
+    dynsym_off: usize,
+    dynstr_off: usize,
+    dynstr_sz: usize,
+    rela_off: usize,
+    rela_count: usize,
+    prefix_filesz: usize,
+    text_file_offset: usize,
+    text_vaddr: u64,
+    lib_str_offs: Vec<u64>,
+    prefix_bytes: Vec<u8>,
+}
+
+/// Builds the read-only `PT_LOAD(R)` dynamic ELF64 prefix (`Ehdr` + `Phdrs` placeholder +
+/// `.interp = "/lib/ld-linux-aarch64.so.1\0"` + SysV `.hash` + `.dynsym` + `.dynstr` +
+/// `.rela.dyn` with `R_AARCH64_GLOB_DAT = 1025`) and computes the 4 KiB-aligned file offset
+/// and 64 KiB-congruent virtual address of the pure-code `PT_LOAD(RX)` `.text` segment.
+fn prepare_aarch64_dynamic_elf64_prefix(
+    ffi_meta: &FfiMetadata,
+    has_rodata: bool,
+) -> Result<A64DynamicElfPrep, AotError> {
+    // Phdrs: PT_PHDR, PT_INTERP, PT_LOAD(R hdr+dyn), PT_LOAD(RX text), [PT_LOAD(R rodata)],
+    //        PT_LOAD(RW .dynamic+.got), PT_DYNAMIC, PT_GNU_STACK
+    let phnum: u16 = if has_rodata { 8 } else { 7 };
+    let hdr_bytes = ELF_EHDR_SIZE.saturating_add(usize::from(phnum).saturating_mul(ELF_PHDR_SIZE));
+    let mut prefix = vec![0u8; hdr_bytes];
+
+    // 1. `.interp`
+    let interp_off = prefix.len();
+    prefix.extend_from_slice(A64_ELF_INTERP_PATH);
+
+    // 2. SysV `.hash` (4-byte aligned): nbucket=1, nchain=M+1, bucket[0]=0, chain[0..M+1]=0.
+    while (prefix.len() & 3) != 0 {
+        prefix.push(0);
+    }
+    let hash_off = prefix.len();
+    let import_count = ffi_meta.imports.len();
+    let nchain = u32::try_from(import_count.saturating_add(1))
+        .map_err(|_e| AotError::UnsupportedGraph("FFI import count exceeds u32"))?;
+    prefix.extend_from_slice(&1u32.to_le_bytes());
+    prefix.extend_from_slice(&nchain.to_le_bytes());
+    prefix.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..nchain {
+        prefix.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    // 3. `.dynstr`
+    let mut dynstr: Vec<u8> = Vec::with_capacity(256);
+    dynstr.push(0);
+    let mut lib_str_offs = Vec::with_capacity(ffi_meta.libs.len());
+    for lib in &ffi_meta.libs {
+        let off = u64::try_from(dynstr.len())
+            .map_err(|_e| AotError::UnsupportedGraph(".dynstr overflow"))?;
+        lib_str_offs.push(off);
+        dynstr.extend_from_slice(lib.as_bytes());
+        dynstr.push(0);
+    }
+    let mut sym_str_offs = Vec::with_capacity(import_count);
+    for imp in &ffi_meta.imports {
+        let off = u32::try_from(dynstr.len())
+            .map_err(|_e| AotError::UnsupportedGraph(".dynstr overflow"))?;
+        sym_str_offs.push(off);
+        dynstr.extend_from_slice(imp.sym.as_bytes());
+        dynstr.push(0);
+    }
+
+    // 4. `.dynsym` (8-byte aligned)
+    while (prefix.len() & 7) != 0 {
+        prefix.push(0);
+    }
+    let dynsym_off = prefix.len();
+    prefix.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+    for &st_name in &sym_str_offs {
+        prefix.extend_from_slice(&st_name.to_le_bytes());
+        prefix.push(0x12); // STB_GLOBAL | STT_FUNC
+        prefix.push(0x00); // STV_DEFAULT
+        prefix.extend_from_slice(&0u16.to_le_bytes()); // SHN_UNDEF
+        prefix.extend_from_slice(&0u64.to_le_bytes());
+        prefix.extend_from_slice(&0u64.to_le_bytes());
+    }
+
+    // 5. `.dynstr`
+    let dynstr_off = prefix.len();
+    let dynstr_sz = dynstr.len();
+    prefix.extend_from_slice(&dynstr);
+
+    // 6. `.rela.dyn` (8-byte aligned): M x Elf64_Rela with `R_AARCH64_GLOB_DAT = 1025`.
+    while (prefix.len() & 7) != 0 {
+        prefix.push(0);
+    }
+    let rela_off = prefix.len();
+    for k in 0..import_count {
+        let sym_idx = u64::try_from(k.saturating_add(1))
+            .map_err(|_e| AotError::UnsupportedGraph("FFI symbol index overflow"))?;
+        let r_info = (sym_idx << 32) | R_AARCH64_GLOB_DAT;
+        prefix.extend_from_slice(&0u64.to_le_bytes()); // r_offset (patched on finalize)
+        prefix.extend_from_slice(&r_info.to_le_bytes());
+        prefix.extend_from_slice(&0i64.to_le_bytes()); // r_addend = 0
+    }
+
+    let prefix_filesz = prefix.len();
+    let text_file_offset = usize::try_from(align_up_4096(prefix_filesz as u64))
+        .map_err(|_e| AotError::UnsupportedGraph("AArch64 dynamic text offset overflow"))?;
+    prefix.resize(text_file_offset, 0);
+    let text_vaddr = a64_next_seg_vaddr(
+        ELF_BASE_VADDR.saturating_add(prefix_filesz as u64),
+        text_file_offset as u64,
+    );
+
+    Ok(A64DynamicElfPrep {
+        phnum,
+        interp_off,
+        hash_off,
+        dynsym_off,
+        dynstr_off,
+        dynstr_sz,
+        rela_off,
+        rela_count: import_count,
+        prefix_filesz,
+        text_file_offset,
+        text_vaddr,
+        lib_str_offs,
+        prefix_bytes: prefix,
+    })
+}
+
+/// Appends the 64 KiB-congruent RW `.dynamic` + `.got` segment, patches `.rela.dyn` GOT offsets
+/// and `.text` `ADRP+ADD` GOT loads, and writes `Elf64_Ehdr` (`EM_AARCH64 = 183`) + dynamic `Phdr`s.
+fn finalize_aarch64_dynamic_elf64(
+    elf: &mut Vec<u8>,
+    prep: &A64DynamicElfPrep,
+    text_len: usize,
+    rodata_segment: Option<(u64, u64, u64)>,
+    got_patches: &[(usize, u16)],
+) -> Result<(), AotError> {
+    let prev_vaddr_end = if let Some((_, ro_vaddr, ro_len)) = rodata_segment {
+        ro_vaddr.saturating_add(ro_len)
+    } else {
+        prep.text_vaddr.saturating_add(text_len as u64)
+    };
+    let rw_file_offset = usize::try_from(align_up_4096(elf.len() as u64))
+        .map_err(|_e| AotError::UnsupportedGraph("AArch64 dynamic RW segment offset overflow"))?;
+    elf.resize(rw_file_offset, 0);
+    let rw_vaddr = a64_next_seg_vaddr(prev_vaddr_end, rw_file_offset as u64);
+
+    // 1. `.dynamic` table
+    let dyn_start = elf.len();
+    for &lib_off in &prep.lib_str_offs {
+        push_a64_elf64_dyn(elf, 1, lib_off); // DT_NEEDED
+    }
+    push_a64_elf64_dyn(elf, 4, ELF_BASE_VADDR.saturating_add(prep.hash_off as u64)); // DT_HASH
+    push_a64_elf64_dyn(
+        elf,
+        5,
+        ELF_BASE_VADDR.saturating_add(prep.dynstr_off as u64),
+    ); // DT_STRTAB
+    push_a64_elf64_dyn(
+        elf,
+        6,
+        ELF_BASE_VADDR.saturating_add(prep.dynsym_off as u64),
+    ); // DT_SYMTAB
+    push_a64_elf64_dyn(elf, 10, prep.dynstr_sz as u64); // DT_STRSZ
+    push_a64_elf64_dyn(elf, 11, 24); // DT_SYMENT
+    if prep.rela_count > 0 {
+        push_a64_elf64_dyn(elf, 7, ELF_BASE_VADDR.saturating_add(prep.rela_off as u64)); // DT_RELA
+        push_a64_elf64_dyn(elf, 8, (prep.rela_count.saturating_mul(24)) as u64); // DT_RELASZ
+        push_a64_elf64_dyn(elf, 9, 24); // DT_RELAENT
+    }
+    push_a64_elf64_dyn(elf, 0, 0); // DT_NULL
+    let dyn_bytes = elf.len().saturating_sub(dyn_start);
+
+    // 2. `.got` (`M * 8` zeroed bytes; populated by `ld-linux-aarch64.so.1` via `R_AARCH64_GLOB_DAT`)
+    let got_file_offset = elf.len();
+    let got_vaddr =
+        rw_vaddr.saturating_add((got_file_offset.saturating_sub(rw_file_offset)) as u64);
+    elf.resize(
+        got_file_offset.saturating_add(prep.rela_count.saturating_mul(8)),
+        0,
+    );
+    let rw_total_bytes = elf.len().saturating_sub(rw_file_offset);
+
+    // 3. Patch `.rela.dyn` `r_offset` entries with each `.got` slot's virtual address.
+    for k in 0..prep.rela_count {
+        let entry_off = prep.rela_off.saturating_add(k.saturating_mul(24));
+        let slot_vaddr = got_vaddr.saturating_add((k.saturating_mul(8)) as u64);
+        let dst = elf
+            .get_mut(entry_off..entry_off.saturating_add(8))
+            .ok_or(AotError::UnsupportedGraph(".rela.dyn patch out of bounds"))?;
+        dst.copy_from_slice(&slot_vaddr.to_le_bytes());
+    }
+
+    // 4. Patch all `ADRP+ADD` GOT address loads in `.text` against true virtual addresses.
+    for &(adrp_code_off, ffi_id) in got_patches {
+        let idx = usize::from(ffi_id);
+        if idx >= prep.rela_count {
+            return Err(AotError::UnsupportedGraph("GOT patch ffi_id out of range"));
+        }
+        let adrp_file_pos = prep.text_file_offset.saturating_add(adrp_code_off);
+        let pc_vaddr = prep.text_vaddr.saturating_add(adrp_code_off as u64);
+        let slot_vaddr = got_vaddr.saturating_add((idx.saturating_mul(8)) as u64);
+        patch_adrp_add_vaddr(elf, adrp_file_pos, pc_vaddr, slot_vaddr)?;
+    }
+
+    // 5. Write `Elf64_Ehdr` + dynamic `Elf64_Phdr`s into `elf[..hdr_len]`.
+    let hdr_len =
+        ELF_EHDR_SIZE.saturating_add(usize::from(prep.phnum).saturating_mul(ELF_PHDR_SIZE));
+    let mut hdr = Vec::with_capacity(hdr_len);
+    hdr.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    hdr.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    hdr.extend_from_slice(&183u16.to_le_bytes()); // EM_AARCH64 (183)
+    hdr.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    hdr.extend_from_slice(&prep.text_vaddr.to_le_bytes()); // e_entry
+    hdr.extend_from_slice(&(ELF_EHDR_SIZE as u64).to_le_bytes()); // e_phoff = 64
+    hdr.extend_from_slice(&0u64.to_le_bytes()); // e_shoff = 0
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // e_flags = 0
+    hdr.extend_from_slice(&(ELF_EHDR_SIZE as u16).to_le_bytes());
+    hdr.extend_from_slice(&(ELF_PHDR_SIZE as u16).to_le_bytes());
+    hdr.extend_from_slice(&prep.phnum.to_le_bytes());
+    hdr.extend_from_slice(&0u16.to_le_bytes());
+    hdr.extend_from_slice(&0u16.to_le_bytes());
+    hdr.extend_from_slice(&0u16.to_le_bytes());
+
+    let phdr_table_bytes = (usize::from(prep.phnum).saturating_mul(ELF_PHDR_SIZE)) as u64;
+    // Phdr 0: PT_PHDR (6)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 6,
+            p_flags: 4,
+            p_offset: ELF_EHDR_SIZE as u64,
+            p_vaddr: ELF_BASE_VADDR.saturating_add(ELF_EHDR_SIZE as u64),
+            p_filesz: phdr_table_bytes,
+            p_memsz: phdr_table_bytes,
+            p_align: 8,
+        },
+    );
+    // Phdr 1: PT_INTERP (3)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 3,
+            p_flags: 4,
+            p_offset: prep.interp_off as u64,
+            p_vaddr: ELF_BASE_VADDR.saturating_add(prep.interp_off as u64),
+            p_filesz: A64_ELF_INTERP_PATH.len() as u64,
+            p_memsz: A64_ELF_INTERP_PATH.len() as u64,
+            p_align: 1,
+        },
+    );
+    // Phdr 2: PT_LOAD R (headers + .interp + .hash + .dynsym + .dynstr + .rela.dyn)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 1,
+            p_flags: 4,
+            p_offset: 0,
+            p_vaddr: ELF_BASE_VADDR,
+            p_filesz: prep.prefix_filesz as u64,
+            p_memsz: prep.prefix_filesz as u64,
+            p_align: A64_ELF_PAGE_ALIGN,
+        },
+    );
+    // Phdr 3: PT_LOAD RX (pure 4-byte ARM64 `.text`)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 1,
+            p_flags: 5,
+            p_offset: prep.text_file_offset as u64,
+            p_vaddr: prep.text_vaddr,
+            p_filesz: text_len as u64,
+            p_memsz: text_len as u64,
+            p_align: A64_ELF_PAGE_ALIGN,
+        },
+    );
+    // Optional Phdr 4: PT_LOAD R (rodata: const_data + CallTable + BrTable + math constants)
+    if let Some((ro_off, ro_vaddr, ro_len)) = rodata_segment {
+        push_a64_elf64_phdr(
+            &mut hdr,
+            A64ElfPhdrSpec {
+                p_type: 1,
+                p_flags: 4,
+                p_offset: ro_off,
+                p_vaddr: ro_vaddr,
+                p_filesz: ro_len,
+                p_memsz: ro_len,
+                p_align: A64_ELF_PAGE_ALIGN,
+            },
+        );
+    }
+    // PT_LOAD RW (.dynamic + .got)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 1,
+            p_flags: 6,
+            p_offset: rw_file_offset as u64,
+            p_vaddr: rw_vaddr,
+            p_filesz: rw_total_bytes as u64,
+            p_memsz: rw_total_bytes as u64,
+            p_align: A64_ELF_PAGE_ALIGN,
+        },
+    );
+    // PT_DYNAMIC (2)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 2,
+            p_flags: 6,
+            p_offset: rw_file_offset as u64,
+            p_vaddr: rw_vaddr,
+            p_filesz: dyn_bytes as u64,
+            p_memsz: dyn_bytes as u64,
+            p_align: 8,
+        },
+    );
+    // PT_GNU_STACK (0x6474_E551), non-executable RW stack
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 0x6474_E551,
+            p_flags: 6,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: 0,
+            p_memsz: 0,
+            p_align: 16,
+        },
+    );
+
+    let dst = elf
+        .get_mut(..hdr_len)
+        .ok_or(AotError::UnsupportedGraph("AArch64 dynamic header OOB"))?;
+    dst.copy_from_slice(&hdr);
+    Ok(())
+}
+
+/// Emits bounds- and NUL-checked `FfiBuf` lowering into `X0` (raw C pointer or `0` for the
+/// explicit `off == -1 && len == 0` `NULL` sentinel on `PtrRo`/`PtrMut`).
+/// Only clobbers caller-saved registers (`X0, X9..=X16`).
+fn emit_a64_ffi_buf(
+    asm: &mut Arm64Asm,
+    slot: usize,
+    elem: ElemType,
+    mode: FfiBufMode,
+    off_home: ScHome,
+    len_home: ScHome,
+    spill_base: u32,
+) -> Result<(), AotError> {
+    a64_load_home_gpr(asm, X16, off_home, spill_base);
+    asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+    a64_load_home_gpr(asm, X10, len_home, spill_base);
+    asm.ldr_x_uoff(X9, X28_META, A64_SYS_ARG0_OFF); // X9 = off, X10 = len
+
+    let mut trap_patches: Vec<(usize, bool)> = Vec::new();
+    let mut done_patches: Vec<(usize, bool)> = Vec::new();
+
+    if mode != FfiBufMode::PtrNul {
+        // Explicit C NULL sentinel: `off == -1 && len == 0` -> `X0 = 0`.
+        asm.cmn_imm(X9, 1);
+        let not_null_p = asm.b_cond_placeholder(CC_NE);
+        trap_patches.push((asm.cbnz_placeholder(X10), true));
+        asm.movz(X0, 0, 0);
+        done_patches.push((asm.b_placeholder(), false));
+        let not_null_pos = asm.pos();
+        asm.patch_b_cond(not_null_p, not_null_pos)?;
+    }
+
+    // Require `off >= 0` and `len >= 0`.
+    asm.cmp_imm(X9, 0);
+    trap_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    asm.cmp_imm(X10, 0);
+    trap_patches.push((asm.b_cond_placeholder(CC_LT), true));
+
+    // Load `X11 = region.base`, `X12 = region.len`.
+    asm.ldr_x_uoff(X11, X28_META, sc_region_off(slot, 0) as u32);
+    asm.ldr_x_uoff(X12, X28_META, sc_region_off(slot, 8) as u32);
+
+    // Check `off + len` does not overflow u64 and `off + len <= region.len`.
+    asm.adds_x(X13, X9, X10);
+    trap_patches.push((asm.b_cond_placeholder(CC_HS), true)); // carry set -> overflow
+    asm.cmp_x(X13, X12);
+    trap_patches.push((asm.b_cond_placeholder(CC_HI), true));
+
+    if mode == FfiBufMode::PtrNul {
+        // PtrNul requires `len >= 1`, trailing NUL at `off + len - 1`, and no interior NUL.
+        trap_patches.push((asm.cbz_placeholder(X10), true));
+        asm.add_x(X12, X11, X9); // X12 = base + off
+        asm.sub_imm(X13, X10, 1); // X13 = len - 1
+        asm.ldrb_reg(X14, X12, X13);
+        trap_patches.push((asm.cbnz_w_placeholder(X14), true));
+
+        asm.movz(X15, 0, 0);
+        let loop_pos = asm.pos();
+        asm.cmp_x(X15, X13);
+        let ok_p = asm.b_cond_placeholder(CC_HS);
+        asm.ldrb_reg(X14, X12, X15);
+        trap_patches.push((asm.cbz_w_placeholder(X14), true));
+        asm.add_imm(X15, X15, 1);
+        asm.b_to(loop_pos)?;
+
+        let ok_pos = asm.pos();
+        asm.patch_b_cond(ok_p, ok_pos)?;
+        asm.mov_x(X0, X12);
+        done_patches.push((asm.b_placeholder(), false));
+    } else {
+        let has_base_p = asm.cbnz_placeholder(X11);
+        asm.addr_uoff(X0, X28_META, SC_SCRATCH_IO_OFF as u32);
+        done_patches.push((asm.b_placeholder(), false));
+
+        let has_base_pos = asm.pos();
+        asm.patch_b_cond(has_base_p, has_base_pos)?;
+        if elem.region_elem_bytes() == 8 {
+            asm.add_x_lsl(X0, X11, X9, 3);
+        } else {
+            asm.add_x(X0, X11, X9);
+        }
+        done_patches.push((asm.b_placeholder(), false));
+    }
+
+    let trap_pos = asm.pos();
+    a64_patch_branch_list(asm, &trap_patches, trap_pos)?;
+    asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32);
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &done_patches, done_pos)
+}
+
+/// Emits an AAPCS64 Linux C ABI indirect `.got` call (`adrp+add+ldr x16; blr x16`) for `FfiCall`.
+/// Integer/pointer args marshal into `x0..=x5`, `F64` args into `d0..=d5` independently.
+/// Callee-saved registers `x19..=x28`, `x29` are preserved automatically by AAPCS64, and `sp`
+/// is guaranteed 16-byte aligned by `sc_emit_unit_aarch64`.
+fn emit_a64_ffi_call(
+    asm: &mut Arm64Asm,
+    ffi_id: u16,
+    imp: &FfiImport,
+    arg_homes: &[Option<ScHome>; 6],
+    spill_base: u32,
+    patches: &mut A64PatchLists,
+) -> Result<(), AotError> {
+    let arity = usize::from(imp.arity);
+    for i in 0..arity {
+        let h = arg_homes
+            .get(i)
+            .copied()
+            .flatten()
+            .ok_or(AotError::UnsupportedGraph("FfiCall missing argument home"))?;
+        let slot_off = A64_SYS_ARG0_OFF.saturating_add((i as u32).saturating_mul(8));
+        a64_load_home_gpr(asm, X16, h, spill_base);
+        asm.str_x_uoff(X16, X28_META, slot_off);
+    }
+
+    let mut int_idx = 0usize;
+    let mut fp_idx = 0u8;
+    for i in 0..arity {
+        let param = imp
+            .params
+            .get(i)
+            .copied()
+            .ok_or(AotError::UnsupportedGraph("FfiCall param index OOB"))?;
+        let slot_off = A64_SYS_ARG0_OFF.saturating_add((i as u32).saturating_mul(8));
+        if param == FfiParamKind::F64 {
+            asm.ldr_d_uoff(fp_idx, X28_META, slot_off);
+            fp_idx = fp_idx.saturating_add(1);
+        } else {
+            let dst_reg = A64_FFI_INT_ARG_GPRS
+                .get(int_idx)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("FfiCall integer arg overflow"))?;
+            asm.ldr_x_uoff(dst_reg, X28_META, slot_off);
+            int_idx = int_idx.saturating_add(1);
+        }
+    }
+
+    let adrp_pos = asm.adrp_add_placeholder(X16);
+    patches.got_patches.push((adrp_pos, ffi_id));
+    asm.ldr_x_uoff(X16, X16, 0);
+    asm.blr(X16);
+    Ok(())
+}
+
+/// Compiles a standalone dynamically linked Linux `AArch64` `ELF64` FFI bridge worker executable
+/// for `Tier 0` from `ffi_meta`, matching the exact framed `stdin`/`stdout` binary protocol of
+/// `Tier0FfiBridge` in `src/engine.rs`.
+///
+/// The `M x i32` dispatch table is placed in a separate non-executable `PF_R` `rodata` segment so
+/// `PT_LOAD(RX)` contains strictly valid 4-byte ARM64 instructions with zero `<unknown>` words.
+///
+/// # Errors
+/// Returns [`AotError`] if `ffi_meta` exceeds ELF64 encoding limits.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained AArch64 ELF64 FFI bridge worker with framed pipe I/O and GOT dispatch"
+)]
+pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
+    ffi_meta: &FfiMetadata,
+) -> Result<Vec<u8>, AotError> {
+    let import_count = ffi_meta.imports.len();
+    let has_rodata = import_count > 0;
+    let prep = prepare_aarch64_dynamic_elf64_prefix(ffi_meta, has_rodata)?;
+
+    let mut asm = Arm64Asm::with_capacity(1024 + import_count.saturating_mul(96));
+    let mut read_exact_calls: Vec<usize> = Vec::new();
+    let mut write_all_calls: Vec<usize> = Vec::new();
+    let mut err_exit_patches: Vec<(usize, bool)> = Vec::new();
+    let mut got_patches: Vec<(usize, u16)> = Vec::new();
+
+    // _start: align sp to 16 bytes, map 4096-byte state page into X28_META.
+    asm.mov_from_sp(X16);
+    asm.and_neg16(X16, X16);
+    asm.mov_to_sp(X16);
+    asm.movz(X1, 4096, 0);
+    asm.sys_mmap_anon_x1();
+    asm.mov_x(X28_META, X0);
+
+    // main_loop:
+    let main_loop_pos = asm.pos();
+    // 1. Read 64-byte request header into [X28_META + 0..64].
+    asm.mov_x(X0, X28_META);
+    asm.movz(X1, 64, 0);
+    read_exact_calls.push(asm.bl_placeholder());
+    let got_hdr_p = asm.cbnz_placeholder(X0);
+    asm.sys_exit_group(0);
+
+    let got_hdr_pos = asm.pos();
+    asm.patch_b_cond(got_hdr_p, got_hdr_pos)?;
+
+    // 2. Decode X19 = u16 [X28_META + 0] (ffi_id).
+    asm.ldrh_uoff(X19, X28_META, 0);
+    asm.movz(X9, 0xFFFF, 0);
+    asm.cmp_x(X19, X9);
+    let not_shutdown_p = asm.b_cond_placeholder(CC_NE);
+    asm.sys_exit_group(0);
+    let not_shutdown_pos = asm.pos();
+    asm.patch_b_cond(not_shutdown_p, not_shutdown_pos)?;
+
+    asm.mov_imm64(X9, import_count as u64);
+    asm.cmp_x(X19, X9);
+    err_exit_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+    // 3. Prepare 6 arguments (`X20 = 0..6`):
+    //    header: [0..2]=ffi_id, [2..8]=arg_kinds, [8..56]=arg_vals, [64..112]=resolved_args,
+    //    [112..208]=buf_slots[(base,cap); 6], [208..216]=ret_val, [216..224]=dummy_empty.
+    asm.movz(X20, 0, 0);
+    let arg_loop_pos = asm.pos();
+    asm.cmp_imm(X20, 6);
+    let arg_loop_done_p = asm.b_cond_placeholder(CC_HS);
+
+    // X9 = arg_kinds[X20] = byte [X28 + X20 + 2]; X21 = arg_vals[X20] = qword [X28 + 8 + X20*8]
+    asm.add_imm(X10, X28_META, 2);
+    asm.ldrb_reg(X9, X10, X20);
+    asm.add_imm(X10, X28_META, 8);
+    asm.ldr_x_reg_lsl3(X21, X10, X20);
+
+    // Case 0: scalar or NULL -> resolved_args[X20] = X21
+    let not_kind0_p = asm.cbnz_w_placeholder(X9);
+    asm.add_imm(X10, X28_META, 64);
+    asm.str_x_reg_lsl3(X21, X10, X20);
+    let next_arg_p0 = asm.b_placeholder();
+
+    // Case 1: non-NULL empty slice -> resolved_args[X20] = X28 + 216
+    let not_kind0_pos = asm.pos();
+    asm.patch_b_cond(not_kind0_p, not_kind0_pos)?;
+    asm.cmp_w_imm(X9, 1);
+    let kind_buf_p = asm.b_cond_placeholder(CC_NE);
+    asm.add_imm(X11, X28_META, 216);
+    asm.add_imm(X10, X28_META, 64);
+    asm.str_x_reg_lsl3(X11, X10, X20);
+    let next_arg_p1 = asm.b_placeholder();
+
+    // Case 2 or 3: buffer payload of `X21` bytes -> cached mmap slot `X22 = X28 + 112 + X20*16`
+    let kind_buf_pos = asm.pos();
+    asm.patch_b_cond(kind_buf_p, kind_buf_pos)?;
+    asm.add_imm(X22, X28_META, 112);
+    asm.add_x_lsl(X22, X22, X20, 4);
+    asm.ldr_x_uoff(X23, X22, 0); // old base
+    asm.ldr_x_uoff(X1, X22, 8); // old cap
+    asm.cmp_x(X21, X1);
+    let reuse_buf_p = asm.b_cond_placeholder(CC_LS);
+
+    // If old cap != 0 -> munmap(X23, X1)
+    let skip_unmap_p = asm.cbz_placeholder(X1);
+    asm.mov_x(X0, X23);
+    asm.sys_munmap_x0_x1();
+    let skip_unmap_pos = asm.pos();
+    asm.patch_b_cond(skip_unmap_p, skip_unmap_pos)?;
+
+    // new_cap = (X21 + 4095) & !4095 (check overflow & non-zero)
+    asm.movz(X9, 4095, 0);
+    asm.adds_x(X1, X21, X9);
+    err_exit_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    asm.and_neg4096(X1, X1);
+    err_exit_patches.push((asm.cbz_placeholder(X1), true));
+    asm.str_x_uoff(X1, X22, 8);
+    asm.sys_mmap_anon_x1();
+    asm.mov_x(X23, X0);
+    asm.str_x_uoff(X23, X22, 0);
+
+    let reuse_buf_pos = asm.pos();
+    asm.patch_b_cond(reuse_buf_p, reuse_buf_pos)?;
+    asm.add_imm(X10, X28_META, 64);
+    asm.str_x_reg_lsl3(X23, X10, X20);
+    asm.mov_x(X0, X23);
+    asm.mov_x(X1, X21);
+    read_exact_calls.push(asm.bl_placeholder());
+    err_exit_patches.push((asm.cbz_placeholder(X0), true));
+
+    let next_arg_pos = asm.pos();
+    asm.patch_b(next_arg_p0, next_arg_pos)?;
+    asm.patch_b(next_arg_p1, next_arg_pos)?;
+    asm.add_imm(X20, X20, 1);
+    asm.b_to(arg_loop_pos)?;
+
+    let arg_loop_done_pos = asm.pos();
+    asm.patch_b_cond(arg_loop_done_p, arg_loop_done_pos)?;
+
+    // 4. Dispatch C call via `PF_R` rodata `i32` displacement table (`X19 = ffi_id`).
+    let table_adrp_pos = if has_rodata {
+        let p = asm.adrp_add_placeholder(X15);
+        asm.ldrsw_reg_lsl2(X16, X15, X19);
+        asm.add_x(X15, X15, X16);
+        asm.blr(X15);
+        Some(p)
+    } else {
+        asm.movz(X0, 0, 0);
+        None
+    };
+
+    // 5. Write 8-byte response return value at [X28_META + 208].
+    asm.str_x_uoff(X0, X28_META, 208);
+    asm.add_imm(X0, X28_META, 208);
+    asm.movz(X1, 8, 0);
+    write_all_calls.push(asm.bl_placeholder());
+
+    // 6. Write back updated bytes for every arg with `arg_kinds[X20] == 3` (non-empty PtrMut).
+    asm.movz(X20, 0, 0);
+    let wb_loop_pos = asm.pos();
+    asm.cmp_imm(X20, 6);
+    let wb_done_p = asm.b_cond_placeholder(CC_HS);
+    asm.add_imm(X10, X28_META, 2);
+    asm.ldrb_reg(X9, X10, X20);
+    asm.cmp_w_imm(X9, 3);
+    let wb_next_p = asm.b_cond_placeholder(CC_NE);
+    asm.add_imm(X10, X28_META, 64);
+    asm.ldr_x_reg_lsl3(X0, X10, X20);
+    asm.add_imm(X10, X28_META, 8);
+    asm.ldr_x_reg_lsl3(X1, X10, X20);
+    write_all_calls.push(asm.bl_placeholder());
+    let wb_next_pos = asm.pos();
+    asm.patch_b_cond(wb_next_p, wb_next_pos)?;
+    asm.add_imm(X20, X20, 1);
+    asm.b_to(wb_loop_pos)?;
+
+    let wb_done_pos = asm.pos();
+    asm.patch_b_cond(wb_done_p, wb_done_pos)?;
+    asm.b_to(main_loop_pos)?;
+
+    // Shared error exit (79).
+    let err_exit_pos = asm.pos();
+    a64_patch_branch_list(&mut asm, &err_exit_patches, err_exit_pos)?;
+    asm.sys_exit_group(79);
+
+    // Helper: read_exact(x0=buf, x1=len) -> x0 (0 = clean EOF at byte 0, 1 = full read).
+    while (asm.pos() & 15) != 0 {
+        asm.nop();
+    }
+    let read_exact_pos = asm.pos();
+    asm.mov_x(X9, X0); // ptr
+    asm.mov_x(X10, X1); // rem
+    asm.movz(X11, 0, 0); // total_read
+    let re_loop = asm.pos();
+    let re_done_p = asm.cbz_placeholder(X10);
+    asm.movz(X0, 0, 0); // stdin = 0
+    asm.mov_x(X1, X9);
+    asm.mov_x(X2, X10);
+    asm.movz(X8, SYS_READ as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4); // -EINTR
+    asm.b_cond_to(CC_EQ, re_loop)?;
+    asm.cmp_imm(X0, 0);
+    let re_got_p = asm.b_cond_placeholder(CC_GT);
+    asm.b_cond_to(CC_LT, err_exit_pos)?;
+    // X0 == 0 (EOF): allowed only if X11 == 0
+    let re_mid_eof_p = asm.cbnz_placeholder(X11);
+    asm.patch_b_cond(re_mid_eof_p, err_exit_pos)?;
+    asm.movz(X0, 0, 0);
+    asm.ret();
+    let re_got_pos = asm.pos();
+    asm.patch_b_cond(re_got_p, re_got_pos)?;
+    asm.add_x(X9, X9, X0);
+    asm.add_x(X11, X11, X0);
+    asm.sub_x(X10, X10, X0);
+    asm.b_to(re_loop)?;
+    let re_done_pos = asm.pos();
+    asm.patch_b_cond(re_done_p, re_done_pos)?;
+    asm.movz(X0, 1, 0);
+    asm.ret();
+
+    // Helper: write_all(x0=buf, x1=len).
+    while (asm.pos() & 15) != 0 {
+        asm.nop();
+    }
+    let write_all_pos = asm.pos();
+    asm.mov_x(X9, X0);
+    asm.mov_x(X10, X1);
+    let wa_loop = asm.pos();
+    let wa_done_p = asm.cbz_placeholder(X10);
+    asm.movz(X0, 1, 0); // stdout = 1
+    asm.mov_x(X1, X9);
+    asm.mov_x(X2, X10);
+    asm.movz(X8, SYS_WRITE as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4);
+    asm.b_cond_to(CC_EQ, wa_loop)?;
+    asm.cmp_imm(X0, 0);
+    asm.b_cond_to(CC_LE, err_exit_pos)?;
+    asm.add_x(X9, X9, X0);
+    asm.sub_x(X10, X10, X0);
+    asm.b_to(wa_loop)?;
+    let wa_done_pos = asm.pos();
+    asm.patch_b_cond(wa_done_p, wa_done_pos)?;
+    asm.ret();
+
+    for p in read_exact_calls {
+        asm.patch_b(p, read_exact_pos)?;
+    }
+    for p in write_all_calls {
+        asm.patch_b(p, write_all_pos)?;
+    }
+
+    // Per-import AAPCS64 call stubs (`0..M`).
+    let mut stub_offsets: Vec<usize> = Vec::with_capacity(import_count);
+    for (k, imp) in ffi_meta.imports.iter().enumerate() {
+        while (asm.pos() & 15) != 0 {
+            asm.nop();
+        }
+        stub_offsets.push(asm.pos());
+        asm.stp_pre(X29_FP, X30_LR, SP, -16);
+        asm.mov_from_sp(X29_FP);
+        let arity = usize::from(imp.arity);
+        let mut int_idx = 0usize;
+        let mut fp_idx = 0u8;
+        for i in 0..arity {
+            let param = imp
+                .params
+                .get(i)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("worker FFI param OOB"))?;
+            let slot_off = 64u32.saturating_add((i as u32).saturating_mul(8));
+            if param == FfiParamKind::F64 {
+                asm.ldr_d_uoff(fp_idx, X28_META, slot_off);
+                fp_idx = fp_idx.saturating_add(1);
+            } else {
+                let dst_reg = A64_FFI_INT_ARG_GPRS
+                    .get(int_idx)
+                    .copied()
+                    .ok_or(AotError::UnsupportedGraph("worker FFI int arg overflow"))?;
+                asm.ldr_x_uoff(dst_reg, X28_META, slot_off);
+                int_idx = int_idx.saturating_add(1);
+            }
+        }
+        let adrp_pos = asm.adrp_add_placeholder(X16);
+        let ffi_id = u16::try_from(k)
+            .map_err(|_e| AotError::UnsupportedGraph("worker FFI import id exceeds u16"))?;
+        got_patches.push((adrp_pos, ffi_id));
+        asm.ldr_x_uoff(X16, X16, 0);
+        asm.blr(X16);
+        match imp.ret {
+            FfiRetKind::Void => asm.movz(X0, 0, 0),
+            FfiRetKind::I64 => {}
+            FfiRetKind::F64 => asm.fmov_x_d(X0, 0),
+        }
+        asm.ldp_post(X29_FP, X30_LR, SP, 16);
+        asm.ret();
+    }
+
+    let text_len = asm.code.len();
+    let mut elf = Vec::with_capacity(prep.text_file_offset + text_len + 8192);
+    elf.extend_from_slice(&prep.prefix_bytes);
+    elf.extend_from_slice(&asm.code);
+
+    let rodata_segment = if let Some(adrp_code_off) = table_adrp_pos {
+        let ro_off = usize::try_from(align_up_4096(elf.len() as u64))
+            .map_err(|_e| AotError::UnsupportedGraph("worker rodata offset overflow"))?;
+        elf.resize(ro_off, 0);
+        let ro_vaddr = a64_next_seg_vaddr(
+            prep.text_vaddr.saturating_add(text_len as u64),
+            ro_off as u64,
+        );
+        patch_adrp_add_vaddr(
+            &mut elf,
+            prep.text_file_offset.saturating_add(adrp_code_off),
+            prep.text_vaddr.saturating_add(adrp_code_off as u64),
+            ro_vaddr,
+        )?;
+        let mut rodata = Vec::with_capacity(stub_offsets.len().saturating_mul(4));
+        for target_code_off in stub_offsets {
+            let target_vaddr = prep.text_vaddr.saturating_add(target_code_off as u64);
+            let rel = i32::try_from(
+                i64::try_from(target_vaddr).unwrap_or(0) - i64::try_from(ro_vaddr).unwrap_or(0),
+            )
+            .map_err(|_e| AotError::UnsupportedGraph("worker dispatch displacement overflow"))?;
+            rodata.extend_from_slice(&rel.to_le_bytes());
+        }
+        let ro_len = rodata.len() as u64;
+        elf.extend_from_slice(&rodata);
+        Some((ro_off as u64, ro_vaddr, ro_len))
+    } else {
+        None
+    };
+
+    finalize_aarch64_dynamic_elf64(&mut elf, &prep, text_len, rodata_segment, &got_patches)?;
+    Ok(elf)
+}
+
+// =========================================================================
 // Structured Unit Emitter (`sc_emit_unit_aarch64`)
 // =========================================================================
 
@@ -4002,6 +8443,7 @@ fn sc_emit_unit_aarch64(
     regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
     func_sigs: &[Option<FuncSigInfo>],
     tables: &AotDispatchTables,
+    flags: ScProgramFlags,
     cur_sig: Option<FuncSigInfo>,
     output_region_slot: Option<usize>,
     patches: &mut A64PatchLists,
@@ -4150,9 +8592,12 @@ fn sc_emit_unit_aarch64(
     let mut pending_call_args: Option<(u32, u32)> = None;
 
     let body_call_start = patches.call_patches.len();
+    let body_func_addr_start = patches.func_addr_patches.len();
     let body_call_table_start = patches.call_table_patches.len();
     let body_const_data_start = patches.const_data_patches.len();
     let body_stub_start = patches.stub_patches.len();
+    let body_worker_tramp_start = patches.worker_trampoline_patches.len();
+    let body_got_start = patches.got_patches.len();
     let body_br_table_start = patches.br_tables.len();
 
     let fn_frame_units = func_frame_units(len);
@@ -5517,9 +9962,786 @@ fn sc_emit_unit_aarch64(
                 }
                 continue;
             }
+            Opcode::SysArgc => {
+                emit_a64_sys_argc(&mut body);
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysArgv => {
+                let (arg_idx_node, dst_slot) = frame.decode_in_a_u16_pair();
+                let (dst_off_node, max_len_node) = frame.decode_u16_pair();
+                let arg_idx_home = scratch.get_home(arg_idx_node as usize, unit_nodes);
+                let dst_off_home = scratch.get_home(dst_off_node as usize, unit_nodes);
+                let max_len_home = scratch.get_home(max_len_node as usize, unit_nodes);
+                emit_a64_sys_argv(
+                    &mut body,
+                    dst_slot as usize,
+                    arg_idx_home,
+                    dst_off_home,
+                    max_len_home,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysOpenAt => {
+                let Some((raw_a, raw_b)) = pending_call_args.take() else {
+                    return Err(AotError::UnsupportedGraph(
+                        "SysOpenAt missing preceding CallArg",
+                    ));
+                };
+                let path_off_home = scratch.get_home((raw_a & 0xFFFF) as usize, unit_nodes);
+                let path_len_home = scratch.get_home((raw_a >> 16) as usize, unit_nodes);
+                let flags_home = scratch.get_home((raw_b & 0xFFFF) as usize, unit_nodes);
+                let mode_home = scratch.get_home((raw_b >> 16) as usize, unit_nodes);
+                emit_a64_sys_openat(
+                    &mut body,
+                    program.capability_mask,
+                    frame.in_b as usize,
+                    home_a,
+                    path_off_home,
+                    path_len_home,
+                    flags_home,
+                    mode_home,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysRead => {
+                let (fd_node, dst_slot) = frame.decode_in_a_u16_pair();
+                let (dst_off_node, len_node) = frame.decode_u16_pair();
+                let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+                let dst_off_home = scratch.get_home(dst_off_node as usize, unit_nodes);
+                let len_home = scratch.get_home(len_node as usize, unit_nodes);
+                a64_load_home_gpr(&mut body, X16, fd_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+                a64_load_home_gpr(&mut body, X16, dst_off_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+                a64_load_home_gpr(&mut body, X16, len_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+                if func_mode {
+                    body.mov_imm64(X16, sc_region_off(dst_slot as usize, 0) as u64);
+                    body.str_x_uoff(X16, X28_META, A64_SYS_ARG3_OFF);
+                    let bl_pos = body.bl_placeholder();
+                    patches
+                        .stub_patches
+                        .push((bl_pos, A64StubKind::SysRead, false));
+                } else {
+                    emit_a64_sys_read_body(
+                        &mut body,
+                        program.capability_mask,
+                        flags.needs_vfd_table,
+                        Some(dst_slot as usize),
+                    )?;
+                }
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysWrite => {
+                let (fd_node, src_slot) = frame.decode_in_a_u16_pair();
+                let (src_off_node, len_node) = frame.decode_u16_pair();
+                let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+                let src_off_home = scratch.get_home(src_off_node as usize, unit_nodes);
+                let len_home = scratch.get_home(len_node as usize, unit_nodes);
+                a64_load_home_gpr(&mut body, X16, fd_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+                a64_load_home_gpr(&mut body, X16, src_off_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+                a64_load_home_gpr(&mut body, X16, len_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+                if func_mode {
+                    body.mov_imm64(X16, sc_region_off(src_slot as usize, 0) as u64);
+                    body.str_x_uoff(X16, X28_META, A64_SYS_ARG3_OFF);
+                    let bl_pos = body.bl_placeholder();
+                    patches
+                        .stub_patches
+                        .push((bl_pos, A64StubKind::SysWrite, false));
+                } else {
+                    emit_a64_sys_write_body(
+                        &mut body,
+                        program.capability_mask,
+                        flags.needs_vfd_table,
+                        Some(src_slot as usize),
+                    )?;
+                }
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysClose => {
+                a64_load_home_gpr(&mut body, X0, home_a, spill_base_slot);
+                if func_mode {
+                    let bl_pos = body.bl_placeholder();
+                    patches
+                        .stub_patches
+                        .push((bl_pos, A64StubKind::SysClose, false));
+                } else {
+                    emit_a64_sys_close_body(
+                        &mut body,
+                        flags.needs_vfd_table,
+                        flags.has_chan_bind_eventfd,
+                        &tables.chans,
+                    )?;
+                }
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysStat => {
+                let sentinel = u32::from(CALL_ARG_SENTINEL);
+                let (fd_or_dirfd_node, path_slot_raw) = frame.decode_in_a_u16_pair();
+                let (out_slot, out_off_node) = frame.decode_u16_pair();
+                let fd_or_dirfd_home = scratch.get_home(fd_or_dirfd_node as usize, unit_nodes);
+                let out_off_home = scratch.get_home(out_off_node as usize, unit_nodes);
+                let path_slot_opt = if path_slot_raw == sentinel {
+                    None
+                } else {
+                    Some(path_slot_raw as usize)
+                };
+                let (path_off_home, path_len_home, flags_home) =
+                    if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                        let p_off = raw_a & 0xFFFF;
+                        let p_len = raw_a >> 16;
+                        (
+                            if p_off == sentinel {
+                                None
+                            } else {
+                                Some(scratch.get_home(p_off as usize, unit_nodes))
+                            },
+                            if p_len == sentinel {
+                                None
+                            } else {
+                                Some(scratch.get_home(p_len as usize, unit_nodes))
+                            },
+                            if raw_b == sentinel {
+                                None
+                            } else {
+                                Some(scratch.get_home(raw_b as usize, unit_nodes))
+                            },
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                emit_a64_sys_stat(
+                    &mut body,
+                    flags.needs_vfd_table,
+                    fd_or_dirfd_home,
+                    path_slot_opt,
+                    path_off_home,
+                    path_len_home,
+                    flags_home,
+                    out_slot as usize,
+                    out_off_home,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysClockGettime => {
+                emit_a64_sys_clock_gettime(&mut body, home_a, spill_base_slot)?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysExit => {
+                emit_a64_sys_exit_clamped(&mut body, home_a, spill_base_slot);
+                alloc.expire_at(idx, scratch);
+                continue;
+            }
+            Opcode::SysSocket => {
+                let (domain_node, type_node) = frame.decode_in_a_u16_pair();
+                let domain_home = scratch.get_home(domain_node as usize, unit_nodes);
+                let type_home = scratch.get_home(type_node as usize, unit_nodes);
+                emit_a64_sys_socket(&mut body, domain_home, type_home, home_b, spill_base_slot)?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysSetsockopt => {
+                let (fd_node, opt_kind_node) = frame.decode_in_a_u16_pair();
+                let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+                let opt_kind_home = scratch.get_home(opt_kind_node as usize, unit_nodes);
+                a64_load_home_gpr(&mut body, X16, fd_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+                a64_load_home_gpr(&mut body, X16, opt_kind_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+                a64_load_home_gpr(&mut body, X16, home_b, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+                if func_mode {
+                    let bl_pos = body.bl_placeholder();
+                    patches
+                        .stub_patches
+                        .push((bl_pos, A64StubKind::SysSetsockopt, false));
+                } else {
+                    emit_a64_sys_setsockopt_body(&mut body, flags.needs_vfd_table)?;
+                }
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysBind | Opcode::SysConnect => {
+                let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+                let (addr_off_node, addr_len_node) = frame.decode_u16_pair();
+                let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+                let addr_off_home = scratch.get_home(addr_off_node as usize, unit_nodes);
+                let addr_len_home = scratch.get_home(addr_len_node as usize, unit_nodes);
+                emit_a64_sys_bind_or_connect(
+                    &mut body,
+                    frame.opcode == Opcode::SysConnect,
+                    flags.needs_vfd_table,
+                    addr_slot as usize,
+                    fd_home,
+                    addr_off_home,
+                    addr_len_home,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysListen => {
+                emit_a64_sys_listen(
+                    &mut body,
+                    flags.needs_vfd_table,
+                    home_a,
+                    home_b,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysAccept => {
+                let sentinel = u32::from(CALL_ARG_SENTINEL);
+                let (fd_node, addr_slot_raw) = frame.decode_in_a_u16_pair();
+                let (addr_off_node, flags_node) = frame.decode_u16_pair();
+                let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+                let flags_home = scratch.get_home(flags_node as usize, unit_nodes);
+                let (addr_slot_opt, addr_off_home) = if addr_slot_raw == sentinel {
+                    (None, None)
+                } else {
+                    (
+                        Some(addr_slot_raw as usize),
+                        Some(scratch.get_home(addr_off_node as usize, unit_nodes)),
+                    )
+                };
+                emit_a64_sys_accept(
+                    &mut body,
+                    fd_home,
+                    addr_slot_opt,
+                    addr_off_home,
+                    flags_home,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysGetsockname => {
+                let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+                let (addr_off_node, max_len_node) = frame.decode_u16_pair();
+                let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+                let addr_off_home = scratch.get_home(addr_off_node as usize, unit_nodes);
+                let max_len_home = scratch.get_home(max_len_node as usize, unit_nodes);
+                emit_a64_sys_getsockname(
+                    &mut body,
+                    flags.needs_vfd_table,
+                    addr_slot as usize,
+                    fd_home,
+                    addr_off_home,
+                    max_len_home,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysSendTo | Opcode::SysRecvFrom => {
+                let sentinel = u32::from(CALL_ARG_SENTINEL);
+                let Some((raw_a, raw_b)) = pending_call_args.take() else {
+                    return Err(AotError::UnsupportedGraph(
+                        "SysSendTo/SysRecvFrom missing preceding CallArg",
+                    ));
+                };
+                let addr_slot_raw = raw_a & 0xFFFF;
+                let addr_off_node = raw_a >> 16;
+                let addr_len_node = raw_b;
+                let (fd_node, buf_slot) = frame.decode_in_a_u16_pair();
+                let (buf_off_node, buf_len_node) = frame.decode_u16_pair();
+                let fd_home = scratch.get_home(fd_node as usize, unit_nodes);
+                let buf_off_home = scratch.get_home(buf_off_node as usize, unit_nodes);
+                let buf_len_home = scratch.get_home(buf_len_node as usize, unit_nodes);
+                let (addr_slot_opt, addr_off_home, addr_len_home) = if addr_slot_raw == sentinel {
+                    (None, None, None)
+                } else {
+                    (
+                        Some(addr_slot_raw as usize),
+                        Some(scratch.get_home(addr_off_node as usize, unit_nodes)),
+                        Some(scratch.get_home(addr_len_node as usize, unit_nodes)),
+                    )
+                };
+                emit_a64_sys_sendto_or_recvfrom(
+                    &mut body,
+                    frame.opcode == Opcode::SysSendTo,
+                    flags.needs_vfd_table,
+                    buf_slot as usize,
+                    fd_home,
+                    buf_off_home,
+                    buf_len_home,
+                    addr_slot_opt,
+                    addr_off_home,
+                    addr_len_home,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysEpollCreate => {
+                emit_a64_sys_epoll_create(&mut body, home_a, spill_base_slot)?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysEpollCtl => {
+                let Some((events_node, token_node)) = pending_call_args.take() else {
+                    return Err(AotError::UnsupportedGraph(
+                        "SysEpollCtl missing preceding CallArg",
+                    ));
+                };
+                let (epfd_node, op_node) = frame.decode_in_a_u16_pair();
+                let epfd_home = scratch.get_home(epfd_node as usize, unit_nodes);
+                let op_home = scratch.get_home(op_node as usize, unit_nodes);
+                let events_home = scratch.get_home(events_node as usize, unit_nodes);
+                let token_home = scratch.get_home(token_node as usize, unit_nodes);
+                a64_load_home_gpr(&mut body, X16, epfd_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+                a64_load_home_gpr(&mut body, X16, op_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+                a64_load_home_gpr(&mut body, X16, home_b, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG2_OFF);
+                a64_load_home_gpr(&mut body, X16, events_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG3_OFF);
+                a64_load_home_gpr(&mut body, X16, token_home, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG4_OFF);
+                if func_mode {
+                    let bl_pos = body.bl_placeholder();
+                    patches
+                        .stub_patches
+                        .push((bl_pos, A64StubKind::SysEpollCtl, false));
+                } else {
+                    emit_a64_sys_epoll_ctl_body(&mut body, flags.needs_vfd_table)?;
+                }
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysEpollWait => {
+                let Some((max_events_node, timeout_ms_node)) = pending_call_args.take() else {
+                    return Err(AotError::UnsupportedGraph(
+                        "SysEpollWait missing preceding CallArg",
+                    ));
+                };
+                let (epfd_node, out_slot) = frame.decode_in_a_u16_pair();
+                let epfd_home = scratch.get_home(epfd_node as usize, unit_nodes);
+                let max_events_home = scratch.get_home(max_events_node as usize, unit_nodes);
+                let timeout_ms_home = scratch.get_home(timeout_ms_node as usize, unit_nodes);
+                emit_a64_sys_epoll_wait(
+                    &mut body,
+                    flags.needs_vfd_table,
+                    out_slot as usize,
+                    epfd_home,
+                    home_b,
+                    max_events_home,
+                    timeout_ms_home,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::ChanSend | Opcode::ChanTrySend => {
+                let chan = tables.chans.get(a_idx).copied().flatten().ok_or(
+                    AotError::UnsupportedGraph("ChanSend/ChanTrySend unknown channel"),
+                )?;
+                let is_blocking = frame.opcode == Opcode::ChanSend;
+                if func_mode && chan.kind == ChanKind::Region {
+                    body.mov_imm64(X0, chan.byte_offset);
+                    body.mov_imm64(X1, sc_region_off(b_idx, 0) as u64);
+                    let bl_pos = body.bl_placeholder();
+                    patches.stub_patches.push((
+                        bl_pos,
+                        if is_blocking {
+                            A64StubKind::ChanSendRegion
+                        } else {
+                            A64StubKind::ChanTrySendRegion
+                        },
+                        false,
+                    ));
+                } else {
+                    emit_a64_chan_send_or_trysend(
+                        &mut body,
+                        chan,
+                        is_blocking,
+                        home_b,
+                        b_idx,
+                        spill_base_slot,
+                    )?;
+                }
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::ChanRecv | Opcode::ChanTryRecv => {
+                let chan = tables.chans.get(a_idx).copied().flatten().ok_or(
+                    AotError::UnsupportedGraph("ChanRecv/ChanTryRecv unknown channel"),
+                )?;
+                let is_blocking = frame.opcode == Opcode::ChanRecv;
+                if func_mode && chan.kind == ChanKind::Region {
+                    body.mov_imm64(X0, chan.byte_offset);
+                    body.mov_imm64(X1, sc_region_off(b_idx, 0) as u64);
+                    let bl_pos = body.bl_placeholder();
+                    patches.stub_patches.push((
+                        bl_pos,
+                        if is_blocking {
+                            A64StubKind::ChanRecvRegion
+                        } else {
+                            A64StubKind::ChanTryRecvRegion
+                        },
+                        false,
+                    ));
+                } else {
+                    emit_a64_chan_recv_or_tryrecv(&mut body, chan, is_blocking, b_idx)?;
+                }
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::ChanRecvVal => {
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    let dr = dst.gpr_reg().unwrap_or(X16);
+                    body.ldr_x_uoff(dr, X28_META, A64_LAST_CHAN_VAL_OFF);
+                    a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::ChanClose => {
+                let chan = tables
+                    .chans
+                    .get(a_idx)
+                    .copied()
+                    .flatten()
+                    .ok_or(AotError::UnsupportedGraph("ChanClose unknown channel"))?;
+                body.mov_imm64(X0, chan.byte_offset);
+                if func_mode {
+                    let bl_pos = body.bl_placeholder();
+                    patches
+                        .stub_patches
+                        .push((bl_pos, A64StubKind::ChanClose, false));
+                } else {
+                    emit_a64_chan_close_body(&mut body)?;
+                }
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysEventfd => {
+                emit_a64_sys_eventfd(&mut body, home_a, home_b, spill_base_slot)?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::ChanBindEventfd => {
+                let chan = tables.chans.get(a_idx).copied().flatten().ok_or(
+                    AotError::UnsupportedGraph("ChanBindEventfd unknown channel"),
+                )?;
+                a64_load_home_gpr(&mut body, X16, home_b, spill_base_slot);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
+                body.mov_imm64(X16, chan.byte_offset);
+                body.str_x_uoff(X16, X28_META, A64_SYS_ARG1_OFF);
+                if func_mode {
+                    let bl_pos = body.bl_placeholder();
+                    patches
+                        .stub_patches
+                        .push((bl_pos, A64StubKind::ChanBindEventfd, false));
+                } else {
+                    emit_a64_chan_bind_eventfd_body(&mut body, flags.needs_vfd_table)?;
+                }
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::TaskSpawn => {
+                let target_id = frame.in_a as usize;
+                let callee_sig = func_sigs.get(target_id).copied().flatten().ok_or(
+                    AotError::UnsupportedGraph("TaskSpawn unknown worker FuncSig"),
+                )?;
+                let (arg0_raw, arg1_raw) = frame.decode_u16_pair();
+                let sentinel = u32::from(CALL_ARG_SENTINEL);
+                let mut raw_args = [sentinel; 4];
+                raw_args[0] = arg0_raw;
+                raw_args[1] = arg1_raw;
+                if let Some((a2, a3)) = pending_call_args.take() {
+                    raw_args[2] = a2;
+                    raw_args[3] = a3;
+                }
+                let mut arg_homes: [Option<ScHome>; 4] = [None; 4];
+                for (i, &r) in raw_args.iter().enumerate() {
+                    if r != sentinel {
+                        if let Some(slot) = arg_homes.get_mut(i) {
+                            *slot = Some(scratch.get_home(r as usize, unit_nodes));
+                        }
+                    }
+                }
+                emit_a64_task_spawn(
+                    &mut body,
+                    target_id,
+                    callee_sig.ret_elem.is_none(),
+                    &arg_homes,
+                    tables.task_table_offset,
+                    spill_base_slot,
+                    patches,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::TaskJoin => {
+                emit_a64_task_join(&mut body, home_a, tables.task_table_offset, spill_base_slot)?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::TaskSelf => {
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    let dr = dst.gpr_reg().unwrap_or(X16);
+                    body.ldr_x_uoff(dr, X28_META, A64_TASK_SELF_OFF);
+                    a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::SysCpuCount => {
+                emit_a64_sys_cpu_count(&mut body)?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::FfiBuf => {
+                let (slot_raw, mode_raw) = frame.decode_in_a_u16_pair();
+                let (off_node, len_node) = frame.decode_u16_pair();
+                let mode = u16::try_from(mode_raw)
+                    .ok()
+                    .and_then(FfiBufMode::from_u16)
+                    .ok_or(AotError::UnsupportedGraph("invalid FfiBuf mode in AOT"))?;
+                let slot = slot_raw as usize;
+                let decl = regions
+                    .get(slot)
+                    .and_then(|d| *d)
+                    .ok_or(AotError::UnsupportedGraph("undeclared FfiBuf region slot"))?;
+                let off_home = scratch.get_home(off_node as usize, unit_nodes);
+                let len_home = scratch.get_home(len_node as usize, unit_nodes);
+                emit_a64_ffi_buf(
+                    &mut body,
+                    slot,
+                    decl.elem,
+                    mode,
+                    off_home,
+                    len_home,
+                    spill_base_slot,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
+                    a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
+            Opcode::FfiCall => {
+                let (ffi_id_raw, arg0_raw) = frame.decode_in_a_u16_pair();
+                let (arg1_raw, arg2_raw) = frame.decode_u16_pair();
+                let imp = tables
+                    .ffi_meta
+                    .imports
+                    .get(ffi_id_raw as usize)
+                    .ok_or(AotError::UnsupportedGraph("unknown FfiCall import id"))?;
+                let sentinel = u32::from(CALL_ARG_SENTINEL);
+                let mut arg_homes: [Option<ScHome>; 6] = [None; 6];
+                if arg0_raw != sentinel {
+                    arg_homes[0] = Some(scratch.get_home(arg0_raw as usize, unit_nodes));
+                }
+                if arg1_raw != sentinel {
+                    arg_homes[1] = Some(scratch.get_home(arg1_raw as usize, unit_nodes));
+                }
+                if arg2_raw != sentinel {
+                    arg_homes[2] = Some(scratch.get_home(arg2_raw as usize, unit_nodes));
+                }
+                if let Some((raw_a, raw_b)) = pending_call_args.take() {
+                    let arg3_raw = raw_a & 0xFFFF;
+                    let arg4_raw = raw_a >> 16;
+                    let arg5_raw = raw_b & 0xFFFF;
+                    if arg3_raw != sentinel {
+                        arg_homes[3] = Some(scratch.get_home(arg3_raw as usize, unit_nodes));
+                    }
+                    if arg4_raw != sentinel {
+                        arg_homes[4] = Some(scratch.get_home(arg4_raw as usize, unit_nodes));
+                    }
+                    if arg5_raw != sentinel {
+                        arg_homes[5] = Some(scratch.get_home(arg5_raw as usize, unit_nodes));
+                    }
+                }
+                let ffi_id_u16 = u16::try_from(ffi_id_raw)
+                    .map_err(|_e| AotError::UnsupportedGraph("FfiCall id exceeds u16"))?;
+                emit_a64_ffi_call(
+                    &mut body,
+                    ffi_id_u16,
+                    imp,
+                    &arg_homes,
+                    spill_base_slot,
+                    patches,
+                )?;
+                alloc.expire_at(idx, scratch);
+                if uc > 0 {
+                    let ret_elem = match imp.ret {
+                        FfiRetKind::Void | FfiRetKind::I64 => ElemType::I64,
+                        FfiRetKind::F64 => ElemType::F64,
+                    };
+                    let dst = alloc.alloc_home(ret_elem, eff_lu, spans_bar, scratch);
+                    match imp.ret {
+                        FfiRetKind::Void => {
+                            body.movz(X0, 0, 0);
+                            a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                        }
+                        FfiRetKind::I64 => {
+                            a64_store_gpr_home(&mut body, dst, X0, spill_base_slot);
+                        }
+                        FfiRetKind::F64 => {
+                            a64_store_fp_home(&mut body, dst, 0, spill_base_slot);
+                        }
+                    }
+                    scratch.set_home(idx, dst)?;
+                }
+                continue;
+            }
             _ => {
                 return Err(AotError::UnsupportedGraph(
-                    "unsupported opcode in AArch64 Slice 1 structured AOT",
+                    "columnar opcode in scalar structured control-flow AOT",
                 ));
             }
         }
@@ -5587,19 +10809,34 @@ fn sc_emit_unit_aarch64(
     } else {
         // Non-func top-level structured program `_start` prologue.
         let has_any_region = regions.iter().any(Option::is_some);
-        if has_any_region {
+        let map_x28 = has_any_region
+            || flags.has_any_sys_op
+            || flags.has_any_chan_op
+            || flags.has_any_task_op
+            || flags.has_any_ffi_op
+            || tables.total_chan_bytes > 0;
+        if map_x28 {
             asm.mov_from_sp(X19);
         }
         asm.mov_from_sp(X16);
         asm.and_neg16(X16, X16);
         asm.mov_to_sp(X16);
         asm.sub_sp(frame_bytes);
-        if has_any_region {
-            asm.movz(X1, 4096, 0);
-            asm.sys_mmap_anon_x1();
-            asm.mov_x(X28_META, X0);
+        if map_x28 {
+            emit_a64_map_x28(asm, flags.needs_path_scratch, flags.needs_vfd_table);
             asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
-            emit_a64_region_startup(asm, regions)?;
+            if has_any_region {
+                emit_a64_region_startup(asm, regions)?;
+            }
+            if tables.total_chan_bytes > 0 {
+                emit_a64_chan_startup(
+                    asm,
+                    &tables.chans,
+                    tables.task_table_offset,
+                    tables.has_task_table,
+                    tables.total_chan_bytes,
+                )?;
+            }
         }
     }
 
@@ -5608,6 +10845,11 @@ fn sc_emit_unit_aarch64(
 
     // Relocate all patch offsets recorded inside `body` by `body_base`.
     if let Some(slice) = patches.call_patches.get_mut(body_call_start..) {
+        for (p, _) in slice {
+            *p = p.saturating_add(body_base);
+        }
+    }
+    if let Some(slice) = patches.func_addr_patches.get_mut(body_func_addr_start..) {
         for (p, _) in slice {
             *p = p.saturating_add(body_base);
         }
@@ -5624,6 +10866,19 @@ fn sc_emit_unit_aarch64(
     }
     if let Some(slice) = patches.stub_patches.get_mut(body_stub_start..body_stub_end) {
         for (p, _, _) in slice {
+            *p = p.saturating_add(body_base);
+        }
+    }
+    if let Some(slice) = patches
+        .worker_trampoline_patches
+        .get_mut(body_worker_tramp_start..)
+    {
+        for p in slice {
+            *p = p.saturating_add(body_base);
+        }
+    }
+    if let Some(slice) = patches.got_patches.get_mut(body_got_start..) {
+        for (p, _) in slice {
             *p = p.saturating_add(body_base);
         }
     }
@@ -7363,16 +12618,6 @@ fn compile_aarch64_structured(
     }
     let scan = ScProgramFlags::scan_program(program)?;
     let flags = scan.flags;
-    // Fail closed on v0.7–v0.9 OS syscalls, MPMC channels, tasks, and dynamic FFI until Slice 2.
-    if flags.has_any_sys_op
-        || flags.has_any_chan_op
-        || flags.has_any_task_op
-        || flags.has_any_ffi_op
-    {
-        return Err(AotError::UnsupportedGraph(
-            "AArch64 Slice 1 does not yet support v0.7-v0.9 Sys*/Chan*/Task*/Ffi* opcodes",
-        ));
-    }
     if !flags.func_mode && program.nodes.len() > 65_536 {
         return Err(AotError::UnsupportedGraph(
             "structured control-flow AOT exceeds 65,536-node stack frame limit",
@@ -7387,7 +12632,12 @@ fn compile_aarch64_structured(
         ));
     }
 
+    let ffi_meta = program
+        .decode_ffi_meta()
+        .map_err(|_e| AotError::UnsupportedGraph("invalid Section 5c ffi_meta"))?;
+
     let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
+    let mut raw_chans: [Option<ChanDeclInfo>; MAX_CHAN_SLOTS] = [None; MAX_CHAN_SLOTS];
     let mut has_any_region = false;
     let mut output_region_slot: Option<usize> = None;
     let mut func_sigs_raw: Vec<FuncSigInfo> = Vec::new();
@@ -7464,9 +12714,12 @@ fn compile_aarch64_structured(
                 raw_call_tables.push((usize::from(proof.target_arena), func_ids));
             }
             ProofRuleKind::ChanDecl => {
-                return Err(AotError::UnsupportedGraph(
-                    "AArch64 Slice 1 does not yet support v0.8 ChanDecl",
-                ));
+                let info = proof
+                    .decode_chan_decl()
+                    .ok_or(AotError::UnsupportedGraph("invalid ChanDecl proof"))?;
+                if let Some(entry) = raw_chans.get_mut(usize::from(info.slot)) {
+                    *entry = Some(info);
+                }
             }
             _ => {}
         }
@@ -7523,18 +12776,44 @@ fn compile_aarch64_structured(
         }
     }
 
+    let mut chans: [Option<AotChanDecl>; MAX_CHAN_SLOTS] = [None; MAX_CHAN_SLOTS];
+    let mut chan_cursor: u64 = 0;
+    for (slot, opt_info) in raw_chans.iter().enumerate() {
+        let Some(info) = *opt_info else {
+            continue;
+        };
+        if let Some(entry) = chans.get_mut(slot) {
+            *entry = Some(AotChanDecl {
+                capacity: info.capacity,
+                kind: info.kind,
+                elem: info.elem,
+                byte_offset: chan_cursor,
+            });
+            chan_cursor = chan_cursor.saturating_add(chan_block_bytes(info.capacity));
+        }
+    }
+    let task_table_offset = chan_cursor;
+    let has_task_table = flags.has_task_spawn_or_join;
+    let shared_conc_cursor = if has_task_table {
+        chan_cursor.saturating_add((MAX_LIVE_TASKS as u64).saturating_mul(A64_TASK_SLOT_BYTES))
+    } else {
+        chan_cursor
+    };
+    let total_chan_bytes = if shared_conc_cursor == 0 {
+        0
+    } else {
+        align_up_4096(shared_conc_cursor)
+    };
+
     let tables = AotDispatchTables {
         const_segs,
         br_tables,
         call_tables,
-        chans: [None; MAX_CHAN_SLOTS],
-        task_table_offset: 0,
-        has_task_table: false,
-        total_chan_bytes: 0,
-        ffi_meta: FfiMetadata {
-            libs: Vec::new(),
-            imports: Vec::new(),
-        },
+        chans,
+        task_table_offset,
+        has_task_table,
+        total_chan_bytes,
+        ffi_meta,
     };
 
     let has_any_ln_or_exp = program
@@ -7545,18 +12824,37 @@ fn compile_aarch64_structured(
         || !tables.br_tables.is_empty()
         || !tables.call_tables.is_empty()
         || has_any_ln_or_exp;
-    let code_offset = if has_rodata {
+
+    let dyn_prep = if program.ffi_meta.is_empty() {
+        None
+    } else {
+        Some(prepare_aarch64_dynamic_elf64_prefix(
+            &tables.ffi_meta,
+            has_rodata,
+        )?)
+    };
+    let code_offset = if let Some(ref prep) = dyn_prep {
+        prep.text_file_offset
+    } else if has_rodata {
         ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
     } else {
         ELF_CODE_OFFSET
+    };
+    let text_vaddr = if let Some(ref prep) = dyn_prep {
+        prep.text_vaddr
+    } else {
+        ELF_BASE_VADDR.saturating_add(code_offset as u64)
     };
 
     let mut asm = Arm64Asm::with_capacity(512 + program.nodes.len().saturating_mul(16));
     let mut patches = A64PatchLists {
         call_patches: Vec::new(),
+        func_addr_patches: Vec::new(),
         call_table_patches: Vec::new(),
         const_data_patches: Vec::new(),
         stub_patches: Vec::new(),
+        worker_trampoline_patches: Vec::new(),
+        got_patches: Vec::new(),
         br_tables: Vec::new(),
     };
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
@@ -7564,11 +12862,9 @@ fn compile_aarch64_structured(
     let mut any_simd_vectorized = false;
 
     if flags.func_mode {
-        // 1. Entry stub `_start`: map 4096-byte global region/metadata page in `x28`, save initial `sp`.
+        // 1. Entry stub `_start`: map global `x28` page(s) (4K/8K/16K), save initial `sp`.
         asm.mov_from_sp(X19);
-        asm.movz(X1, 4096, 0);
-        asm.sys_mmap_anon_x1();
-        asm.mov_x(X28_META, X0);
+        emit_a64_map_x28(&mut asm, flags.needs_path_scratch, flags.needs_vfd_table);
         asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
 
         // 2. Map private stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` guard page.
@@ -7595,6 +12891,15 @@ fn compile_aarch64_structured(
 
         if has_any_region {
             emit_a64_region_startup(&mut asm, &regions)?;
+        }
+        if tables.total_chan_bytes > 0 {
+            emit_a64_chan_startup(
+                &mut asm,
+                &tables.chans,
+                tables.task_table_offset,
+                tables.has_task_table,
+                tables.total_chan_bytes,
+            )?;
         }
 
         // 3. Initialize packed remaining depth + stack-unit budget in `x27`.
@@ -7663,6 +12968,7 @@ fn compile_aarch64_structured(
                     &regions,
                     &func_sigs,
                     &tables,
+                    flags,
                     Some(sig),
                     output_region_slot,
                     &mut patches,
@@ -7684,6 +12990,7 @@ fn compile_aarch64_structured(
             &regions,
             &func_sigs,
             &tables,
+            flags,
             None,
             output_region_slot,
             &mut patches,
@@ -7691,7 +12998,18 @@ fn compile_aarch64_structured(
         )?;
     }
 
-    // 6. Emit only the referenced out-of-line runtime stubs in `.text` and patch calls/branches.
+    // 6. Emit shared child-thread trampoline and only the referenced out-of-line runtime stubs.
+    if flags.has_task_spawn_or_join && !patches.worker_trampoline_patches.is_empty() {
+        while (asm.pos() & 15) != 0 {
+            asm.nop();
+        }
+        let tramp_off = asm.pos();
+        emit_a64_worker_trampoline(&mut asm)?;
+        for patch_pos in patches.worker_trampoline_patches {
+            asm.patch_b_cond(patch_pos, tramp_off)?;
+        }
+    }
+
     let mut used_stubs = [false; A64_STUB_COUNT];
     for &(_, kind, _) in &patches.stub_patches {
         if let Some(u) = used_stubs.get_mut(kind as usize) {
@@ -7708,10 +13026,24 @@ fn compile_aarch64_structured(
         A64StubKind::NeonLn,
         A64StubKind::NeonExp,
         A64StubKind::StackOverflow75,
+        A64StubKind::SysRead,
+        A64StubKind::SysWrite,
+        A64StubKind::SysClose,
+        A64StubKind::SysSetsockopt,
+        A64StubKind::SysEpollCtl,
+        A64StubKind::ChanSendRegion,
+        A64StubKind::ChanTrySendRegion,
+        A64StubKind::ChanRecvRegion,
+        A64StubKind::ChanTryRecvRegion,
+        A64StubKind::ChanBindEventfd,
+        A64StubKind::ChanClose,
     ];
     for kind in all_stubs {
         if !used_stubs.get(kind as usize).copied().unwrap_or(false) {
             continue;
+        }
+        while (asm.pos() & 15) != 0 {
+            asm.nop();
         }
         let off = asm.pos();
         if let Some(slot) = stub_offsets.get_mut(kind as usize) {
@@ -7725,6 +13057,53 @@ fn compile_aarch64_structured(
             A64StubKind::NeonLn => math_adrp_patches.push(emit_neon_ln_subroutine(&mut asm)),
             A64StubKind::NeonExp => math_adrp_patches.push(emit_neon_exp_subroutine(&mut asm)),
             A64StubKind::StackOverflow75 => asm.sys_exit_group(AOT_EXIT_STACK_OVERFLOW as u32),
+            A64StubKind::SysRead => {
+                emit_a64_sys_read_body(
+                    &mut asm,
+                    program.capability_mask,
+                    flags.needs_vfd_table,
+                    None,
+                )?;
+                asm.ret();
+            }
+            A64StubKind::SysWrite => {
+                emit_a64_sys_write_body(
+                    &mut asm,
+                    program.capability_mask,
+                    flags.needs_vfd_table,
+                    None,
+                )?;
+                asm.ret();
+            }
+            A64StubKind::SysClose => {
+                emit_a64_sys_close_body(
+                    &mut asm,
+                    flags.needs_vfd_table,
+                    flags.has_chan_bind_eventfd,
+                    &tables.chans,
+                )?;
+                asm.ret();
+            }
+            A64StubKind::SysSetsockopt => {
+                emit_a64_sys_setsockopt_body(&mut asm, flags.needs_vfd_table)?;
+                asm.ret();
+            }
+            A64StubKind::SysEpollCtl => {
+                emit_a64_sys_epoll_ctl_body(&mut asm, flags.needs_vfd_table)?;
+                asm.ret();
+            }
+            A64StubKind::ChanSendRegion => emit_a64_chan_send_region_stub(&mut asm, true)?,
+            A64StubKind::ChanTrySendRegion => emit_a64_chan_send_region_stub(&mut asm, false)?,
+            A64StubKind::ChanRecvRegion => emit_a64_chan_recv_region_stub(&mut asm, true)?,
+            A64StubKind::ChanTryRecvRegion => emit_a64_chan_recv_region_stub(&mut asm, false)?,
+            A64StubKind::ChanBindEventfd => {
+                emit_a64_chan_bind_eventfd_body(&mut asm, flags.needs_vfd_table)?;
+                asm.ret();
+            }
+            A64StubKind::ChanClose => {
+                emit_a64_chan_close_body(&mut asm)?;
+                asm.ret();
+            }
         }
     }
 
@@ -7748,19 +13127,47 @@ fn compile_aarch64_structured(
         }
     }
 
-    // 7. Assemble final static `ELF64` image with optional `PF_R` `rodata` segment.
+    // 7. Assemble final static or dynamic `ELF64` image with optional `PF_R` `rodata` segment.
     let machine_code_bytes = asm.code.len();
-    let mut elf =
-        Vec::with_capacity(code_offset + machine_code_bytes + if has_rodata { 4096 } else { 0 });
-    elf.resize(code_offset, 0);
+    let mut elf = Vec::with_capacity(
+        code_offset
+            + machine_code_bytes
+            + if has_rodata { 4096 } else { 0 }
+            + if dyn_prep.is_some() { 4096 } else { 0 },
+    );
+    if let Some(ref prep) = dyn_prep {
+        elf.extend_from_slice(&prep.prefix_bytes);
+    } else {
+        elf.resize(code_offset, 0);
+    }
     elf.extend_from_slice(&asm.code);
 
+    // Patch `TaskSpawn` `ADRP+ADD` function address materializations against true `text_vaddr`.
+    for (adrp_pos, target_id) in patches.func_addr_patches {
+        let target_code_off =
+            func_offsets
+                .get(target_id)
+                .copied()
+                .flatten()
+                .ok_or(AotError::UnsupportedGraph(
+                    "unresolved AArch64 TaskSpawn target",
+                ))?;
+        patch_adrp_add_vaddr(
+            &mut elf,
+            code_offset.saturating_add(adrp_pos),
+            text_vaddr.saturating_add(adrp_pos as u64),
+            text_vaddr.saturating_add(target_code_off as u64),
+        )?;
+    }
+
+    let text_vaddr_end = text_vaddr.saturating_add(machine_code_bytes as u64);
     let rodata_segment =
         if has_rodata {
             let rodata_file_offset =
                 usize::try_from(align_up_4096(elf.len() as u64)).map_err(|_e| {
                     AotError::UnsupportedGraph("AArch64 rodata offset exceeds address space")
                 })?;
+            let rodata_vaddr = a64_next_seg_vaddr(text_vaddr_end, rodata_file_offset as u64);
             elf.resize(rodata_file_offset, 0);
             let mut rodata: Vec<u8> = Vec::with_capacity(
                 program.const_data.len()
@@ -7772,30 +13179,30 @@ fn compile_aarch64_structured(
             // 7a. Program `const_data` at offset 0 of `rodata`.
             rodata.extend_from_slice(&program.const_data);
             for (adrp_pos, seg_off) in patches.const_data_patches {
-                let target_file_pos = rodata_file_offset.saturating_add(seg_off as usize);
-                patch_adrp_add_in_buf(
+                patch_adrp_add_vaddr(
                     &mut elf,
                     code_offset.saturating_add(adrp_pos),
-                    target_file_pos,
+                    text_vaddr.saturating_add(adrp_pos as u64),
+                    rodata_vaddr.saturating_add(u64::from(seg_off)),
                 )?;
             }
 
-            // 7b. `CallTable` i32 displacement tables (relative to table's own file position).
-            let mut call_table_file_offs = Vec::with_capacity(tables.call_tables.len());
+            // 7b. `CallTable` i32 displacement tables (relative to table's virtual address).
+            let mut call_table_vaddrs = Vec::with_capacity(tables.call_tables.len());
             for ct in &tables.call_tables {
                 while (rodata.len() & 3) != 0 {
                     rodata.push(0);
                 }
-                let table_file_pos = rodata_file_offset.saturating_add(rodata.len());
-                call_table_file_offs.push(table_file_pos);
+                let table_vaddr = rodata_vaddr.saturating_add(rodata.len() as u64);
+                call_table_vaddrs.push(table_vaddr);
                 for &fid in &ct.func_ids {
                     let target_code_off = func_offsets.get(fid).copied().flatten().ok_or(
                         AotError::UnsupportedGraph("unresolved AArch64 CallTable target"),
                     )?;
-                    let target_file_pos = code_offset.saturating_add(target_code_off);
+                    let target_vaddr = text_vaddr.saturating_add(target_code_off as u64);
                     let rel = i32::try_from(
-                        i64::try_from(target_file_pos).unwrap_or(0)
-                            - i64::try_from(table_file_pos).unwrap_or(0),
+                        i64::try_from(target_vaddr).unwrap_or(0)
+                            - i64::try_from(table_vaddr).unwrap_or(0),
                     )
                     .map_err(|_e| {
                         AotError::UnsupportedGraph("CallTable displacement exceeds i32")
@@ -7804,26 +13211,32 @@ fn compile_aarch64_structured(
                 }
             }
             for (adrp_pos, table_id) in patches.call_table_patches {
-                let table_file_pos = call_table_file_offs.get(table_id).copied().ok_or(
-                    AotError::UnsupportedGraph("unresolved AArch64 CallTable patch"),
-                )?;
-                patch_adrp_add_in_buf(
+                let table_vaddr =
+                    call_table_vaddrs
+                        .get(table_id)
+                        .copied()
+                        .ok_or(AotError::UnsupportedGraph(
+                            "unresolved AArch64 CallTable patch",
+                        ))?;
+                patch_adrp_add_vaddr(
                     &mut elf,
                     code_offset.saturating_add(adrp_pos),
-                    table_file_pos,
+                    text_vaddr.saturating_add(adrp_pos as u64),
+                    table_vaddr,
                 )?;
             }
 
-            // 7c. `BrTable` i32 displacement tables (relative to table's own file position).
+            // 7c. `BrTable` i32 displacement tables (relative to table's virtual address).
             for bt in patches.br_tables {
                 while (rodata.len() & 3) != 0 {
                     rodata.push(0);
                 }
-                let table_file_pos = rodata_file_offset.saturating_add(rodata.len());
-                patch_adrp_add_in_buf(
+                let table_vaddr = rodata_vaddr.saturating_add(rodata.len() as u64);
+                patch_adrp_add_vaddr(
                     &mut elf,
                     code_offset.saturating_add(bt.adrp_pos),
-                    table_file_pos,
+                    text_vaddr.saturating_add(bt.adrp_pos as u64),
+                    table_vaddr,
                 )?;
                 for ent in bt.entries {
                     let A64BrTableEntry::Resolved(target_code_off) = ent else {
@@ -7831,10 +13244,10 @@ fn compile_aarch64_structured(
                             "unresolved AArch64 BrTable target",
                         ));
                     };
-                    let target_file_pos = code_offset.saturating_add(target_code_off);
+                    let target_vaddr = text_vaddr.saturating_add(target_code_off as u64);
                     let rel = i32::try_from(
-                        i64::try_from(target_file_pos).unwrap_or(0)
-                            - i64::try_from(table_file_pos).unwrap_or(0),
+                        i64::try_from(target_vaddr).unwrap_or(0)
+                            - i64::try_from(table_vaddr).unwrap_or(0),
                     )
                     .map_err(|_e| AotError::UnsupportedGraph("BrTable displacement exceeds i32"))?;
                     rodata.extend_from_slice(&rel.to_le_bytes());
@@ -7844,12 +13257,13 @@ fn compile_aarch64_structured(
             // 7d. Optional 16-byte-aligned NEON `Ln`/`Exp` math constant table.
             if !math_adrp_patches.is_empty() {
                 let math_rel = append_math_const_table(&mut rodata);
-                let math_file_pos = rodata_file_offset.saturating_add(math_rel);
+                let math_vaddr = rodata_vaddr.saturating_add(math_rel as u64);
                 for adrp_pos in math_adrp_patches {
-                    patch_adrp_add_in_buf(
+                    patch_adrp_add_vaddr(
                         &mut elf,
                         code_offset.saturating_add(adrp_pos),
-                        math_file_pos,
+                        text_vaddr.saturating_add(adrp_pos as u64),
+                        math_vaddr,
                     )?;
                 }
             }
@@ -7859,15 +13273,25 @@ fn compile_aarch64_structured(
             }
             let rodata_len = rodata.len() as u64;
             elf.extend_from_slice(&rodata);
-            Some((rodata_file_offset as u64, rodata_len))
+            Some((rodata_file_offset as u64, rodata_vaddr, rodata_len))
         } else {
             None
         };
 
-    let mut hdr = Vec::with_capacity(code_offset);
-    write_aarch64_elf64_headers(&mut hdr, code_offset, machine_code_bytes, rodata_segment);
-    if let Some(dst) = elf.get_mut(..code_offset) {
-        dst.copy_from_slice(&hdr);
+    if let Some(ref prep) = dyn_prep {
+        finalize_aarch64_dynamic_elf64(
+            &mut elf,
+            prep,
+            machine_code_bytes,
+            rodata_segment,
+            &patches.got_patches,
+        )?;
+    } else {
+        let mut hdr = Vec::with_capacity(code_offset);
+        write_aarch64_elf64_headers(&mut hdr, code_offset, machine_code_bytes, rodata_segment);
+        if let Some(dst) = elf.get_mut(..code_offset) {
+            dst.copy_from_slice(&hdr);
+        }
     }
 
     let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);

@@ -735,7 +735,10 @@ mod tests {
         let report = crate::aot::compile_rl_to_executable(&prog, &exe_path);
         assert!(report.is_ok());
         if let Ok(rep) = report {
-            assert!(rep.avx2_vectorized);
+            assert!(rep.simd_vectorized);
+            if cfg!(target_arch = "x86_64") {
+                assert!(rep.avx2_vectorized);
+            }
             assert!(rep.elf_bytes > 120 && rep.elf_bytes < 2048);
             // Sub-millisecond compile latency (< 5 ms even under debug builds)
             assert!(rep.total_compile_ns < 5_000_000);
@@ -819,7 +822,10 @@ mod tests {
             let rep = crate::aot::compile_rl_to_executable(&p, &exe_path);
             assert!(rep.is_ok());
             if let Ok(r) = rep {
-                assert!(r.avx2_vectorized);
+                assert!(r.simd_vectorized);
+                if cfg!(target_arch = "x86_64") {
+                    assert!(r.avx2_vectorized);
+                }
             }
 
             assert!(crate::aot::write_arena_data_file(&data_path, &[&col_a, &col_b]).is_ok());
@@ -1589,7 +1595,10 @@ mod tests {
             let data_scorer = std::env::temp_dir().join("rul_test_memory_scorer_aot_data.bin");
             let compile_rep = crate::aot::compile_rl_to_executable(&prog, &exe_scorer)
                 .map_err(|e| e.to_string())?;
-            assert!(compile_rep.avx2_vectorized);
+            assert!(compile_rep.simd_vectorized);
+            if cfg!(target_arch = "x86_64") {
+                assert!(compile_rep.avx2_vectorized);
+            }
             crate::aot::write_arena_data_file(&data_scorer, &[&rrf, &access, &feedback, &age])
                 .map_err(|e| e.to_string())?;
             let v_aot = crate::aot::run_compiled_executable(&exe_scorer, &data_scorer)
@@ -1650,7 +1659,10 @@ mod tests {
         let data_cos = std::env::temp_dir().join("rul_test_cosine_aot_data.bin");
         let cos_rep =
             crate::aot::compile_rl_to_executable(&prog_cos, &exe_cos).map_err(|e| e.to_string())?;
-        assert!(cos_rep.avx2_vectorized);
+        assert!(cos_rep.simd_vectorized);
+        if cfg!(target_arch = "x86_64") {
+            assert!(cos_rep.avx2_vectorized);
+        }
         crate::aot::write_arena_data_file(&data_cos, &[&vec_q, &vec_d])
             .map_err(|e| e.to_string())?;
         let v_cos_aot =
@@ -2102,7 +2114,10 @@ mod tests {
         let data_path = std::env::temp_dir().join(format!("rul_test_p1_horner50_data_{pid}.bin"));
         let report =
             crate::aot::compile_rl_to_executable(&prog, &exe_path).map_err(|e| e.to_string())?;
-        assert!(report.avx2_vectorized);
+        assert!(report.simd_vectorized);
+        if cfg!(target_arch = "x86_64") {
+            assert!(report.avx2_vectorized);
+        }
         crate::aot::write_arena_data_file(&data_path, &[&col_x]).map_err(|e| e.to_string())?;
         let vaot = crate::aot::run_compiled_executable(&exe_path, &data_path)
             .map_err(|e| e.to_string())?;
@@ -2552,7 +2567,10 @@ mod tests {
         let h_aot = crate::aot::run_compiled_executable(&exe_path, &data_path)
             .map_err(|e| e.to_string())?;
 
-        assert!(rep_h50_fma.avx2_vectorized);
+        assert!(rep_h50_fma.simd_vectorized);
+        if cfg!(target_arch = "x86_64") {
+            assert!(rep_h50_fma.avx2_vectorized);
+        }
         // 50 single-instruction `vfmadd213pd` steps must produce a much smaller ELF64 (< 3,000B)
         // than the 104-node `Mul+Add` Horner-50 (`3,713B`).
         assert!(
@@ -2688,7 +2706,10 @@ mod tests {
         };
         let rep_ln =
             crate::aot::compile_rl_to_executable(&prog_ln, &exe_path).map_err(|e| e.to_string())?;
-        assert!(rep_ln.avx2_vectorized);
+        assert!(rep_ln.simd_vectorized);
+        if cfg!(target_arch = "x86_64") {
+            assert!(rep_ln.avx2_vectorized);
+        }
         crate::aot::write_arena_data_file(&data_path, &[&col_ln_in]).map_err(|e| e.to_string())?;
         let ln_aot = crate::aot::run_compiled_executable(&exe_path, &data_path)
             .map_err(|e| e.to_string())?;
