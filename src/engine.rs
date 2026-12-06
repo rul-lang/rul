@@ -1552,7 +1552,7 @@ fn io_err_to_neg_errno(err: &std::io::Error) -> i64 {
     -i64::from(err.raw_os_error().unwrap_or(5))
 }
 
-fn check_region_slice_bounds(
+pub(crate) fn check_region_slice_bounds(
     node_idx: u32,
     slot: u32,
     off: i64,
@@ -4021,6 +4021,40 @@ impl Drop for Tier0FfiBridge {
     }
 }
 
+/// Validates `FfiBuf` slice bounds `(off, len)` against `region_len` without integer overflow.
+///
+/// Returns:
+/// - `Ok(None)` for the explicit C `NULL` sentinel (`off == -1 && len == 0`) on `PtrRo`/`PtrMut`;
+/// - `Ok(Some((off_u, len_u)))` when `0 <= off`, `0 <= len`, `off + len <= region_len`, and
+///   (`mode != PtrNul || len_u > 0`);
+/// - `Err(bad_index)` otherwise.
+pub(crate) fn validate_ffi_buf_slice_bounds(
+    mode: FfiBufMode,
+    off: i64,
+    len: i64,
+    region_len: usize,
+) -> Result<Option<(usize, usize)>, i64> {
+    if mode != FfiBufMode::PtrNul && off == -1 && len == 0 {
+        return Ok(None);
+    }
+    if off < 0 {
+        return Err(off);
+    }
+    if len < 0 {
+        return Err(len);
+    }
+    let off_u = usize::try_from(off).map_err(|_e| off)?;
+    let len_u = usize::try_from(len).map_err(|_e| len)?;
+    let end_u = off_u.checked_add(len_u).ok_or(off)?;
+    if end_u > region_len {
+        return Err(off);
+    }
+    if mode == FfiBufMode::PtrNul && len_u == 0 {
+        return Err(0);
+    }
+    Ok(Some((off_u, len_u)))
+}
+
 fn eval_ffi_buf_tier0(
     frame: &NodeFrame,
     node_idx: u32,
@@ -4051,39 +4085,25 @@ fn eval_ffi_buf_tier0(
         return Err(ExecError::InvalidOperandState(node_idx));
     };
     let region_len = region.storage.len();
-
-    // Explicit C NULL slice sentinel (`off == -1 && len == 0`) for `PtrRo` and `PtrMut`.
-    if mode != FfiBufMode::PtrNul && *off == -1 && *len == 0 {
-        return Ok(EvalValue::FfiBuf(Tier0FfiBuf {
-            slot,
-            mode,
-            slice: None,
-        }));
-    }
-
     let oob = |index: i64| ExecError::RegionBoundsOutOfRange {
         node_idx,
         slot: slot_raw,
         index,
         len: region_len,
     };
-    if *off < 0 {
-        return Err(oob(*off));
-    }
-    if *len < 0 {
-        return Err(oob(*len));
-    }
-    let off_u = usize::try_from(*off).map_err(|_e| oob(*off))?;
-    let len_u = usize::try_from(*len).map_err(|_e| oob(*len))?;
+
+    let Some((off_u, len_u)) =
+        validate_ffi_buf_slice_bounds(mode, *off, *len, region_len).map_err(oob)?
+    else {
+        return Ok(EvalValue::FfiBuf(Tier0FfiBuf {
+            slot,
+            mode,
+            slice: None,
+        }));
+    };
     let end_u = off_u.checked_add(len_u).ok_or_else(|| oob(*off))?;
-    if end_u > region_len {
-        return Err(oob(*off));
-    }
 
     if mode == FfiBufMode::PtrNul {
-        if len_u == 0 {
-            return Err(oob(0));
-        }
         let RegionStorage::U8(bytes) = &region.storage else {
             return Err(ExecError::InvalidOperandState(node_idx));
         };

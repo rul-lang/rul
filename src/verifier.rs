@@ -8,17 +8,19 @@
 //!    with strict `origin_arena` binding (preventing cross-arena proof spoofing).
 //! 4. Zero-trust hardware [`CAP_NET_RING`] capability sandboxing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::bytecode::{
-    columnar_func_frame_units, func_frame_units, shared_chan_arena_bytes, ChanDeclInfo, ChanKind,
-    ElemType, FfiBufMode, FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, LinkDirection,
-    LinkMetadata, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole,
-    RegionState, RulFormatError, RulProgram, SimdWidth, TokenMode, TypeLane, CALL_ARG_SENTINEL,
-    CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO,
-    CAP_TASK, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES, MAX_FUNC_NODES,
-    MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
+    columnar_func_frame_units, func_frame_units, shared_chan_arena_bytes, ArenaDescriptor,
+    ChanDeclInfo, ChanKind, ElemType, FfiBufMode, FfiMetadata, FfiParamKind, FfiRetKind,
+    FuncSigInfo, LinkDirection, LinkMetadata, LinkSymbolKind, NodeFrame, Opcode, ProofEntry,
+    ProofRuleKind, RegionRole, RegionState, RulFormatError, RulProgram, SimdWidth, TokenMode,
+    TokenOp, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
+    CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS,
+    MAX_CONST_DATA_BYTES, MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS,
+    MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
 };
 
 /// Shape and static length inferred in $O(1)$ per node during the single-pass scan.
@@ -602,6 +604,58 @@ struct ExitSnapshot {
     region_leased: u64,
 }
 
+/// Deterministic 64-bit FNV-1a [`Hasher`] for verifier-internal maps.
+///
+/// Avoids `std::collections::hash_map::RandomState::new` (which invokes OS entropy and TLS
+/// foreign calls unsupported by Kani/CBMC under `#![forbid(unsafe_code)]`) while preserving
+/// $O(1)$ average lookup time.
+#[derive(Debug, Clone, Copy)]
+struct VerifierFnvHasher(u64);
+
+impl Default for VerifierFnvHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for VerifierFnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+type VerifierBuildHasher = BuildHasherDefault<VerifierFnvHasher>;
+
 /// Hash-consed persistent binary trie for exact, order-independent `AffineToken` version states.
 ///
 /// Guarantees across any program with `N` nodes and `A` arenas (where addressable `arena_id: u16`,
@@ -616,12 +670,12 @@ struct ExitSnapshot {
 ///   invariant checks each run in `O(1)` (`u32` comparison/assignment) on the happy path and
 ///   `O(H) <= 16` steps to pinpoint the lowest-indexed differing arena on mismatch.
 #[derive(Debug, Default)]
-struct ArenaVersionTrie {
+pub(crate) struct ArenaVersionTrie {
     height: u32,
     /// Internal trie nodes indexed by `id - 1`; ID `0` is the canonical all-initial subtree.
     nodes: Vec<(u32, u32)>,
-    /// Canonical interning table mapping `(left_id, right_id)` to a unique non-zero node ID.
-    intern: HashMap<(u32, u32), u32>,
+    /// Lazily initialized canonical interning table mapping `(left_id, right_id)` to a unique non-zero node ID.
+    intern: Option<HashMap<(u32, u32), u32, VerifierBuildHasher>>,
     /// Straight-line write-combining buffer `(arena_id, live_version)` since the last control boundary.
     pending: Vec<(u16, u16)>,
     /// Lazily allocated 1-based index into `pending` per addressable arena.
@@ -633,7 +687,7 @@ struct ArenaVersionTrie {
 }
 
 impl ArenaVersionTrie {
-    fn new(num_arenas: usize) -> Self {
+    pub(crate) fn new(num_arenas: usize) -> Self {
         let effective = num_arenas.min(usize::from(u16::MAX) + 1);
         let height = if effective <= 1 {
             0
@@ -643,7 +697,7 @@ impl ArenaVersionTrie {
         Self {
             height,
             nodes: Vec::new(),
-            intern: HashMap::new(),
+            intern: None,
             pending: Vec::new(),
             pending_slot: Vec::new(),
             root: 0,
@@ -689,12 +743,15 @@ impl ArenaVersionTrie {
         if left == 0 && right == 0 {
             return 0;
         }
-        if let Some(&existing) = self.intern.get(&(left, right)) {
+        let intern = self
+            .intern
+            .get_or_insert_with(|| HashMap::with_hasher(VerifierBuildHasher::default()));
+        if let Some(&existing) = intern.get(&(left, right)) {
             return existing;
         }
         let new_id = u32::try_from(self.nodes.len() + 1).unwrap_or(u32::MAX);
         self.nodes.push((left, right));
-        self.intern.insert((left, right), new_id);
+        intern.insert((left, right), new_id);
         new_id
     }
 
@@ -1065,15 +1122,6 @@ pub(crate) fn scan_region_decls(
                 },
             });
         }
-        if proof.bound_lo > proof.bound_hi {
-            return Err(VerifyDiagnostic {
-                node_idx: 0,
-                kind: VerifyErrorKind::InvalidRegionDecl {
-                    slot,
-                    reason: "region min_len exceeds max_len",
-                },
-            });
-        }
         let Some((elem, role)) = ProofEntry::decode_region_decl_witness(proof.witness_node) else {
             return Err(VerifyDiagnostic {
                 node_idx: 0,
@@ -1083,16 +1131,7 @@ pub(crate) fn scan_region_decls(
                 },
             });
         };
-        let max_bytes = u64::from(proof.bound_hi).saturating_mul(elem.region_elem_bytes() as u64);
-        if max_bytes > (MAX_REGION_BYTES as u64) {
-            return Err(VerifyDiagnostic {
-                node_idx: 0,
-                kind: VerifyErrorKind::InvalidRegionDecl {
-                    slot,
-                    reason: "region max_len bytes exceeds MAX_REGION_BYTES (256 MiB)",
-                },
-            });
-        }
+        let decl = validate_region_decl_bounds(slot, proof.bound_lo, proof.bound_hi, elem, role)?;
         match role {
             RegionRole::Plain => {}
             RegionRole::Input => {
@@ -1147,16 +1186,46 @@ pub(crate) fn scan_region_decls(
                 has_output = true;
             }
         }
-        *slot_entry = Some(RegionDeclInfo {
-            slot,
-            min_len: proof.bound_lo,
-            max_len: proof.bound_hi,
-            elem,
-            role,
-        });
+        *slot_entry = Some(decl);
     }
 
     Ok(regions)
+}
+
+#[inline]
+pub(crate) const fn validate_region_decl_bounds(
+    slot: u16,
+    min_len: u32,
+    max_len: u32,
+    elem: ElemType,
+    role: RegionRole,
+) -> Result<RegionDeclInfo, VerifyDiagnostic> {
+    if min_len > max_len {
+        return Err(VerifyDiagnostic {
+            node_idx: 0,
+            kind: VerifyErrorKind::InvalidRegionDecl {
+                slot,
+                reason: "region min_len exceeds max_len",
+            },
+        });
+    }
+    let max_bytes = (max_len as u64).saturating_mul(elem.region_elem_bytes() as u64);
+    if max_bytes > (MAX_REGION_BYTES as u64) {
+        return Err(VerifyDiagnostic {
+            node_idx: 0,
+            kind: VerifyErrorKind::InvalidRegionDecl {
+                slot,
+                reason: "region max_len bytes exceeds MAX_REGION_BYTES (256 MiB)",
+            },
+        });
+    }
+    Ok(RegionDeclInfo {
+        slot,
+        min_len,
+        max_len,
+        elem,
+        role,
+    })
 }
 
 pub(crate) fn scan_chan_decls(
@@ -1289,18 +1358,23 @@ pub(crate) fn declared_region_mask(regions: &[Option<RegionDeclInfo>; MAX_REGION
 fn compute_max_region_bytes(
     program: &RulProgram,
     regions: &[Option<RegionDeclInfo>; MAX_REGION_SLOTS],
+    declared_mask: u64,
     chans: &[Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     needs_r15_meta: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
 ) -> u64 {
     let mut total: u64 = 0;
-    let mut has_any_region = false;
-    for decl in regions.iter().flatten() {
-        has_any_region = true;
-        let raw_bytes =
-            u64::from(decl.max_len).saturating_mul(decl.elem.region_elem_bytes() as u64);
-        total = total.saturating_add(align_up_4096(raw_bytes));
+    let has_any_region = declared_mask != 0;
+    let mut rem = declared_mask;
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        if let Some(Some(decl)) = regions.get(idx) {
+            let raw_bytes =
+                u64::from(decl.max_len).saturating_mul(decl.elem.region_elem_bytes() as u64);
+            total = total.saturating_add(align_up_4096(raw_bytes));
+        }
     }
     let shared_chan_bytes = shared_chan_arena_bytes(chans);
     if has_any_region || needs_r15_meta || shared_chan_bytes > 0 {
@@ -1497,6 +1571,13 @@ fn scan_link_meta(
     chans: &[Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     func_sigs: &[FuncSigInfo],
 ) -> Result<ScannedLinkMeta, VerifyDiagnostic> {
+    if program.link_meta.is_empty() {
+        return Ok(ScannedLinkMeta {
+            has_imports: false,
+            imported_funcs: vec![false; func_sigs.len()],
+            imported_func_count: 0,
+        });
+    }
     let meta = LinkMetadata::from_bytes(&program.link_meta).map_err(|err| {
         let reason = match err {
             RulFormatError::InvalidLinkMetadata(r) => r,
@@ -1508,8 +1589,8 @@ fn scan_link_meta(
         }
     })?;
 
-    let mut seen_export_names: HashSet<&str> = HashSet::with_capacity(meta.entries.len());
-    let mut seen_import_names: HashSet<&str> = HashSet::with_capacity(meta.entries.len());
+    let mut seen_export_names: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_import_names: BTreeSet<&str> = BTreeSet::new();
     let mut imported_funcs: Vec<bool> = vec![false; func_sigs.len()];
     let mut imported_func_count: usize = 0;
     let mut imported_regions_mask: u64 = 0;
@@ -2351,6 +2432,7 @@ fn verify_program_core(
         compute_max_region_bytes(
             program,
             &state.regions,
+            declared_mask,
             &state.chans,
             has_any_sys_op || has_any_chan_op || has_any_task_op,
             needs_path_scratch,
@@ -2529,30 +2611,66 @@ fn verify_program_core(
     ))
 }
 
-fn verify_token_transition(
-    program: &RulProgram,
-    frame: &NodeFrame,
+pub(crate) trait ArenaVersionStore {
+    fn get_version(&self, arena_id: u16, initial_ver: u16) -> u16;
+    fn set_live_version(&mut self, arena_id: u16, new_ver: u16, num_arenas: usize);
+}
+
+impl ArenaVersionStore for ArenaVersionTrie {
+    #[inline]
+    fn get_version(&self, arena_id: u16, initial_ver: u16) -> u16 {
+        Self::get_version(self, arena_id, initial_ver)
+    }
+
+    #[inline]
+    fn set_live_version(&mut self, arena_id: u16, new_ver: u16, num_arenas: usize) {
+        Self::set_live_version(self, arena_id, new_ver, num_arenas);
+    }
+}
+
+#[cfg(any(test, kani))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SingleArenaVersionSlot {
+    live: Option<u16>,
+}
+
+#[cfg(any(test, kani))]
+impl ArenaVersionStore for SingleArenaVersionSlot {
+    #[inline]
+    fn get_version(&self, _arena_id: u16, initial_ver: u16) -> u16 {
+        self.live.unwrap_or(initial_ver)
+    }
+
+    #[inline]
+    fn set_live_version(&mut self, _arena_id: u16, new_ver: u16, _num_arenas: usize) {
+        self.live = Some(new_ver);
+    }
+}
+
+pub(crate) fn verify_token_transition_on_arenas<S: ArenaVersionStore>(
+    arenas: &[ArenaDescriptor],
+    token_op: TokenOp,
     node_idx: u32,
-    state: &mut VerifierState,
+    reachable: bool,
+    arena_state: &mut S,
 ) -> Result<(), VerifyDiagnostic> {
-    match frame.token_op.mode {
+    match token_op.mode {
         TokenMode::PureValue => Ok(()),
         TokenMode::ReadLease => {
-            let arena_idx = usize::from(frame.token_op.arena_id);
-            let arena_desc = program.arenas.get(arena_idx).ok_or(VerifyDiagnostic {
+            let arena_idx = usize::from(token_op.arena_id);
+            let arena_desc = arenas.get(arena_idx).ok_or(VerifyDiagnostic {
                 node_idx,
-                kind: VerifyErrorKind::UnknownArena(u32::from(frame.token_op.arena_id)),
+                kind: VerifyErrorKind::UnknownArena(u32::from(token_op.arena_id)),
             })?;
-            if state.reachable {
-                let live_ver = state
-                    .arena_state
-                    .get_version(frame.token_op.arena_id, arena_desc.initial_version);
-                if frame.token_op.version != live_ver {
+            if reachable {
+                let live_ver =
+                    arena_state.get_version(token_op.arena_id, arena_desc.initial_version);
+                if token_op.version != live_ver {
                     return Err(VerifyDiagnostic {
                         node_idx,
                         kind: VerifyErrorKind::StaleOrConsumedToken {
-                            arena_id: frame.token_op.arena_id,
-                            provided_version: frame.token_op.version,
+                            arena_id: token_op.arena_id,
+                            provided_version: token_op.version,
                             expected_version: live_ver,
                         },
                     });
@@ -2561,37 +2679,31 @@ fn verify_token_transition(
             Ok(())
         }
         TokenMode::AffineConsume => {
-            let arena_idx = usize::from(frame.token_op.arena_id);
-            let arena_desc = program.arenas.get(arena_idx).ok_or(VerifyDiagnostic {
+            let arena_idx = usize::from(token_op.arena_id);
+            let arena_desc = arenas.get(arena_idx).ok_or(VerifyDiagnostic {
                 node_idx,
-                kind: VerifyErrorKind::UnknownArena(u32::from(frame.token_op.arena_id)),
+                kind: VerifyErrorKind::UnknownArena(u32::from(token_op.arena_id)),
             })?;
             if !arena_desc.mutable {
                 return Err(VerifyDiagnostic {
                     node_idx,
-                    kind: VerifyErrorKind::ImmutableArenaMutation(frame.token_op.arena_id),
+                    kind: VerifyErrorKind::ImmutableArenaMutation(token_op.arena_id),
                 });
             }
-            if !state.reachable {
-                let _ = frame
-                    .token_op
-                    .version
-                    .checked_add(1)
-                    .ok_or(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::TokenVersionOverflow(frame.token_op.arena_id),
-                    })?;
+            if !reachable {
+                let _ = token_op.version.checked_add(1).ok_or(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::TokenVersionOverflow(token_op.arena_id),
+                })?;
                 return Ok(());
             }
-            let live_ver = state
-                .arena_state
-                .get_version(frame.token_op.arena_id, arena_desc.initial_version);
-            if frame.token_op.version != live_ver {
+            let live_ver = arena_state.get_version(token_op.arena_id, arena_desc.initial_version);
+            if token_op.version != live_ver {
                 return Err(VerifyDiagnostic {
                     node_idx,
                     kind: VerifyErrorKind::StaleOrConsumedToken {
-                        arena_id: frame.token_op.arena_id,
-                        provided_version: frame.token_op.version,
+                        arena_id: token_op.arena_id,
+                        provided_version: token_op.version,
                         expected_version: live_ver,
                     },
                 });
@@ -2600,16 +2712,49 @@ fn verify_token_transition(
             // and reject u16::MAX overflow so version can never wrap around to 0!
             let next_ver = live_ver.checked_add(1).ok_or(VerifyDiagnostic {
                 node_idx,
-                kind: VerifyErrorKind::TokenVersionOverflow(frame.token_op.arena_id),
+                kind: VerifyErrorKind::TokenVersionOverflow(token_op.arena_id),
             })?;
-            state.arena_state.set_live_version(
-                frame.token_op.arena_id,
-                next_ver,
-                program.arenas.len(),
-            );
+            arena_state.set_live_version(token_op.arena_id, next_ver, arenas.len());
             Ok(())
         }
     }
+}
+
+#[inline]
+pub(crate) const fn check_arena_token_requirement(
+    node_idx: u32,
+    is_mutate: bool,
+    expected_id: u16,
+    token_op: TokenOp,
+) -> Result<(), VerifyDiagnostic> {
+    let valid = if is_mutate {
+        matches!(token_op.mode, TokenMode::AffineConsume) && token_op.arena_id == expected_id
+    } else {
+        !matches!(token_op.mode, TokenMode::PureValue) && token_op.arena_id == expected_id
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::MissingArenaToken(expected_id),
+        })
+    }
+}
+
+fn verify_token_transition(
+    program: &RulProgram,
+    frame: &NodeFrame,
+    node_idx: u32,
+    state: &mut VerifierState,
+) -> Result<(), VerifyDiagnostic> {
+    verify_token_transition_on_arenas(
+        &program.arenas,
+        frame.token_op,
+        node_idx,
+        state.reachable,
+        &mut state.arena_state,
+    )
 }
 
 fn get_prior_meta_raw(
@@ -2770,7 +2915,8 @@ fn propagate_func_has_ffi(
     let mut rev_edges: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
     let mut visited: Vec<bool> = vec![false; total_nodes];
     let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    let mut table_node_map: HashMap<u16, usize> = HashMap::with_capacity(call_tables.len());
+    let mut table_node_map: HashMap<u16, usize, VerifierBuildHasher> =
+        HashMap::with_capacity_and_hasher(call_tables.len(), VerifierBuildHasher::default());
 
     for (t_idx, table) in call_tables.iter().enumerate() {
         let t_node = n_funcs.saturating_add(t_idx);
@@ -3089,6 +3235,167 @@ fn check_region_read(
     Ok(())
 }
 
+#[inline]
+pub(crate) const fn check_region_mutate_bits(
+    node_idx: u32,
+    slot: u16,
+    region_owned: u64,
+    region_leased: u64,
+) -> Result<(), VerifyDiagnostic> {
+    let bit = 1u64 << slot;
+    if (region_leased & bit) != 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::MutationUnderLiveLease { slot },
+        });
+    }
+    if (region_owned & bit) == 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::UseOfMovedRegion { slot },
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn apply_region_new_bits(
+    node_idx: u32,
+    slot: u16,
+    role: RegionRole,
+    region_owned: &mut u64,
+    region_leased: u64,
+) -> Result<(), VerifyDiagnostic> {
+    let bit = 1u64 << slot;
+    if (region_leased & bit) != 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::MutationUnderLiveLease { slot },
+        });
+    }
+    if (*region_owned & bit) == 0 {
+        if role != RegionRole::Plain {
+            return Err(VerifyDiagnostic {
+                node_idx,
+                kind: VerifyErrorKind::UseOfMovedRegion { slot },
+            });
+        }
+        *region_owned |= bit;
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn apply_region_lease_bits(
+    node_idx: u32,
+    slot: u16,
+    region_owned: &mut u64,
+    region_leased: &mut u64,
+) -> Result<(), VerifyDiagnostic> {
+    check_region_mutate_bits(node_idx, slot, *region_owned, *region_leased)?;
+    let bit = 1u64 << slot;
+    *region_owned &= !bit;
+    *region_leased |= bit;
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn apply_region_end_lease_bits(
+    node_idx: u32,
+    slot: u16,
+    region_owned: &mut u64,
+    region_leased: &mut u64,
+) -> Result<(), VerifyDiagnostic> {
+    let bit = 1u64 << slot;
+    if ((*region_owned | *region_leased) & bit) == 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::UseOfMovedRegion { slot },
+        });
+    }
+    if (*region_leased & bit) == 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::RegionTypestateMismatch {
+                expected_owned: *region_owned & !bit,
+                expected_leased: *region_leased | bit,
+                actual_owned: *region_owned,
+                actual_leased: *region_leased,
+            },
+        });
+    }
+    *region_leased &= !bit;
+    *region_owned |= bit;
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn apply_region_move_bits(
+    node_idx: u32,
+    src_slot: u16,
+    dst_slot: u16,
+    region_owned: &mut u64,
+    region_leased: u64,
+) -> Result<(), VerifyDiagnostic> {
+    check_region_mutate_bits(node_idx, src_slot, *region_owned, region_leased)?;
+    let src_bit = 1u64 << src_slot;
+    let dst_bit = 1u64 << dst_slot;
+    if (region_leased & dst_bit) != 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::MutationUnderLiveLease { slot: dst_slot },
+        });
+    }
+    if (*region_owned & dst_bit) != 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::RegionTypestateMismatch {
+                expected_owned: *region_owned & !dst_bit,
+                expected_leased: region_leased,
+                actual_owned: *region_owned,
+                actual_leased: region_leased,
+            },
+        });
+    }
+    *region_owned &= !src_bit;
+    *region_owned |= dst_bit;
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn apply_region_drop_bits(
+    node_idx: u32,
+    slot: u16,
+    region_owned: &mut u64,
+    region_leased: u64,
+) -> Result<(), VerifyDiagnostic> {
+    check_region_mutate_bits(node_idx, slot, *region_owned, region_leased)?;
+    *region_owned &= !(1u64 << slot);
+    Ok(())
+}
+
+#[inline]
+pub(crate) const fn check_region_join_bits(
+    node_idx: u32,
+    expected_owned: u64,
+    expected_leased: u64,
+    actual_owned: u64,
+    actual_leased: u64,
+) -> Result<(), VerifyDiagnostic> {
+    if expected_owned != actual_owned || expected_leased != actual_leased {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::RegionTypestateMismatch {
+                expected_owned,
+                expected_leased,
+                actual_owned,
+                actual_leased,
+            },
+        });
+    }
+    Ok(())
+}
+
 fn check_region_mutate(
     node_idx: u32,
     slot: u16,
@@ -3097,20 +3404,7 @@ fn check_region_mutate(
     if !state.reachable {
         return Ok(());
     }
-    let bit = 1u64 << slot;
-    if (state.region_leased & bit) != 0 {
-        return Err(VerifyDiagnostic {
-            node_idx,
-            kind: VerifyErrorKind::MutationUnderLiveLease { slot },
-        });
-    }
-    if (state.region_owned & bit) == 0 {
-        return Err(VerifyDiagnostic {
-            node_idx,
-            kind: VerifyErrorKind::UseOfMovedRegion { slot },
-        });
-    }
-    Ok(())
+    check_region_mutate_bits(node_idx, slot, state.region_owned, state.region_leased)
 }
 
 fn join_control_exit(
@@ -3171,19 +3465,13 @@ fn join_control_exit(
             return Ok(());
         }
         ctrl.exit_init &= snap.local_init;
-        if ctrl.exit_region_owned != snap.region_owned
-            || ctrl.exit_region_leased != snap.region_leased
-        {
-            return Err(VerifyDiagnostic {
-                node_idx,
-                kind: VerifyErrorKind::RegionTypestateMismatch {
-                    expected_owned: ctrl.exit_region_owned,
-                    expected_leased: ctrl.exit_region_leased,
-                    actual_owned: snap.region_owned,
-                    actual_leased: snap.region_leased,
-                },
-            });
-        }
+        check_region_join_bits(
+            node_idx,
+            ctrl.exit_region_owned,
+            ctrl.exit_region_leased,
+            snap.region_owned,
+            snap.region_leased,
+        )?;
         return Ok(());
     }
 
@@ -3197,18 +3485,13 @@ fn join_control_exit(
     }
 
     ctrl.exit_init &= snap.local_init;
-    if ctrl.exit_region_owned != snap.region_owned || ctrl.exit_region_leased != snap.region_leased
-    {
-        return Err(VerifyDiagnostic {
-            node_idx,
-            kind: VerifyErrorKind::RegionTypestateMismatch {
-                expected_owned: ctrl.exit_region_owned,
-                expected_leased: ctrl.exit_region_leased,
-                actual_owned: snap.region_owned,
-                actual_leased: snap.region_leased,
-            },
-        });
-    }
+    check_region_join_bits(
+        node_idx,
+        ctrl.exit_region_owned,
+        ctrl.exit_region_leased,
+        snap.region_owned,
+        snap.region_leased,
+    )?;
 
     if cur_root != ctrl.exit_arena_root {
         if let Some((arena_id, provided_version, expected_version)) =
@@ -3304,12 +3587,71 @@ fn lookup_region_decl(
         })
 }
 
-fn verify_region_index_proof(
-    program: &RulProgram,
+pub(crate) fn verify_slice_bounds_proof(
+    arenas: &[ArenaDescriptor],
+    proofs: &[ProofEntry],
+    node_idx: u32,
+    proof_idx: u8,
+    src_shape: ValueShape,
+    src_origin_arena: Option<u16>,
+) -> Result<u32, VerifyDiagnostic> {
+    if proof_idx == 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::MissingRefinementProof,
+        });
+    }
+    let proof = proofs
+        .get(usize::from(proof_idx - 1))
+        .ok_or(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::MissingRefinementProof,
+        })?;
+    if proof.rule_kind != ProofRuleKind::SliceBounds || proof.bound_lo > proof.bound_hi {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::MissingRefinementProof,
+        });
+    }
+    // Enforce strict binding between ProofEntry.target_arena and the operand's origin Arena!
+    if src_origin_arena != Some(proof.target_arena) {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::ProofTargetArenaMismatch {
+                proof_target: proof.target_arena,
+                actual_arena: src_origin_arena,
+            },
+        });
+    }
+    let target_arena = arenas
+        .get(usize::from(proof.target_arena))
+        .ok_or(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::UnknownArena(u32::from(proof.target_arena)),
+        })?;
+    let effective_src_len = match src_shape {
+        ValueShape::Column(n) => n.min(target_arena.element_count),
+        _ => target_arena.element_count,
+    };
+    if proof.bound_hi > effective_src_len {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidRefinementProof {
+                proof_idx,
+                bound_hi: proof.bound_hi,
+                arena_len: effective_src_len,
+            },
+        });
+    }
+    Ok(proof.bound_hi - proof.bound_lo)
+}
+
+pub(crate) fn verify_region_index_proof_on_slice(
+    proofs: &[ProofEntry],
     node_idx: u32,
     proof_idx: u8,
     decl: RegionDeclInfo,
-    idx_meta: NodeMeta,
+    nonneg_upper_bound: Option<u64>,
 ) -> Result<(), VerifyDiagnostic> {
     let err = |bound_hi: u32| VerifyDiagnostic {
         node_idx,
@@ -3319,8 +3661,7 @@ fn verify_region_index_proof(
             arena_len: decl.min_len,
         },
     };
-    let proof = program
-        .proofs
+    let proof = proofs
         .get(usize::from(proof_idx.saturating_sub(1)))
         .ok_or_else(|| err(0))?;
     if proof.rule_kind != ProofRuleKind::RegionIndexInBounds
@@ -3332,13 +3673,29 @@ fn verify_region_index_proof(
     {
         return Err(err(proof.bound_hi));
     }
-    let Some(upper) = idx_meta.nonneg_upper_bound else {
+    let Some(upper) = nonneg_upper_bound else {
         return Err(err(proof.bound_hi));
     };
     if upper >= u64::from(proof.bound_hi) {
         return Err(err(proof.bound_hi));
     }
     Ok(())
+}
+
+fn verify_region_index_proof(
+    program: &RulProgram,
+    node_idx: u32,
+    proof_idx: u8,
+    decl: RegionDeclInfo,
+    idx_meta: NodeMeta,
+) -> Result<(), VerifyDiagnostic> {
+    verify_region_index_proof_on_slice(
+        &program.proofs,
+        node_idx,
+        proof_idx,
+        decl,
+        idx_meta.nonneg_upper_bound,
+    )
 }
 
 fn verify_const_data_index_proof(
@@ -3741,6 +4098,238 @@ fn verify_region_column_store(
     Ok(NodeMeta::VOID)
 }
 
+/// Centralized fail-closed capability gate for all 105 Rul ISA opcodes.
+///
+/// Exhaustive over [`Opcode`] with zero wildcard arms so any newly introduced privileged opcode
+/// must declare its capability requirement at compile time.
+#[inline]
+pub(crate) fn check_opcode_capability_gate(
+    capability_mask: u64,
+    opcode: Opcode,
+    proof_idx: u8,
+    node_idx: u32,
+) -> Result<(), VerifyDiagnostic> {
+    let missing = |required: u64| VerifyDiagnostic {
+        node_idx,
+        kind: VerifyErrorKind::MissingCapability {
+            required,
+            actual: capability_mask,
+        },
+    };
+    match opcode {
+        // Pure compute, data, control-flow, and memory-safe region opcodes (no capability needed)
+        Opcode::ArenaInput
+        | Opcode::ConstF64
+        | Opcode::ArenaSlice
+        | Opcode::ArenaMutate
+        | Opcode::ConstI64
+        | Opcode::LocalGet
+        | Opcode::LocalSet
+        | Opcode::ConstDataLen
+        | Opcode::ConstDataLoad
+        | Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::Div
+        | Opcode::CmpGt
+        | Opcode::SelectZero
+        | Opcode::Min
+        | Opcode::Max
+        | Opcode::CmpLt
+        | Opcode::CmpEq
+        | Opcode::Abs
+        | Opcode::Sqrt
+        | Opcode::Floor
+        | Opcode::Ceil
+        | Opcode::Ln
+        | Opcode::Exp
+        | Opcode::FilterCompact
+        | Opcode::ReduceSum
+        | Opcode::ReduceMax
+        | Opcode::Gather
+        | Opcode::ReduceMin
+        | Opcode::MaskAnd
+        | Opcode::MaskOr
+        | Opcode::Fma
+        | Opcode::MaskNot
+        | Opcode::Cast
+        | Opcode::BitAnd
+        | Opcode::BitOr
+        | Opcode::BitXor
+        | Opcode::Shl
+        | Opcode::ShrU
+        | Opcode::Rem
+        | Opcode::ShrS
+        | Opcode::CmpLtU
+        | Opcode::AssertContract
+        | Opcode::Block
+        | Opcode::If
+        | Opcode::Else
+        | Opcode::End
+        | Opcode::Br
+        | Opcode::BrIf
+        | Opcode::Func
+        | Opcode::Return
+        | Opcode::Call
+        | Opcode::CallArg
+        | Opcode::BrTable
+        | Opcode::CallIndirect
+        | Opcode::RegionNew
+        | Opcode::RegionGrow
+        | Opcode::RegionLen
+        | Opcode::RegionLoad
+        | Opcode::RegionStore
+        | Opcode::RegionFree
+        | Opcode::RegionLease
+        | Opcode::RegionEndLease
+        | Opcode::RegionMove
+        | Opcode::RegionDrop
+        | Opcode::RegionColumn
+        | Opcode::RegionColumnStore => Ok(()),
+        // Hardware NIC ring enqueue requires CAP_NET_RING
+        Opcode::RingEnqueue => {
+            if (capability_mask & CAP_NET_RING) == 0 {
+                Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::CapabilityViolation {
+                        required: CAP_NET_RING,
+                        granted: capability_mask,
+                    },
+                })
+            } else {
+                Ok(())
+            }
+        }
+        // Unbounded Loop (proof_idx == 0) requires CAP_DIVERGE
+        Opcode::Loop => {
+            if proof_idx == 0 && (capability_mask & CAP_DIVERGE) == 0 {
+                Err(missing(CAP_DIVERGE))
+            } else {
+                Ok(())
+            }
+        }
+        // Stdio & process arguments require CAP_STDIO
+        Opcode::SysArgc | Opcode::SysArgv | Opcode::SysExit => {
+            if (capability_mask & CAP_STDIO) == 0 {
+                Err(missing(CAP_STDIO))
+            } else {
+                Ok(())
+            }
+        }
+        // Filesystem open requires CAP_FS_READ or CAP_FS_WRITE
+        Opcode::SysOpenAt => {
+            let required = CAP_FS_READ | CAP_FS_WRITE;
+            if (capability_mask & required) == 0 {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // FD read requires any of CAP_STDIO | CAP_FS_READ | CAP_NET
+        Opcode::SysRead => {
+            let required = CAP_STDIO | CAP_FS_READ | CAP_NET;
+            if (capability_mask & required) == 0 {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // FD write requires any of CAP_STDIO | CAP_FS_WRITE | CAP_NET
+        Opcode::SysWrite => {
+            let required = CAP_STDIO | CAP_FS_WRITE | CAP_NET;
+            if (capability_mask & required) == 0 {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // FD close requires any of CAP_FS_READ | CAP_FS_WRITE | CAP_NET
+        Opcode::SysClose => {
+            let required = CAP_FS_READ | CAP_FS_WRITE | CAP_NET;
+            if (capability_mask & required) == 0 {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // Filesystem stat requires CAP_FS_READ
+        Opcode::SysStat => {
+            if (capability_mask & CAP_FS_READ) == 0 {
+                Err(missing(CAP_FS_READ))
+            } else {
+                Ok(())
+            }
+        }
+        // OS clock requires CAP_CLOCK
+        Opcode::SysClockGettime => {
+            if (capability_mask & CAP_CLOCK) == 0 {
+                Err(missing(CAP_CLOCK))
+            } else {
+                Ok(())
+            }
+        }
+        // Sockets, epoll, and eventfd require CAP_NET
+        Opcode::SysSocket
+        | Opcode::SysSetsockopt
+        | Opcode::SysBind
+        | Opcode::SysListen
+        | Opcode::SysAccept
+        | Opcode::SysConnect
+        | Opcode::SysGetsockname
+        | Opcode::SysSendTo
+        | Opcode::SysRecvFrom
+        | Opcode::SysEpollCreate
+        | Opcode::SysEpollCtl
+        | Opcode::SysEpollWait
+        | Opcode::SysEventfd => {
+            if (capability_mask & CAP_NET) != CAP_NET {
+                Err(missing(CAP_NET))
+            } else {
+                Ok(())
+            }
+        }
+        // Blocking channels & worker tasks require ALL of CAP_TASK | CAP_DIVERGE
+        Opcode::ChanSend | Opcode::ChanRecv | Opcode::TaskSpawn | Opcode::TaskJoin => {
+            let required = CAP_TASK | CAP_DIVERGE;
+            if (capability_mask & required) != required {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // Non-blocking channels, ChanRecvVal, ChanClose, TaskSelf, SysCpuCount require CAP_TASK
+        Opcode::ChanTrySend
+        | Opcode::ChanTryRecv
+        | Opcode::ChanRecvVal
+        | Opcode::ChanClose
+        | Opcode::TaskSelf
+        | Opcode::SysCpuCount => {
+            if (capability_mask & CAP_TASK) != CAP_TASK {
+                Err(missing(CAP_TASK))
+            } else {
+                Ok(())
+            }
+        }
+        // Binding an eventfd to a channel requires ALL of CAP_TASK | CAP_NET
+        Opcode::ChanBindEventfd => {
+            let required = CAP_TASK | CAP_NET;
+            if (capability_mask & required) != required {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // Foreign Function Interface requires CAP_FFI
+        Opcode::FfiBuf | Opcode::FfiCall => {
+            if (capability_mask & CAP_FFI) != CAP_FFI {
+                Err(missing(CAP_FFI))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single-pass O(N) opcode semantic verifier"
@@ -3752,6 +4341,14 @@ fn verify_node_semantics(
     metas: &[NodeMeta],
     state: &mut VerifierState,
 ) -> Result<NodeMeta, VerifyDiagnostic> {
+    if frame.opcode != Opcode::Loop {
+        check_opcode_capability_gate(
+            program.capability_mask,
+            frame.opcode,
+            frame.proof_idx,
+            node_idx,
+        )?;
+    }
     match frame.opcode {
         Opcode::ArenaInput => {
             let arena = program
@@ -3762,13 +4359,7 @@ fn verify_node_semantics(
                     kind: VerifyErrorKind::UnknownArena(frame.in_a),
                 })?;
             let expected_id = u16::try_from(frame.in_a).unwrap_or(u16::MAX);
-            if frame.token_op.mode == TokenMode::PureValue || frame.token_op.arena_id != expected_id
-            {
-                return Err(VerifyDiagnostic {
-                    node_idx,
-                    kind: VerifyErrorKind::MissingArenaToken(expected_id),
-                });
-            }
+            check_arena_token_requirement(node_idx, false, expected_id, frame.token_op)?;
             if arena.type_lane.elem == ElemType::U8 {
                 return Err(VerifyDiagnostic {
                     node_idx,
@@ -3936,59 +4527,14 @@ fn verify_node_semantics(
         }
         Opcode::ArenaSlice => {
             let src_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
-            if frame.proof_idx == 0 {
-                return Err(VerifyDiagnostic {
-                    node_idx,
-                    kind: VerifyErrorKind::MissingRefinementProof,
-                });
-            }
-            let proof =
-                program
-                    .proofs
-                    .get(usize::from(frame.proof_idx - 1))
-                    .ok_or(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::MissingRefinementProof,
-                    })?;
-            if proof.rule_kind != ProofRuleKind::SliceBounds || proof.bound_lo > proof.bound_hi {
-                return Err(VerifyDiagnostic {
-                    node_idx,
-                    kind: VerifyErrorKind::MissingRefinementProof,
-                });
-            }
-            // Enforce strict binding between ProofEntry.target_arena and the operand's origin Arena!
-            if src_meta.origin_arena != Some(proof.target_arena) {
-                return Err(VerifyDiagnostic {
-                    node_idx,
-                    kind: VerifyErrorKind::ProofTargetArenaMismatch {
-                        proof_target: proof.target_arena,
-                        actual_arena: src_meta.origin_arena,
-                    },
-                });
-            }
-            let target_arena =
-                program
-                    .arenas
-                    .get(usize::from(proof.target_arena))
-                    .ok_or(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::UnknownArena(u32::from(proof.target_arena)),
-                    })?;
-            let effective_src_len = match src_meta.shape {
-                ValueShape::Column(n) => n.min(target_arena.element_count),
-                _ => target_arena.element_count,
-            };
-            if proof.bound_hi > effective_src_len {
-                return Err(VerifyDiagnostic {
-                    node_idx,
-                    kind: VerifyErrorKind::InvalidRefinementProof {
-                        proof_idx: frame.proof_idx,
-                        bound_hi: proof.bound_hi,
-                        arena_len: effective_src_len,
-                    },
-                });
-            }
-            let slice_len = proof.bound_hi - proof.bound_lo;
+            let slice_len = verify_slice_bounds_proof(
+                &program.arenas,
+                &program.proofs,
+                node_idx,
+                frame.proof_idx,
+                src_meta.shape,
+                src_meta.origin_arena,
+            )?;
             Ok(NodeMeta::value(
                 ValueShape::Column(slice_len),
                 src_meta.elem,
@@ -4004,14 +4550,7 @@ fn verify_node_semantics(
                     kind: VerifyErrorKind::UnknownArena(frame.in_a),
                 })?;
             let expected_id = u16::try_from(frame.in_a).unwrap_or(u16::MAX);
-            if frame.token_op.mode != TokenMode::AffineConsume
-                || frame.token_op.arena_id != expected_id
-            {
-                return Err(VerifyDiagnostic {
-                    node_idx,
-                    kind: VerifyErrorKind::MissingArenaToken(expected_id),
-                });
-            }
+            check_arena_token_requirement(node_idx, true, expected_id, frame.token_op)?;
             let val_meta = get_prior_meta(node_idx, frame.in_b, metas, state)?;
             if val_meta.elem != arena.type_lane.elem {
                 return Err(VerifyDiagnostic {
@@ -4737,15 +5276,12 @@ fn verify_node_semantics(
                 });
             }
             let loop_bound = if frame.proof_idx == 0 {
-                if (program.capability_mask & CAP_DIVERGE) == 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::MissingCapability {
-                            required: CAP_DIVERGE,
-                            actual: program.capability_mask,
-                        },
-                    });
-                }
+                check_opcode_capability_gate(
+                    program.capability_mask,
+                    Opcode::Loop,
+                    frame.proof_idx,
+                    node_idx,
+                )?;
                 0
             } else {
                 let proof = program.proofs.get(usize::from(frame.proof_idx - 1)).ok_or(
@@ -5544,22 +6080,13 @@ fn verify_node_semantics(
                 });
             }
             if state.reachable {
-                let bit = 1u64 << decl.slot;
-                if (state.region_leased & bit) != 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::MutationUnderLiveLease { slot: decl.slot },
-                    });
-                }
-                if (state.region_owned & bit) == 0 {
-                    if decl.role != RegionRole::Plain {
-                        return Err(VerifyDiagnostic {
-                            node_idx,
-                            kind: VerifyErrorKind::UseOfMovedRegion { slot: decl.slot },
-                        });
-                    }
-                    state.region_owned |= bit;
-                }
+                apply_region_new_bits(
+                    node_idx,
+                    decl.slot,
+                    decl.role,
+                    &mut state.region_owned,
+                    state.region_leased,
+                )?;
                 bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)
@@ -5844,21 +6371,12 @@ fn verify_node_semantics(
                 });
             }
             if state.reachable {
-                let bit = 1u64 << decl.slot;
-                if (state.region_leased & bit) != 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::MutationUnderLiveLease { slot: decl.slot },
-                    });
-                }
-                if (state.region_owned & bit) == 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::UseOfMovedRegion { slot: decl.slot },
-                    });
-                }
-                state.region_owned &= !bit;
-                state.region_leased |= bit;
+                apply_region_lease_bits(
+                    node_idx,
+                    decl.slot,
+                    &mut state.region_owned,
+                    &mut state.region_leased,
+                )?;
                 bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)
@@ -5894,26 +6412,12 @@ fn verify_node_semantics(
                 });
             }
             if state.reachable {
-                let bit = 1u64 << decl.slot;
-                if ((state.region_owned | state.region_leased) & bit) == 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::UseOfMovedRegion { slot: decl.slot },
-                    });
-                }
-                if (state.region_leased & bit) == 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::RegionTypestateMismatch {
-                            expected_owned: state.region_owned & !bit,
-                            expected_leased: state.region_leased | bit,
-                            actual_owned: state.region_owned,
-                            actual_leased: state.region_leased,
-                        },
-                    });
-                }
-                state.region_leased &= !bit;
-                state.region_owned |= bit;
+                apply_region_end_lease_bits(
+                    node_idx,
+                    decl.slot,
+                    &mut state.region_owned,
+                    &mut state.region_leased,
+                )?;
                 bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)
@@ -6002,45 +6506,13 @@ fn verify_node_semantics(
                 });
             }
             if state.reachable {
-                let src_bit = 1u64 << src_decl.slot;
-                let dst_bit = 1u64 << dst_decl.slot;
-                if (state.region_leased & src_bit) != 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::MutationUnderLiveLease {
-                            slot: src_decl.slot,
-                        },
-                    });
-                }
-                if (state.region_owned & src_bit) == 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::UseOfMovedRegion {
-                            slot: src_decl.slot,
-                        },
-                    });
-                }
-                if (state.region_leased & dst_bit) != 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::MutationUnderLiveLease {
-                            slot: dst_decl.slot,
-                        },
-                    });
-                }
-                if (state.region_owned & dst_bit) != 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::RegionTypestateMismatch {
-                            expected_owned: state.region_owned & !dst_bit,
-                            expected_leased: state.region_leased,
-                            actual_owned: state.region_owned,
-                            actual_leased: state.region_leased,
-                        },
-                    });
-                }
-                state.region_owned &= !src_bit;
-                state.region_owned |= dst_bit;
+                apply_region_move_bits(
+                    node_idx,
+                    src_decl.slot,
+                    dst_decl.slot,
+                    &mut state.region_owned,
+                    state.region_leased,
+                )?;
                 bump_region_epoch(state, src_decl.slot);
                 bump_region_epoch(state, dst_decl.slot);
             }
@@ -6094,9 +6566,13 @@ fn verify_node_semantics(
                     },
                 });
             }
-            check_region_mutate(node_idx, decl.slot, state)?;
             if state.reachable {
-                state.region_owned &= !(1u64 << decl.slot);
+                apply_region_drop_bits(
+                    node_idx,
+                    decl.slot,
+                    &mut state.region_owned,
+                    state.region_leased,
+                )?;
                 bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)

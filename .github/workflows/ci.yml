@@ -7,6 +7,12 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -14,12 +20,14 @@ jobs:
   verify:
     name: Format, Clippy, Test & Differential Suite
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
 
@@ -35,12 +43,32 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --bins
 
+      - name: Run 250,000-iteration adversarial & differential fuzzing suite
+        run: ./target/release/rul-bench --fuzz --iterations 250000 --seed 1381321777
+
+  verify-kani:
+    name: Kani Bounded Model Checking (O(N) Verifier & Deserializer Proofs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Run Kani formal verification proofs
+        uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
+        with:
+          args: "--lib"
+
   verify-aarch64:
     name: Native AArch64 Format, Clippy & Full ELF64 Test Suite
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install native AArch64 runtime and disassembly dependencies
         run: |
@@ -48,7 +76,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libsqlite3-0 libssl3 python3 llvm
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
 
