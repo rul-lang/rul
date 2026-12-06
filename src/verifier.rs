@@ -8,8 +8,9 @@
 //!    with strict `origin_arena` binding (preventing cross-arena proof spoofing).
 //! 4. Zero-trust hardware [`CAP_NET_RING`] capability sandboxing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::bytecode::{
     columnar_func_frame_units, func_frame_units, shared_chan_arena_bytes, ChanDeclInfo, ChanKind,
@@ -602,6 +603,58 @@ struct ExitSnapshot {
     region_leased: u64,
 }
 
+/// Deterministic 64-bit FNV-1a [`Hasher`] for verifier-internal maps.
+///
+/// Avoids `std::collections::hash_map::RandomState::new` (which invokes OS entropy and TLS
+/// foreign calls unsupported by Kani/CBMC under `#![forbid(unsafe_code)]`) while preserving
+/// $O(1)$ average lookup time.
+#[derive(Debug, Clone, Copy)]
+struct VerifierFnvHasher(u64);
+
+impl Default for VerifierFnvHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for VerifierFnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+type VerifierBuildHasher = BuildHasherDefault<VerifierFnvHasher>;
+
 /// Hash-consed persistent binary trie for exact, order-independent `AffineToken` version states.
 ///
 /// Guarantees across any program with `N` nodes and `A` arenas (where addressable `arena_id: u16`,
@@ -620,8 +673,8 @@ struct ArenaVersionTrie {
     height: u32,
     /// Internal trie nodes indexed by `id - 1`; ID `0` is the canonical all-initial subtree.
     nodes: Vec<(u32, u32)>,
-    /// Canonical interning table mapping `(left_id, right_id)` to a unique non-zero node ID.
-    intern: HashMap<(u32, u32), u32>,
+    /// Lazily initialized canonical interning table mapping `(left_id, right_id)` to a unique non-zero node ID.
+    intern: Option<HashMap<(u32, u32), u32, VerifierBuildHasher>>,
     /// Straight-line write-combining buffer `(arena_id, live_version)` since the last control boundary.
     pending: Vec<(u16, u16)>,
     /// Lazily allocated 1-based index into `pending` per addressable arena.
@@ -643,7 +696,7 @@ impl ArenaVersionTrie {
         Self {
             height,
             nodes: Vec::new(),
-            intern: HashMap::new(),
+            intern: None,
             pending: Vec::new(),
             pending_slot: Vec::new(),
             root: 0,
@@ -689,12 +742,15 @@ impl ArenaVersionTrie {
         if left == 0 && right == 0 {
             return 0;
         }
-        if let Some(&existing) = self.intern.get(&(left, right)) {
+        let intern = self
+            .intern
+            .get_or_insert_with(|| HashMap::with_hasher(VerifierBuildHasher::default()));
+        if let Some(&existing) = intern.get(&(left, right)) {
             return existing;
         }
         let new_id = u32::try_from(self.nodes.len() + 1).unwrap_or(u32::MAX);
         self.nodes.push((left, right));
-        self.intern.insert((left, right), new_id);
+        intern.insert((left, right), new_id);
         new_id
     }
 
@@ -1497,6 +1553,13 @@ fn scan_link_meta(
     chans: &[Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     func_sigs: &[FuncSigInfo],
 ) -> Result<ScannedLinkMeta, VerifyDiagnostic> {
+    if program.link_meta.is_empty() {
+        return Ok(ScannedLinkMeta {
+            has_imports: false,
+            imported_funcs: vec![false; func_sigs.len()],
+            imported_func_count: 0,
+        });
+    }
     let meta = LinkMetadata::from_bytes(&program.link_meta).map_err(|err| {
         let reason = match err {
             RulFormatError::InvalidLinkMetadata(r) => r,
@@ -1508,8 +1571,8 @@ fn scan_link_meta(
         }
     })?;
 
-    let mut seen_export_names: HashSet<&str> = HashSet::with_capacity(meta.entries.len());
-    let mut seen_import_names: HashSet<&str> = HashSet::with_capacity(meta.entries.len());
+    let mut seen_export_names: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_import_names: BTreeSet<&str> = BTreeSet::new();
     let mut imported_funcs: Vec<bool> = vec![false; func_sigs.len()];
     let mut imported_func_count: usize = 0;
     let mut imported_regions_mask: u64 = 0;
@@ -2770,7 +2833,8 @@ fn propagate_func_has_ffi(
     let mut rev_edges: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
     let mut visited: Vec<bool> = vec![false; total_nodes];
     let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    let mut table_node_map: HashMap<u16, usize> = HashMap::with_capacity(call_tables.len());
+    let mut table_node_map: HashMap<u16, usize, VerifierBuildHasher> =
+        HashMap::with_capacity_and_hasher(call_tables.len(), VerifierBuildHasher::default());
 
     for (t_idx, table) in call_tables.iter().enumerate() {
         let t_node = n_funcs.saturating_add(t_idx);
@@ -3741,6 +3805,238 @@ fn verify_region_column_store(
     Ok(NodeMeta::VOID)
 }
 
+/// Centralized fail-closed capability gate for all 105 Rul ISA opcodes.
+///
+/// Exhaustive over [`Opcode`] with zero wildcard arms so any newly introduced privileged opcode
+/// must declare its capability requirement at compile time.
+#[inline]
+pub(crate) fn check_opcode_capability_gate(
+    capability_mask: u64,
+    opcode: Opcode,
+    proof_idx: u8,
+    node_idx: u32,
+) -> Result<(), VerifyDiagnostic> {
+    let missing = |required: u64| VerifyDiagnostic {
+        node_idx,
+        kind: VerifyErrorKind::MissingCapability {
+            required,
+            actual: capability_mask,
+        },
+    };
+    match opcode {
+        // Pure compute, data, control-flow, and memory-safe region opcodes (no capability needed)
+        Opcode::ArenaInput
+        | Opcode::ConstF64
+        | Opcode::ArenaSlice
+        | Opcode::ArenaMutate
+        | Opcode::ConstI64
+        | Opcode::LocalGet
+        | Opcode::LocalSet
+        | Opcode::ConstDataLen
+        | Opcode::ConstDataLoad
+        | Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::Div
+        | Opcode::CmpGt
+        | Opcode::SelectZero
+        | Opcode::Min
+        | Opcode::Max
+        | Opcode::CmpLt
+        | Opcode::CmpEq
+        | Opcode::Abs
+        | Opcode::Sqrt
+        | Opcode::Floor
+        | Opcode::Ceil
+        | Opcode::Ln
+        | Opcode::Exp
+        | Opcode::FilterCompact
+        | Opcode::ReduceSum
+        | Opcode::ReduceMax
+        | Opcode::Gather
+        | Opcode::ReduceMin
+        | Opcode::MaskAnd
+        | Opcode::MaskOr
+        | Opcode::Fma
+        | Opcode::MaskNot
+        | Opcode::Cast
+        | Opcode::BitAnd
+        | Opcode::BitOr
+        | Opcode::BitXor
+        | Opcode::Shl
+        | Opcode::ShrU
+        | Opcode::Rem
+        | Opcode::ShrS
+        | Opcode::CmpLtU
+        | Opcode::AssertContract
+        | Opcode::Block
+        | Opcode::If
+        | Opcode::Else
+        | Opcode::End
+        | Opcode::Br
+        | Opcode::BrIf
+        | Opcode::Func
+        | Opcode::Return
+        | Opcode::Call
+        | Opcode::CallArg
+        | Opcode::BrTable
+        | Opcode::CallIndirect
+        | Opcode::RegionNew
+        | Opcode::RegionGrow
+        | Opcode::RegionLen
+        | Opcode::RegionLoad
+        | Opcode::RegionStore
+        | Opcode::RegionFree
+        | Opcode::RegionLease
+        | Opcode::RegionEndLease
+        | Opcode::RegionMove
+        | Opcode::RegionDrop
+        | Opcode::RegionColumn
+        | Opcode::RegionColumnStore => Ok(()),
+        // Hardware NIC ring enqueue requires CAP_NET_RING
+        Opcode::RingEnqueue => {
+            if (capability_mask & CAP_NET_RING) == 0 {
+                Err(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::CapabilityViolation {
+                        required: CAP_NET_RING,
+                        granted: capability_mask,
+                    },
+                })
+            } else {
+                Ok(())
+            }
+        }
+        // Unbounded Loop (proof_idx == 0) requires CAP_DIVERGE
+        Opcode::Loop => {
+            if proof_idx == 0 && (capability_mask & CAP_DIVERGE) == 0 {
+                Err(missing(CAP_DIVERGE))
+            } else {
+                Ok(())
+            }
+        }
+        // Stdio & process arguments require CAP_STDIO
+        Opcode::SysArgc | Opcode::SysArgv | Opcode::SysExit => {
+            if (capability_mask & CAP_STDIO) == 0 {
+                Err(missing(CAP_STDIO))
+            } else {
+                Ok(())
+            }
+        }
+        // Filesystem open requires CAP_FS_READ or CAP_FS_WRITE
+        Opcode::SysOpenAt => {
+            let required = CAP_FS_READ | CAP_FS_WRITE;
+            if (capability_mask & required) == 0 {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // FD read requires any of CAP_STDIO | CAP_FS_READ | CAP_NET
+        Opcode::SysRead => {
+            let required = CAP_STDIO | CAP_FS_READ | CAP_NET;
+            if (capability_mask & required) == 0 {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // FD write requires any of CAP_STDIO | CAP_FS_WRITE | CAP_NET
+        Opcode::SysWrite => {
+            let required = CAP_STDIO | CAP_FS_WRITE | CAP_NET;
+            if (capability_mask & required) == 0 {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // FD close requires any of CAP_FS_READ | CAP_FS_WRITE | CAP_NET
+        Opcode::SysClose => {
+            let required = CAP_FS_READ | CAP_FS_WRITE | CAP_NET;
+            if (capability_mask & required) == 0 {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // Filesystem stat requires CAP_FS_READ
+        Opcode::SysStat => {
+            if (capability_mask & CAP_FS_READ) == 0 {
+                Err(missing(CAP_FS_READ))
+            } else {
+                Ok(())
+            }
+        }
+        // OS clock requires CAP_CLOCK
+        Opcode::SysClockGettime => {
+            if (capability_mask & CAP_CLOCK) == 0 {
+                Err(missing(CAP_CLOCK))
+            } else {
+                Ok(())
+            }
+        }
+        // Sockets, epoll, and eventfd require CAP_NET
+        Opcode::SysSocket
+        | Opcode::SysSetsockopt
+        | Opcode::SysBind
+        | Opcode::SysListen
+        | Opcode::SysAccept
+        | Opcode::SysConnect
+        | Opcode::SysGetsockname
+        | Opcode::SysSendTo
+        | Opcode::SysRecvFrom
+        | Opcode::SysEpollCreate
+        | Opcode::SysEpollCtl
+        | Opcode::SysEpollWait
+        | Opcode::SysEventfd => {
+            if (capability_mask & CAP_NET) != CAP_NET {
+                Err(missing(CAP_NET))
+            } else {
+                Ok(())
+            }
+        }
+        // Blocking channels & worker tasks require ALL of CAP_TASK | CAP_DIVERGE
+        Opcode::ChanSend | Opcode::ChanRecv | Opcode::TaskSpawn | Opcode::TaskJoin => {
+            let required = CAP_TASK | CAP_DIVERGE;
+            if (capability_mask & required) != required {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // Non-blocking channels, ChanRecvVal, ChanClose, TaskSelf, SysCpuCount require CAP_TASK
+        Opcode::ChanTrySend
+        | Opcode::ChanTryRecv
+        | Opcode::ChanRecvVal
+        | Opcode::ChanClose
+        | Opcode::TaskSelf
+        | Opcode::SysCpuCount => {
+            if (capability_mask & CAP_TASK) != CAP_TASK {
+                Err(missing(CAP_TASK))
+            } else {
+                Ok(())
+            }
+        }
+        // Binding an eventfd to a channel requires ALL of CAP_TASK | CAP_NET
+        Opcode::ChanBindEventfd => {
+            let required = CAP_TASK | CAP_NET;
+            if (capability_mask & required) != required {
+                Err(missing(required))
+            } else {
+                Ok(())
+            }
+        }
+        // Foreign Function Interface requires CAP_FFI
+        Opcode::FfiBuf | Opcode::FfiCall => {
+            if (capability_mask & CAP_FFI) != CAP_FFI {
+                Err(missing(CAP_FFI))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single-pass O(N) opcode semantic verifier"
@@ -3752,6 +4048,14 @@ fn verify_node_semantics(
     metas: &[NodeMeta],
     state: &mut VerifierState,
 ) -> Result<NodeMeta, VerifyDiagnostic> {
+    if frame.opcode != Opcode::Loop {
+        check_opcode_capability_gate(
+            program.capability_mask,
+            frame.opcode,
+            frame.proof_idx,
+            node_idx,
+        )?;
+    }
     match frame.opcode {
         Opcode::ArenaInput => {
             let arena = program
@@ -4737,15 +5041,12 @@ fn verify_node_semantics(
                 });
             }
             let loop_bound = if frame.proof_idx == 0 {
-                if (program.capability_mask & CAP_DIVERGE) == 0 {
-                    return Err(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::MissingCapability {
-                            required: CAP_DIVERGE,
-                            actual: program.capability_mask,
-                        },
-                    });
-                }
+                check_opcode_capability_gate(
+                    program.capability_mask,
+                    Opcode::Loop,
+                    frame.proof_idx,
+                    node_idx,
+                )?;
                 0
             } else {
                 let proof = program.proofs.get(usize::from(frame.proof_idx - 1)).ok_or(

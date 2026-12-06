@@ -33,6 +33,9 @@ use rul::engine::{
     execute_tier2_fused, execute_tier2_with_zonemap, format_trace_table, trace_program,
     ArenaZoneMap, RuntimeValue,
 };
+use rul::fuzz_harness::{
+    run_fuzz_campaign, FuzzCampaignConfig, DEFAULT_FUZZ_ITERATIONS, DEFAULT_FUZZ_SEED,
+};
 use rul::suite10::{
     format_suite10_table, load_rl_file, run_10_pipeline_suite, save_rl_file, MAX_RL_FILE_BYTES,
 };
@@ -375,10 +378,125 @@ fn load_rl_or_rls(path: &str) -> Result<RulProgram, String> {
     }
 }
 
+fn parse_u64_seed(raw: &str) -> Result<u64, String> {
+    let cleaned = raw.replace('_', "");
+    if let Some(hex) = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex --seed '{raw}': {e}"))
+    } else {
+        cleaned
+            .parse::<u64>()
+            .map_err(|e| format!("invalid --seed '{raw}': {e}"))
+    }
+}
+
+fn handle_fuzz_cli(args: &[String]) -> Result<(), String> {
+    let mut iterations = DEFAULT_FUZZ_ITERATIONS;
+    let mut seed = DEFAULT_FUZZ_SEED;
+    let mut columnar_cases: usize = 250;
+    let mut structured_cases: usize = 250;
+
+    let mut i = 2usize;
+    while i < args.len() {
+        let Some(flag) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        match flag {
+            "--iterations" => {
+                let raw = args
+                    .get(i + 1)
+                    .map(String::as_str)
+                    .ok_or_else(|| "missing value for --iterations".to_owned())?;
+                iterations = raw
+                    .replace('_', "")
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --iterations '{raw}': {e}"))?;
+                i += 2;
+            }
+            "--seed" => {
+                let raw = args
+                    .get(i + 1)
+                    .map(String::as_str)
+                    .ok_or_else(|| "missing value for --seed".to_owned())?;
+                seed = parse_u64_seed(raw)?;
+                i += 2;
+            }
+            "--columnar" => {
+                let raw = args
+                    .get(i + 1)
+                    .map(String::as_str)
+                    .ok_or_else(|| "missing value for --columnar".to_owned())?;
+                columnar_cases = raw
+                    .replace('_', "")
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --columnar '{raw}': {e}"))?;
+                i += 2;
+            }
+            "--structured" => {
+                let raw = args
+                    .get(i + 1)
+                    .map(String::as_str)
+                    .ok_or_else(|| "missing value for --structured".to_owned())?;
+                structured_cases = raw
+                    .replace('_', "")
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --structured '{raw}': {e}"))?;
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown flag '{other}' (usage: rul-bench --fuzz [--iterations N] [--seed S] [--columnar N] [--structured N])"
+                ));
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let rep = run_fuzz_campaign(FuzzCampaignConfig {
+        iterations,
+        columnar_cases,
+        structured_cases,
+        seed,
+    })?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let adv = rep.adversarial;
+    let diff = rep.differential;
+    println!(
+        "[FUZZ OK] Seed={seed} ({seed:#018x}) | Adversarial={iters} (rl={rl}, rls={rls}, rlmk={rlmk}, rlff={rlff}) | Decoded={dec} | Verified={ver} | ModVerified={mver} | Linked={lnk} | AOT(x64={x64}, a64={a64}) | Diags={diags} | AdvDigest={adig:#018x}",
+        iters = adv.iterations,
+        rl = adv.rl_mutations,
+        rls = adv.rls_mutations,
+        rlmk = adv.rlmk_mutations,
+        rlff = adv.rlff_mutations,
+        dec = adv.decoded_ok,
+        ver = adv.verified_ok,
+        mver = adv.module_verified_ok,
+        lnk = adv.linked_ok,
+        x64 = adv.aot_x86_64_ok,
+        a64 = adv.aot_aarch64_ok,
+        diags = adv.diagnostics_checked,
+        adig = adv.digest,
+    );
+    println!(
+        "[DIFF OK] Columnar={col} (Tier0==Tier1==Tier2==HostAOT + x64/a64 ELF64) | Structured={st} (Tier0==HostAOT + x64/a64 ELF64) | AArch64Objdump={obj} | DiffDigest={ddig:#018x} | Elapsed={elapsed_ms:.1} ms",
+        col = diff.columnar_passed,
+        st = diff.structured_passed,
+        obj = diff.aarch64_disassembled,
+        ddig = diff.digest,
+    );
+    Ok(())
+}
+
 fn handle_cli(args: &[String]) -> Result<bool, String> {
     let Some(cmd) = args.get(1).map(String::as_str) else {
         return Ok(false);
     };
+    if cmd == "--fuzz" {
+        handle_fuzz_cli(args)?;
+        return Ok(true);
+    }
     let Some(path) = args.get(2).map(String::as_str) else {
         return Ok(false);
     };

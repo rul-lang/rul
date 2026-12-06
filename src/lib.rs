@@ -21,6 +21,9 @@ pub mod cas;
 pub mod diagnostics;
 pub mod engine;
 pub mod ffi;
+pub mod fuzz_harness;
+#[cfg(any(test, kani))]
+mod kani_proofs;
 pub mod linker;
 pub mod mcp;
 pub mod suite10;
@@ -69,6 +72,8 @@ mod v09_ffi_format_tests;
 mod v09_rul50_tests;
 #[cfg(test)]
 mod v10_aarch64_tests;
+#[cfg(test)]
+mod v10_fuzz_tests;
 
 #[cfg(test)]
 mod tests {

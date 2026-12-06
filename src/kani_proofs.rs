@@ -1,0 +1,1317 @@
+//! Milestone 6c (`v1.0`): Kani Bounded Model-Checking Proofs for the `O(N)` Verifier &
+//! Deserializer (`AC-3`).
+//!
+//! Architecture:
+//! - Every theorem is factored into a pure, panic-free `prop_*` checker compiled under
+//!   `#[cfg(any(test, kani))]` so `cargo clippy` (both host and `--target aarch64-unknown-linux-gnu`)
+//!   and `cargo test` typecheck and exercise 100% of the proof logic locally across `>= 10,000`
+//!   boundary and pseudo-random inputs with zero external crate dependencies.
+//! - The 5 `#[kani::proof]` entrypoints are gated behind `#[cfg(kani)]` and execute symbolically
+//!   under `cargo kani --lib` in CI (`verify-kani`), using `#[kani::unwind(96..=100)]` to safely
+//!   cover `VerifierState`'s 64-slot (`MAX_REGION_SLOTS` / `MAX_CHAN_SLOTS`) loops without
+//!   calling `format!` or `.to_string()`.
+
+use crate::bytecode::{
+    ArenaDescriptor, ElemType, FfiBufMode, NodeFrame, Opcode, ProofEntry, ProofRuleKind,
+    RegionRole, RulFormatError, RulProgram, ScheduleHint, TokenMode, TokenOp, TypeLane, CAP_CLOCK,
+    CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO,
+    CAP_TASK, MAX_CONST_DATA_BYTES, MAX_FFI_META_BYTES, MAX_LINK_META_BYTES, MAX_REGION_BYTES,
+    MAX_SECTION_ITEMS, RL_HEADER_SIZE, RL_MAGIC,
+};
+use crate::engine::{check_region_slice_bounds, validate_ffi_buf_slice_bounds};
+use crate::verifier::{check_opcode_capability_gate, verify_program, VerifyErrorKind};
+
+// ============================================================================
+// Theorem 1: Symbolic RulHeader + Bounded Payload Deserialization Soundness
+// ============================================================================
+
+/// Property 1: `RulProgram::from_rl_bytes(&buf[..len])` (`len <= 80`) never panics, never
+/// overflows section length arithmetic, enforces magic/reserved/limit checks, and when returning
+/// `Ok(prog)` guarantees exact byte-length accounting and content-hash integrity.
+pub(crate) fn prop_rl_header_deser_no_overflow_or_panic(
+    buf: &[u8; 80],
+    len: usize,
+) -> Result<(), &'static str> {
+    if len > buf.len() {
+        return Err("len exceeds bounded buffer capacity");
+    }
+    let Some(slice) = buf.get(0..len) else {
+        return Err("bounded slice extraction failed");
+    };
+
+    match RulProgram::from_rl_bytes(slice) {
+        Ok(prog) => {
+            if len < RL_HEADER_SIZE {
+                return Err("deserializer accepted buffer shorter than RL_HEADER_SIZE");
+            }
+            if slice.get(0..8) != Some(&RL_MAGIC[..]) {
+                return Err("deserializer accepted invalid magic bytes");
+            }
+            let Some(res_bytes) = slice.get(52..64) else {
+                return Err("missing reserved header slice");
+            };
+            if res_bytes.iter().any(|&b| b != 0) {
+                return Err("deserializer accepted non-zero reserved header bytes");
+            }
+            let Some(hash_slice) = slice.get(8..16) else {
+                return Err("missing graph_hash header slice");
+            };
+            let Ok(hash_arr) = <[u8; 8]>::try_from(hash_slice) else {
+                return Err("invalid graph_hash slice length");
+            };
+            let header_hash = u64::from_le_bytes(hash_arr);
+            if prog.compute_graph_hash() != header_hash {
+                return Err("decoded program graph_hash does not match header hash");
+            }
+            let total_frames = prog
+                .arenas
+                .len()
+                .saturating_add(prog.proofs.len())
+                .saturating_add(prog.nodes.len());
+            let accounted = RL_HEADER_SIZE
+                .saturating_add(total_frames.saturating_mul(16))
+                .saturating_add(prog.const_data.len())
+                .saturating_add(prog.link_meta.len())
+                .saturating_add(prog.ffi_meta.len());
+            if accounted != len {
+                return Err("decoded section sizes do not equal input byte length");
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if len < RL_HEADER_SIZE {
+                if !matches!(err, RulFormatError::TruncatedSection("RulHeader")) {
+                    return Err("short buffer did not return TruncatedSection(RulHeader)");
+                }
+                return Ok(());
+            }
+            if slice.get(0..8) != Some(&RL_MAGIC[..]) {
+                if err != RulFormatError::BadMagic {
+                    return Err("bad magic bytes did not return BadMagic");
+                }
+                return Ok(());
+            }
+            let Some(res_bytes) = slice.get(52..64) else {
+                return Err("missing reserved header slice");
+            };
+            if res_bytes.iter().any(|&b| b != 0) {
+                if err != RulFormatError::InvalidReservedHeader {
+                    return Err("non-zero reserved header did not return InvalidReservedHeader");
+                }
+                return Ok(());
+            }
+            // Check section limit rejection when magic and reserved bytes are valid.
+            let read_u32 = |off: usize| -> u32 {
+                let s = slice.get(off..off + 4);
+                match s.and_then(|b| <[u8; 4]>::try_from(b).ok()) {
+                    Some(arr) => u32::from_le_bytes(arr),
+                    None => 0,
+                }
+            };
+            let arena_count = read_u32(24);
+            let proof_count = read_u32(28);
+            let node_count = read_u32(32);
+            let const_bytes = read_u32(40);
+            let link_bytes = read_u32(44);
+            let ffi_bytes = read_u32(48);
+            if (arena_count > MAX_SECTION_ITEMS
+                || proof_count > MAX_SECTION_ITEMS
+                || node_count > MAX_SECTION_ITEMS
+                || const_bytes > MAX_CONST_DATA_BYTES
+                || link_bytes > MAX_LINK_META_BYTES
+                || ffi_bytes > MAX_FFI_META_BYTES)
+                && err != RulFormatError::SectionTooLarge
+            {
+                return Err("oversized section count did not return SectionTooLarge");
+            }
+            Ok(())
+        }
+    }
+}
+
+// ============================================================================
+// Theorem 2: Affine Token Linear Ownership & u16::MAX Version Overflow Cap
+// ============================================================================
+
+const fn decode_token_op(mode_tag: u8, version: u16) -> TokenOp {
+    match mode_tag % 3 {
+        0 => TokenOp::PURE,
+        1 => TokenOp::read_lease(0, version),
+        _ => TokenOp::affine_consume(0, version),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedTokenStep {
+    Ok,
+    MissingToken,
+    Immutable,
+    Stale,
+    Overflow,
+}
+
+const fn step_token_model(
+    is_mutate: bool,
+    mutable: bool,
+    live_ver: &mut u16,
+    tok: TokenOp,
+) -> ExpectedTokenStep {
+    // 1. verify_token_transition runs first
+    match tok.mode {
+        TokenMode::PureValue => {}
+        TokenMode::ReadLease => {
+            if tok.version != *live_ver {
+                return ExpectedTokenStep::Stale;
+            }
+        }
+        TokenMode::AffineConsume => {
+            if !mutable {
+                return ExpectedTokenStep::Immutable;
+            }
+            if tok.version != *live_ver {
+                return ExpectedTokenStep::Stale;
+            }
+            match (*live_ver).checked_add(1) {
+                Some(next) => *live_ver = next,
+                None => return ExpectedTokenStep::Overflow,
+            }
+        }
+    }
+    // 2. Opcode-level token requirement runs second
+    if is_mutate {
+        if !matches!(tok.mode, TokenMode::AffineConsume) {
+            return ExpectedTokenStep::MissingToken;
+        }
+    } else if matches!(tok.mode, TokenMode::PureValue) {
+        return ExpectedTokenStep::MissingToken;
+    }
+    ExpectedTokenStep::Ok
+}
+
+/// Property 2: Symbolic `ArenaInput` -> `ArenaMutate` -> `ArenaInput` sequence enforces
+/// `ReadLease` vs `AffineConsume` exclusivity, rejects immutable consumption, rejects stale
+/// versions after consumption, and rejects `u16::MAX` wraparound with `TokenVersionOverflow`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct scalar symbolic inputs for Kani bounded model checking"
+)]
+pub(crate) fn prop_affine_token_linear_ownership_and_version_cap(
+    mutable: bool,
+    initial_version: u16,
+    tok0_mode: u8,
+    tok0_ver: u16,
+    tok1_mode: u8,
+    tok1_ver: u16,
+    tok2_mode: u8,
+    tok2_ver: u16,
+) -> Result<(), &'static str> {
+    let tok0 = decode_token_op(tok0_mode, tok0_ver);
+    let tok1 = decode_token_op(tok1_mode, tok1_ver);
+    let tok2 = decode_token_op(tok2_mode, tok2_ver);
+    let sched = ScheduleHint::UNFUSED;
+
+    let prog = RulProgram {
+        capability_mask: CAP_NONE,
+        arenas: vec![ArenaDescriptor {
+            arena_id: 0,
+            element_count: 8,
+            type_lane: TypeLane::F64X8,
+            mutable,
+            alignment: 64,
+            initial_version,
+        }],
+        proofs: Vec::new(),
+        nodes: vec![
+            NodeFrame {
+                opcode: Opcode::ArenaInput,
+                type_lane: TypeLane::F64X8,
+                schedule: sched,
+                proof_idx: 0,
+                token_op: tok0,
+                in_a: 0,
+                in_b: 0,
+            },
+            NodeFrame {
+                opcode: Opcode::ArenaMutate,
+                type_lane: TypeLane::F64X8,
+                schedule: sched,
+                proof_idx: 0,
+                token_op: tok1,
+                in_a: 0,
+                in_b: 0,
+            },
+            NodeFrame {
+                opcode: Opcode::ArenaInput,
+                type_lane: TypeLane::F64X8,
+                schedule: sched,
+                proof_idx: 0,
+                token_op: tok2,
+                in_a: 0,
+                in_b: 0,
+            },
+        ],
+        output_node: 2,
+        const_data: Vec::new(),
+        link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
+    };
+
+    let mut live_ver = initial_version;
+    let mut expected_fail: Option<(u32, ExpectedTokenStep)> = None;
+    for (idx, is_mut, tok) in [(0u32, false, tok0), (1u32, true, tok1), (2u32, false, tok2)] {
+        let step = step_token_model(is_mut, mutable, &mut live_ver, tok);
+        if step != ExpectedTokenStep::Ok {
+            expected_fail = Some((idx, step));
+            break;
+        }
+    }
+
+    let actual = verify_program(&prog);
+    match (expected_fail, actual) {
+        (None, Ok(_)) => Ok(()),
+        (None, Err(_)) => Err("valid affine token sequence unexpectedly rejected"),
+        (Some(_), Ok(_)) => Err("invalid affine token sequence unexpectedly accepted"),
+        (Some((exp_idx, exp_step)), Err(diag)) => {
+            if diag.node_idx != exp_idx {
+                return Err("affine token diagnostic reported wrong node_idx");
+            }
+            let kind_ok = match exp_step {
+                ExpectedTokenStep::MissingToken => {
+                    matches!(diag.kind, VerifyErrorKind::MissingArenaToken(0))
+                }
+                ExpectedTokenStep::Immutable => {
+                    matches!(diag.kind, VerifyErrorKind::ImmutableArenaMutation(0))
+                }
+                ExpectedTokenStep::Stale => {
+                    matches!(
+                        diag.kind,
+                        VerifyErrorKind::StaleOrConsumedToken { arena_id: 0, .. }
+                    )
+                }
+                ExpectedTokenStep::Overflow => {
+                    matches!(diag.kind, VerifyErrorKind::TokenVersionOverflow(0))
+                }
+                ExpectedTokenStep::Ok => false,
+            };
+            if !kind_ok {
+                return Err("affine token diagnostic returned unexpected VerifyErrorKind");
+            }
+            Ok(())
+        }
+    }
+}
+
+// ============================================================================
+// Theorem 3: Region Typestate Transitions & If/Else Branch Join Soundness
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedRegionOutcome {
+    Ok,
+    MutationUnderLiveLease,
+    UseOfMovedRegion,
+    TypestateMismatch,
+}
+
+const fn build_region_op_frame(op: u8, sched: ScheduleHint) -> NodeFrame {
+    // Nodes 0 = ConstI64(0), 1 = ConstI64(1)
+    match op % 7 {
+        0 => NodeFrame {
+            opcode: Opcode::RegionNew,
+            type_lane: TypeLane::I64_SCALAR,
+            schedule: sched,
+            proof_idx: 0,
+            token_op: TokenOp::PURE,
+            in_a: 0,
+            in_b: 1,
+        },
+        1 => NodeFrame {
+            opcode: Opcode::RegionLease,
+            type_lane: TypeLane::I64_SCALAR,
+            schedule: sched,
+            proof_idx: 0,
+            token_op: TokenOp::PURE,
+            in_a: 0,
+            in_b: 0,
+        },
+        2 => NodeFrame {
+            opcode: Opcode::RegionEndLease,
+            type_lane: TypeLane::I64_SCALAR,
+            schedule: sched,
+            proof_idx: 0,
+            token_op: TokenOp::PURE,
+            in_a: 0,
+            in_b: 0,
+        },
+        3 => NodeFrame {
+            opcode: Opcode::RegionDrop,
+            type_lane: TypeLane::I64_SCALAR,
+            schedule: sched,
+            proof_idx: 0,
+            token_op: TokenOp::PURE,
+            in_a: 0,
+            in_b: 0,
+        },
+        4 => NodeFrame {
+            opcode: Opcode::RegionStore,
+            type_lane: TypeLane::I64_SCALAR,
+            schedule: sched,
+            proof_idx: 0,
+            token_op: TokenOp::PURE,
+            in_a: 0,
+            in_b: NodeFrame::encode_u16_pair(0, 1),
+        },
+        5 => NodeFrame {
+            opcode: Opcode::RegionMove,
+            type_lane: TypeLane::I64_SCALAR,
+            schedule: sched,
+            proof_idx: 0,
+            token_op: TokenOp::PURE,
+            in_a: 0,
+            in_b: 1,
+        },
+        _ => NodeFrame {
+            opcode: Opcode::RegionDrop,
+            type_lane: TypeLane::I64_SCALAR,
+            schedule: sched,
+            proof_idx: 0,
+            token_op: TokenOp::PURE,
+            in_a: 1,
+            in_b: 0,
+        },
+    }
+}
+
+const fn step_region_model(op: u8, owned: &mut u64, leased: &mut u64) -> ExpectedRegionOutcome {
+    let b0: u64 = 1u64 << 0;
+    let b1: u64 = 1u64 << 1;
+    match op % 7 {
+        0 => {
+            // RegionNew(0) on Plain region: Owned|Moved -> Owned; Leased -> MutationUnderLiveLease
+            if (*leased & b0) != 0 {
+                return ExpectedRegionOutcome::MutationUnderLiveLease;
+            }
+            *owned |= b0;
+            ExpectedRegionOutcome::Ok
+        }
+        1 => {
+            // RegionLease(0): Owned -> Leased
+            if (*leased & b0) != 0 {
+                return ExpectedRegionOutcome::MutationUnderLiveLease;
+            }
+            if (*owned & b0) == 0 {
+                return ExpectedRegionOutcome::UseOfMovedRegion;
+            }
+            *owned &= !b0;
+            *leased |= b0;
+            ExpectedRegionOutcome::Ok
+        }
+        2 => {
+            // RegionEndLease(0): Leased -> Owned
+            if ((*owned | *leased) & b0) == 0 {
+                return ExpectedRegionOutcome::UseOfMovedRegion;
+            }
+            if (*leased & b0) == 0 {
+                return ExpectedRegionOutcome::TypestateMismatch;
+            }
+            *leased &= !b0;
+            *owned |= b0;
+            ExpectedRegionOutcome::Ok
+        }
+        3 => {
+            // RegionDrop(0): Owned -> Moved
+            if (*leased & b0) != 0 {
+                return ExpectedRegionOutcome::MutationUnderLiveLease;
+            }
+            if (*owned & b0) == 0 {
+                return ExpectedRegionOutcome::UseOfMovedRegion;
+            }
+            *owned &= !b0;
+            ExpectedRegionOutcome::Ok
+        }
+        4 => {
+            // RegionStore(0): requires Owned
+            if (*leased & b0) != 0 {
+                return ExpectedRegionOutcome::MutationUnderLiveLease;
+            }
+            if (*owned & b0) == 0 {
+                return ExpectedRegionOutcome::UseOfMovedRegion;
+            }
+            ExpectedRegionOutcome::Ok
+        }
+        5 => {
+            // RegionMove(0 -> 1): src Owned -> Moved, dst Moved -> Owned
+            if (*leased & b0) != 0 {
+                return ExpectedRegionOutcome::MutationUnderLiveLease;
+            }
+            if (*owned & b0) == 0 {
+                return ExpectedRegionOutcome::UseOfMovedRegion;
+            }
+            if (*leased & b1) != 0 {
+                return ExpectedRegionOutcome::MutationUnderLiveLease;
+            }
+            if (*owned & b1) != 0 {
+                return ExpectedRegionOutcome::TypestateMismatch;
+            }
+            *owned &= !b0;
+            *owned |= b1;
+            ExpectedRegionOutcome::Ok
+        }
+        _ => {
+            // RegionDrop(1): Owned -> Moved
+            if (*leased & b1) != 0 {
+                return ExpectedRegionOutcome::MutationUnderLiveLease;
+            }
+            if (*owned & b1) == 0 {
+                return ExpectedRegionOutcome::UseOfMovedRegion;
+            }
+            *owned &= !b1;
+            ExpectedRegionOutcome::Ok
+        }
+    }
+}
+
+/// Property 3: Symbolic 2-step region typestate transitions (`RegionNew`, `RegionLease`,
+/// `RegionEndLease`, `RegionDrop`, `RegionStore`, `RegionMove`) and `If`/`Else` branch join
+/// bitmask equality enforce linear region ownership and reject `UseOfMovedRegion`,
+/// `MutationUnderLiveLease`, and `RegionTypestateMismatch`.
+pub(crate) fn prop_region_typestate_transitions_and_branch_join(
+    op1: u8,
+    op2: u8,
+    then_op: u8,
+    else_op: u8,
+) -> Result<(), &'static str> {
+    let sched = ScheduleHint::UNFUSED;
+    let proofs = vec![
+        ProofEntry::region_decl(0, 0, 16, ElemType::I64, RegionRole::Plain),
+        ProofEntry::region_decl(1, 0, 16, ElemType::I64, RegionRole::Plain),
+    ];
+
+    // Part A: Straight-line 2-step transition sequence
+    let seq_prog = RulProgram {
+        capability_mask: CAP_NONE,
+        arenas: Vec::new(),
+        proofs: proofs.clone(),
+        nodes: vec![
+            NodeFrame::const_i64(0, sched),
+            NodeFrame::const_i64(1, sched),
+            build_region_op_frame(op1, sched),
+            build_region_op_frame(op2, sched),
+        ],
+        output_node: 0,
+        const_data: Vec::new(),
+        link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
+    };
+
+    let mut owned: u64 = 0b11;
+    let mut leased: u64 = 0;
+    let r1 = step_region_model(op1, &mut owned, &mut leased);
+    let expected_seq = if r1 == ExpectedRegionOutcome::Ok {
+        step_region_model(op2, &mut owned, &mut leased)
+    } else {
+        r1
+    };
+
+    // Disjointness invariant: no slot is simultaneously Owned and Leased!
+    if (owned & leased) != 0 {
+        return Err("region model violated disjoint Owned/Leased bitmask invariant");
+    }
+
+    match (expected_seq, verify_program(&seq_prog)) {
+        (ExpectedRegionOutcome::Ok, Ok(_)) => {}
+        (ExpectedRegionOutcome::Ok, Err(_)) => {
+            return Err("valid region typestate transition rejected");
+        }
+        (ExpectedRegionOutcome::MutationUnderLiveLease, Err(diag)) => {
+            if !matches!(diag.kind, VerifyErrorKind::MutationUnderLiveLease { .. }) {
+                return Err("expected MutationUnderLiveLease");
+            }
+        }
+        (ExpectedRegionOutcome::UseOfMovedRegion, Err(diag)) => {
+            if !matches!(diag.kind, VerifyErrorKind::UseOfMovedRegion { .. }) {
+                return Err("expected UseOfMovedRegion");
+            }
+        }
+        (ExpectedRegionOutcome::TypestateMismatch, Err(diag)) => {
+            if !matches!(diag.kind, VerifyErrorKind::RegionTypestateMismatch { .. }) {
+                return Err("expected RegionTypestateMismatch");
+            }
+        }
+        (_, Ok(_)) => {
+            return Err("invalid region typestate transition unexpectedly accepted");
+        }
+    }
+
+    // Part B: If/Else branch join bitmask equality
+    let mut join_nodes = vec![
+        NodeFrame::const_i64(0, sched),
+        NodeFrame::const_i64(1, sched),
+        NodeFrame {
+            opcode: Opcode::CmpGt,
+            type_lane: TypeLane::MASK_SCALAR,
+            schedule: sched,
+            proof_idx: 0,
+            token_op: TokenOp::PURE,
+            in_a: 1,
+            in_b: 0,
+        },
+        NodeFrame {
+            opcode: Opcode::If,
+            type_lane: TypeLane::I64_SCALAR,
+            schedule: sched,
+            proof_idx: 0,
+            token_op: TokenOp::PURE,
+            in_a: 2,
+            in_b: 0,
+        },
+    ];
+
+    // then_op % 4: 0=noop (Owned), 1=Lease (Leased), 2=Drop (Moved), 3=Lease+EndLease (Owned)
+    let then_state: (u64, u64) = match then_op % 4 {
+        0 => (0b11, 0b00),
+        1 => {
+            join_nodes.push(build_region_op_frame(1, sched));
+            (0b10, 0b01)
+        }
+        2 => {
+            join_nodes.push(build_region_op_frame(3, sched));
+            (0b10, 0b00)
+        }
+        _ => {
+            join_nodes.push(build_region_op_frame(1, sched));
+            join_nodes.push(build_region_op_frame(2, sched));
+            (0b11, 0b00)
+        }
+    };
+
+    join_nodes.push(NodeFrame {
+        opcode: Opcode::Else,
+        type_lane: TypeLane::I64_SCALAR,
+        schedule: sched,
+        proof_idx: 0,
+        token_op: TokenOp::PURE,
+        in_a: 0,
+        in_b: 0,
+    });
+
+    // else_op % 3: 0=noop (Owned), 1=Lease (Leased), 2=Drop (Moved)
+    let else_state: (u64, u64) = match else_op % 3 {
+        0 => (0b11, 0b00),
+        1 => {
+            join_nodes.push(build_region_op_frame(1, sched));
+            (0b10, 0b01)
+        }
+        _ => {
+            join_nodes.push(build_region_op_frame(3, sched));
+            (0b10, 0b00)
+        }
+    };
+
+    join_nodes.push(NodeFrame {
+        opcode: Opcode::End,
+        type_lane: TypeLane::I64_SCALAR,
+        schedule: sched,
+        proof_idx: 0,
+        token_op: TokenOp::PURE,
+        in_a: 0,
+        in_b: 0,
+    });
+
+    let join_prog = RulProgram {
+        capability_mask: CAP_NONE,
+        arenas: Vec::new(),
+        proofs,
+        nodes: join_nodes,
+        output_node: 0,
+        const_data: Vec::new(),
+        link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
+    };
+
+    match (then_state == else_state, verify_program(&join_prog)) {
+        (true, Ok(_)) => Ok(()),
+        (true, Err(_)) => Err("matching If/Else region typestates unexpectedly rejected"),
+        (false, Err(diag)) => {
+            if !matches!(diag.kind, VerifyErrorKind::RegionTypestateMismatch { .. }) {
+                return Err(
+                    "divergent If/Else region typestates did not return RegionTypestateMismatch",
+                );
+            }
+            Ok(())
+        }
+        (false, Ok(_)) => Err("divergent If/Else region typestates unexpectedly accepted"),
+    }
+}
+
+// ============================================================================
+// Theorem 4: SliceBounds, RegionIndexInBounds & FfiBuf Bounds Soundness
+// ============================================================================
+
+const fn decode_ffi_buf_mode(raw: u8) -> FfiBufMode {
+    match raw % 3 {
+        0 => FfiBufMode::PtrRo,
+        1 => FfiBufMode::PtrNul,
+        _ => FfiBufMode::PtrMut,
+    }
+}
+
+/// Property 4: Symbolic bounds arithmetic across `SliceBounds`, `RegionIndexInBounds`,
+/// `check_region_slice_bounds`, and `validate_ffi_buf_slice_bounds` (`NULL` sentinel
+/// `off == -1 && len == 0` vs `0 <= off && off + len <= region_len`) never overflows `i64`/`usize`
+/// and never admits out-of-bounds indices or ranges.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct scalar symbolic inputs for Kani bounded model checking"
+)]
+pub(crate) fn prop_slice_and_ffi_buf_bounds_arithmetic_soundness(
+    arena_len: u32,
+    bound_lo: u32,
+    bound_hi: u32,
+    min_len: u32,
+    max_len: u32,
+    reg_bound_hi: u32,
+    reg_idx: i64,
+    ffi_mode_raw: u8,
+    off: i64,
+    len: i64,
+    region_len: usize,
+) -> Result<(), &'static str> {
+    let sched = ScheduleHint::UNFUSED;
+
+    // 4a. SliceBounds static proof check via real `verify_program`
+    let slice_prog = RulProgram {
+        capability_mask: CAP_NONE,
+        arenas: vec![ArenaDescriptor {
+            arena_id: 0,
+            element_count: arena_len,
+            type_lane: TypeLane::F64X8,
+            mutable: false,
+            alignment: 64,
+            initial_version: 1,
+        }],
+        proofs: vec![ProofEntry {
+            rule_kind: ProofRuleKind::SliceBounds,
+            target_arena: 0,
+            bound_lo,
+            bound_hi,
+            witness_node: 0,
+        }],
+        nodes: vec![
+            NodeFrame {
+                opcode: Opcode::ArenaInput,
+                type_lane: TypeLane::F64X8,
+                schedule: sched,
+                proof_idx: 0,
+                token_op: TokenOp::read_lease(0, 1),
+                in_a: 0,
+                in_b: 0,
+            },
+            NodeFrame {
+                opcode: Opcode::ArenaSlice,
+                type_lane: TypeLane::F64X8,
+                schedule: sched,
+                proof_idx: 1,
+                token_op: TokenOp::PURE,
+                in_a: 0,
+                in_b: 0,
+            },
+        ],
+        output_node: 1,
+        const_data: Vec::new(),
+        link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
+    };
+    let slice_expected_ok = bound_lo <= bound_hi && bound_hi <= arena_len;
+    if verify_program(&slice_prog).is_ok() != slice_expected_ok {
+        return Err("SliceBounds verification disagreed with bound_lo <= bound_hi <= arena_len");
+    }
+
+    // 4b. RegionIndexInBounds static proof check via real `verify_program`
+    let reg_prog = RulProgram {
+        capability_mask: CAP_NONE,
+        arenas: Vec::new(),
+        proofs: vec![
+            ProofEntry::region_decl(0, min_len, max_len, ElemType::I64, RegionRole::Plain),
+            ProofEntry {
+                rule_kind: ProofRuleKind::RegionIndexInBounds,
+                target_arena: 0,
+                bound_lo: 0,
+                bound_hi: reg_bound_hi,
+                witness_node: 0,
+            },
+        ],
+        nodes: vec![
+            NodeFrame::const_i64(reg_idx, sched),
+            NodeFrame {
+                opcode: Opcode::RegionLoad,
+                type_lane: TypeLane::I64_SCALAR,
+                schedule: sched,
+                proof_idx: 2,
+                token_op: TokenOp::PURE,
+                in_a: 0,
+                in_b: 0,
+            },
+        ],
+        output_node: 1,
+        const_data: Vec::new(),
+        link_meta: Vec::new(),
+        ffi_meta: Vec::new(),
+    };
+    let max_bytes_ok = u128::from(max_len).saturating_mul(8) <= (MAX_REGION_BYTES as u128);
+    let idx_in_range =
+        reg_idx >= 0 && u128::from(reg_idx.unsigned_abs()) < u128::from(reg_bound_hi);
+    let reg_expected_ok = min_len <= max_len
+        && max_bytes_ok
+        && reg_bound_hi > 0
+        && reg_bound_hi <= min_len
+        && idx_in_range;
+    if verify_program(&reg_prog).is_ok() != reg_expected_ok {
+        return Err("RegionIndexInBounds verification disagreed with exact mathematical bounds");
+    }
+
+    // 4c. Runtime `check_region_slice_bounds` exact u128 equivalence (zero overflow/OOB)
+    let math_in_bounds = off >= 0
+        && len >= 0
+        && (u128::from(off.unsigned_abs()) + u128::from(len.unsigned_abs()))
+            <= (region_len as u128);
+    match check_region_slice_bounds(0, 0, off, len, region_len) {
+        Ok((off_u, end_u)) => {
+            if !math_in_bounds {
+                return Err("check_region_slice_bounds admitted out-of-bounds range");
+            }
+            if (off_u as u128) != u128::from(off.unsigned_abs())
+                || (end_u as u128)
+                    != u128::from(off.unsigned_abs()) + u128::from(len.unsigned_abs())
+                || end_u > region_len
+            {
+                return Err("check_region_slice_bounds returned inconsistent (off_u, end_u)");
+            }
+        }
+        Err(_) => {
+            if math_in_bounds {
+                return Err("check_region_slice_bounds falsely rejected valid range");
+            }
+        }
+    }
+
+    // 4d. Runtime `validate_ffi_buf_slice_bounds` exact NULL sentinel vs u128 range soundness
+    let mode = decode_ffi_buf_mode(ffi_mode_raw);
+    let is_null_sentinel = mode != FfiBufMode::PtrNul && off == -1 && len == 0;
+    let is_valid_non_null = math_in_bounds && (mode != FfiBufMode::PtrNul || len > 0);
+    match validate_ffi_buf_slice_bounds(mode, off, len, region_len) {
+        Ok(None) => {
+            if !is_null_sentinel {
+                return Err("validate_ffi_buf_slice_bounds returned NULL sentinel unexpectedly");
+            }
+        }
+        Ok(Some((off_u, len_u))) => {
+            if is_null_sentinel || !is_valid_non_null {
+                return Err("validate_ffi_buf_slice_bounds admitted invalid non-NULL slice");
+            }
+            let Some(end_u) = off_u.checked_add(len_u) else {
+                return Err("validated FfiBuf slice overflowed usize");
+            };
+            if end_u > region_len {
+                return Err("validated FfiBuf slice exceeded region_len");
+            }
+            if mode == FfiBufMode::PtrNul && len_u == 0 {
+                return Err("validated PtrNul slice had zero length");
+            }
+        }
+        Err(_) => {
+            if is_null_sentinel || is_valid_non_null {
+                return Err("validate_ffi_buf_slice_bounds falsely rejected valid FfiBuf slice");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Theorem 5: Capability Mask Sandboxing Fail-Closed Across All 0..=255 Opcodes
+// ============================================================================
+
+/// Property 5: For every raw opcode byte `0..=255`, `proof_idx`, and `capability_mask`:
+/// - Unrecognized opcode bytes fail closed at `Opcode::from_u8`;
+/// - Every privileged opcode (`CAP_NET_RING`, `CAP_DIVERGE`, `CAP_FS_*`, `CAP_NET`, `CAP_CLOCK`,
+///   `CAP_STDIO`, `CAP_TASK`, `CAP_FFI`) is strictly rejected by `check_opcode_capability_gate`
+///   whenever its required capability bit(s) are missing.
+pub(crate) fn prop_capability_mask_sandboxing_fail_closed(
+    raw_op: u8,
+    proof_idx: u8,
+    capability_mask: u64,
+) -> Result<(), &'static str> {
+    let Ok(op) = Opcode::from_u8(raw_op) else {
+        // Unknown opcode byte failed closed at deserialization.
+        return Ok(());
+    };
+
+    let gate_res = check_opcode_capability_gate(capability_mask, op, proof_idx, 0);
+
+    let permitted = match op {
+        Opcode::RingEnqueue => (capability_mask & CAP_NET_RING) != 0,
+        Opcode::Loop => proof_idx != 0 || (capability_mask & CAP_DIVERGE) != 0,
+        Opcode::SysArgc | Opcode::SysArgv | Opcode::SysExit => (capability_mask & CAP_STDIO) != 0,
+        Opcode::SysOpenAt => (capability_mask & (CAP_FS_READ | CAP_FS_WRITE)) != 0,
+        Opcode::SysRead => (capability_mask & (CAP_STDIO | CAP_FS_READ | CAP_NET)) != 0,
+        Opcode::SysWrite => (capability_mask & (CAP_STDIO | CAP_FS_WRITE | CAP_NET)) != 0,
+        Opcode::SysClose => (capability_mask & (CAP_FS_READ | CAP_FS_WRITE | CAP_NET)) != 0,
+        Opcode::SysStat => (capability_mask & CAP_FS_READ) != 0,
+        Opcode::SysClockGettime => (capability_mask & CAP_CLOCK) != 0,
+        Opcode::SysSocket
+        | Opcode::SysSetsockopt
+        | Opcode::SysBind
+        | Opcode::SysListen
+        | Opcode::SysAccept
+        | Opcode::SysConnect
+        | Opcode::SysGetsockname
+        | Opcode::SysSendTo
+        | Opcode::SysRecvFrom
+        | Opcode::SysEpollCreate
+        | Opcode::SysEpollCtl
+        | Opcode::SysEpollWait
+        | Opcode::SysEventfd => (capability_mask & CAP_NET) == CAP_NET,
+        Opcode::ChanSend | Opcode::ChanRecv | Opcode::TaskSpawn | Opcode::TaskJoin => {
+            (capability_mask & (CAP_TASK | CAP_DIVERGE)) == (CAP_TASK | CAP_DIVERGE)
+        }
+        Opcode::ChanTrySend
+        | Opcode::ChanTryRecv
+        | Opcode::ChanRecvVal
+        | Opcode::ChanClose
+        | Opcode::TaskSelf
+        | Opcode::SysCpuCount => (capability_mask & CAP_TASK) == CAP_TASK,
+        Opcode::ChanBindEventfd => (capability_mask & (CAP_TASK | CAP_NET)) == (CAP_TASK | CAP_NET),
+        Opcode::FfiBuf | Opcode::FfiCall => (capability_mask & CAP_FFI) == CAP_FFI,
+        _ => true,
+    };
+
+    if gate_res.is_ok() != permitted {
+        return Err("capability gate failed to enforce required capability bit(s)");
+    }
+
+    // Additionally verify end-to-end `verify_program` fails closed on `FfiBuf` without `CAP_FFI`
+    // (using empty `ffi_meta` so CBMC avoids `HashSet` hashing while checking the full verifier path).
+    if (capability_mask & CAP_FFI) == 0 && op == Opcode::FfiBuf {
+        let sched = ScheduleHint::UNFUSED;
+        let ffi_prog = RulProgram {
+            capability_mask,
+            arenas: Vec::new(),
+            proofs: Vec::new(),
+            nodes: vec![
+                NodeFrame::const_i64(0, sched),
+                NodeFrame {
+                    opcode: Opcode::FfiBuf,
+                    type_lane: TypeLane::I64_SCALAR,
+                    schedule: sched,
+                    proof_idx: 0,
+                    token_op: TokenOp::PURE,
+                    in_a: 0,
+                    in_b: 0,
+                },
+            ],
+            output_node: 0,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+        };
+        match verify_program(&ffi_prog) {
+            Err(diag)
+                if matches!(
+                    diag.kind,
+                    VerifyErrorKind::MissingCapability {
+                        required: CAP_FFI,
+                        ..
+                    }
+                ) => {}
+            _ => {
+                return Err(
+                    "FfiBuf without CAP_FFI was not rejected with MissingCapability(CAP_FFI)",
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Kani Bounded Model-Checking Proof Harnesses (`#[cfg(kani)]`)
+// ============================================================================
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(96)]
+fn proof_rl_header_deser_no_overflow_or_panic() {
+    let buf: [u8; 80] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 80);
+    kani::assert(
+        prop_rl_header_deser_no_overflow_or_panic(&buf, len).is_ok(),
+        "RulProgram::from_rl_bytes must never panic or overflow section length arithmetic",
+    );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(100)]
+fn proof_affine_token_linear_ownership_and_version_cap() {
+    let mutable: bool = kani::any();
+    let initial_version: u16 = kani::any();
+    let tok0_mode: u8 = kani::any();
+    let tok0_ver: u16 = kani::any();
+    let tok1_mode: u8 = kani::any();
+    let tok1_ver: u16 = kani::any();
+    let tok2_mode: u8 = kani::any();
+    let tok2_ver: u16 = kani::any();
+    kani::assume(tok0_mode < 3 && tok1_mode < 3 && tok2_mode < 3);
+    kani::assert(
+        prop_affine_token_linear_ownership_and_version_cap(
+            mutable,
+            initial_version,
+            tok0_mode,
+            tok0_ver,
+            tok1_mode,
+            tok1_ver,
+            tok2_mode,
+            tok2_ver,
+        )
+        .is_ok(),
+        "Affine token ownership and u16::MAX version cap must hold for all symbolic sequences",
+    );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(100)]
+fn proof_region_typestate_transitions_and_branch_join() {
+    let op1: u8 = kani::any();
+    let op2: u8 = kani::any();
+    let then_op: u8 = kani::any();
+    let else_op: u8 = kani::any();
+    kani::assume(op1 < 7 && op2 < 7 && then_op < 4 && else_op < 3);
+    kani::assert(
+        prop_region_typestate_transitions_and_branch_join(op1, op2, then_op, else_op).is_ok(),
+        "Region typestate transitions and If/Else join bitmask equality must hold",
+    );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(100)]
+fn proof_slice_and_ffi_buf_bounds_arithmetic_soundness() {
+    let arena_len: u32 = kani::any();
+    let bound_lo: u32 = kani::any();
+    let bound_hi: u32 = kani::any();
+    let min_len: u32 = kani::any();
+    let max_len: u32 = kani::any();
+    let reg_bound_hi: u32 = kani::any();
+    let reg_idx: i64 = kani::any();
+    let ffi_mode_raw: u8 = kani::any();
+    let off: i64 = kani::any();
+    let len: i64 = kani::any();
+    let region_len: usize = kani::any();
+    kani::assume(ffi_mode_raw < 3);
+    kani::assert(
+        prop_slice_and_ffi_buf_bounds_arithmetic_soundness(
+            arena_len,
+            bound_lo,
+            bound_hi,
+            min_len,
+            max_len,
+            reg_bound_hi,
+            reg_idx,
+            ffi_mode_raw,
+            off,
+            len,
+            region_len,
+        )
+        .is_ok(),
+        "SliceBounds, RegionIndexInBounds, and FfiBuf bounds arithmetic must never overflow or admit OOB ranges",
+    );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(100)]
+fn proof_capability_mask_sandboxing_fail_closed() {
+    let raw_op: u8 = kani::any();
+    let proof_idx: u8 = kani::any();
+    let capability_mask: u64 = kani::any();
+    kani::assert(
+        prop_capability_mask_sandboxing_fail_closed(raw_op, proof_idx, capability_mask).is_ok(),
+        "Verifier capability gate must fail closed across all 0..=255 opcodes and capability masks",
+    );
+}
+
+// ============================================================================
+// Local Concrete & Sampled Proof-Body Verification (`#[cfg(test)]`)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fuzz_harness::SplitMix64;
+
+    #[test]
+    fn test_v10_kani_proof_harnesses_concrete_and_sampled() -> Result<(), &'static str> {
+        let mut rng = SplitMix64::new(0x4B41_4E49_5255_4C31); // "KANIRUL1"
+
+        // 1. Property 1: >= 2,500 boundary + random header/payload buffers
+        let mut valid_empty = [0u8; 80];
+        let empty_prog_bytes = RulProgram {
+            capability_mask: CAP_NONE,
+            arenas: Vec::new(),
+            proofs: Vec::new(),
+            nodes: vec![NodeFrame::const_i64(7, ScheduleHint::UNFUSED)],
+            output_node: 0,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+        }
+        .to_rl_bytes();
+        if let (Some(dst), Some(src)) = (valid_empty.get_mut(0..80), empty_prog_bytes.get(0..80)) {
+            dst.copy_from_slice(src);
+        }
+        prop_rl_header_deser_no_overflow_or_panic(&valid_empty, 80)?;
+        prop_rl_header_deser_no_overflow_or_panic(&valid_empty, 0)?;
+        prop_rl_header_deser_no_overflow_or_panic(&valid_empty, 63)?;
+        prop_rl_header_deser_no_overflow_or_panic(&valid_empty, 64)?;
+
+        for i in 0..2_500usize {
+            let mut buf = if i % 3 == 0 { valid_empty } else { [0u8; 80] };
+            if i % 3 != 0 {
+                for b in &mut buf {
+                    *b = rng.next_u8();
+                }
+                if i % 2 == 0 {
+                    if let Some(m) = buf.get_mut(0..8) {
+                        m.copy_from_slice(&RL_MAGIC);
+                    }
+                    if let Some(r) = buf.get_mut(52..64) {
+                        r.fill(0);
+                    }
+                }
+            } else {
+                let pos = rng.next_usize(80);
+                if let Some(b) = buf.get_mut(pos) {
+                    *b ^= 1u8 << (rng.next_u8() & 7);
+                }
+            }
+            if i % 10 == 0 {
+                // Inject u32::MAX into a section count field
+                let off = 24 + rng.next_usize(7) * 4;
+                if let Some(slot) = buf.get_mut(off..off + 4) {
+                    slot.copy_from_slice(&u32::MAX.to_le_bytes());
+                }
+            }
+            let len = if i % 5 == 0 { 80 } else { rng.next_usize(81) };
+            prop_rl_header_deser_no_overflow_or_panic(&buf, len)?;
+        }
+
+        // 2. Property 2: >= 2,500 affine token ownership & u16::MAX overflow cases
+        // Explicit u16::MAX overflow cases
+        prop_affine_token_linear_ownership_and_version_cap(
+            true,
+            u16::MAX,
+            1,
+            u16::MAX,
+            2,
+            u16::MAX,
+            1,
+            0,
+        )?;
+        prop_affine_token_linear_ownership_and_version_cap(
+            true,
+            u16::MAX - 1,
+            1,
+            u16::MAX - 1,
+            2,
+            u16::MAX - 1,
+            1,
+            u16::MAX,
+        )?;
+        prop_affine_token_linear_ownership_and_version_cap(
+            true,
+            u16::MAX - 1,
+            1,
+            u16::MAX - 1,
+            2,
+            u16::MAX - 1,
+            2,
+            u16::MAX,
+        )?;
+        for _ in 0..2_500usize {
+            let mutable = rng.gen_bool();
+            let init_v = match rng.next_usize(5) {
+                0 => 0u16,
+                1 => 1u16,
+                2 => u16::MAX - 1,
+                3 => u16::MAX,
+                _ => (rng.next_u32() & 0xFFFF) as u16,
+            };
+            let pick_v = |r: &mut SplitMix64, base: u16| -> u16 {
+                match r.next_usize(4) {
+                    0 => base,
+                    1 => base.wrapping_add(1),
+                    2 => base.wrapping_add(2),
+                    _ => (r.next_u32() & 0xFFFF) as u16,
+                }
+            };
+            let v0 = pick_v(&mut rng, init_v);
+            let v1 = pick_v(&mut rng, init_v);
+            let v2 = pick_v(&mut rng, init_v);
+            let m0 = rng.next_u8() % 3;
+            let m1 = rng.next_u8() % 3;
+            let m2 = rng.next_u8() % 3;
+            prop_affine_token_linear_ownership_and_version_cap(
+                mutable, init_v, m0, v0, m1, v1, m2, v2,
+            )?;
+        }
+
+        // 3. Property 3: Exhaustive over all (op1 x op2 x then_op x else_op) = 7 * 7 * 4 * 3 = 588 cases
+        for op1 in 0..7u8 {
+            for op2 in 0..7u8 {
+                for then_op in 0..4u8 {
+                    for else_op in 0..3u8 {
+                        prop_region_typestate_transitions_and_branch_join(
+                            op1, op2, then_op, else_op,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        // 4. Property 4: >= 2,500 boundary + random SliceBounds / RegionIndexInBounds / FfiBuf cases
+        let edge_i64 = [
+            i64::MIN,
+            i64::MIN + 1,
+            -2,
+            -1,
+            0,
+            1,
+            7,
+            16,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let edge_usize = [0usize, 1, 8, 16, usize::MAX / 2, usize::MAX];
+        for &off in &edge_i64 {
+            for &len in &edge_i64 {
+                for &rlen in &edge_usize {
+                    for mode in 0..3u8 {
+                        prop_slice_and_ffi_buf_bounds_arithmetic_soundness(
+                            16, 0, 16, 8, 16, 8, 0, mode, off, len, rlen,
+                        )?;
+                    }
+                }
+            }
+        }
+        for _ in 0..2_500usize {
+            let arena_len = match rng.next_usize(4) {
+                0 => 0,
+                1 => 16,
+                2 => u32::MAX,
+                _ => rng.next_u32(),
+            };
+            let bound_lo = if rng.gen_bool() {
+                rng.next_u32() % arena_len.max(1)
+            } else {
+                rng.next_u32()
+            };
+            let bound_hi = if rng.gen_bool() {
+                rng.next_u32() % arena_len.saturating_add(1).max(1)
+            } else {
+                rng.next_u32()
+            };
+            let max_len = match rng.next_usize(4) {
+                0 => 0,
+                1 => 32,
+                2 => (MAX_REGION_BYTES / 8) as u32,
+                _ => rng.next_u32(),
+            };
+            let min_len = if rng.gen_bool() {
+                rng.next_u32() % max_len.saturating_add(1).max(1)
+            } else {
+                rng.next_u32()
+            };
+            let reg_bound_hi = if rng.gen_bool() {
+                rng.next_u32() % min_len.saturating_add(1).max(1)
+            } else {
+                rng.next_u32()
+            };
+            let reg_idx = match rng.next_usize(5) {
+                0 => -1,
+                1 => i64::MIN,
+                2 => i64::MAX,
+                3 => rng.gen_range_i64(0, i64::from(reg_bound_hi.max(1))),
+                _ => rng.gen_range_i64(-10, 100),
+            };
+            let off = match rng.next_usize(5) {
+                0 => -1,
+                1 => i64::MIN,
+                2 => i64::MAX,
+                3 => rng.gen_range_i64(0, 64),
+                _ => i64::from_ne_bytes(rng.next_u64().to_ne_bytes()),
+            };
+            let len = match rng.next_usize(5) {
+                0 => 0,
+                1 => -1,
+                2 => i64::MAX,
+                3 => rng.gen_range_i64(0, 64),
+                _ => i64::from_ne_bytes(rng.next_u64().to_ne_bytes()),
+            };
+            let rlen = match rng.next_usize(4) {
+                0 => 0,
+                1 => 64,
+                2 => usize::MAX,
+                _ => rng.next_usize(128),
+            };
+            let mode = rng.next_u8() % 3;
+            prop_slice_and_ffi_buf_bounds_arithmetic_soundness(
+                arena_len,
+                bound_lo,
+                bound_hi,
+                min_len,
+                max_len,
+                reg_bound_hi,
+                reg_idx,
+                mode,
+                off,
+                len,
+                rlen,
+            )?;
+        }
+
+        // 5. Property 5: Exhaustive over all 256 raw_op bytes across 16 capability masks = 4,096 cases
+        let cap_samples: [u64; 16] = [
+            CAP_NONE,
+            CAP_NET_RING,
+            CAP_DIVERGE,
+            CAP_FS_READ,
+            CAP_FS_WRITE,
+            CAP_NET,
+            CAP_CLOCK,
+            CAP_STDIO,
+            CAP_TASK,
+            CAP_FFI,
+            CAP_TASK | CAP_DIVERGE,
+            CAP_TASK | CAP_NET,
+            CAP_FS_READ | CAP_FS_WRITE,
+            CAP_STDIO | CAP_NET | CAP_CLOCK,
+            0x7FF,
+            u64::MAX,
+        ];
+        for raw_op in 0..=255u8 {
+            for &cap in &cap_samples {
+                prop_capability_mask_sandboxing_fail_closed(raw_op, 0, cap)?;
+                if raw_op == Opcode::Loop as u8 {
+                    prop_capability_mask_sandboxing_fail_closed(raw_op, 1, cap)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}

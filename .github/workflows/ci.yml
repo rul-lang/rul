@@ -35,6 +35,21 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --bins
 
+      - name: Run 250,000-iteration adversarial & differential fuzzing suite
+        run: ./target/release/rul-bench --fuzz --iterations 250000 --seed 1381321777
+
+  verify-kani:
+    name: Kani Bounded Model Checking (O(N) Verifier & Deserializer Proofs)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Kani formal verification proofs
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: "--lib"
+
   verify-aarch64:
     name: Native AArch64 Format, Clippy & Full ELF64 Test Suite
     runs-on: ubuntu-24.04-arm

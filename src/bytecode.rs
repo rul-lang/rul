@@ -2236,7 +2236,7 @@ impl FfiMetadata {
         }
 
         let mut total_bytes: usize = 12;
-        let mut seen_libs = std::collections::HashSet::with_capacity(self.libs.len());
+        let mut seen_libs = std::collections::BTreeSet::new();
         for lib in &self.libs {
             if !is_valid_ffi_lib_name(lib) {
                 return Err(RulFormatError::InvalidFfiMetadata(
@@ -2256,7 +2256,7 @@ impl FfiMetadata {
                 ))?;
         }
 
-        let mut seen_imports = std::collections::HashSet::with_capacity(self.imports.len());
+        let mut seen_imports = std::collections::BTreeSet::new();
         for imp in &self.imports {
             if usize::from(imp.lib_idx) >= self.libs.len() {
                 return Err(RulFormatError::InvalidFfiMetadata(
@@ -2393,7 +2393,7 @@ impl FfiMetadata {
 
         let mut offset: usize = 12;
         let mut libs = Vec::with_capacity(lib_count);
-        let mut seen_libs = std::collections::HashSet::with_capacity(lib_count);
+        let mut seen_libs = std::collections::BTreeSet::new();
         for _ in 0..lib_count {
             let len_end = offset
                 .checked_add(2)
@@ -2445,7 +2445,7 @@ impl FfiMetadata {
         }
 
         let mut imports = Vec::with_capacity(import_count);
-        let mut seen_imports = std::collections::HashSet::with_capacity(import_count);
+        let mut seen_imports = std::collections::BTreeSet::new();
         for _ in 0..import_count {
             let fixed_end = offset
                 .checked_add(12)
