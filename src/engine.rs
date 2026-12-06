@@ -1782,13 +1782,18 @@ fn eval_sys_op_tier0<'a>(
                 }
                 _ => return Ok(SysEvalOutcome::Value(-22)),
             }
-            let extra_flags = flags
-                & (SYS_O_CREAT
-                    | SYS_O_EXCL
-                    | SYS_O_TRUNC
-                    | SYS_O_APPEND
-                    | SYS_O_NONBLOCK
-                    | SYS_O_DIRECTORY);
+            let mut extra_flags =
+                flags & (SYS_O_CREAT | SYS_O_EXCL | SYS_O_TRUNC | SYS_O_APPEND | SYS_O_NONBLOCK);
+            if (flags & SYS_O_DIRECTORY) != 0 {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    extra_flags |= 0x4000;
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    extra_flags |= SYS_O_DIRECTORY;
+                }
+            }
             let extra_i32 = extra_flags as i32;
             opts.custom_flags(extra_i32);
             #[expect(

@@ -821,12 +821,21 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
         "csv_agg::main",
     )?;
     assert!(
-        aot_rep.avx2_vectorized,
-        "linked csv_agg with csv_kernel must report avx2_vectorized == true in AotCompileReport"
+        aot_rep.simd_vectorized,
+        "linked csv_agg with csv_kernel must report simd_vectorized == true in AotCompileReport"
     );
+    if cfg!(target_arch = "x86_64") {
+        assert!(
+            aot_rep.avx2_vectorized,
+            "linked csv_agg with csv_kernel must report avx2_vectorized == true on x86_64"
+        );
+    }
 
     let (csv_rul, exe_rep) = compile_rul_bin(&csv_prog, "csv_agg")?;
-    assert!(exe_rep.avx2_vectorized);
+    assert!(exe_rep.simd_vectorized);
+    if cfg!(target_arch = "x86_64") {
+        assert!(exe_rep.avx2_vectorized);
+    }
     let csv_rs = compile_rust_ref("perf/v0_7_exit/csv_agg.rs", "csv_agg")?;
 
     let dir = unique_tmp_dir("csv_agg")?;
@@ -1287,9 +1296,15 @@ fn test_v07_performance_gate() -> Result<(), String> {
         "csv_agg::main",
     )?;
     assert!(
-        csv_rep.avx2_vectorized,
-        "csv_agg must compile with avx2_vectorized == true"
+        csv_rep.simd_vectorized,
+        "csv_agg must compile with simd_vectorized == true"
     );
+    if cfg!(target_arch = "x86_64") {
+        assert!(
+            csv_rep.avx2_vectorized,
+            "csv_agg must compile with avx2_vectorized == true on x86_64"
+        );
+    }
 
     let (cat_rul, cat_aot) = compile_rul_bin(&cat_prog, "perf_cat")?;
     let (wc_rul, wc_aot) = compile_rul_bin(&wc_prog, "perf_wc")?;

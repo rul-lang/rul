@@ -263,17 +263,17 @@ pub(crate) struct ColumnarAnalysis {
     pub(crate) final_domain_end: u64,
 }
 
-/// Compiles a verified [`RulProgram`] into an in-memory Linux `x86_64` `ELF64` executable image.
+/// Compiles a verified [`RulProgram`] into an in-memory Linux `ELF64` executable image for the host target.
 ///
-/// Defaults to [`AotTarget::X86_64Linux`] in Slice 1; use [`compile_to_elf64_bytes_for_target`]
-/// to target Linux `AArch64` (`EM_AARCH64 = 183`) explicitly.
+/// Dispatches to [`AotTarget::host()`]; use [`compile_to_elf64_bytes_for_target`]
+/// to target a specific architecture (`x86_64` or `AArch64`) explicitly.
 ///
 /// # Errors
 /// Returns [`AotError`] if $O(N)$ verification fails or the graph structure is unsupported.
 pub fn compile_to_elf64_bytes(
     program: &RulProgram,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
-    compile_to_elf64_bytes_for_target(program, AotTarget::X86_64Linux)
+    compile_to_elf64_bytes_for_target(program, AotTarget::host())
 }
 
 /// Compiles a verified [`RulProgram`] into an in-memory Linux `ELF64` executable image for `target`.
@@ -1009,10 +1009,10 @@ pub(crate) fn analyze_columnar_program(program: &RulProgram) -> Result<ColumnarA
     })
 }
 
-/// Compiles a `.rl` program and writes the standalone executable (`chmod 0755`) to `output_path`.
+/// Compiles a `.rl` program for the host target and writes the standalone executable (`chmod 0755`) to `output_path`.
 ///
-/// Defaults to [`AotTarget::X86_64Linux`] in Slice 1; use [`compile_rl_to_executable_for_target`]
-/// to target Linux `AArch64` (`EM_AARCH64 = 183`) explicitly.
+/// Dispatches to [`AotTarget::host()`]; use [`compile_rl_to_executable_for_target`]
+/// to target a specific architecture (`x86_64` or `AArch64`) explicitly.
 ///
 /// # Errors
 /// Returns [`AotError`] if verification, codegen, or file writing fails.
@@ -1020,7 +1020,7 @@ pub fn compile_rl_to_executable(
     program: &RulProgram,
     output_path: impl AsRef<Path>,
 ) -> Result<AotCompileReport, AotError> {
-    compile_rl_to_executable_for_target(program, output_path, AotTarget::X86_64Linux)
+    compile_rl_to_executable_for_target(program, output_path, AotTarget::host())
 }
 
 /// Compiles a `.rl` program for `target` and writes the standalone executable (`chmod 0755`) to `output_path`.
@@ -18042,6 +18042,30 @@ fn emit_sc_ffi_call(
     Ok(())
 }
 
+/// Compiles an out-of-process dynamic `ELF64` FFI bridge worker for [`AotTarget::host()`].
+///
+/// # Errors
+/// Returns [`AotError`] if `ffi_meta` exceeds ELF64 encoding limits.
+pub(crate) fn compile_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<u8>, AotError> {
+    compile_ffi_bridge_worker_elf64_for_target(ffi_meta, AotTarget::host())
+}
+
+/// Compiles an out-of-process dynamic `ELF64` FFI bridge worker for `target`.
+///
+/// # Errors
+/// Returns [`AotError`] if `ffi_meta` exceeds ELF64 encoding limits.
+pub(crate) fn compile_ffi_bridge_worker_elf64_for_target(
+    ffi_meta: &FfiMetadata,
+    target: AotTarget,
+) -> Result<Vec<u8>, AotError> {
+    match target {
+        AotTarget::X86_64Linux => compile_x86_64_ffi_bridge_worker_elf64(ffi_meta),
+        AotTarget::AArch64Linux => {
+            crate::aot_aarch64::compile_aarch64_ffi_bridge_worker_elf64(ffi_meta)
+        }
+    }
+}
+
 /// Compiles a standalone dynamically linked `x86_64` `ELF64` FFI bridge worker executable for `Tier 0`
 /// from `ffi_meta`.
 ///
@@ -18059,7 +18083,7 @@ fn emit_sc_ffi_call(
     clippy::too_many_lines,
     reason = "self-contained x86_64 ELF64 FFI bridge worker with framed pipe I/O and GOT dispatch"
 )]
-pub(crate) fn compile_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<u8>, AotError> {
+fn compile_x86_64_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<u8>, AotError> {
     let prep = prepare_dynamic_elf64_prefix(ffi_meta, false)?;
     let mut code = Vec::with_capacity(prep.code_offset + 1024 + ffi_meta.imports.len() * 64);
     code.extend_from_slice(&prep.prefix_bytes);

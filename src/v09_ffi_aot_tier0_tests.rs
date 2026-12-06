@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::aot::{
-    compile_rl_to_executable, compile_to_elf64_bytes, run_compiled_executable_with_io,
-    run_compiled_structured_executable, AotError, AOT_EXIT_GATHER_OOB,
+    compile_rl_to_executable, compile_to_elf64_bytes, compile_to_elf64_bytes_for_target,
+    run_compiled_executable_with_io, run_compiled_structured_executable, AotError, AotTarget,
+    AOT_EXIT_GATHER_OOB,
 };
 use crate::bytecode::RulProgram;
 use crate::engine::{execute_tier0_with_io, ExecError, RuntimeValue, Tier0IoEnv};
@@ -337,8 +338,8 @@ output $f0
 ";
     let p_dyn = assemble_rls(dyn_rls).map_err(|e| format!("assemble dyn_rls: {e}"))?;
     verify_program(&p_dyn).map_err(|e| format!("verify dyn_rls: {e}"))?;
-    let (elf_dyn, _) =
-        compile_to_elf64_bytes(&p_dyn).map_err(|e| format!("compile dyn_rls: {e}"))?;
+    let (elf_dyn, _) = compile_to_elf64_bytes_for_target(&p_dyn, AotTarget::X86_64Linux)
+        .map_err(|e| format!("compile dyn_rls x86_64: {e}"))?;
 
     assert_eq!(elf_dyn.get(0..4), Some(b"\x7fELF".as_slice()));
     assert_eq!(read_u16_le(&elf_dyn, 16)?, 2, "e_type == ET_EXEC");
@@ -497,6 +498,159 @@ output $f0
             r_info >> 32,
             (k + 1) as u64,
             "relocation sym index mismatch"
+        );
+    }
+
+    // 2b. Symmetric AArch64 dynamic ELF64 structural check (`EM_AARCH64 = 183`,
+    //     `PT_INTERP = "/lib/ld-linux-aarch64.so.1\0"`, `p_align = 0x10000`, `R_AARCH64_GLOB_DAT = 1025`).
+    let (elf_a64, _) = compile_to_elf64_bytes_for_target(&p_dyn, AotTarget::AArch64Linux)
+        .map_err(|e| format!("compile dyn_rls aarch64: {e}"))?;
+    assert_eq!(elf_a64.get(0..4), Some(b"\x7fELF".as_slice()));
+    assert_eq!(read_u16_le(&elf_a64, 16)?, 2, "aarch64 e_type == ET_EXEC");
+    assert_eq!(
+        read_u16_le(&elf_a64, 18)?,
+        183,
+        "aarch64 e_machine == EM_AARCH64"
+    );
+    let a64_phoff = usize::try_from(read_u64_le(&elf_a64, 32)?).map_err(|e| e.to_string())?;
+    let a64_phentsize = usize::from(read_u16_le(&elf_a64, 54)?);
+    let a64_phnum = usize::from(read_u16_le(&elf_a64, 56)?);
+    assert_eq!(a64_phoff, 64);
+    assert_eq!(a64_phentsize, 56);
+    assert_eq!(
+        a64_phnum, 8,
+        "aarch64 dynamic ELF with const_data must have 8 Phdrs (PHDR, INTERP, R, RX, R-rodata, RW, DYNAMIC, GNU_STACK)"
+    );
+
+    let mut a64_interp: Option<(usize, usize)> = None;
+    let mut a64_dyn: Option<(usize, usize)> = None;
+    let mut a64_rw_range: Option<(u64, u64)> = None;
+    let mut a64_loads = 0usize;
+    let mut a64_has_phdr = false;
+    let mut a64_has_gnu_stack = false;
+    for i in 0..a64_phnum {
+        let base = a64_phoff + i * a64_phentsize;
+        let p_type = read_u32_le(&elf_a64, base)?;
+        let p_flags = read_u32_le(&elf_a64, base + 4)?;
+        let p_offset =
+            usize::try_from(read_u64_le(&elf_a64, base + 8)?).map_err(|e| e.to_string())?;
+        let p_vaddr = read_u64_le(&elf_a64, base + 16)?;
+        let p_filesz =
+            usize::try_from(read_u64_le(&elf_a64, base + 32)?).map_err(|e| e.to_string())?;
+        let p_align = read_u64_le(&elf_a64, base + 48)?;
+        match p_type {
+            6 => a64_has_phdr = true,
+            3 => a64_interp = Some((p_offset, p_filesz)),
+            2 => a64_dyn = Some((p_offset, p_filesz)),
+            0x6474_E551 => {
+                a64_has_gnu_stack = true;
+                assert_eq!(p_flags, 6, "aarch64 PT_GNU_STACK must be non-executable RW");
+            }
+            1 => {
+                a64_loads += 1;
+                assert_eq!(
+                    p_align, 0x1_0000,
+                    "aarch64 PT_LOAD must use 64 KiB p_align for 4K/64K kernel compatibility"
+                );
+                assert_eq!(
+                    p_vaddr & 0xFFFF,
+                    (p_offset as u64) & 0xFFFF,
+                    "aarch64 PT_LOAD p_vaddr and p_offset must be congruent mod 64 KiB"
+                );
+                if p_flags == 6 {
+                    a64_rw_range = Some((p_vaddr, p_vaddr.saturating_add(p_filesz as u64)));
+                }
+            }
+            other => return Err(format!("unexpected aarch64 p_type {other:#x}")),
+        }
+    }
+    assert!(a64_has_phdr, "aarch64 missing PT_PHDR");
+    assert!(a64_has_gnu_stack, "aarch64 missing PT_GNU_STACK");
+    assert_eq!(
+        a64_loads, 4,
+        "aarch64 expected R hdr, RX text, R rodata, RW dyn+got PT_LOADs"
+    );
+    let (a64_ioff, a64_ilen) = a64_interp.ok_or("aarch64 missing PT_INTERP")?;
+    assert_eq!(
+        elf_a64.get(a64_ioff..a64_ioff + a64_ilen),
+        Some(b"/lib/ld-linux-aarch64.so.1\0".as_slice()),
+        "aarch64 PT_INTERP must be /lib/ld-linux-aarch64.so.1"
+    );
+
+    let (a64_doff, a64_dlen) = a64_dyn.ok_or("aarch64 missing PT_DYNAMIC")?;
+    let mut a64_needed = Vec::new();
+    let mut a64_strtab: Option<u64> = None;
+    let mut a64_symtab: Option<u64> = None;
+    let mut a64_strsz: Option<u64> = None;
+    let mut a64_rela: Option<u64> = None;
+    let mut a64_relasz: Option<u64> = None;
+    let mut a64_cur = a64_doff;
+    while a64_cur < a64_doff + a64_dlen {
+        let tag = read_u64_le(&elf_a64, a64_cur)?;
+        let val = read_u64_le(&elf_a64, a64_cur + 8)?;
+        a64_cur += 16;
+        match tag {
+            0 => break,
+            1 => a64_needed.push(val),
+            5 => a64_strtab = Some(val),
+            6 => a64_symtab = Some(val),
+            7 => a64_rela = Some(val),
+            8 => a64_relasz = Some(val),
+            10 => a64_strsz = Some(val),
+            _ => {}
+        }
+    }
+    assert_eq!(a64_relasz, Some(4 * 24));
+    let a64_str_off = usize::try_from(a64_strtab.ok_or("aarch64 missing DT_STRTAB")? - base_vaddr)
+        .map_err(|e| e.to_string())?;
+    let a64_str_sz =
+        usize::try_from(a64_strsz.ok_or("aarch64 missing DT_STRSZ")?).map_err(|e| e.to_string())?;
+    let a64_dynstr = elf_a64
+        .get(a64_str_off..a64_str_off + a64_str_sz)
+        .ok_or("aarch64 .dynstr OOB")?;
+    let mut a64_needed_names = Vec::new();
+    for off in a64_needed {
+        a64_needed_names.push(read_cstr_from(
+            a64_dynstr,
+            usize::try_from(off).map_err(|e| e.to_string())?,
+        )?);
+    }
+    assert_eq!(
+        a64_needed_names,
+        vec![
+            "libc.so.6",
+            "libm.so.6",
+            "libcrypto.so.3",
+            "libsqlite3.so.0"
+        ]
+    );
+    let a64_sym_off = usize::try_from(a64_symtab.ok_or("aarch64 missing DT_SYMTAB")? - base_vaddr)
+        .map_err(|e| e.to_string())?;
+    for (idx, expected) in expected_syms.iter().enumerate() {
+        let entry = a64_sym_off + (idx + 1) * 24;
+        let st_name = usize::try_from(read_u32_le(&elf_a64, entry)?).map_err(|e| e.to_string())?;
+        assert_eq!(read_cstr_from(a64_dynstr, st_name)?, *expected);
+    }
+    let a64_rela_off = usize::try_from(a64_rela.ok_or("aarch64 missing DT_RELA")? - base_vaddr)
+        .map_err(|e| e.to_string())?;
+    let (a64_rw_lo, a64_rw_hi) = a64_rw_range.ok_or("aarch64 missing RW PT_LOAD")?;
+    for k in 0..4usize {
+        let entry = a64_rela_off + k * 24;
+        let r_offset = read_u64_le(&elf_a64, entry)?;
+        let r_info = read_u64_le(&elf_a64, entry + 8)?;
+        assert!(
+            r_offset >= a64_rw_lo && r_offset + 8 <= a64_rw_hi,
+            "R_AARCH64_GLOB_DAT target {r_offset:#x} must lie inside RW PT_LOAD [{a64_rw_lo:#x}, {a64_rw_hi:#x})"
+        );
+        assert_eq!(
+            r_info & 0xFFFF_FFFF,
+            1025,
+            "aarch64 relocation type must be R_AARCH64_GLOB_DAT (1025)"
+        );
+        assert_eq!(
+            r_info >> 32,
+            (k + 1) as u64,
+            "aarch64 relocation sym index mismatch"
         );
     }
 
