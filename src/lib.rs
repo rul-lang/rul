@@ -26,6 +26,7 @@ pub mod fuzz_harness;
 mod kani_proofs;
 pub mod linker;
 pub mod mcp;
+pub mod mcp_catalog;
 pub mod suite10;
 pub mod transpiler;
 pub mod verifier;
@@ -76,6 +77,8 @@ mod v10_aarch64_tests;
 mod v10_conformance_tests;
 #[cfg(test)]
 mod v10_fuzz_tests;
+#[cfg(test)]
+mod v10_mcp_rc2_tests;
 
 #[cfg(test)]
 mod tests {

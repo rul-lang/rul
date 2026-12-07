@@ -42,6 +42,29 @@ jobs:
           rul build
           rul run
 
+      - name: Smoke-test release rul-mcp cold-start onboarding (x86_64)
+        run: |
+          set -eu
+          RUL_MCP="$PWD/target/release/rul-mcp"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          cd "$SMOKE_DIR"
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"resources/list"}' \
+            '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"rul://spec/isa-card"}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"prompts/list"}' \
+            '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
+            | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
+
       - name: Package rul-linux-x86_64.tar.gz and SHA-256 checksum
         run: |
           set -eu
@@ -90,6 +113,29 @@ jobs:
           rul check
           rul build
           rul run
+
+      - name: Smoke-test release rul-mcp cold-start onboarding (AArch64)
+        run: |
+          set -eu
+          RUL_MCP="$PWD/target/release/rul-mcp"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          cd "$SMOKE_DIR"
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"resources/list"}' \
+            '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"rul://spec/isa-card"}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"prompts/list"}' \
+            '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
+            | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
 
       - name: Package rul-linux-aarch64.tar.gz and SHA-256 checksum
         run: |
