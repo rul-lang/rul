@@ -236,6 +236,7 @@ cargo test
 - **[`ROADMAP.md`](./ROADMAP.md)**: Six-Milestone Technical Roadmap from the `v0.4` Columnar Engine through `v0.5` Turing-Complete Core, `v0.6` Ownership/Linking/Stdlib, `v0.7` Capability-Gated Linux Systems I/O & Columnar Bridge, `v0.8` Thread-Per-Core Concurrency & Network Servers, and `v0.9` C ABI Ecosystem FFI & AI Synthesis (`pass@1`) to the `v1.0` General-Purpose Systems Language.
 - **[`docs/rul_spec_v1.md`](./docs/rul_spec_v1.md)**: Official Frozen `.rl` `v1.0.0` Binary Layout, 105-Opcode ISA, Dual `x86_64`/`AArch64` ABI, Formal Proofs & `v1.x` Compatibility Specification.
 - **[`docs/rul_isa_card_v1.md`](./docs/rul_isa_card_v1.md)**: Complete 105-Opcode Frozen `v1.0` `.rls` ISA Reference Card (embedded at compile time inside `rul-mcp` for cold-start AI agent onboarding).
+- **[`docs/rul_v1_1_v1_2_rfc.md`](./docs/rul_v1_1_v1_2_rfc.md)**: Post-`v1.0` Architecture RFC (`v1.1` & `v1.2`) for Bidirectional C-ABI Shared Libraries (`Section 5d RLFX`), Thread-Safe Worker FFI, `>100k`-Node Scale (`FuncProofBase`, `GenHandle` Slab, `.rls` `record` Schema), and Cross-OS Desktop Targets (`macOS Mach-O` & `Windows PE32+`).
 - **[`docs/rul_spec_v0.md`](./docs/rul_spec_v0.md)**: Historical Pre-Freeze `.rl` `v0.9.0` Specification (retained for `v0.7`–`v0.9` regression tests).
 - **[`docs/RUL_50_BENCHMARK_V0_9.md`](./docs/RUL_50_BENCHMARK_V0_9.md)**: Measured 50-Task Stratified LLM Synthesis Benchmark (`pass@1 = 96.0%`, `pass@2 = 98.0%`).
 - **[`docs/about_rul.md`](./docs/about_rul.md)**: Plain-English Overview of How Rul Works.
