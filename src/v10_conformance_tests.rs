@@ -2177,6 +2177,11 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     );
     assert!(release_yml.contains("ubuntu-latest"));
     assert!(release_yml.contains("ubuntu-24.04-arm"));
+    assert!(release_yml.contains("x86_64-unknown-linux-musl"));
+    assert!(release_yml.contains("aarch64-unknown-linux-musl"));
+    assert!(release_yml.contains("strip"));
+    assert!(release_yml.contains("readelf -d"));
+    assert!(release_yml.contains("(NEEDED)"));
     assert!(release_yml.contains("rul-linux-x86_64.tar.gz"));
     assert!(release_yml.contains("rul-linux-aarch64.tar.gz"));
     assert!(release_yml.contains(".sha256"));

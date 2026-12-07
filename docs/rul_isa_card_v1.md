@@ -228,7 +228,11 @@ Multi-module programs split reusable functions, regions, and channels into separ
 - **Imported stubs**: Imported functions still declare `proof <k> rule=func_sig` (and `func_region_effect` matching the exporter) in the importing module, but have NO `Func`..`End` body in the importer.
 - **Ordering & Entry**: Order modules **library-first, entry-last**. When `entry` is omitted, the last module's final local `Func` is the 0-arity entry function; pass `entry: "<export_name>"` to select any exported 0-arity function.
 - **Capability Ceiling (Zero Escalation)**: Every input module must satisfy `(module.cap & !final_cap) == 0`. Default `final_cap` is the entry module's `cap`; pass `cap: "STDIO|DIVERGE"` (or hex) to set an explicit ceiling.
-- **Built-in Stdlib**: Pass `stdlib: ["vec"]`, `["string"]`, `["hashmap"]`, `["io"]`, `["http"]`, or `["sqlite"]` to `rul_link_modules` to prepend embedded zero-new-opcode standard library modules automatically in memory (no repository checkout required).
+- **Built-in Stdlib**: Pass `stdlib: ["vec"]`, `["string"]`, `["hashmap"]`, `["io"]`, `["http"]`, or `["sqlite"]` to `rul_link_modules` to prepend embedded zero-new-opcode standard library modules automatically in memory (no repository checkout required). Query `rul_isa_reference(stdlib_module="<name>", include_source=false)` for ready-to-paste `.rls` caller import header templates.
+- **Zero-Token-Copy `.rl` Binary Handoff (MCP)**: Large stdlib links (e.g., `vec` + `string` = `> 2,000` nodes / `> 160 KB` `.rls`) can exceed inline MCP tool-output buffers if returned as text. Prefer binary `.rl` handoff:
+  1. `rul_link_modules(..., include_linked_rls: false, output_rl_path: "/tmp/app.rl")`
+  2. `rul_test_differential(rl_path: "/tmp/app.rl", stdin_utf8: ..., args: ...)` (also accepts `rl_hex <= 512 KiB` or `rls_source`; exactly one input source required)
+  3. `rul_compile_standalone(rl_path: "/tmp/app.rl", output_path: "/tmp/app.elf")` (likewise `rul_trace` and `rul_autotune_schedule` accept `rls_source` XOR `rl_path` XOR `rl_hex`, surfacing `RUL-E001..RUL-E013` on malformed `.rl` bytes).
 
 ---
 

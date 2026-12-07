@@ -115,7 +115,7 @@ fn test_rul_mcp_stdio_cold_start_end_to_end_in_empty_dir() -> Result<(), String>
     )?;
     assert!(prompt_resp.contains("Sum two vec elements"));
 
-    // 4. `rul_isa_reference` opcode lookup.
+    // 4. `rul_isa_reference` opcode lookup, topic alias (`overview`), and stdlib caller template.
     let ref_resp = send_and_recv(
         &mut child_in,
         &mut reader,
@@ -123,7 +123,25 @@ fn test_rul_mcp_stdio_cold_start_end_to_end_in_empty_dir() -> Result<(), String>
     )?;
     assert!(ref_resp.contains(r#""isError":false"#) && ref_resp.contains("0x8B"));
 
-    // 5. `rul_link_modules` linking embedded `stdlib: ["vec"]` + inline entry module to an `.rl` file.
+    let alias_resp = send_and_recv(
+        &mut child_in,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"topic":"overview"}}}"#,
+    )?;
+    assert!(alias_resp.contains(r#""isError":false"#) && alias_resp.contains("ArenaMutate"));
+
+    let tpl_resp = send_and_recv(
+        &mut child_in,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"stdlib_module":"vec","include_source":false}}}"#,
+    )?;
+    assert!(
+        tpl_resp.contains(r#""isError":false"#)
+            && tpl_resp.contains("Caller Import Header Template")
+    );
+
+    // 5. `rul_link_modules` linking embedded `stdlib: ["vec"]` + inline entry module to an `.rl` file
+    //    with `include_linked_rls: false` (zero-token-copy `.rl` binary handoff).
     let user_mod = "\
 cap NONE
 import region vec.meta 0
@@ -158,7 +176,7 @@ output $f3
 ";
     let linked_rl = work.join("linked_app.rl");
     let link_req = format!(
-        r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["vec"],"modules":["{}"],"entry":"app::entry","output_rl_path":"{}"}}}}}}"#,
+        r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["vec"],"modules":["{}"],"entry":"app::entry","include_linked_rls":false,"output_rl_path":"{}"}}}}}}"#,
         escape_json_string(user_mod),
         escape_json_string(&linked_rl.display().to_string())
     );
@@ -167,7 +185,8 @@ output $f3
     assert!(link_resp.contains("LINKED_OK"));
     assert!(linked_rl.exists());
 
-    // 6. `rul_decompile_and_inspect` on the saved `.rl` file.
+    // 6. `rul_decompile_and_inspect`, `rul_test_differential`, and `rul_compile_standalone`
+    //    directly from the saved `.rl` file (`rl_path` zero-copy handoff).
     let decomp_req = format!(
         r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"rul_decompile_and_inspect","arguments":{{"rl_path":"{}","mode":"decompile","format":"text"}}}}}}"#,
         escape_json_string(&linked_rl.display().to_string())
@@ -175,6 +194,26 @@ output $f3
     let decomp_resp = send_and_recv(&mut child_in, &mut reader, &decomp_req)?;
     assert!(decomp_resp.contains(r#""isError":false"#));
     assert!(decomp_resp.contains("STATUS: DECOMPILED_OK"));
+
+    let linked_diff_req = format!(
+        r#"{{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{{"name":"rul_test_differential","arguments":{{"rl_path":"{}"}}}}}}"#,
+        escape_json_string(&linked_rl.display().to_string())
+    );
+    let linked_diff_resp = send_and_recv(&mut child_in, &mut reader, &linked_diff_req)?;
+    assert!(linked_diff_resp.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS"));
+    assert!(linked_diff_resp.contains("I64=99"));
+
+    let linked_elf = work.join("linked_app.elf");
+    let linked_comp_req = format!(
+        r#"{{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rl_path":"{}","output_path":"{}"}}}}}}"#,
+        escape_json_string(&linked_rl.display().to_string()),
+        escape_json_string(&linked_elf.display().to_string())
+    );
+    let linked_comp_resp = send_and_recv(&mut child_in, &mut reader, &linked_comp_req)?;
+    assert!(linked_comp_resp.contains("STATUS: AOT_ELF64_COMPILED"));
+    let linked_val = run_compiled_scalar_executable(&linked_elf)
+        .map_err(|e| format!("run linked compiled ELF64: {e}"))?;
+    assert_eq!(linked_val.to_bits(), 99u64);
 
     // 7. `rul_test_differential` + `rul_compile_standalone` on a self-contained `.rls` program.
     let prog_rls = "cap 0x0\nnode $a = ConstI64 i64x1 const_i64=40\nnode $b = ConstI64 i64x1 const_i64=2\nnode $s = Add i64x1 a=$a b=$b\noutput $s\n";

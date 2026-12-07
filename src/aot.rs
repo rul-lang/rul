@@ -9210,13 +9210,16 @@ fn early_guard_arg_home(unit_nodes: &[crate::bytecode::NodeFrame], idx: usize) -
     }
 }
 
-/// Emits pure-register macro-fused `sub reg, imm32(delta); js target; test reg32, 0x0020_0000; jnz target`.
+/// Emits pure-register macro-fused `sub reg, imm32(delta); js target` and (unless `depth_only`
+/// is true because every function in the program has `func_frame_units <= MAX_STACK_UNITS / MAX_CALL_DEPTH`)
+/// `test reg32, 0x0020_0000; jnz target`.
 /// When `short_patches` is `Some`, emits 2-byte `js rel8` / `jnz rel8` and pushes the patch offsets.
 fn emit_sc_budget_sub_check(
     code: &mut Vec<u8>,
     reg: u8,
     delta: u32,
     stack_overflow_stub: usize,
+    depth_only: bool,
     mut short_patches: Option<&mut Vec<usize>>,
 ) -> Result<(), AotError> {
     if reg == REG_RAX {
@@ -9236,6 +9239,9 @@ fn emit_sc_budget_sub_check(
         code.extend_from_slice(&[0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]);
         let p1 = code.len() - 4;
         patch_rel32(code, p1, stack_overflow_stub)?;
+    }
+    if depth_only {
+        return Ok(());
     }
     if reg == REG_RAX {
         // test eax, 0x0020_0000 (5B)
@@ -9266,7 +9272,8 @@ fn emit_sc_budget_sub_check(
 
 /// Returns true when an integer-class node that would otherwise spill to the stack
 /// can stay in scratch `REG_RAX` because its only use is the immediately following
-/// commutative integer binary op whose other operand is already in a non-`rax` GPR.
+/// commutative integer binary op or `Sub` (as `in_a`) whose partner operand is any
+/// non-`F64` home that will not clobber `rax` before `emit_sc_int_binary` consumes it.
 #[inline]
 fn can_use_transient_rax(
     unit_nodes: &[crate::bytecode::NodeFrame],
@@ -9284,7 +9291,10 @@ fn can_use_transient_rax(
     let Some(next_f) = unit_nodes.get(next_idx) else {
         return false;
     };
-    if !matches!(
+    if scratch.node_elem(next_idx) == ElemType::F64 {
+        return false;
+    }
+    let other_idx = if matches!(
         next_f.opcode,
         Opcode::Add
             | Opcode::Mul
@@ -9293,24 +9303,70 @@ fn can_use_transient_rax(
             | Opcode::BitXor
             | Opcode::MaskAnd
             | Opcode::MaskOr
-    ) || scratch.node_elem(next_idx) == ElemType::F64
-    {
-        return false;
-    }
-    let other_idx = if next_f.in_a as usize == idx {
+    ) {
+        if next_f.in_a as usize == idx {
+            next_f.in_b as usize
+        } else if next_f.in_b as usize == idx {
+            next_f.in_a as usize
+        } else {
+            return false;
+        }
+    } else if next_f.opcode == Opcode::Sub && next_f.in_a as usize == idx {
         next_f.in_b as usize
-    } else if next_f.in_b as usize == idx {
-        next_f.in_a as usize
     } else {
         return false;
     };
     if other_idx == idx {
         return false;
     }
-    scratch
-        .get_home(other_idx, unit_nodes)
-        .gpr_reg()
-        .is_some_and(|r| r != REG_RAX)
+    match scratch.get_home(other_idx, unit_nodes) {
+        ScHome::Gpr(r) | ScHome::AliasGpr(r) => r != REG_RAX,
+        ScHome::Spill(_) | ScHome::ConstI64(_) | ScHome::ConstU8(_) => true,
+        ScHome::Xmm(_) | ScHome::AliasXmm(_) | ScHome::ConstF64(_) | ScHome::None => false,
+    }
+}
+
+/// Returns true when a single-use integer binary node at `cur_idx` immediately precedes
+/// `Opcode::Call` as `arg0` and can target `ScHome::AliasGpr(REG_RDI)` directly without
+/// clobbering any other argument of that `Call` or `home_b` on `Sub`.
+#[inline]
+fn sc_is_direct_call_arg0(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    pending_call_args: Option<(u32, u32)>,
+    cur_idx: usize,
+    home_b_is_rdi_on_sub: bool,
+) -> bool {
+    if home_b_is_rdi_on_sub {
+        return false;
+    }
+    let Some(nf) = unit_nodes.get(cur_idx.saturating_add(1)) else {
+        return false;
+    };
+    if nf.opcode != Opcode::Call {
+        return false;
+    }
+    let sentinel = u32::from(CALL_ARG_SENTINEL);
+    let (arg0_raw, arg1_raw) = nf.decode_u16_pair();
+    if arg0_raw == sentinel || arg0_raw as usize != cur_idx {
+        return false;
+    }
+    if arg1_raw != sentinel
+        && scratch.get_home(arg1_raw as usize, unit_nodes).gpr_reg() == Some(REG_RDI)
+    {
+        return false;
+    }
+    if let Some((raw_a, raw_b)) = pending_call_args {
+        if scratch.get_home(raw_a as usize, unit_nodes).gpr_reg() == Some(REG_RDI) {
+            return false;
+        }
+        if raw_b != sentinel
+            && scratch.get_home(raw_b as usize, unit_nodes).gpr_reg() == Some(REG_RDI)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]
@@ -10198,6 +10254,7 @@ fn sc_emit_unit(
     cur_sig: Option<FuncSigInfo>,
     output_region_slot: Option<usize>,
     stack_overflow_stub: Option<usize>,
+    depth_dominates_stack_units: bool,
     patches: &mut AotPatchLists,
     scratch: &mut ScUnitScratch,
 ) -> Result<(), AotError> {
@@ -10641,7 +10698,10 @@ fn sc_emit_unit(
                                 && unit_nodes.get(idx + 1).is_some_and(|nf| {
                                     matches!(
                                         nf.opcode,
-                                        Opcode::LocalSet | Opcode::Return | Opcode::End
+                                        Opcode::LocalSet
+                                            | Opcode::Return
+                                            | Opcode::End
+                                            | Opcode::Call
                                     )
                                 }) {
                                 if is_immediate_func_return(idx)
@@ -10649,6 +10709,19 @@ fn sc_emit_unit(
                                         && home_b.gpr_reg() == Some(REG_RAX))
                                 {
                                     Some(ScHome::AliasGpr(REG_RAX))
+                                } else if !spans_bar
+                                    && eff_lu == idx.saturating_add(1)
+                                    && (alloc.free_gpr_mask & (1u16 << REG_RDI)) != 0
+                                    && sc_is_direct_call_arg0(
+                                        unit_nodes,
+                                        scratch,
+                                        pending_call_args,
+                                        idx,
+                                        frame.opcode == Opcode::Sub
+                                            && home_b.gpr_reg() == Some(REG_RDI),
+                                    )
+                                {
+                                    Some(ScHome::AliasGpr(REG_RDI))
                                 } else {
                                     direct_local_dst(unit_nodes, scratch, &local_home, idx)
                                 }
@@ -10776,10 +10849,28 @@ fn sc_emit_unit(
                         let elem = scratch.node_elem(idx);
                         let direct = if uc == 1
                             && unit_nodes.get(idx + 1).is_some_and(|nf| {
-                                matches!(nf.opcode, Opcode::LocalSet | Opcode::Return | Opcode::End)
+                                matches!(
+                                    nf.opcode,
+                                    Opcode::LocalSet | Opcode::Return | Opcode::End | Opcode::Call
+                                )
                             }) {
                             if is_immediate_func_return(idx) {
                                 Some(ScHome::AliasGpr(REG_RAX))
+                            } else if matches!(
+                                frame.opcode,
+                                Opcode::BitAnd | Opcode::BitOr | Opcode::BitXor
+                            ) && !spans_bar
+                                && eff_lu == idx.saturating_add(1)
+                                && (alloc.free_gpr_mask & (1u16 << REG_RDI)) != 0
+                                && sc_is_direct_call_arg0(
+                                    unit_nodes,
+                                    scratch,
+                                    pending_call_args,
+                                    idx,
+                                    false,
+                                )
+                            {
+                                Some(ScHome::AliasGpr(REG_RDI))
                             } else {
                                 direct_local_dst(unit_nodes, scratch, &local_home, idx)
                             }
@@ -12569,18 +12660,39 @@ fn sc_emit_unit(
                         let jcc_false = if inverted { true_cc } else { true_cc ^ 1 };
                         code.extend_from_slice(&[0x70 | (jcc_false & 0x0F), 0x00]);
                         let skip_patch = code.len() - 1;
-                        emit_mov_gpr_gpr(code, REG_RAX, REG_R14);
-                        emit_sc_budget_sub_check(
-                            code,
-                            REG_RAX,
-                            budget_delta_u32,
-                            stub_pos,
+                        if depth_dominates_stack_units {
+                            // Single non-mutating unsigned compare (`cmp r14, imm32; jb`):
+                            // every function has frame_units <= MAX_STACK_UNITS / MAX_CALL_DEPTH (256),
+                            // so remaining_stack_units cannot underflow before remaining_depth reaches 0.
+                            code.extend_from_slice(&[
+                                sc_rex(true, 0, 0, REG_R14),
+                                0x81,
+                                0xF8 | (REG_R14 & 7),
+                            ]);
+                            code.extend_from_slice(&budget_delta_u32.to_le_bytes());
                             if use_short_budget_jumps {
-                                Some(&mut short_oom_patches)
+                                code.extend_from_slice(&[0x72, 0x00]); // jb rel8
+                                short_oom_patches.push(code.len() - 1);
                             } else {
-                                None
-                            },
-                        )?;
+                                code.extend_from_slice(&[0x0F, 0x82, 0x00, 0x00, 0x00, 0x00]); // jb rel32
+                                let p = code.len() - 4;
+                                patch_rel32(code, p, stub_pos)?;
+                            }
+                        } else {
+                            emit_mov_gpr_gpr(code, REG_RAX, REG_R14);
+                            emit_sc_budget_sub_check(
+                                code,
+                                REG_RAX,
+                                budget_delta_u32,
+                                stub_pos,
+                                false,
+                                if use_short_budget_jumps {
+                                    Some(&mut short_oom_patches)
+                                } else {
+                                    None
+                                },
+                            )?;
+                        }
                         if ret_f.in_a != 0 {
                             if let Some(ret_home) =
                                 early_guard_arg_home(unit_nodes, ret_f.in_a as usize)
@@ -12609,6 +12721,7 @@ fn sc_emit_unit(
             REG_R14,
             budget_delta_u32,
             stub_pos,
+            depth_dominates_stack_units,
             if use_short_budget_jumps {
                 Some(&mut short_oom_patches)
             } else {
@@ -13097,6 +13210,16 @@ fn emit_x86_64_scalar_control_flow(
         };
 
         // 5. Emit each `Func..End` unit independently with its own O(N) pre-scan and linear-scan allocation.
+        // When `!flags.has_task_spawn_or_join` and every function is non-columnar with
+        // `func_frame_units(fn_len) <= MAX_STACK_UNITS / MAX_CALL_DEPTH` (256), `remaining_stack_units`
+        // mathematically cannot underflow across `<= MAX_CALL_DEPTH` (4096) live frames.
+        let max_units_per_depth = MAX_STACK_UNITS / MAX_CALL_DEPTH;
+        let depth_dominates_stack_units = !flags.has_task_spawn_or_join
+            && func_spans.iter().all(|&(_fid, fn_start, fn_end, is_col)| {
+                !is_col
+                    && func_frame_units(fn_end.saturating_sub(fn_start).saturating_add(1))
+                        <= max_units_per_depth
+            });
         let mut covered_nodes = 0usize;
         for &(func_id, fn_start, fn_end, is_columnar_kernel) in func_spans {
             if fn_start != covered_nodes {
@@ -13142,6 +13265,7 @@ fn emit_x86_64_scalar_control_flow(
                     Some(sig),
                     output_region_slot,
                     Some(stack_overflow_stub),
+                    depth_dominates_stack_units,
                     &mut patches,
                     scratch,
                 )?;
@@ -13322,6 +13446,7 @@ fn emit_x86_64_scalar_control_flow(
             None,
             output_region_slot,
             None,
+            false,
             &mut patches,
             scratch,
         )?;
@@ -14440,7 +14565,14 @@ fn emit_sc_columnar_func(
     let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
 
     // 3. Function prologue: `r14` budget check, callee-saved GPRs, 32-byte `rsp` alignment, save args.
-    emit_sc_budget_sub_check(code, REG_R14, budget_delta_u32, stack_overflow_stub, None)?;
+    emit_sc_budget_sub_check(
+        code,
+        REG_R14,
+        budget_delta_u32,
+        stack_overflow_stub,
+        false,
+        None,
+    )?;
     for &reg in &[REG_RBP, REG_RBX, REG_R12, REG_R13, REG_R8, REG_R9, REG_R10] {
         emit_push_gpr(code, reg);
     }
