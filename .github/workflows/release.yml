@@ -23,16 +23,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install Rust stable toolchain
+      - name: Install Rust stable toolchain (x86_64-unknown-linux-musl)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-unknown-linux-musl
 
-      - name: Build release binaries (x86_64)
-        run: cargo build --release --bins
-
-      - name: Smoke-test release rul CLI (x86_64)
+      - name: Build & verify static zero-GLIBC release binaries (x86_64-unknown-linux-musl)
         run: |
           set -eu
-          export PATH="$PWD/target/release:$PATH"
+          cargo build --release --target x86_64-unknown-linux-musl --bins
+          strip \
+            target/x86_64-unknown-linux-musl/release/rul \
+            target/x86_64-unknown-linux-musl/release/rul-mcp \
+            target/x86_64-unknown-linux-musl/release/rul-bench
+          for bin in rul rul-mcp rul-bench; do
+            BIN_PATH="target/x86_64-unknown-linux-musl/release/$bin"
+            if readelf -d "$BIN_PATH" | grep -Fq "(NEEDED)"; then
+              echo "ERROR: $BIN_PATH has dynamic (NEEDED) shared-library dependencies:"
+              readelf -d "$BIN_PATH"
+              exit 1
+            fi
+          done
+
+      - name: Smoke-test static release rul CLI (x86_64)
+        run: |
+          set -eu
+          export PATH="$PWD/target/x86_64-unknown-linux-musl/release:$PATH"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
@@ -42,13 +58,16 @@ jobs:
           rul build
           rul run
 
-      - name: Smoke-test release rul-mcp cold-start onboarding (x86_64)
+      - name: Smoke-test static release rul-mcp cold-start & .rl handoff (x86_64)
         run: |
           set -eu
-          RUL_MCP="$PWD/target/release/rul-mcp"
+          RUL_MCP="$PWD/target/x86_64-unknown-linux-musl/release/rul-mcp"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
+          RL_OUT="$SMOKE_DIR/smoke_vec.rl"
+          ELF_OUT="$SMOKE_DIR/smoke_vec.elf"
+          USER_MOD='cap NONE\nimport region vec.meta 0\nimport region vec.i64_data 1\nimport func vec::new_i64 0\nimport func vec::push_i64 1\nimport func vec::get_i64 2\nexport func app::entry 3\nproof 1 rule=region_decl target=0 lo=4096 hi=4096 witness=i64:plain\nproof 2 rule=region_decl target=1 lo=0 hi=4194304 witness=i64:plain\nproof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64\nproof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64\nproof 5 rule=func_sig target=2 lo=2 hi=i64,i64 witness=i64\nproof 6 rule=func_sig target=3 lo=0 hi=0 witness=i64\nproof 7 rule=func_region_effect func=0 slot=0 pre=owned post=owned\nproof 8 rule=func_region_effect func=0 slot=1 pre=owned post=owned\nproof 9 rule=func_region_effect func=1 slot=0 pre=owned post=owned\nproof 10 rule=func_region_effect func=1 slot=1 pre=owned post=owned\nproof 11 rule=func_region_effect func=2 slot=0 pre=owned post=owned\nproof 12 rule=func_region_effect func=2 slot=1 pre=owned post=owned\nproof 13 rule=func_region_effect func=3 slot=0 pre=owned post=owned\nproof 14 rule=func_region_effect func=3 slot=1 pre=owned post=owned\nnode $f3 = Func i64x1 a=3 b=0\nnode $cap = ConstI64 i64x1 const_i64=4\nnode $vid = Call i64x1 a=0 b=$cap c=none\nnode $v = ConstI64 i64x1 const_i64=42\nnode $p = Call i64x1 a=1 b=$vid c=$v\nnode $z = ConstI64 i64x1 const_i64=0\nnode $g = Call i64x1 a=2 b=$vid c=$z\nnode $e3 = End i64x1 a=$g b=1\noutput $f3\n'
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"resources/list"}' \
@@ -56,7 +75,16 @@ jobs:
             '{"jsonrpc":"2.0","id":4,"method":"prompts/list"}' \
             '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
             '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
+            '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"topic":"overview"}}}' \
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rls\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_test_differential\",\"arguments\":{\"rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_compile_standalone\",\"arguments\":{\"rl_path\":\"${RL_OUT}\",\"output_path\":\"${ELF_OUT}\"}}}" \
             | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"
+          if grep -Fq '"isError":true' "$SMOKE_DIR/out.jsonl"; then
+            echo "ERROR: rul-mcp smoke test returned isError:true:"
+            cat "$SMOKE_DIR/out.jsonl"
+            exit 1
+          fi
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
@@ -64,12 +92,19 @@ jobs:
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'LINKED_OK' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'DIFFERENTIAL_EQUIVALENCE_PASS' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'AOT_ELF64_COMPILED' "$SMOKE_DIR/out.jsonl"
+          test -x "$ELF_OUT"
 
       - name: Package rul-linux-x86_64.tar.gz and SHA-256 checksum
         run: |
           set -eu
           mkdir -p dist/stage
-          cp target/release/rul target/release/rul-mcp target/release/rul-bench dist/stage/
+          cp target/x86_64-unknown-linux-musl/release/rul \
+            target/x86_64-unknown-linux-musl/release/rul-mcp \
+            target/x86_64-unknown-linux-musl/release/rul-bench \
+            dist/stage/
           chmod 0755 dist/stage/rul dist/stage/rul-mcp dist/stage/rul-bench
           cp LICENSE-MIT LICENSE-APACHE NOTICE README.md dist/stage/
           tar -C dist/stage -czf dist/rul-linux-x86_64.tar.gz \
@@ -95,16 +130,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install Rust stable toolchain
+      - name: Install Rust stable toolchain (aarch64-unknown-linux-musl)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-unknown-linux-musl
 
-      - name: Build release binaries (AArch64)
-        run: cargo build --release --bins
-
-      - name: Smoke-test release rul CLI (AArch64)
+      - name: Build & verify static zero-GLIBC release binaries (aarch64-unknown-linux-musl)
         run: |
           set -eu
-          export PATH="$PWD/target/release:$PATH"
+          cargo build --release --target aarch64-unknown-linux-musl --bins
+          strip \
+            target/aarch64-unknown-linux-musl/release/rul \
+            target/aarch64-unknown-linux-musl/release/rul-mcp \
+            target/aarch64-unknown-linux-musl/release/rul-bench
+          for bin in rul rul-mcp rul-bench; do
+            BIN_PATH="target/aarch64-unknown-linux-musl/release/$bin"
+            if readelf -d "$BIN_PATH" | grep -Fq "(NEEDED)"; then
+              echo "ERROR: $BIN_PATH has dynamic (NEEDED) shared-library dependencies:"
+              readelf -d "$BIN_PATH"
+              exit 1
+            fi
+          done
+
+      - name: Smoke-test static release rul CLI (AArch64)
+        run: |
+          set -eu
+          export PATH="$PWD/target/aarch64-unknown-linux-musl/release:$PATH"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
@@ -114,13 +165,16 @@ jobs:
           rul build
           rul run
 
-      - name: Smoke-test release rul-mcp cold-start onboarding (AArch64)
+      - name: Smoke-test static release rul-mcp cold-start & .rl handoff (AArch64)
         run: |
           set -eu
-          RUL_MCP="$PWD/target/release/rul-mcp"
+          RUL_MCP="$PWD/target/aarch64-unknown-linux-musl/release/rul-mcp"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
+          RL_OUT="$SMOKE_DIR/smoke_vec.rl"
+          ELF_OUT="$SMOKE_DIR/smoke_vec.elf"
+          USER_MOD='cap NONE\nimport region vec.meta 0\nimport region vec.i64_data 1\nimport func vec::new_i64 0\nimport func vec::push_i64 1\nimport func vec::get_i64 2\nexport func app::entry 3\nproof 1 rule=region_decl target=0 lo=4096 hi=4096 witness=i64:plain\nproof 2 rule=region_decl target=1 lo=0 hi=4194304 witness=i64:plain\nproof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64\nproof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64\nproof 5 rule=func_sig target=2 lo=2 hi=i64,i64 witness=i64\nproof 6 rule=func_sig target=3 lo=0 hi=0 witness=i64\nproof 7 rule=func_region_effect func=0 slot=0 pre=owned post=owned\nproof 8 rule=func_region_effect func=0 slot=1 pre=owned post=owned\nproof 9 rule=func_region_effect func=1 slot=0 pre=owned post=owned\nproof 10 rule=func_region_effect func=1 slot=1 pre=owned post=owned\nproof 11 rule=func_region_effect func=2 slot=0 pre=owned post=owned\nproof 12 rule=func_region_effect func=2 slot=1 pre=owned post=owned\nproof 13 rule=func_region_effect func=3 slot=0 pre=owned post=owned\nproof 14 rule=func_region_effect func=3 slot=1 pre=owned post=owned\nnode $f3 = Func i64x1 a=3 b=0\nnode $cap = ConstI64 i64x1 const_i64=4\nnode $vid = Call i64x1 a=0 b=$cap c=none\nnode $v = ConstI64 i64x1 const_i64=42\nnode $p = Call i64x1 a=1 b=$vid c=$v\nnode $z = ConstI64 i64x1 const_i64=0\nnode $g = Call i64x1 a=2 b=$vid c=$z\nnode $e3 = End i64x1 a=$g b=1\noutput $f3\n'
           printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
             '{"jsonrpc":"2.0","id":2,"method":"resources/list"}' \
@@ -128,7 +182,16 @@ jobs:
             '{"jsonrpc":"2.0","id":4,"method":"prompts/list"}' \
             '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
             '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
+            '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"topic":"overview"}}}' \
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rls\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_test_differential\",\"arguments\":{\"rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_compile_standalone\",\"arguments\":{\"rl_path\":\"${RL_OUT}\",\"output_path\":\"${ELF_OUT}\"}}}" \
             | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"
+          if grep -Fq '"isError":true' "$SMOKE_DIR/out.jsonl"; then
+            echo "ERROR: rul-mcp smoke test returned isError:true:"
+            cat "$SMOKE_DIR/out.jsonl"
+            exit 1
+          fi
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
@@ -136,12 +199,19 @@ jobs:
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'LINKED_OK' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'DIFFERENTIAL_EQUIVALENCE_PASS' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'AOT_ELF64_COMPILED' "$SMOKE_DIR/out.jsonl"
+          test -x "$ELF_OUT"
 
       - name: Package rul-linux-aarch64.tar.gz and SHA-256 checksum
         run: |
           set -eu
           mkdir -p dist/stage
-          cp target/release/rul target/release/rul-mcp target/release/rul-bench dist/stage/
+          cp target/aarch64-unknown-linux-musl/release/rul \
+            target/aarch64-unknown-linux-musl/release/rul-mcp \
+            target/aarch64-unknown-linux-musl/release/rul-bench \
+            dist/stage/
           chmod 0755 dist/stage/rul dist/stage/rul-mcp dist/stage/rul-bench
           cp LICENSE-MIT LICENSE-APACHE NOTICE README.md dist/stage/
           tar -C dist/stage -czf dist/rul-linux-aarch64.tar.gz \

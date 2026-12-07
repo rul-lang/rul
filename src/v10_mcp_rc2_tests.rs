@@ -1413,3 +1413,350 @@ output $r
 
     Ok(())
 }
+
+// ============================================================================
+// RC-3 AC-1: Zero-Copy `.rl` Binary Handoff (`rl_path`/`rl_hex`), Topic Aliases
+//            & Ready-to-Paste Stdlib Caller Import Header Templates
+// ============================================================================
+
+fn extract_rls_fenced_template(doc: &str) -> Option<String> {
+    let start_marker = "```rls\n";
+    let start = doc.find(start_marker)? + start_marker.len();
+    let tail = doc.get(start..)?;
+    let end = tail.find("\n```")?;
+    Some(tail.get(..end)?.to_owned())
+}
+
+#[test]
+fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(), String> {
+    let server = RulMcpServer::new();
+
+    // 1. Natural `topic` aliases resolve directly to the 105-opcode ISA card.
+    for alias in [
+        "overview",
+        "quickstart",
+        "intro",
+        "summary",
+        "all",
+        "Overview",
+    ] {
+        let (is_err, txt) = mcp_call_text(
+            &server,
+            500,
+            "rul_isa_reference",
+            &format!(r#"{{"topic":"{alias}"}}"#),
+        )?;
+        assert!(!is_err, "topic alias '{alias}' returned error: {txt}");
+        assert!(
+            txt.contains("ArenaMutate")
+                && txt.contains("FfiCall")
+                && txt.contains("rul_link_modules")
+                && txt.contains("rl_path"),
+            "topic alias '{alias}' missing expected ISA card content"
+        );
+    }
+
+    // 2. Stdlib caller import header templates in default (`include_source: false`) summaries
+    //    for `vec`, `string`, `hashmap`, `io`, and `sqlite` assemble, verify_module, and link cleanly!
+    let template_cases: [(&str, u32, &str); 5] = [
+        ("vec", 4, "NONE"),
+        ("string", 3, "NONE"),
+        ("hashmap", 3, "NONE"),
+        ("io", 3, "STDIO|DIVERGE"),
+        ("sqlite", 6, "FFI|DIVERGE"),
+    ];
+    for (mod_name, entry_fid, cap_str) in template_cases {
+        let (is_err, txt) = mcp_call_text(
+            &server,
+            501,
+            "rul_isa_reference",
+            &format!(r#"{{"stdlib_module":"{mod_name}","include_source":false}}"#),
+        )?;
+        assert!(!is_err, "stdlib_module '{mod_name}' failed: {txt}");
+        let header = extract_rls_fenced_template(&txt).ok_or_else(|| {
+            format!("stdlib_module '{mod_name}' default summary missing ```rls caller template")
+        })?;
+        assert!(
+            header.contains("export func app::entry")
+                && header.contains("rule=region_decl")
+                && header.contains("rule=func_sig")
+                && header.contains("rule=func_region_effect"),
+            "stdlib_module '{mod_name}' caller template incomplete:\n{header}"
+        );
+        // Append a minimal entry Func body and link with that embedded stdlib module!
+        let full_caller = format!(
+            "{header}\n\
+             node $f = Func i64x1 a={entry_fid} b=0\n\
+             node $z = ConstI64 i64x1 const_i64=0\n\
+             node $e = End i64x1 a=$z b=1\n\
+             output $f\n"
+        );
+        let prog = assemble_rls(&full_caller)
+            .map_err(|e| format!("template '{mod_name}' failed assemble_rls: {e}"))?;
+        let _ = verify_module(&prog)
+            .map_err(|d| format!("template '{mod_name}' failed verify_module: {d}"))?;
+        let (link_err, link_val) = mcp_call_json(
+            &server,
+            502,
+            "rul_link_modules",
+            &format!(
+                r#"{{"stdlib":["{mod_name}"],"modules":["{}"],"entry":"app::entry","cap":"{cap_str}","include_linked_rls":false}}"#,
+                escape_json_string(&full_caller)
+            ),
+        )?;
+        assert!(
+            !link_err && link_val.field("status")?.as_str()? == "LINKED_OK",
+            "template '{mod_name}' failed rul_link_modules: {link_val:?}"
+        );
+    }
+
+    // 3. Multi-module stdlib link (`vec` + `string`, include_linked_rls=false, output_rl_path) ->
+    //    zero-copy `rl_path` and `rl_hex` handoff to `rul_test_differential` & `rul_compile_standalone`.
+    let vec_str_app = "\
+cap NONE
+export region std.io.in 0
+export region std.io.out 1
+import region vec.meta 2
+import region vec.i64_data 3
+import func vec::new_i64 0
+import func vec::push_i64 1
+import func vec::get_i64 2
+import func str::parse_i64 3
+import func str::fmt_i64 4
+export func app::entry 5
+proof 1 rule=region_decl target=0 lo=0 hi=134217728 witness=u8:input
+proof 2 rule=region_decl target=1 lo=0 hi=268435456 witness=u8:output
+proof 3 rule=region_decl target=2 lo=4096 hi=4096 witness=i64:plain
+proof 4 rule=region_decl target=3 lo=0 hi=4194304 witness=i64:plain
+proof 5 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 6 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64
+proof 7 rule=func_sig target=2 lo=2 hi=i64,i64 witness=i64
+proof 8 rule=func_sig target=3 lo=2 hi=i64,i64 witness=i64
+proof 9 rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof 10 rule=func_sig target=5 lo=0 hi=0 witness=i64
+proof 11 rule=func_region_effect func=0 slot=2 pre=owned post=owned
+proof 12 rule=func_region_effect func=0 slot=3 pre=owned post=owned
+proof 13 rule=func_region_effect func=1 slot=2 pre=owned post=owned
+proof 14 rule=func_region_effect func=1 slot=3 pre=owned post=owned
+proof 15 rule=func_region_effect func=2 slot=2 pre=owned post=owned
+proof 16 rule=func_region_effect func=2 slot=3 pre=owned post=owned
+proof 17 rule=func_region_effect func=3 slot=0 pre=leased post=leased
+proof 18 rule=func_region_effect func=4 slot=1 pre=owned post=owned
+proof 19 rule=func_region_effect func=5 slot=0 pre=owned post=owned
+proof 20 rule=func_region_effect func=5 slot=1 pre=owned post=owned
+proof 21 rule=func_region_effect func=5 slot=2 pre=owned post=owned
+proof 22 rule=func_region_effect func=5 slot=3 pre=owned post=owned
+node $f5 = Func i64x1 a=5 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $n = RegionLen i64x1 a=0 b=0
+node $l0 = RegionLease u8x1 a=0 b=0
+node $parsed = Call i64x1 a=3 b=$z c=$n
+node $u0 = RegionEndLease u8x1 a=0 b=0
+node $cap = ConstI64 i64x1 const_i64=4
+node $vid = Call i64x1 a=0 b=$cap c=none
+node $ten = ConstI64 i64x1 const_i64=10
+node $val = Add i64x1 a=$parsed b=$ten
+node $p = Call i64x1 a=1 b=$vid c=$val
+node $g = Call i64x1 a=2 b=$vid c=$z
+node $fmt = Call i64x1 a=4 b=$g c=none
+node $e5 = End i64x1 a=$fmt b=1
+output $f5
+";
+    let linked_rl = tmp_path("rc3_vec_string", ".rl");
+    let (link_err, link_val) = mcp_call_json(
+        &server,
+        510,
+        "rul_link_modules",
+        &format!(
+            r#"{{"stdlib":["vec","string"],"modules":["{}"],"entry":"app::entry","include_linked_rls":false,"output_rl_path":"{}"}}"#,
+            escape_json_string(vec_str_app),
+            escape_json_string(&linked_rl.display().to_string())
+        ),
+    )?;
+    assert!(!link_err, "vec+string link failed: {link_val:?}");
+    assert_eq!(link_val.field("status")?.as_str()?, "LINKED_OK");
+    assert!(!link_val.field("linked_rls_included")?.as_bool()?);
+    assert_eq!(link_val.field("linked_rls")?, &JsonVal::Null);
+    assert!(linked_rl.exists());
+
+    // 3a. `rul_test_differential` via `rl_path` (with stdin_utf8="32" -> 32 + 10 = "42").
+    let (diff_path_err, diff_path_txt) = mcp_call_text(
+        &server,
+        511,
+        "rul_test_differential",
+        &format!(
+            r#"{{"rl_path":"{}","stdin_utf8":"32"}}"#,
+            escape_json_string(&linked_rl.display().to_string())
+        ),
+    )?;
+    assert!(
+        !diff_path_err,
+        "rul_test_differential(rl_path) failed: {diff_path_txt}"
+    );
+    assert!(
+        diff_path_txt.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS")
+            && diff_path_txt.contains(r#"STDOUT_UTF8_PREVIEW: "42""#),
+        "unexpected rl_path diff output: {diff_path_txt}"
+    );
+
+    // 3b. `rul_test_differential` via `rl_hex`.
+    let linked_bytes = fs::read(&linked_rl).map_err(|e| format!("read linked rl: {e}"))?;
+    let linked_hex = to_hex(&linked_bytes);
+    let (diff_hex_err, diff_hex_txt) = mcp_call_text(
+        &server,
+        512,
+        "rul_test_differential",
+        &format!(r#"{{"rl_hex":"{linked_hex}","stdin_utf8":"100"}}"#),
+    )?;
+    assert!(
+        !diff_hex_err,
+        "rul_test_differential(rl_hex) failed: {diff_hex_txt}"
+    );
+    assert!(
+        diff_hex_txt.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS")
+            && diff_hex_txt.contains(r#"STDOUT_UTF8_PREVIEW: "110""#),
+        "unexpected rl_hex diff output: {diff_hex_txt}"
+    );
+
+    // 3c. `rul_compile_standalone` via `rl_path` and `rl_hex`.
+    let out_elf_path = tmp_path("rc3_vec_str_path", ".elf");
+    let (comp_path_err, comp_path_txt) = mcp_call_text(
+        &server,
+        513,
+        "rul_compile_standalone",
+        &format!(
+            r#"{{"rl_path":"{}","output_path":"{}"}}"#,
+            escape_json_string(&linked_rl.display().to_string()),
+            escape_json_string(&out_elf_path.display().to_string())
+        ),
+    )?;
+    assert!(
+        !comp_path_err && comp_path_txt.contains("STATUS: AOT_ELF64_COMPILED"),
+        "rul_compile_standalone(rl_path) failed: {comp_path_txt}"
+    );
+    assert!(out_elf_path.exists());
+    let _ = fs::remove_file(&out_elf_path);
+
+    let out_elf_hex = tmp_path("rc3_vec_str_hex", ".elf");
+    let (comp_hex_err, comp_hex_txt) = mcp_call_text(
+        &server,
+        514,
+        "rul_compile_standalone",
+        &format!(
+            r#"{{"rl_hex":"{linked_hex}","output_path":"{}"}}"#,
+            escape_json_string(&out_elf_hex.display().to_string())
+        ),
+    )?;
+    assert!(
+        !comp_hex_err && comp_hex_txt.contains("STATUS: AOT_ELF64_COMPILED"),
+        "rul_compile_standalone(rl_hex) failed: {comp_hex_txt}"
+    );
+    assert!(out_elf_hex.exists());
+    let _ = fs::remove_file(&out_elf_hex);
+    let _ = fs::remove_file(&linked_rl);
+
+    // 4. Columnar `.rl` binary handoff (`rl_path` and `rl_hex`) to `rul_trace` & `rul_autotune_schedule`.
+    let col_rls = "\
+cap 0x0
+arena 0 len=64 lane=f64x8
+node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
+node $c = ConstF64 f64x1 fg=1 pol=simd const=5.0
+node $m = CmpGt maskx8 fg=1 pol=simd a=$x b=$c
+node $s = SelectZero f64x8 fg=1 pol=simd a=$m b=$x
+node $r = ReduceSum f64x1 fg=1 pol=simd a=$s b=0
+node $o = AssertContract f64x1 fg=1 pol=simd a=$r b=0
+output $o
+";
+    let col_prog = assemble_rls(col_rls).map_err(|e| format!("col assemble: {e}"))?;
+    let col_bytes = col_prog.to_rl_bytes();
+    let col_hex = to_hex(&col_bytes);
+    let col_rl = tmp_path("rc3_col", ".rl");
+    fs::write(&col_rl, &col_bytes).map_err(|e| format!("write col rl: {e}"))?;
+
+    for (id, args_json) in [
+        (
+            520,
+            format!(
+                r#"{{"rl_path":"{}","sample_size":32}}"#,
+                escape_json_string(&col_rl.display().to_string())
+            ),
+        ),
+        (521, format!(r#"{{"rl_hex":"{col_hex}","sample_size":32}}"#)),
+    ] {
+        let (tr_err, tr_txt) = mcp_call_text(&server, id, "rul_trace", &args_json)?;
+        assert!(
+            !tr_err && tr_txt.contains("STATUS: WHITE_BOX_TRACE_OK"),
+            "rul_trace({id}) failed: {tr_txt}"
+        );
+        let (at_err, at_txt) =
+            mcp_call_text(&server, id + 10, "rul_autotune_schedule", &args_json)?;
+        assert!(
+            !at_err && at_txt.contains("STATUS: AUTOTUNE_COMPLETE"),
+            "rul_autotune_schedule({id}) failed: {at_txt}"
+        );
+    }
+    let _ = fs::remove_file(&col_rl);
+
+    // 5. Reject 0 or >= 2 input sources AND surface `RUL-E001..RUL-E013` on malformed `.rl` bytes
+    //    across all 4 upgraded tools.
+    let mut bad_magic_bytes = [0u8; 64];
+    bad_magic_bytes[..8].copy_from_slice(b"BADMAGIC");
+    let bad_rl_path = tmp_path("rc3_bad_magic", ".rl");
+    fs::write(&bad_rl_path, bad_magic_bytes).map_err(|e| format!("write bad rl: {e}"))?;
+    let bad_hex = to_hex(&bad_magic_bytes);
+
+    for tool_name in [
+        "rul_test_differential",
+        "rul_autotune_schedule",
+        "rul_compile_standalone",
+        "rul_trace",
+    ] {
+        // 0 sources
+        let (e0, t0) = mcp_call_text(&server, 540, tool_name, "{}")?;
+        assert!(
+            e0 && t0.contains("exactly one input source"),
+            "{tool_name} 0 sources should error cleanly, got: {t0}"
+        );
+        // 2 sources (rls_source + rl_hex)
+        let (e2, t2) = mcp_call_text(
+            &server,
+            541,
+            tool_name,
+            &format!(
+                r#"{{"rls_source":"cap 0x0\nnode $a = ConstI64 i64x1 const_i64=1\noutput $a\n","rl_hex":"{col_hex}"}}"#
+            ),
+        )?;
+        assert!(
+            e2 && t2.contains("exactly one input source"),
+            "{tool_name} 2 sources should error cleanly, got: {t2}"
+        );
+        // Malformed rl_hex -> RUL-E001 BadMagic
+        let (ebh, tbh) = mcp_call_text(
+            &server,
+            542,
+            tool_name,
+            &format!(r#"{{"rl_hex":"{bad_hex}"}}"#),
+        )?;
+        assert!(
+            ebh && tbh.contains("[RUL-E001]") && tbh.contains("HINT:") && tbh.contains("FIX:"),
+            "{tool_name} malformed rl_hex must surface RUL-E001, got: {tbh}"
+        );
+        // Malformed rl_path -> RUL-E001 BadMagic
+        let (ebp, tbp) = mcp_call_text(
+            &server,
+            543,
+            tool_name,
+            &format!(
+                r#"{{"rl_path":"{}"}}"#,
+                escape_json_string(&bad_rl_path.display().to_string())
+            ),
+        )?;
+        assert!(
+            ebp && tbp.contains("[RUL-E001]") && tbp.contains("HINT:") && tbp.contains("FIX:"),
+            "{tool_name} malformed rl_path must surface RUL-E001, got: {tbp}"
+        );
+    }
+    let _ = fs::remove_file(&bad_rl_path);
+
+    Ok(())
+}

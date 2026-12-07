@@ -1779,6 +1779,123 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
     Ok(())
 }
 
+/// Regression test for `v1.0.0-rc.3` x86_64 codegen polish:
+/// 1. Heavy spilled recursion (`func_frame_units > 256`) preserves the full 2-check stack-unit
+///    budget path (`exit(75)` on `MAX_STACK_UNITS` well before `MAX_CALL_DEPTH`).
+/// 2. Small recursive functions (`func_frame_units <= 256`, `depth_dominates_stack_units == true`)
+///    preserve exact `MAX_CALL_DEPTH = 4096` fail-closed `exit(75)` enforcement on both the
+///    `early_guard` non-mutating `cmp r14, imm32; jb` path and the main recursive path, plus
+///    exact `Tier 0 == AOT` parity for direct `AliasGpr(REG_RDI)` `Call` `arg0` targeting
+///    (including multi-arg `Call` and `Sub`) and transient `REG_RAX` chaining with `Spill` partners.
+#[test]
+fn test_tc_core4_heavy_spilled_recursion_budget() -> Result<(), String> {
+    // 1. Heavy spilled recursion (`func_frame_units > 256`) -> exact `MAX_STACK_UNITS` exit(75).
+    test_tc_core4_spilled_frames_stay_within_stack_budget()?;
+
+    // 2. Small recursive function (`func_frame_units <= 256`, `depth_dominates_stack_units == true`)
+    //    with early_guard + direct `AliasGpr(REG_RDI)` Call arg0 on `Sub`/`BitXor`/`Add`.
+    let build_small_rec = |n_val: i64| -> Result<RulProgram, String> {
+        let mut g = RlsGen::new("DIVERGE");
+        g.add_func_sig(0, &["i64"], "i64");
+        g.add_func_sig(1, &[], "i64");
+
+        // func 0: small_rec(n) -> if n <= 0 { return 1 } else { small_rec(n - 1) + 1 }
+        g.func(0, "i64x1");
+        let n = g.lget("i64x1", 0);
+        let c1 = g.const_i64(1);
+        let lt1 = g.bin("CmpLt", "maskx1", &n, &c1);
+        g.if_open(&lt1, 0);
+        let one_ret = g.const_i64(1);
+        g.ret_val("i64x1", &one_ret);
+        g.end_void();
+        let n2 = g.lget("i64x1", 0);
+        let k1 = g.const_i64(1);
+        let nm1 = g.bin("Sub", "i64x1", &n2, &k1);
+        let sub = g.call(0, "i64x1", &[&nm1]);
+        let res = g.bin("Add", "i64x1", &sub, &k1);
+        let _ = g.end_val("i64x1", &res);
+
+        // func 1 (entry): main() -> small_rec(n_val)
+        g.func(1, "i64x1");
+        let nv = g.const_i64(n_val);
+        let r = g.call(0, "i64x1", &[&nv]);
+        let _ = g.end_val("i64x1", &r);
+
+        let prog =
+            assemble_rls(&g.finish(None)).map_err(|e| format!("small_rec assemble: {e:?}"))?;
+        verify_program(&prog).map_err(|e| format!("small_rec verify: {e:?}"))?;
+        Ok(prog)
+    };
+
+    // Exact `MAX_CALL_DEPTH = 4096` boundary:
+    // main (depth 1) + small_rec(4094) .. small_rec(0) (4095 frames) => total 4096 frames (OK).
+    // small_rec(4095) => total 4097 frames (early_guard hits `cmp r14, delta; jb` -> exit 75).
+    let at_depth = i64::from(MAX_CALL_DEPTH) - 2;
+    let over_depth = i64::from(MAX_CALL_DEPTH) - 1;
+
+    let ok_prog = build_small_rec(at_depth)?;
+    let exe_ok = std::env::temp_dir().join(format!("rul_tc4_{}_small_ok", std::process::id()));
+    compile_rl_to_executable(&ok_prog, &exe_ok)
+        .map_err(|e| format!("small_rec ok compile: {e:?}"))?;
+    let aot_ok = run_compiled_structured_executable(&exe_ok, &[])
+        .map_err(|e| format!("small_rec ok aot: {e:?}"))?;
+    let _ = fs::remove_file(&exe_ok);
+    let aot_val = i64::from_le_bytes(
+        aot_ok
+            .as_slice()
+            .try_into()
+            .map_err(|_e| "expected 8 bytes".to_owned())?,
+    );
+    assert_eq!(aot_val, at_depth + 1);
+
+    let over_prog = build_small_rec(over_depth)?;
+    let t0_over = execute_tier0_interpreter(&over_prog, &[]);
+    assert!(
+        matches!(t0_over, Err(ExecError::CallDepthExceeded { .. })),
+        "expected Tier 0 CallDepthExceeded at over_depth={over_depth}, got {t0_over:?}"
+    );
+    let exe_over = std::env::temp_dir().join(format!("rul_tc4_{}_small_over", std::process::id()));
+    compile_rl_to_executable(&over_prog, &exe_over)
+        .map_err(|e| format!("small_rec over compile: {e:?}"))?;
+    let aot_over = run_compiled_structured_executable(&exe_over, &[]);
+    let _ = fs::remove_file(&exe_over);
+    assert!(
+        matches!(aot_over, Err(AotError::StackOverflow)),
+        "expected AOT StackOverflow (exit 75) on depth_dominates_stack_units early_guard, got {aot_over:?}"
+    );
+
+    // 3. Transient RAX chain (`stress_6k` with 64 live values including spills + Add/BitXor/Sub):
+    //    exact Tier 0 == AOT bit-for-bit parity.
+    let stress_prog = build_linear_codegen_stress_program(6_000)?;
+    let t0_stress = execute_tier0_interpreter(&stress_prog, &[])
+        .map_err(|e| format!("stress_6k tier0: {e:?}"))?;
+    let RuntimeValue::TypedScalar(TypedScalar {
+        bits: expected_stress_bits,
+        ..
+    }) = t0_stress.output
+    else {
+        return Err("expected TypedScalar from stress_6k Tier 0".to_owned());
+    };
+    let exe_stress = std::env::temp_dir().join(format!("rul_tc4_{}_stress_6k", std::process::id()));
+    compile_rl_to_executable(&stress_prog, &exe_stress)
+        .map_err(|e| format!("stress_6k compile: {e:?}"))?;
+    let aot_stress = run_compiled_structured_executable(&exe_stress, &[])
+        .map_err(|e| format!("stress_6k aot: {e:?}"))?;
+    let _ = fs::remove_file(&exe_stress);
+    let aot_stress_bits = u64::from_le_bytes(
+        aot_stress
+            .as_slice()
+            .try_into()
+            .map_err(|_e| "expected 8 bytes from stress_6k".to_owned())?,
+    );
+    assert_eq!(
+        aot_stress_bits, expected_stress_bits,
+        "transient RAX stress_6k Tier 0 != AOT"
+    );
+
+    Ok(())
+}
+
 // =========================================================================
 // AC-3: Performance Gate (`<= 2.0x` of `rustc -O` across all 5 exit programs)
 // =========================================================================

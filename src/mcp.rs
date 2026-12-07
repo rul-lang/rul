@@ -16,8 +16,9 @@ use crate::aot::{
     AotError, AotTarget,
 };
 use crate::bytecode::{
-    ElemType, RulProgram, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE,
-    CAP_GPU_DISPATCH, CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_STORAGE_DMA, CAP_TASK,
+    ElemType, RulFormatError, RulProgram, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
+    CAP_FS_WRITE, CAP_GPU_DISPATCH, CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_STORAGE_DMA,
+    CAP_TASK,
 };
 use crate::cas::builtin_intrinsics;
 pub use crate::diagnostics::escape_json_string;
@@ -322,8 +323,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             )
         }
         "rul_test_differential" => {
-            let rls = extract_json_string_field(args_slice, "rls_source")
-                .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
+            let program = load_mcp_program_input(args_slice)?;
             let sample_size = extract_json_u64_field(args_slice, "sample_size")
                 .and_then(|v| u32::try_from(v).ok());
             let stdin_utf8 = extract_json_string_field(args_slice, "stdin_utf8");
@@ -331,7 +331,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             let args = extract_json_string_array_field(args_slice, "args", MAX_MCP_ARGS)?
                 .unwrap_or_default();
             tool_test_differential(
-                &rls,
+                program,
                 sample_size,
                 stdin_utf8.as_deref(),
                 stdin_hex.as_deref(),
@@ -339,29 +339,26 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             )
         }
         "rul_autotune_schedule" => {
-            let rls = extract_json_string_field(args_slice, "rls_source")
-                .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
+            let program = load_mcp_program_input(args_slice)?;
             let sample_size = extract_json_u64_field(args_slice, "sample_size")
                 .and_then(|v| u32::try_from(v).ok());
-            tool_autotune_schedule(&rls, sample_size)
+            tool_autotune_schedule(program, sample_size)
         }
         "rul_compile_standalone" => {
-            let rls = extract_json_string_field(args_slice, "rls_source")
-                .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
+            let program = load_mcp_program_input(args_slice)?;
             let out_path = extract_json_string_field(args_slice, "output_path")
                 .unwrap_or_else(|| "/tmp/rul_mcp_standalone.elf".to_string());
             let target = match extract_json_string_field(args_slice, "target") {
                 Some(raw) => AotTarget::parse(&raw)?,
                 None => AotTarget::host(),
             };
-            tool_compile_standalone(&rls, Path::new(&out_path), target)
+            tool_compile_standalone(&program, Path::new(&out_path), target)
         }
         "rul_trace" => {
-            let rls = extract_json_string_field(args_slice, "rls_source")
-                .ok_or_else(|| "Missing required string argument 'rls_source'".to_string())?;
+            let program = load_mcp_program_input(args_slice)?;
             let sample_size = extract_json_u64_field(args_slice, "sample_size")
                 .and_then(|v| u32::try_from(v).ok());
-            tool_trace(&rls, sample_size)
+            tool_trace(program, sample_size)
         }
         "rul_cas_intrinsics" => Ok(tool_cas_intrinsics()),
         _ => Err(format!("Unknown Rul MCP tool: {tool_name}")),
@@ -374,6 +371,42 @@ fn format_rls_assemble_error_text(err: &RlsError) -> String {
         "RLS_ASSEMBLE_ERROR: {err:?}\n[{}] HINT: {}\nFIX: {}",
         sdiag.code, sdiag.repair_hint, sdiag.example_fix
     )
+}
+
+fn format_rl_format_error_text(err: &RulFormatError) -> String {
+    let sdiag = diagnose_format_error(err);
+    format!(
+        "RL_FORMAT_ERROR: {err}\n[{}] HINT: {}\nFIX: {}",
+        sdiag.code, sdiag.repair_hint, sdiag.example_fix
+    )
+}
+
+fn load_mcp_program_input(args_slice: &str) -> Result<RulProgram, String> {
+    let rls_source = extract_json_string_field(args_slice, "rls_source");
+    let rl_path = extract_json_string_field(args_slice, "rl_path");
+    let rl_hex = extract_json_string_field(args_slice, "rl_hex");
+    let source_count = usize::from(rls_source.is_some())
+        + usize::from(rl_path.is_some())
+        + usize::from(rl_hex.is_some());
+    if source_count != 1 {
+        return Err(
+            "Provide exactly one input source: 'rls_source', 'rl_path', or 'rl_hex'".to_owned(),
+        );
+    }
+    if let Some(src) = rls_source {
+        assemble_rls(&src).map_err(|e| format_rls_assemble_error_text(&e))
+    } else if let Some(path_str) = rl_path {
+        match load_rl_file(&path_str) {
+            Ok(p) => Ok(p),
+            Err(SuiteError::Format(fmt_err)) => Err(format_rl_format_error_text(&fmt_err)),
+            Err(other_err) => Err(format!("RL_LOAD_ERROR ({path_str}): {other_err}")),
+        }
+    } else if let Some(hex_str) = rl_hex {
+        let bytes = decode_hex_bounded(&hex_str, "rl_hex", MAX_MCP_RL_HEX_BYTES)?;
+        RulProgram::from_rl_bytes(&bytes).map_err(|fmt_err| format_rl_format_error_text(&fmt_err))
+    } else {
+        Err("Provide exactly one input source: 'rls_source', 'rl_path', or 'rl_hex'".to_owned())
+    }
 }
 
 fn format_verify_error_text(program: &RulProgram, diag: &VerifyDiagnostic) -> String {
@@ -1091,10 +1124,9 @@ fn tool_diagnose_and_repair_hint(rls_source: &str, mode: McpVerifyMode) -> Strin
 }
 
 fn prepare_program_and_arenas(
-    rls_source: &str,
+    mut program: RulProgram,
     sample_size_override: Option<u32>,
 ) -> Result<(RulProgram, VerifiedSummary, Vec<Vec<f64>>), String> {
-    let mut program = assemble_rls(rls_source).map_err(|e| format_rls_assemble_error_text(&e))?;
     if let Some(override_len) = sample_size_override {
         let clamped = override_len.clamp(8, 1_000_000);
         for arena in &mut program.arenas {
@@ -1247,7 +1279,7 @@ fn append_io_preview_lines(
 }
 
 fn tool_test_differential(
-    rls_source: &str,
+    program: RulProgram,
     sample_size_override: Option<u32>,
     stdin_utf8: Option<&str>,
     stdin_hex: Option<&str>,
@@ -1287,7 +1319,7 @@ fn tool_test_differential(
     }
 
     let (program, summary, owned_arenas) =
-        prepare_program_and_arenas(rls_source, sample_size_override)?;
+        prepare_program_and_arenas(program, sample_size_override)?;
     let forbidden = program.capability_mask & (CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_FFI);
     if forbidden != 0 {
         return Err(format!(
@@ -1494,11 +1526,11 @@ fn tool_test_differential(
 }
 
 fn tool_autotune_schedule(
-    rls_source: &str,
+    program: RulProgram,
     sample_size_override: Option<u32>,
 ) -> Result<String, String> {
     let (mut program, _summary, owned_arenas) =
-        prepare_program_and_arenas(rls_source, sample_size_override)?;
+        prepare_program_and_arenas(program, sample_size_override)?;
     let input_slices: Vec<&[f64]> = owned_arenas.iter().map(Vec::as_slice).collect();
     let zmap = owned_arenas.first().map(|col| ArenaZoneMap::build(col));
 
@@ -1539,17 +1571,15 @@ fn tool_autotune_schedule(
 }
 
 fn tool_compile_standalone(
-    rls_source: &str,
+    program: &RulProgram,
     output_path: &Path,
     target: AotTarget,
 ) -> Result<String, String> {
-    let program = assemble_rls(rls_source).map_err(|e| format_rls_assemble_error_text(&e))?;
-    let report = compile_rl_to_executable_for_target(&program, output_path, target).map_err(
-        |e| match e {
-            AotError::VerificationFailed(diag) => format_verify_error_text(&program, &diag),
+    let report =
+        compile_rl_to_executable_for_target(program, output_path, target).map_err(|e| match e {
+            AotError::VerificationFailed(diag) => format_verify_error_text(program, &diag),
             other => format!("AOT_COMPILE_ERROR: {other:?}"),
-        },
-    )?;
+        })?;
 
     let mut out = String::with_capacity(256);
     let _ = writeln!(out, "STATUS: AOT_ELF64_COMPILED");
@@ -1564,9 +1594,9 @@ fn tool_compile_standalone(
     Ok(out)
 }
 
-fn tool_trace(rls_source: &str, sample_size_override: Option<u32>) -> Result<String, String> {
+fn tool_trace(program: RulProgram, sample_size_override: Option<u32>) -> Result<String, String> {
     let (program, _summary, owned_arenas) =
-        prepare_program_and_arenas(rls_source, sample_size_override)?;
+        prepare_program_and_arenas(program, sample_size_override)?;
     let input_slices: Vec<&[f64]> = owned_arenas.iter().map(Vec::as_slice).collect();
     let report =
         trace_program(&program, &input_slices).map_err(|e| format!("TRACE_ERROR: {e:?}"))?;
@@ -1594,15 +1624,15 @@ fn tool_cas_intrinsics() -> String {
 fn tools_list_json() -> &'static str {
     concat!(
         r#"{"tools":["#,
-        r#"{"name":"rul_isa_reference","description":"Read the embedded Rul v1.0 105-opcode ISA Reference Card, filter by topic or case-insensitive opcode name, or inspect any built-in stdlib module (vec, string, hashmap, io, http, sqlite) with optional verbatim .rls source.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["isa_card","headers","columnar","structured","ownership_dispatch","syscalls_net","tasks_ffi","linking","diagnostics","stdlib_catalog","examples"],"description":"Optional reference section (defaults to 'isa_card')"},"opcode":{"type":"string","description":"Optional case-insensitive Rul opcode filter (e.g. 'ArenaMutate', 'FfiCall', 'ChanBindEventfd')"},"stdlib_module":{"type":"string","enum":["vec","string","hashmap","io","http","sqlite"],"description":"Optional built-in stdlib module to inspect"},"include_source":{"type":"boolean","description":"When true with stdlib_module, includes the full verbatim embedded .rls source (default false)"}}}},"#,
+        r#"{"name":"rul_isa_reference","description":"Read the embedded Rul v1.0 105-opcode ISA Reference Card, filter by topic (including aliases overview/quickstart/intro/summary/all -> isa_card) or case-insensitive opcode name, or inspect any built-in stdlib module (vec, string, hashmap, io, http, sqlite) with ready-to-paste caller import templates and optional verbatim .rls source.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["isa_card","headers","columnar","structured","ownership_dispatch","syscalls_net","tasks_ffi","linking","diagnostics","stdlib_catalog","examples","overview","quickstart","intro","summary","all"],"description":"Optional reference section (defaults to 'isa_card'; aliases 'overview', 'quickstart', 'intro', 'summary', 'all' resolve to 'isa_card')"},"opcode":{"type":"string","description":"Optional case-insensitive Rul opcode filter (e.g. 'ArenaMutate', 'FfiCall', 'ChanBindEventfd')"},"stdlib_module":{"type":"string","enum":["vec","string","hashmap","io","http","sqlite"],"description":"Optional built-in stdlib module to inspect"},"include_source":{"type":"boolean","description":"When true with stdlib_module, includes the full verbatim embedded .rls source (default false)"}}}},"#,
         r#"{"name":"rul_assemble_and_verify","description":"Assemble flat symbolic .rls IR into a 128-bit .rl binary program and run the O(N) linear verifier (< 0.1 ms). Supports optional 'mode' ('executable' | 'module') and 'format' ('text' | 'json').","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"mode":{"type":"string","enum":["executable","module"],"description":"Optional verification mode: 'executable' (default) or 'module' for linkable libraries"},"format":{"type":"string","enum":["text","json"],"description":"Optional output format: 'text' (default) or 'json' for structured diagnostics"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_diagnose_and_repair_hint","description":"Assemble and statically verify a .rls program or library module and return a deterministic JSON diagnostic with stable RUL-E* code, expected/actual context, actionable repair_hint, and concrete .rls example_fix.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"mode":{"type":"string","enum":["executable","module"],"description":"Optional verification mode: 'executable' (default) or 'module'"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_link_modules","description":"Verify and deterministically link 1..=32 .rls modules in memory (with optional embedded stdlib modules prepended automatically) under zero-escalation capability enforcement, returning verified JSON/text summaries, optional lossless linked_rls, and optional .rl output file.","inputSchema":{"type":"object","properties":{"modules":{"type":"array","items":{"type":"string"},"description":"Array of 1..=32 .rls module source strings ordered library-first, entry-last"},"stdlib":{"type":"array","items":{"type":"string","enum":["vec","string","hashmap","io","http","sqlite"]},"description":"Optional built-in stdlib module names assembled from embedded sources and prepended before modules"},"entry":{"type":"string","description":"Optional exported 0-arity entry function symbol name"},"cap":{"type":"string","description":"Optional symbolic or hex capability ceiling (e.g. '0x0', 'STDIO|DIVERGE')"},"format":{"type":"string","enum":["json","text"],"description":"Optional output format: 'json' (default) or 'text'"},"include_linked_rls":{"type":"boolean","description":"Include lossless decompiled linked_rls (defaults to true when node_count <= 4096, false above 4096)"},"output_rl_path":{"type":"string","description":"Optional filesystem path to write the verified .rl binary"}},"required":["modules"]}},"#,
         r#"{"name":"rul_decompile_and_inspect","description":"Decode, verify, and losslessly decompile (.rls) or disassemble (128-bit NodeFrame table) a .rl binary (from rl_hex <= 512 KiB or rl_path) or .rls source, mapping malformed .rl bytes through RUL-E001..RUL-E013 diagnostics.","inputSchema":{"type":"object","properties":{"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rl_path and rls_source)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rl_hex and rls_source)"},"rls_source":{"type":"string","description":"Flat symbolic .rls source (mutually exclusive with rl_hex and rl_path)"},"mode":{"type":"string","enum":["decompile","inspect"],"description":"Output mode: 'decompile' (default, lossless .rls) or 'inspect' (128-bit NodeFrame disassembly)"},"verify_mode":{"type":"string","enum":["executable","module"],"description":"Verification mode: 'executable' (default) or 'module'"},"format":{"type":"string","enum":["text","json"],"description":"Output format: 'text' (default) or 'json'"}}}},"#,
-        r#"{"name":"rul_test_differential","description":"Run differential execution comparing Tier 0 Interpreter vs native ELF64 AOT (for structured programs, supporting custom stdin_utf8, stdin_hex <= 256 KiB, and args <= 64 while forbidding CAP_FS_WRITE|CAP_NET|CAP_CLOCK|CAP_FFI) or Tier 0/1/2 on generated SYNTHETIC sample arenas (for columnar pipelines).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"sample_size":{"type":"integer","description":"Optional element count override for synthetic columnar sample arenas"},"stdin_utf8":{"type":"string","description":"Optional UTF-8 stdin payload (<= 256 KiB; mutually exclusive with stdin_hex)"},"stdin_hex":{"type":"string","description":"Optional even-length hex stdin payload (decoded <= 256 KiB; mutually exclusive with stdin_utf8)"},"args":{"type":"array","items":{"type":"string"},"description":"Optional array of <= 64 user CLI arguments (<= 64 KiB total)"}},"required":["rls_source"]}},"#,
-        r#"{"name":"rul_autotune_schedule","description":"Sweep ScheduleHint policies (AutoL1Tile, SimdStream, MultiCore) on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), pick the highest hardware reward score, and return the tuned .rls program.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"sample_size":{"type":"integer","description":"Optional element count override for autotuning"}},"required":["rls_source"]}},"#,
-        r#"{"name":"rul_compile_standalone","description":"Compile a .rls program directly into a zero-runtime standalone Linux ELF64 native executable (x86_64 or aarch64) in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"output_path":{"type":"string","description":"Output filesystem path for the standalone ELF64 binary"},"target":{"type":"string","enum":["x86_64","aarch64"],"description":"Optional target architecture ('x86_64' | 'amd64' | 'aarch64' | 'arm64'; defaults to host CPU)"}},"required":["rls_source"]}},"#,
-        r#"{"name":"rul_trace","description":"Execute a .rls program in White-Box Trace mode on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), returning deterministic per-node statistics (min, max, sum/trues, NaN/Inf count, sample values) for every SSA node.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"sample_size":{"type":"integer","description":"Optional element count override for sample arenas"}},"required":["rls_source"]}},"#,
+        r#"{"name":"rul_test_differential","description":"Run differential execution comparing Tier 0 Interpreter vs native ELF64 AOT (for structured programs, supporting custom stdin_utf8, stdin_hex <= 256 KiB, and args <= 64 while forbidding CAP_FS_WRITE|CAP_NET|CAP_CLOCK|CAP_FFI) or Tier 0/1/2 on generated SYNTHETIC sample arenas (for columnar pipelines). Accepts exactly one of rls_source, rl_path (e.g. output_rl_path from rul_link_modules), or rl_hex (<= 512 KiB).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for synthetic columnar sample arenas"},"stdin_utf8":{"type":"string","description":"Optional UTF-8 stdin payload (<= 256 KiB; mutually exclusive with stdin_hex)"},"stdin_hex":{"type":"string","description":"Optional even-length hex stdin payload (decoded <= 256 KiB; mutually exclusive with stdin_utf8)"},"args":{"type":"array","items":{"type":"string"},"description":"Optional array of <= 64 user CLI arguments (<= 64 KiB total)"}}}},"#,
+        r#"{"name":"rul_autotune_schedule","description":"Sweep ScheduleHint policies (AutoL1Tile, SimdStream, MultiCore) on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), pick the highest hardware reward score, and return the tuned .rls program. Accepts exactly one of rls_source, rl_path, or rl_hex (<= 512 KiB).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for autotuning"}}}},"#,
+        r#"{"name":"rul_compile_standalone","description":"Compile a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) directly into a zero-runtime standalone Linux ELF64 native executable (x86_64 or aarch64) in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"output_path":{"type":"string","description":"Output filesystem path for the standalone ELF64 binary"},"target":{"type":"string","enum":["x86_64","aarch64"],"description":"Optional target architecture ('x86_64' | 'amd64' | 'aarch64' | 'arm64'; defaults to host CPU)"}}}},"#,
+        r#"{"name":"rul_trace","description":"Execute a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) in White-Box Trace mode on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), returning deterministic per-node statistics (min, max, sum/trues, NaN/Inf count, sample values) for every SSA node.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for sample arenas"}}}},"#,
         r#"{"name":"rul_cas_intrinsics","description":"List content-addressed 64-bit verified intrinsics (I64 Sort, HashJoin, GroupBy, U8 SIMD Scan) in rul-cas.","inputSchema":{"type":"object","properties":{}}}"#,
         r#"]}"#
     )
