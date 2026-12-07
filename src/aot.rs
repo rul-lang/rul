@@ -1790,7 +1790,7 @@ impl ScUnitScratch {
         }
     }
 
-    fn configure(&mut self, flags: ScProgramFlags) {
+    pub(crate) fn configure(&mut self, flags: ScProgramFlags) {
         self.has_any_sys_op = flags.has_any_sys_op;
         self.has_any_chan_op = flags.has_any_chan_op;
         self.has_chan_bind_eventfd = flags.has_chan_bind_eventfd;

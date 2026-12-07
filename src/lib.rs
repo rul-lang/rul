@@ -73,6 +73,8 @@ mod v09_rul50_tests;
 #[cfg(test)]
 mod v10_aarch64_tests;
 #[cfg(test)]
+mod v10_conformance_tests;
+#[cfg(test)]
 mod v10_fuzz_tests;
 
 #[cfg(test)]

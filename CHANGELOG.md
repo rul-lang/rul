@@ -2,6 +2,39 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and `ELF64` AOT compiler are documented in this file.
 
+## [1.0.0] — 2026-12-06
+
+Milestone 6 (**Linux `AArch64` Backend, Formal Proofs & Binary Freeze**: `v1-0-aarch64-core-columnar-1` through `v1-0-conformance-freeze-rc1-4`) — freezing the 105-opcode `.rl` `v1.0` binary container (`RL_MAGIC = b"RUL\x00\x01\x00\x00\x00"`), shipping a second zero-LLVM native backend for Linux `AArch64` (`EM_AARCH64 = 183`) with 105/105 opcode parity, proving core verifier and deserializer safety invariants with Kani bounded model checking + deterministic adversarial/differential fuzzing, passing a 64-program cross-architecture conformance suite, and establishing a SHA-pinned multi-architecture Linux release pipeline (`x86_64` + `AArch64`) with zero external crates in root `Cargo.toml` and `#![forbid(unsafe_code)]`.
+
+### Added (`v1-0-conformance-freeze-rc1-4` — `.rl` `v1.0` Binary Freeze, `docs/rul_spec_v1.md`, 64-Program Cross-Arch Conformance & Multi-Arch Release Pipeline)
+- **Frozen `.rl` `v1.0.0` Binary Specification & Compatibility Contract ([`docs/rul_spec_v1.md`](docs/rul_spec_v1.md))**:
+  - Published the canonical frozen `v1.0.0` specification locking `RL_MAGIC = b"RUL\x00\x01\x00\x00\x00"` (major = `1`, minor = `0`), fail-closed `InvalidReservedHeader` on `RulHeader[52..64]`, all 105 opcodes (`0x01..=0x92`), all 13 `ProofRuleKind`s (`1..=13`), Sections 1–5c (`const_data`, `RLMK` v1 `link_meta`, `RLFF` v1 `ffi_meta`), portable architecture-independent ISA constants, canonical left-paired 8-lane `ReduceSum` reduction (`(((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])`), dual `x86_64` + `AArch64` Linux static/dynamic `ELF64` ABIs (64 KiB `PT_LOAD` congruence and `ldar`/`stlr` MPMC ordering), Kani formal proofs, differential fuzzing guarantees, and the `v1.x` compatibility contract, while preserving [`docs/rul_spec_v0.md`](docs/rul_spec_v0.md) verbatim with a non-destructive pointer note for historical `v0.7`–`v0.9` spec tests.
+- **Binary Freeze Golden Vectors & 64-Program Cross-Arch Conformance Suite ([`src/v10_conformance_tests.rs`](src/v10_conformance_tests.rs))**:
+  - Added `test_v10_binary_freeze_golden_vectors_and_portability` pinning exact byte lengths, 64-bit FNV-1a `graph_hash` values, and full-image digests across all 5 capability tiers (`v0.4`–`v0.9`) plus 5 representative `Rul-50` corpus tasks, verifying fail-closed `InvalidReservedHeader` on every byte of `RulHeader[52..64]`, `BadMagic` on unsupported major/minor versions, and architecture-independent portable ISA constants.
+  - Added `test_v10_cross_arch_50_program_conformance_suite` verifying all **64 conformance programs** (50 `Rul-50` tasks `RUL50-01`..`RUL50-50` + all 14 Milestone 1–5 exit programs: `brainfuck`, `fib`, `quicksort`, `sieve`, `sha256`, `json_parser`, `kv_store`, `wc_grep`, `cat`, `wc`, `grep`, `csv_agg`, `http_kv_server`, `sqlite_service`) cross-compile to BOTH `AotTarget::X86_64Linux` and `AotTarget::AArch64Linux` passing static/dynamic `ELF64` structural invariants and execute natively matching `Tier 0`.
+- **Single-Pass `AArch64` Codegen Speedup & Both-Arch Release $O(N)$ Scaling Gate ([`src/aot_aarch64.rs`](src/aot_aarch64.rs), `test_v10_linear_verify_link_codegen_both_archs`)**:
+  - Upgraded `A64RegAllocState` to bitmask-indexed $O(1)$ register expiry/allocation (`live_gpr_mask`/`live_fp_mask`/`min_*_expire`) and added thread-local `ScUnitScratch` + body buffer reuse (`A64_SCRATCH_TLS` / `A64_BODY_TLS`), cutting `AArch64` `stress_60k` codegen latency by `2.3x` (`111.11 ns/node` -> **`48.31 ns/node`**).
+  - **Measured `v1.0` Both-Arch Scaling Gate (`stress_60k` vs `stress_6k`, `59,998` vs `5,998` nodes, release build)**:
+    - `verify_module`: **`10.34x`** (`6.64 ms / 642.22 us <= 15.0x`).
+    - `link_modules`: **`10.24x`** (`14.23 ms / 1.39 ms <= 15.0x`).
+    - `X86_64Linux` codegen: **`9.26x`** (`2.83 ms / 305.82 us <= 15.0x`), **`47.18 ns/node`** (`<= 50.0 ns/node`).
+    - `AArch64Linux` codegen: **`8.64x`** (`2.90 ms / 335.46 us <= 15.0x`), **`48.31 ns/node`** (`<= 50.0 ns/node`).
+    - Standalone server `ELF64` sizes (`<= 65,536 B` / `64 KiB` on both architectures): `http_kv_server` **`63,152 B`** (`x86_64`) / **`59,416 B`** (`AArch64`, `924.52 us` codegen); `sqlite_service` **`61,768 B`** (`x86_64`) / **`57,672 B`** (`AArch64`, `849.06 us` codegen).
+- **Multi-Arch Release Pipeline & Installer Hardening ([`.github/workflows/release.yml`](.github/workflows/release.yml), [`install.sh`](install.sh), [`tests/cli_aarch64_v10.rs`](tests/cli_aarch64_v10.rs))**:
+  - Added `.github/workflows/release.yml` (triggered on `v*` tags) with top-level `permissions: {}`, least-privilege per-job permissions, and 40-char commit-SHA-pinned actions building, smoke-testing (`rul new demo && rul check && rul build && rul run`), checksum-signing, and publishing both `rul-linux-x86_64.tar.gz` (`ubuntu-latest`) and `rul-linux-aarch64.tar.gz` (`ubuntu-24.04-arm`) + `.sha256` via built-in `gh release`.
+  - Upgraded `install.sh` to support Linux `x86_64`/`amd64` and `aarch64`/`arm64`, optional `RUL_VERSION` / `RUL_RELEASE_BASE_URL`, fail-closed `.sha256` verification via `sha256sum`/`shasum`, and clean temp-directory extraction installing ONLY `rul`, `rul-mcp`, and `rul-bench` into `$INSTALL_DIR` (verified by `test_install_sh_clean_extraction_and_sha256_verification`), and updated `ROADMAP.md`, `CITATION.cff`, and `README.md`.
+
+### Added (`v1-0-fuzz-kani-proofs-3` — Adversarial/Differential Fuzzing & Kani Bounded Model-Checking Proofs)
+- Added deterministic seed-reproducible adversarial (`.rl`, `.rls`, `RLMK` v1, `RLFF` v1) and multi-tier differential fuzzing (`src/fuzz_harness.rs`, `src/v10_fuzz_tests.rs`, `rul-bench --fuzz --iterations 250000`) plus 5 symbolic `#[kani::proof]` verifier/deserializer proofs (`src/kani_proofs.rs`, `verify-kani` CI job).
+
+### Added (`v1-0-aarch64-os-conc-ffi-2` — Full 105-Opcode Linux `AArch64` Syscalls, Concurrency & Dynamic `CAP_FFI`)
+- Completed full 105/105 opcode parity on `AArch64Linux`: bridged `NEON` `RegionColumn`/`RegionColumnStore`, all 21 Linux `asm-generic/unistd.h` `svc #0` syscalls/sockets/`epoll`, weak-memory `ldar`/`stlr`/`ldaxr`/`stlxr` MPMC channels, `eventfd`, `SYS_clone` `1:1` workers, dynamic `CAP_FFI` `ELF64` (64 KiB `PT_LOAD` congruence, `/lib/ld-linux-aarch64.so.1`, `R_AARCH64_GLOB_DAT = 1025`), out-of-process `AArch64` `Tier 0` FFI worker bridge, and native `ubuntu-24.04-arm` CI (`verify-aarch64`).
+
+### Added (`v1-0-aarch64-core-columnar-1` — Zero-LLVM Linux `AArch64` Core & `NEON` Columnar Backend)
+- Added `AotTarget` (`X86_64Linux`, `AArch64Linux`), `rul build --target x86_64|aarch64`, MCP `"target"` dispatch, and native Linux `AArch64` (`EM_AARCH64 = 183`) static `ELF64` emission (`src/aot_aarch64.rs`, `src/v10_aarch64_tests.rs`, `tests/cli_aarch64_v10.rs`) across the 70 `v0.4`–`v0.6` core + `NEON` `v*.2d` opcodes.
+
+---
+
 ## [0.9.0] — 2026-12-05
 
 Milestone 5 (**C ABI Ecosystem FFI & AI Synthesis `pass@1`**: `v0-9-ffi-format-verifier-1` through `v0-9-sqlite-rul50-exit-4`) — completing the 105-opcode `v0.9` ISA (`0x01..=0x92`), Section 5c (`RLFF` v1) foreign-function import table, zero-LLVM dynamic `ELF64` AOT + zero-unsafe out-of-process `Tier 0` FFI bridge, structured `RUL-E*` JSON repair diagnostics, standalone `CAP_FFI` `SQLite` + `SHA-256` HTTP/1.1 ledger service, and the **Rul-50** LLM synthesis benchmark with zero external crates in root `Cargo.toml`.
