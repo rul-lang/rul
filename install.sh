@@ -2,7 +2,7 @@
 # Official One-Line Installer for Rul (.rl) Toolchain (`rul`, `rul-mcp`, `rul-bench`)
 # Usage: curl -fsSL https://raw.githubusercontent.com/rul-lang/rul/main/install.sh | sh
 # Optional overrides:
-#   RUL_VERSION=v1.0.0-rc.1      Install a specific GitHub Release tag (defaults to latest)
+#   RUL_VERSION=v1.0.0           Install a specific GitHub Release tag (defaults to latest)
 #   RUL_INSTALL_DIR=$HOME/.local/bin
 #   RUL_RELEASE_BASE_URL=<url>   Override release download base URL (mirrors / offline testing)
 set -eu

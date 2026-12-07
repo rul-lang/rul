@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "rul"
-version = "1.0.0-rc.3"
+version = "1.0.0"
