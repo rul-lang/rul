@@ -764,7 +764,11 @@ mod tests {
             if cfg!(target_arch = "x86_64") {
                 assert!(rep.avx2_vectorized);
             }
-            assert!(rep.elf_bytes > 120 && rep.elf_bytes < 2048);
+            if crate::aot::AotTarget::host().is_macho() {
+                assert!(rep.elf_bytes > 16_384 && rep.elf_bytes < 65_536);
+            } else {
+                assert!(rep.elf_bytes > 120 && rep.elf_bytes < 2048);
+            }
             // Sub-millisecond compile latency (< 5 ms even under debug builds)
             assert!(rep.total_compile_ns < 5_000_000);
         }

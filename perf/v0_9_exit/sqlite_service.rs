@@ -578,6 +578,7 @@ fn handle_connection(
     db: &Arc<Mutex<PySqliteBackend>>,
     shutdown: &Arc<AtomicBool>,
 ) {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut rx: Vec<u8> = Vec::with_capacity(16_384);
@@ -757,13 +758,13 @@ fn handle_connection(
             }
             return;
         }
-        if trigger_shutdown {
-            let _ = stream.shutdown(Shutdown::Both);
-            shutdown.store(true, Ordering::Release);
-            return;
-        }
-        if close_conn {
-            let _ = stream.shutdown(Shutdown::Both);
+        if trigger_shutdown || close_conn {
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = stream.set_nonblocking(true);
+            while matches!(stream.read(&mut tmp), Ok(n) if n > 0) {}
+            if trigger_shutdown {
+                shutdown.store(true, Ordering::Release);
+            }
             return;
         }
     }

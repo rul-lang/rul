@@ -2073,3 +2073,274 @@ int main(int argc, char **argv) {
 
     Ok(())
 }
+
+fn build_v12_connect_only_program() -> Result<RulProgram, String> {
+    let rls = r#"
+cap NET
+proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $c2 = ConstI64 i64x1 const_i64=2
+node $c3 = ConstI64 i64x1 const_i64=3
+node $c4 = ConstI64 i64x1 const_i64=4
+node $c7 = ConstI64 i64x1 const_i64=7
+node $c16 = ConstI64 i64x1 const_i64=16
+node $c127 = ConstI64 i64x1 const_i64=127
+node $u1 = Cast u8x1 a=$c1 b=0
+node $u2 = Cast u8x1 a=$c2 b=0
+node $u127 = Cast u8x1 a=$c127 b=0
+node $s0 = RegionStore u8x1 a=0 b=$z c=$u2
+node $s3 = RegionStore u8x1 a=0 b=$c3 c=$u1
+node $s4 = RegionStore u8x1 a=0 b=$c4 c=$u127
+node $s7 = RegionStore u8x1 a=0 b=$c7 c=$u1
+node $cli = SysSocket i64x1 a=$c2 b=$c1 c=$z
+node $cn = SysConnect i64x1 a=$cli b=0 c=$z d=$c16
+node $cl = SysClose i64x1 a=$cli b=0
+output $cn
+"#;
+    assemble_rls(rls).map_err(|e| format!("assemble connect_only_prog: {e}"))
+}
+
+fn build_v12_non_listening_tcp_v4_program() -> Result<RulProgram, String> {
+    let rls = r#"
+cap NET
+proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $c2 = ConstI64 i64x1 const_i64=2
+node $c4 = ConstI64 i64x1 const_i64=4
+node $c7 = ConstI64 i64x1 const_i64=7
+node $c16 = ConstI64 i64x1 const_i64=16
+node $c127 = ConstI64 i64x1 const_i64=127
+node $u1 = Cast u8x1 a=$c1 b=0
+node $u2 = Cast u8x1 a=$c2 b=0
+node $u127 = Cast u8x1 a=$c127 b=0
+node $s0 = RegionStore u8x1 a=0 b=$z c=$u2
+node $s4 = RegionStore u8x1 a=0 b=$c4 c=$u127
+node $s7 = RegionStore u8x1 a=0 b=$c7 c=$u1
+node $srv = SysSocket i64x1 a=$c2 b=$c1 c=$z
+node $bn = SysBind i64x1 a=$srv b=0 c=$z d=$c16
+node $gs = SysGetsockname i64x1 a=$srv b=0 c=$z d=$c16
+node $cli = SysSocket i64x1 a=$c2 b=$c1 c=$z
+node $cn = SysConnect i64x1 a=$cli b=0 c=$z d=$c16
+node $cl1 = SysClose i64x1 a=$cli b=0
+node $cl2 = SysClose i64x1 a=$srv b=0
+node $sum = Add i64x1 a=$bn b=$cn
+output $sum
+"#;
+    assemble_rls(rls).map_err(|e| format!("assemble non_listening_tcp_v4: {e}"))
+}
+
+fn build_v12_non_listening_tcp_v6_program() -> Result<RulProgram, String> {
+    let rls = r#"
+cap NET
+proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $c10 = ConstI64 i64x1 const_i64=10
+node $c23 = ConstI64 i64x1 const_i64=23
+node $c28 = ConstI64 i64x1 const_i64=28
+node $u1 = Cast u8x1 a=$c1 b=0
+node $u10 = Cast u8x1 a=$c10 b=0
+node $s0 = RegionStore u8x1 a=0 b=$z c=$u10
+node $s23 = RegionStore u8x1 a=0 b=$c23 c=$u1
+node $srv = SysSocket i64x1 a=$c10 b=$c1 c=$z
+node $bn = SysBind i64x1 a=$srv b=0 c=$z d=$c28
+node $gs = SysGetsockname i64x1 a=$srv b=0 c=$z d=$c28
+node $cli = SysSocket i64x1 a=$c10 b=$c1 c=$z
+node $cn = SysConnect i64x1 a=$cli b=0 c=$z d=$c28
+node $cl1 = SysClose i64x1 a=$cli b=0
+node $cl2 = SysClose i64x1 a=$srv b=0
+node $sum = Add i64x1 a=$bn b=$cn
+output $sum
+"#;
+    assemble_rls(rls).map_err(|e| format!("assemble non_listening_tcp_v6: {e}"))
+}
+
+fn build_v12_reuseport_sibling_listener_program() -> Result<RulProgram, String> {
+    let rls = r#"
+cap NET
+proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $c2 = ConstI64 i64x1 const_i64=2
+node $c3 = ConstI64 i64x1 const_i64=3
+node $c4 = ConstI64 i64x1 const_i64=4
+node $c7 = ConstI64 i64x1 const_i64=7
+node $c16 = ConstI64 i64x1 const_i64=16
+node $c127 = ConstI64 i64x1 const_i64=127
+node $u1 = Cast u8x1 a=$c1 b=0
+node $u2 = Cast u8x1 a=$c2 b=0
+node $u127 = Cast u8x1 a=$c127 b=0
+node $s0 = RegionStore u8x1 a=0 b=$z c=$u2
+node $s4 = RegionStore u8x1 a=0 b=$c4 c=$u127
+node $s7 = RegionStore u8x1 a=0 b=$c7 c=$u1
+node $s1 = SysSocket i64x1 a=$c2 b=$c1 c=$z
+node $o1a = SysSetsockopt i64x1 a=$s1 b=$c1 c=$c1
+node $o1p = SysSetsockopt i64x1 a=$s1 b=$c3 c=$c1
+node $b1 = SysBind i64x1 a=$s1 b=0 c=$z d=$c16
+node $g1 = SysGetsockname i64x1 a=$s1 b=0 c=$z d=$c16
+node $s2 = SysSocket i64x1 a=$c2 b=$c1 c=$z
+node $o2a = SysSetsockopt i64x1 a=$s2 b=$c1 c=$c1
+node $o2p = SysSetsockopt i64x1 a=$s2 b=$c3 c=$c1
+node $b2 = SysBind i64x1 a=$s2 b=0 c=$z d=$c16
+node $l2 = SysListen i64x1 a=$s2 b=$c16
+node $cli = SysSocket i64x1 a=$c2 b=$c1 c=$z
+node $cn = SysConnect i64x1 a=$cli b=0 c=$z d=$c16
+node $acc = SysAccept i64x1 a=$s2 b=none c=none d=$z
+node $cl0 = SysClose i64x1 a=$acc b=0
+node $cl1 = SysClose i64x1 a=$cli b=0
+node $cl2 = SysClose i64x1 a=$s2 b=0
+node $cl3 = SysClose i64x1 a=$s1 b=0
+node $t0 = Add i64x1 a=$b1 b=$b2
+node $t1 = Add i64x1 a=$l2 b=$cn
+node $out = Add i64x1 a=$t0 b=$t1
+output $out
+"#;
+    assemble_rls(rls).map_err(|e| format!("assemble reuseport_sibling_listener: {e}"))
+}
+
+#[test]
+fn v12_macos_connect_non_listening_tcp_bound_and_reuseport() -> Result<(), String> {
+    let connect_only = build_v12_connect_only_program()?;
+    let nl_v4 = build_v12_non_listening_tcp_v4_program()?;
+    let nl_v6 = build_v12_non_listening_tcp_v6_program()?;
+    let reuseport = build_v12_reuseport_sibling_listener_program()?;
+
+    // 1. Cross-compile all 4 programs for `AotTarget::AArch64Macos`, validate `Mach-O 64` images,
+    //    verify zero `svc` / zero `x18`, and verify `_getsockname` is imported in
+    //    `LC_DYLD_INFO_ONLY` (including in `connect_only` which has no `SysGetsockname` opcode!).
+    for (tag, prog, check_listen_bit) in [
+        ("connect_only_imports_gsn", &connect_only, false),
+        ("non_listening_tcp_v4", &nl_v4, false),
+        ("non_listening_tcp_v6", &nl_v6, false),
+        ("reuseport_sibling_listener", &reuseport, true),
+    ] {
+        let (macho, _) = compile_to_elf64_bytes_for_target(prog, AotTarget::AArch64Macos)
+            .map_err(|e| format!("{tag}: compile macOS Mach-O: {e}"))?;
+        let info = validate_macho64_image(&macho, false, tag)?;
+        scan_arm64_text_no_svc_no_x18(&macho, info.text_fileoff, info.text_size, tag)?;
+        check_llvm_objdump_macho_if_available(&macho, tag)?;
+        assert!(
+            info.bound_symbols
+                .iter()
+                .any(|(_, sym)| sym == "_getsockname"),
+            "{tag}: expected `_getsockname` import in LC_DYLD_INFO_ONLY for Darwin SysConnect guard"
+        );
+        if check_listen_bit {
+            let text = macho
+                .get(info.text_fileoff..info.text_fileoff.saturating_add(info.text_size))
+                .ok_or_else(|| format!("{tag}: __text OOB"))?;
+            let words: Vec<u32> = text
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            // `orr x9, x9, #0x400` (`A64_VFD_SOCK_LISTENING_BIT = 10`, `immr = 54`):
+            let orr_x9_listening: u32 = 0xB240_0000 | (54_u32 << 16) | (9 << 5) | 9;
+            assert!(
+                words.contains(&orr_x9_listening),
+                "{tag}: missing `orr x9, x9, #0x400` (A64_VFD_SOCK_LISTENING_BIT) in SysListen"
+            );
+        }
+    }
+
+    // 2. Verify Tier 0 parity baseline on all hosts.
+    let t0_v4 = crate::engine::execute_tier0_interpreter(&nl_v4, &[])
+        .map_err(|e| format!("Tier 0 non_listening_tcp_v4: {e}"))?;
+    assert_eq!(
+        t0_v4
+            .output
+            .as_typed_scalar()
+            .and_then(crate::engine::TypedScalar::as_i64),
+        Some(-111)
+    );
+    if crate::v07_net_epoll_tests::ipv6_loopback_available() {
+        let t0_v6 = crate::engine::execute_tier0_interpreter(&nl_v6, &[])
+            .map_err(|e| format!("Tier 0 non_listening_tcp_v6: {e}"))?;
+        assert_eq!(
+            t0_v6
+                .output
+                .as_typed_scalar()
+                .and_then(crate::engine::TypedScalar::as_i64),
+            Some(-111)
+        );
+    }
+    let t0_rp = crate::engine::execute_tier0_interpreter(&reuseport, &[])
+        .map_err(|e| format!("Tier 0 reuseport_sibling_listener: {e}"))?;
+    assert_eq!(
+        t0_rp
+            .output
+            .as_typed_scalar()
+            .and_then(crate::engine::TypedScalar::as_i64),
+        Some(0)
+    );
+
+    // 3. Native Apple Silicon macOS execution via `assert_tier0_eq_aot_io`:
+    //    confirm instant (< 2s) `-111` (`-ECONNREFUSED`) for IPv4 & IPv6 non-listening bound TCP
+    //    sockets, and `0` connect success when a sibling `SO_REUSEPORT` TCP socket IS listening.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use std::time::{Duration, Instant};
+
+        let start_v4 = Instant::now();
+        let (code_v4, _, stderr_v4, ret_v4) = crate::v07_net_epoll_tests::assert_tier0_eq_aot_io(
+            &nl_v4,
+            "v12_macos_non_listening_tcp_v4",
+            &[],
+            &[],
+            None,
+            None,
+        )?;
+        assert_eq!(code_v4, 0);
+        assert!(stderr_v4.is_empty());
+        assert_eq!(ret_v4, Some(-111));
+        assert!(
+            start_v4.elapsed() < Duration::from_secs(2),
+            "IPv4 non-listening bound SysConnect stalled: {:?}",
+            start_v4.elapsed()
+        );
+
+        if crate::v07_net_epoll_tests::ipv6_loopback_available() {
+            let start_v6 = Instant::now();
+            let (code_v6, _, stderr_v6, ret_v6) =
+                crate::v07_net_epoll_tests::assert_tier0_eq_aot_io(
+                    &nl_v6,
+                    "v12_macos_non_listening_tcp_v6",
+                    &[],
+                    &[],
+                    None,
+                    None,
+                )?;
+            assert_eq!(code_v6, 0);
+            assert!(stderr_v6.is_empty());
+            assert_eq!(ret_v6, Some(-111));
+            assert!(
+                start_v6.elapsed() < Duration::from_secs(2),
+                "IPv6 non-listening bound SysConnect stalled: {:?}",
+                start_v6.elapsed()
+            );
+        }
+
+        let start_rp = Instant::now();
+        let (code_rp, _, stderr_rp, ret_rp) = crate::v07_net_epoll_tests::assert_tier0_eq_aot_io(
+            &reuseport,
+            "v12_macos_reuseport_sibling_listener",
+            &[],
+            &[],
+            None,
+            None,
+        )?;
+        assert_eq!(code_rp, 0);
+        assert!(stderr_rp.is_empty());
+        assert_eq!(ret_rp, Some(0));
+        assert!(
+            start_rp.elapsed() < Duration::from_secs(2),
+            "SO_REUSEPORT sibling listener SysConnect stalled: {:?}",
+            start_rp.elapsed()
+        );
+    }
+
+    Ok(())
+}

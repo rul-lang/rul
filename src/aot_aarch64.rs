@@ -191,6 +191,7 @@ const A64_VFD_CAN_WRITE: u32 = 0x20;
 const A64_VFD_SOCK_IPV6: u32 = 0x40;
 const A64_VFD_SOCK_TCP_ACTIVE_BIT: u8 = 8; // 0x100: TCP socket has listened/connected/accepted
 const A64_VFD_EVENTFD_NONBLOCK_BIT: u8 = 9; // 0x200: macOS eventfd created with SYS_EFD_NONBLOCK
+const A64_VFD_SOCK_LISTENING_BIT: u8 = 10; // 0x400: TCP socket has called SysListen
 const A64_VFD_TAG_CLAIMING: u32 = 0x8000_0000;
 
 #[inline]
@@ -5423,9 +5424,14 @@ fn emit_a64_darwin_sockaddr_to_portable(asm: &mut Arm64Asm, addr_reg: u8) {
     asm.strh_uoff(X9, addr_reg, 0);
 }
 
-/// Atomically sets `A64_VFD_SOCK_TCP_ACTIVE_BIT` (bit 8) in `vfd_table[vfd_reg].tag_flags`
-/// when `tag_flags > 0`, marking a TCP socket as no longer in `TCP_CLOSE`. Clobbers `X9, X10, X11`.
-fn emit_a64_darwin_mark_tcp_active(asm: &mut Arm64Asm, vfd_reg: u8) -> Result<(), AotError> {
+/// Atomically sets `A64_VFD_SOCK_TCP_ACTIVE_BIT` (bit 8) — and, when `mark_listening` is true,
+/// also `A64_VFD_SOCK_LISTENING_BIT` (bit 10) — in `vfd_table[vfd_reg].tag_flags` when
+/// `tag_flags > 0`, marking a TCP socket as no longer in `TCP_CLOSE`. Clobbers `X9, X10, X11`.
+fn emit_a64_darwin_mark_tcp_active(
+    asm: &mut Arm64Asm,
+    vfd_reg: u8,
+    mark_listening: bool,
+) -> Result<(), AotError> {
     asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
     asm.add_x_lsl(X10, X10, vfd_reg, 3);
     asm.add_imm(X10, X10, 4); // &tag_flags
@@ -5434,6 +5440,9 @@ fn emit_a64_darwin_mark_tcp_active(asm: &mut Arm64Asm, vfd_reg: u8) -> Result<()
     asm.cmp_w_imm(X9, 0);
     let skip_p = asm.b_cond_placeholder(CC_LE);
     asm.orr_x_imm_bit(X9, X9, A64_VFD_SOCK_TCP_ACTIVE_BIT);
+    if mark_listening {
+        asm.orr_x_imm_bit(X9, X9, A64_VFD_SOCK_LISTENING_BIT);
+    }
     asm.stlxr_w(X11, X9, X10);
     let retry_p = asm.cbnz_w_placeholder(X11);
     asm.patch_b_cond(retry_p, retry)?;
@@ -5443,6 +5452,231 @@ fn emit_a64_darwin_mark_tcp_active(asm: &mut Arm64Asm, vfd_reg: u8) -> Result<()
     asm.clrex();
     let done_pos = asm.pos();
     asm.patch_b(done_p, done_pos)
+}
+
+/// Darwin/XNU parity guard for `SysConnect` on TCP sockets: matches `Tier 0`'s
+/// `has_non_listening_tcp_bound_at` by returning `-111` (`-ECONNREFUSED`) immediately when an
+/// in-process non-listening bound TCP socket holds the target IP+port (and no sibling
+/// `SO_REUSEPORT` listener is listening at that address), avoiding XNU's 75s SYN `ETIMEDOUT`.
+///
+/// Preconditions:
+/// - `X21` = `addr_len`, `X22` = `self_vfd`, `X23` = `self_os_fd`, `X24` = `self_tag_flags`.
+/// - Target Darwin `sockaddr` is staged at `[X28_META + A64_NET_SCRATCH_OFF + 16 .. + 44]`.
+/// - `X19`, `X20`, `X25`, `X26` are callee-saved and free to clobber (already saved in `X28_META`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "two-pass AArch64 Darwin VFD pre-scan + _getsockname IPv4/IPv6 bound-socket check"
+)]
+fn emit_a64_darwin_check_non_listening_tcp_bound(
+    asm: &mut Arm64Asm,
+    done_patches: &mut Vec<(usize, bool)>,
+) -> Result<(), AotError> {
+    let mut skip_to_connect: Vec<usize> = Vec::new();
+
+    // Only applies to TCP sockets (`(self_tag_flags & 0x80) == 0`, i.e., !DGRAM).
+    asm.tst_bit(X24, 7);
+    skip_to_connect.push(asm.b_cond_placeholder(CC_NE));
+
+    // Only applies when target port (`sin_port` / `sin6_port` at `+16 + 2`) is non-zero.
+    asm.ldrh_uoff(X9, X28_META, A64_NET_SCRATCH_OFF + 18);
+    skip_to_connect.push(asm.cbz_placeholder(X9));
+
+    asm.ldr_x_uoff(X19, X28_META, A64_VFD_BASE_OFF);
+
+    // ---- Pass 1: Zero-syscall L1 pre-scan over vfd = 3..1024 (vfd != self_vfd) ----
+    // Check if any live same-family sibling TCP socket has `TCP_ACTIVE == 0`.
+    // If none exist, skip directly to `DarwinSym::Connect` with zero extra syscalls.
+    asm.movz(X20, 3, 0);
+    let mut pass1_found_patches: Vec<usize> = Vec::new();
+    let pass1_loop = asm.pos();
+    asm.cmp_imm(X20, A64_VFD_MAX_FDS as u16);
+    skip_to_connect.push(asm.b_cond_placeholder(CC_HS));
+
+    asm.cmp_x(X20, X22);
+    let p1_next_self = asm.b_cond_placeholder(CC_EQ);
+
+    asm.add_x_lsl(X10, X19, X20, 3);
+    asm.add_imm(X11, X10, 4);
+    asm.ldar_w(X9, X11);
+    asm.cmp_w_imm(X9, 0);
+    let p1_next_dead = asm.b_cond_placeholder(CC_LE);
+
+    asm.and_w_low_bits(X11, X9, 4);
+    asm.cmp_w_imm(X11, A64_VFD_KIND_SOCKET as u16);
+    let p1_next_kind = asm.b_cond_placeholder(CC_NE);
+
+    asm.tst_bit(X9, 7); // !DGRAM
+    let p1_next_dgram = asm.b_cond_placeholder(CC_NE);
+
+    asm.eor_x(X11, X9, X24);
+    asm.tst_bit(X11, 6); // same IPv6 bit
+    let p1_next_fam = asm.b_cond_placeholder(CC_NE);
+
+    asm.tst_bit(X9, A64_VFD_SOCK_TCP_ACTIVE_BIT);
+    pass1_found_patches.push(asm.b_cond_placeholder(CC_EQ));
+
+    let p1_next_pos = asm.pos();
+    for p in [
+        p1_next_self,
+        p1_next_dead,
+        p1_next_kind,
+        p1_next_dgram,
+        p1_next_fam,
+    ] {
+        asm.patch_b_cond(p, p1_next_pos)?;
+    }
+    asm.add_imm(X20, X20, 1);
+    asm.b_to(pass1_loop)?;
+
+    // ---- Pass 2: Full scan over vfd = 3..1024 with `_getsockname` ----
+    let pass2_start = asm.pos();
+    for p in pass1_found_patches {
+        asm.patch_b_cond(p, pass2_start)?;
+    }
+
+    asm.movz(X25, 0, 0); // saw_non_listening = 0
+    asm.movz(X20, 3, 0); // vfd = 3
+    let mut pass2_done_patches: Vec<(usize, bool)> = Vec::new();
+
+    let pass2_loop = asm.pos();
+    asm.cmp_imm(X20, A64_VFD_MAX_FDS as u16);
+    pass2_done_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+    asm.cmp_x(X20, X22);
+    let p2_next_self = asm.b_cond_placeholder(CC_EQ);
+
+    // Load `other_tag` into callee-saved `X26` so it survives `DarwinSym::Getsockname`.
+    asm.add_x_lsl(X10, X19, X20, 3);
+    asm.add_imm(X11, X10, 4);
+    asm.ldar_w(X26, X11);
+    asm.cmp_w_imm(X26, 0);
+    let p2_next_dead = asm.b_cond_placeholder(CC_LE);
+
+    asm.and_w_low_bits(X11, X26, 4);
+    asm.cmp_w_imm(X11, A64_VFD_KIND_SOCKET as u16);
+    let p2_next_kind = asm.b_cond_placeholder(CC_NE);
+
+    asm.tst_bit(X26, 7); // !DGRAM
+    let p2_next_dgram = asm.b_cond_placeholder(CC_NE);
+
+    asm.eor_x(X11, X26, X24);
+    asm.tst_bit(X11, 6); // same IPv6 bit
+    let p2_next_fam = asm.b_cond_placeholder(CC_NE);
+
+    // Skip connected/accepted sockets (`TCP_ACTIVE == 1 && LISTENING == 0`) since they can
+    // neither mark `saw_non_listening = 1` nor override it as an active sibling listener.
+    asm.tst_bit(X26, A64_VFD_SOCK_LISTENING_BIT);
+    let p2_check_gsn = asm.b_cond_placeholder(CC_NE);
+    asm.tst_bit(X26, A64_VFD_SOCK_TCP_ACTIVE_BIT);
+    let p2_next_active = asm.b_cond_placeholder(CC_NE);
+    let p2_check_gsn_pos = asm.pos();
+    asm.patch_b_cond(p2_check_gsn, p2_check_gsn_pos)?;
+
+    // Load `other_os_fd` into `X0`.
+    asm.ldrsw_uoff(X0, X10, 0);
+
+    // Zero `[X28_META + A64_SYS_STRUCT_OFF + 16 .. + 48)` (covers 28-byte Darwin `sockaddr_in6`)
+    // and store `socklen_t = 28` at `[X28_META + A64_SYS_STRUCT_OFF + 0]`.
+    asm.str_x_uoff(XZR, X28_META, A64_SYS_STRUCT_OFF + 16);
+    asm.str_x_uoff(XZR, X28_META, A64_SYS_STRUCT_OFF + 24);
+    asm.str_x_uoff(XZR, X28_META, A64_SYS_STRUCT_OFF + 32);
+    asm.str_x_uoff(XZR, X28_META, A64_SYS_STRUCT_OFF + 40);
+    asm.movz(X9, 28, 0);
+    asm.str_w_uoff(X9, X28_META, A64_SYS_STRUCT_OFF);
+
+    asm.addr_uoff(X1, X28_META, A64_SYS_STRUCT_OFF + 16);
+    asm.addr_uoff(X2, X28_META, A64_SYS_STRUCT_OFF);
+    asm.darwin_call(DarwinSym::Getsockname);
+    asm.sxtw(X0, X0);
+    asm.cmp_imm(X0, 0);
+    let p2_next_gsn_err = asm.b_cond_placeholder(CC_NE);
+
+    // Verify `sa_family` and port match target sockaddr in `A64_NET_SCRATCH_OFF + 16`.
+    asm.ldrb_uoff(X9, X28_META, A64_SYS_STRUCT_OFF + 17);
+    asm.ldrb_uoff(X10, X28_META, A64_NET_SCRATCH_OFF + 17);
+    asm.cmp_w(X9, X10);
+    let p2_next_sa_fam = asm.b_cond_placeholder(CC_NE);
+
+    asm.ldrh_uoff(X9, X28_META, A64_SYS_STRUCT_OFF + 18);
+    asm.ldrh_uoff(X10, X28_META, A64_NET_SCRATCH_OFF + 18);
+    asm.cmp_w(X9, X10);
+    let p2_next_port = asm.b_cond_placeholder(CC_NE);
+
+    // Check IP match (`local.ip == 0/::` OR `local.ip == target.ip`).
+    let mut ip_matched_patches: Vec<(usize, bool)> = Vec::new();
+    let mut ip_mismatch_patches: Vec<usize> = Vec::new();
+    asm.tst_bit(X24, 6); // IPv6?
+    let v6_branch = asm.b_cond_placeholder(CC_NE);
+
+    // IPv4: `u32` at `+16 + 4` (`+20`).
+    asm.ldr_w_uoff(X9, X28_META, A64_SYS_STRUCT_OFF + 20);
+    ip_matched_patches.push((asm.cbz_w_placeholder(X9), true));
+    asm.ldr_w_uoff(X10, X28_META, A64_NET_SCRATCH_OFF + 20);
+    asm.cmp_w(X9, X10);
+    ip_mismatch_patches.push(asm.b_cond_placeholder(CC_NE));
+    ip_matched_patches.push((asm.b_placeholder(), false));
+
+    // IPv6: `u64` lo/hi at `+16 + 8` (`+24`) and `+16 + 16` (`+32`).
+    let v6_pos = asm.pos();
+    asm.patch_b_cond(v6_branch, v6_pos)?;
+    asm.ldr_x_uoff(X9, X28_META, A64_SYS_STRUCT_OFF + 24);
+    asm.ldr_x_uoff(X10, X28_META, A64_SYS_STRUCT_OFF + 32);
+    asm.orr_x(X11, X9, X10);
+    ip_matched_patches.push((asm.cbz_placeholder(X11), true));
+    asm.ldr_x_uoff(X11, X28_META, A64_NET_SCRATCH_OFF + 24);
+    asm.cmp_x(X9, X11);
+    ip_mismatch_patches.push(asm.b_cond_placeholder(CC_NE));
+    asm.ldr_x_uoff(X12, X28_META, A64_NET_SCRATCH_OFF + 32);
+    asm.cmp_x(X10, X12);
+    ip_mismatch_patches.push(asm.b_cond_placeholder(CC_NE));
+
+    let matched_pos = asm.pos();
+    a64_patch_branch_list(asm, &ip_matched_patches, matched_pos)?;
+
+    // If a sibling `SO_REUSEPORT` socket IS listening on this address, clear and proceed to connect.
+    asm.tst_bit(X26, A64_VFD_SOCK_LISTENING_BIT);
+    let not_listening = asm.b_cond_placeholder(CC_EQ);
+    asm.movz(X25, 0, 0);
+    pass2_done_patches.push((asm.b_placeholder(), false));
+
+    let not_listening_pos = asm.pos();
+    asm.patch_b_cond(not_listening, not_listening_pos)?;
+    asm.tst_bit(X26, A64_VFD_SOCK_TCP_ACTIVE_BIT);
+    let already_active = asm.b_cond_placeholder(CC_NE);
+    asm.movz(X25, 1, 0);
+
+    let p2_next_pos = asm.pos();
+    for p in [
+        p2_next_self,
+        p2_next_dead,
+        p2_next_kind,
+        p2_next_dgram,
+        p2_next_fam,
+        p2_next_active,
+        p2_next_gsn_err,
+        p2_next_sa_fam,
+        p2_next_port,
+        already_active,
+    ] {
+        asm.patch_b_cond(p, p2_next_pos)?;
+    }
+    for p in ip_mismatch_patches {
+        asm.patch_b_cond(p, p2_next_pos)?;
+    }
+    asm.add_imm(X20, X20, 1);
+    asm.b_to(pass2_loop)?;
+
+    let pass2_done_pos = asm.pos();
+    a64_patch_branch_list(asm, &pass2_done_patches, pass2_done_pos)?;
+    skip_to_connect.push(asm.cbz_placeholder(X25));
+    asm.mov_imm64(X0, (-111_i64).cast_unsigned()); // -ECONNREFUSED
+    done_patches.push((asm.b_placeholder(), false));
+
+    let connect_pos = asm.pos();
+    for p in skip_to_connect {
+        asm.patch_b_cond(p, connect_pos)?;
+    }
+    Ok(())
 }
 
 /// Emits `SysArgc` into `X0`: returns `max(0, argc - 1)` from saved initial `_start` `sp`.
@@ -6950,11 +7184,17 @@ fn emit_a64_sys_bind_or_connect(
     );
     if has_vfd_table {
         asm.mov_x(X23, X0); // os_fd
+        if asm.is_macos && is_connect {
+            asm.mov_x(X24, X9); // preserve self_tag_flags across sockaddr validation/copy
+        }
         asm.add_x(X1, X19, X20); // addr_ptr
         asm.mov_x(X2, X21); // addr_len
         emit_a64_validate_sockaddr_x1_x2(asm, X9, &mut einval_patches)?;
         if asm.is_macos {
             emit_a64_darwin_copy_sockaddr_to_scratch(asm, X1, X21, A64_NET_SCRATCH_OFF + 16)?;
+            if is_connect {
+                emit_a64_darwin_check_non_listening_tcp_bound(asm, &mut done_patches)?;
+            }
         }
 
         let retry_pos = asm.pos();
@@ -7029,7 +7269,7 @@ fn emit_a64_sys_bind_or_connect(
             let ok_pos = asm.pos();
             asm.patch_b_cond(ok_p, ok_pos)?;
             if is_connect {
-                emit_a64_darwin_mark_tcp_active(asm, X22)?;
+                emit_a64_darwin_mark_tcp_active(asm, X22, false)?;
             }
         } else {
             asm.movz(
@@ -7136,7 +7376,7 @@ fn emit_a64_sys_listen(
             done_patches.push((asm.b_placeholder(), false));
             let ok_pos = asm.pos();
             asm.patch_b_cond(ok_p, ok_pos)?;
-            emit_a64_darwin_mark_tcp_active(asm, X22)?;
+            emit_a64_darwin_mark_tcp_active(asm, X22, true)?;
         } else {
             asm.movz(X8, SYS_LISTEN as u16, 0);
             asm.svc0();

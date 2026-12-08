@@ -43,7 +43,7 @@ fn unique_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn ipv6_loopback_available() -> bool {
+pub(crate) fn ipv6_loopback_available() -> bool {
     TcpListener::bind("[::1]:0").is_ok()
 }
 
@@ -56,7 +56,7 @@ fn scalar_i64_of(rv: &RuntimeValue) -> Result<i64, String> {
 
 type IoDiffOutcome = (i32, Vec<u8>, Vec<u8>, Option<i64>);
 
-fn assert_tier0_eq_aot_io(
+pub(crate) fn assert_tier0_eq_aot_io(
     program: &RulProgram,
     tag: &str,
     args: &[Vec<u8>],
