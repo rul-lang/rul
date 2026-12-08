@@ -10,9 +10,9 @@
 //!   theorem ALSO cross-checks its kernel outcome against full end-to-end `verify_program(&prog)`
 //!   across `>= 10,000` boundary and pseudo-random inputs so the extracted production kernels and
 //!   full `verify_program` pipeline are continuously proven equivalent.
-//! - Under `#[cfg(kani)]` (`cargo kani --lib` in `verify-kani`), the 7 `#[kani::proof]` harnesses
+//! - Under `#[cfg(kani)]` (`cargo kani --lib` in `verify-kani`), the 8 `#[kani::proof]` harnesses
 //!   verify the exact production kernels symbolically with `#[kani::solver(cadical)]` and tight
-//!   concrete loop bounds so all 7 proofs complete in well under 3 minutes on CI.
+//!   concrete loop bounds so all 8 proofs complete cleanly within the CI verification budget.
 
 use crate::bytecode::{
     decode_rlff_header, decode_rlff_import_record, decode_rlff_lib_entry, decode_rlfx_header,
@@ -1378,11 +1378,12 @@ pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
                     if written != rlfx_len {
                         return Err("single-record stack encode length mismatch");
                     }
-                    let Some(encoded_slice) = stack_out.get(0..written) else {
-                        return Err("single-record stack slice extraction failed");
-                    };
-                    if encoded_slice != slice {
-                        return Err("single-record stack roundtrip byte mismatch");
+                    let mut k: usize = 0;
+                    while k < written {
+                        if stack_out.get(k) != slice.get(k) {
+                            return Err("single-record stack roundtrip byte mismatch");
+                        }
+                        k += 1;
                     }
                 }
             }
@@ -1484,25 +1485,14 @@ pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
 }
 
 // ============================================================================
-// Theorem 7 (`v1.1` Slice 2): Zero-Allocation `RLFF` v1/v2 Codec & `worker_safe`
-// Reachability Split Soundness
+// Theorem 7 (`v1.1` Slice 2): Zero-Allocation `RLFF` v1/v2 Codec Soundness
 // ============================================================================
 
 /// Property 7: `decode_rlff_header` / `decode_rlff_lib_entry` / `decode_rlff_import_record`
-/// never panic or overflow on arbitrary bytes, reject unknown `import_flags` bits, preserve
+/// never panic or overflow on arbitrary bytes, reject unknown `import_flags` bits, and preserve
 /// canonical minimal-version roundtrip bijection (`RLFF` v1 when `import_flags == 0`, `RLFF` v2
-/// iff `import_flags == FFI_IMPORT_WORKER_SAFE`), and `classify_ffi_call_worker_safety` +
-/// transitive call/table propagation fail closed on every direct/transitive/indirect main-only FFI
-/// edge while permitting `FfiBuf` + `worker_safe=true` worker graphs.
-pub(crate) fn prop_rlff_v2_codec_and_worker_safe_split(
-    buf: &[u8],
-    len: usize,
-    direct_edges: [u8; 4],
-    table_targets_mask: u8,
-    uses_table_mask: u8,
-    node_ffi_flags: [Option<u16>; 4],
-    ffi_buf_mask: u8,
-) -> Result<(), &'static str> {
+/// iff `import_flags == FFI_IMPORT_WORKER_SAFE`).
+pub(crate) fn prop_rlff_v2_codec(buf: &[u8], len: usize) -> Result<(), &'static str> {
     if len > buf.len() {
         return Err("rlff len exceeds buffer");
     }
@@ -1510,7 +1500,7 @@ pub(crate) fn prop_rlff_v2_codec_and_worker_safe_split(
         return Err("rlff slice extraction failed");
     };
 
-    // 1. Stack-only zero-heap RLFF v1/v2 header + lib + record codec verification.
+    // Stack-only zero-heap RLFF v1/v2 header + lib + record codec verification.
     match decode_rlff_header(slice) {
         Ok(None) => {
             if !slice.is_empty() {
@@ -1562,8 +1552,17 @@ pub(crate) fn prop_rlff_v2_codec_and_worker_safe_split(
                                     ) else {
                                         return Err("encode_rlff_single_record_stack failed on canonical record");
                                     };
-                                    if written != len || rebuf.get(0..written) != Some(slice) {
+                                    if written != len {
                                         return Err("RLFF single-record stack roundtrip mismatch");
+                                    }
+                                    let mut k: usize = 0;
+                                    while k < written {
+                                        if rebuf.get(k) != slice.get(k) {
+                                            return Err(
+                                                "RLFF single-record stack roundtrip mismatch",
+                                            );
+                                        }
+                                        k += 1;
                                     }
                                 }
                             }
@@ -1597,7 +1596,24 @@ pub(crate) fn prop_rlff_v2_codec_and_worker_safe_split(
         }
     }
 
-    // 2. Stack-only `worker_safe` vs `main_only` FFI reachability split over 4 functions + 1 CallTable.
+    Ok(())
+}
+
+// ============================================================================
+// Theorem 8 (`v1.1` Slice 2): `worker_safe` vs `main_only` FFI Reachability Split
+// ============================================================================
+
+/// Property 8: `classify_ffi_call_worker_safety` + transitive call/table propagation across 4
+/// functions and 1 `CallTable` fail closed on every direct, transitive, and indirect main-only
+/// FFI edge while permitting `FfiBuf` + `worker_safe=true` worker graphs.
+pub(crate) fn prop_worker_safe_ffi_reachability_split(
+    direct_edges: [u8; 4],
+    table_targets_mask: u8,
+    uses_table_mask: u8,
+    node_ffi_flags: [Option<u16>; 4],
+    ffi_buf_mask: u8,
+) -> Result<(), &'static str> {
+    // Stack-only `worker_safe` vs `main_only` FFI reachability split over 4 functions + 1 CallTable.
     let mut direct_main_only: u8 = 0;
     let mut direct_worker_safe: u8 = 0;
     let mut i: usize = 0;
@@ -1687,11 +1703,28 @@ pub(crate) fn prop_rlff_v2_codec_and_worker_safe_split(
 #[cfg(kani)]
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(36)]
-fn kani_verify_rlff_v2_codec_and_worker_safe_split() {
-    let rlff_buf: [u8; 32] = kani::any();
+#[kani::unwind(32)]
+fn kani_verify_rlff_v2_codec() {
+    // 30 bytes is the exact size of a canonical 1-lib + 1-import `RLFF` v2 payload
+    // (`12`-byte header + `3`-byte lib entry + `15`-byte v2 import record = 30), covering empty
+    // (`0`), truncated (`1..=27`), valid `RLFF` v1 (`28..=30`), trailing-byte `RLFF` v1 (`29..=30`),
+    // non-canonical all-zero `RLFF` v2 (`30`), and valid `RLFF` v2 (`30`). With `written <= 30`,
+    // the explicit byte-comparison loop trips at most `31` times, so `unwind(32)` is strictly
+    // above the maximum loop trip count.
+    let rlff_buf: [u8; 30] = kani::any();
     let rlff_len: usize = kani::any();
-    kani::assume(rlff_len <= 32);
+    kani::assume(rlff_len <= 30);
+    kani::assert(
+        prop_rlff_v2_codec(&rlff_buf, rlff_len).is_ok(),
+        "RLFF v1/v2 zero-allocation codec must be sound and panic-free",
+    );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(6)]
+fn kani_verify_worker_safe_ffi_reachability_split() {
     let direct_edges: [u8; 4] = kani::any();
     let table_targets_mask: u8 = kani::any();
     let uses_table_mask: u8 = kani::any();
@@ -1703,9 +1736,7 @@ fn kani_verify_rlff_v2_codec_and_worker_safe_split() {
     ];
     let ffi_buf_mask: u8 = kani::any();
     kani::assert(
-        prop_rlff_v2_codec_and_worker_safe_split(
-            &rlff_buf,
-            rlff_len,
+        prop_worker_safe_ffi_reachability_split(
             direct_edges,
             table_targets_mask,
             uses_table_mask,
@@ -1713,7 +1744,7 @@ fn kani_verify_rlff_v2_codec_and_worker_safe_split() {
             ffi_buf_mask,
         )
         .is_ok(),
-        "RLFF v1/v2 zero-allocation codec and worker_safe reachability split must be sound",
+        "4-function worker_safe vs main_only FFI reachability split must be sound",
     );
 }
 
@@ -1734,12 +1765,12 @@ fn proof_capability_mask_sandboxing_fail_closed() {
 #[cfg(kani)]
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(36)]
+#[kani::unwind(34)]
 fn kani_verify_rlfx_codec_and_abi_slice_bounds() {
     // 32 bytes covers empty, truncated headers/records, trailing-byte payloads, and full
     // 1-export `RLFX` v1 payloads (`12`-byte header + `18`-byte record + `1..=2`-byte symbol
-    // name), with `unwind(36)` strictly above the maximum byte-slice comparison trip count
-    // (`32 + 1 = 33`).
+    // name). With `written <= 32`, the explicit byte-comparison loop trips at most `33` times,
+    // so `unwind(34)` is strictly above the maximum loop trip count.
     let rlfx_buf: [u8; 32] = kani::any();
     let rlfx_len: usize = kani::any();
     kani::assume(rlfx_len <= 32);
@@ -2134,7 +2165,57 @@ mod tests {
             prop_rlfx_codec_and_abi_slice_bounds(&buf, rlen, s0, s1)?;
         }
 
-        // 7. Property 7 (v1.1 Slice 2): >= 2,500 boundary + random RLFF v1/v2 codec and worker_safe split cases
+        // Verify the zero-allocation 64-byte header-only fast path in `RulProgram::from_rl_bytes`:
+        // an empty 0-section `RulProgram` always has FNV-1a offset-basis hash `0xcbf2_9ce4_8422_2325`,
+        // `minor == 1` is rejected with `BadMagic`, and hash mismatches return `HashMismatch`.
+        let zero_section_prog = RulProgram {
+            capability_mask: 0,
+            arenas: Vec::new(),
+            proofs: Vec::new(),
+            nodes: Vec::new(),
+            output_node: 0,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
+        };
+        assert_eq!(
+            zero_section_prog.compute_graph_hash(),
+            0xcbf2_9ce4_8422_2325
+        );
+        let zero_section_bytes = zero_section_prog.to_rl_bytes();
+        assert_eq!(zero_section_bytes.len(), RL_HEADER_SIZE);
+        assert_eq!(
+            RulProgram::from_rl_bytes(&zero_section_bytes),
+            Ok(zero_section_prog)
+        );
+        prop_rl_header_deser_no_overflow_or_panic(&zero_section_bytes, RL_HEADER_SIZE)?;
+
+        let mut header_only_minor1 = zero_section_bytes.clone();
+        if let Some(m) = header_only_minor1.get_mut(0..8) {
+            m.copy_from_slice(&RL_MAGIC_V1_1);
+        }
+        assert_eq!(
+            RulProgram::from_rl_bytes(&header_only_minor1),
+            Err(RulFormatError::BadMagic)
+        );
+        prop_rl_header_deser_no_overflow_or_panic(&header_only_minor1, RL_HEADER_SIZE)?;
+
+        let mut header_only_bad_hash = zero_section_bytes;
+        if let Some(h) = header_only_bad_hash.get_mut(8..16) {
+            h.copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        }
+        assert_eq!(
+            RulProgram::from_rl_bytes(&header_only_bad_hash),
+            Err(RulFormatError::HashMismatch {
+                expected: 0x1122_3344_5566_7788,
+                actual: 0xcbf2_9ce4_8422_2325,
+            })
+        );
+        prop_rl_header_deser_no_overflow_or_panic(&header_only_bad_hash, RL_HEADER_SIZE)?;
+
+        // 7 & 8. Properties 7 & 8 (v1.1 Slice 2): >= 2,500 boundary + random RLFF v1/v2 codec
+        // and 4-function worker_safe reachability split cases
         let valid_rlff_v1 = FfiMetadata {
             libs: vec!["c".to_owned()],
             imports: vec![FfiImport {
@@ -2201,22 +2282,15 @@ mod tests {
             FfiMetadata::from_bytes(&non_canonical_v2),
             Err(RulFormatError::InvalidFfiMetadata(_))
         ));
-        prop_rlff_v2_codec_and_worker_safe_split(
-            &non_canonical_v2,
-            non_canonical_v2.len(),
-            [0; 4],
-            0,
-            0,
-            [None; 4],
-            0,
-        )?;
+        prop_rlff_v2_codec(&non_canonical_v2, non_canonical_v2.len())?;
+        prop_worker_safe_ffi_reachability_split([0; 4], 0, 0, [None; 4], 0)?;
 
         for i in 0..2_500usize {
             let mut buf = match i % 4 {
                 0 => valid_rlff_v1.clone(),
                 1 => valid_rlff_v2.clone(),
                 2 => non_canonical_v2.clone(),
-                _ => vec![0u8; 32],
+                _ => vec![0u8; 30],
             };
             if i % 4 == 3 {
                 for b in &mut buf {
@@ -2252,9 +2326,8 @@ mod tests {
                 };
             }
             let ffi_buf_mask = rng.next_u8() & 0x0F;
-            prop_rlff_v2_codec_and_worker_safe_split(
-                &buf,
-                rlen,
+            prop_rlff_v2_codec(&buf, rlen)?;
+            prop_worker_safe_ffi_reachability_split(
                 direct_edges,
                 table_targets,
                 uses_table,

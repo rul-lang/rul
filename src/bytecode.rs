@@ -3839,7 +3839,21 @@ impl RulProgram {
         }
 
         if bytes.len() <= RL_HEADER_SIZE {
-            let program = Self {
+            // A header-only (64-byte) image has zero proofs, zero `ffi_meta`, and zero
+            // `export_meta`, so `requires_v1_1_container()` is unconditionally `false` and the
+            // FNV-1a content hash is the deterministic empty-program offset basis. Validate both
+            // before constructing `Self` to avoid `Vec` drops on rejected 64-byte headers.
+            const EMPTY_PROGRAM_GRAPH_HASH: u64 = 0xcbf2_9ce4_8422_2325;
+            if minor != 0 {
+                return Err(RulFormatError::BadMagic);
+            }
+            if expected_hash != EMPTY_PROGRAM_GRAPH_HASH {
+                return Err(RulFormatError::HashMismatch {
+                    expected: expected_hash,
+                    actual: EMPTY_PROGRAM_GRAPH_HASH,
+                });
+            }
+            return Ok(Self {
                 capability_mask,
                 arenas: Vec::new(),
                 proofs: Vec::new(),
@@ -3849,18 +3863,7 @@ impl RulProgram {
                 link_meta: Vec::new(),
                 ffi_meta: Vec::new(),
                 export_meta: Vec::new(),
-            };
-            if (minor == 1) != program.requires_v1_1_container() {
-                return Err(RulFormatError::BadMagic);
-            }
-            let actual_hash = program.compute_graph_hash();
-            if actual_hash != expected_hash {
-                return Err(RulFormatError::HashMismatch {
-                    expected: expected_hash,
-                    actual: actual_hash,
-                });
-            }
-            return Ok(program);
+            });
         }
 
         let mut offset = RL_HEADER_SIZE;
