@@ -15,11 +15,15 @@
 //!   concrete loop bounds so all 5 proofs complete in well under 3 minutes on CI.
 
 use crate::bytecode::{
-    ArenaDescriptor, ElemType, FfiBufMode, NodeFrame, Opcode, ProofEntry, ProofRuleKind,
-    RegionRole, RulFormatError, RulProgram, TokenMode, TokenOp, TypeLane, CAP_CLOCK, CAP_DIVERGE,
-    CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK,
-    MAX_CONST_DATA_BYTES, MAX_FFI_META_BYTES, MAX_LINK_META_BYTES, MAX_REGION_BYTES,
-    MAX_SECTION_ITEMS, RL_HEADER_SIZE, RL_MAGIC,
+    decode_rlfx_header, decode_rlfx_record, encode_rlfx_single_record_stack,
+    is_valid_c_export_sym_bytes, validate_c_abi_slice_bounds_and_non_overlap, ArenaDescriptor,
+    CAbiSliceCheck, ElemType, ExportParamKind, FfiBufMode, NodeFrame, Opcode, ProofEntry,
+    ProofRuleKind, RegionRole, RulFormatError, RulProgram, TokenMode, TokenOp, TypeLane, CAP_CLOCK,
+    CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK,
+    MAX_CONST_DATA_BYTES, MAX_C_EXPORTS, MAX_C_EXPORT_ARITY, MAX_EXPORT_META_BYTES,
+    MAX_FFI_META_BYTES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
+    RL_HEADER_SIZE, RL_MAGIC, RL_MAGIC_V1_1, RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS,
+    RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP, RUL_ABI_OK,
 };
 use crate::engine::{check_region_slice_bounds, validate_ffi_buf_slice_bounds};
 use crate::verifier::{
@@ -32,7 +36,7 @@ use crate::verifier::{
 };
 
 #[cfg(not(kani))]
-use crate::bytecode::{ScheduleHint, CAP_NONE};
+use crate::bytecode::{ExportMetadata, ScheduleHint, CAP_NONE};
 #[cfg(not(kani))]
 use crate::verifier::{verify_program, ArenaVersionTrie};
 
@@ -59,14 +63,29 @@ pub(crate) fn prop_rl_header_deser_no_overflow_or_panic(
             if len < RL_HEADER_SIZE {
                 return Err("deserializer accepted buffer shorter than RL_HEADER_SIZE");
             }
-            if slice.get(0..8) != Some(&RL_MAGIC[..]) {
+            let magic = slice.get(0..8);
+            if magic == Some(&RL_MAGIC[..]) {
+                let Some(res_bytes) = slice.get(52..64) else {
+                    return Err("missing reserved header slice");
+                };
+                if res_bytes.iter().any(|&b| b != 0) {
+                    return Err("deserializer accepted non-zero v1.0 reserved header bytes");
+                }
+                if !prog.export_meta.is_empty() {
+                    return Err("minor=0 decoded non-empty export_meta");
+                }
+            } else if magic == Some(&RL_MAGIC_V1_1[..]) {
+                let Some(res_bytes) = slice.get(56..64) else {
+                    return Err("missing v1.1 reserved header slice");
+                };
+                if res_bytes.iter().any(|&b| b != 0) {
+                    return Err("deserializer accepted non-zero v1.1 reserved header bytes");
+                }
+                if prog.export_meta.is_empty() {
+                    return Err("minor=1 decoded empty export_meta");
+                }
+            } else {
                 return Err("deserializer accepted invalid magic bytes");
-            }
-            let Some(res_bytes) = slice.get(52..64) else {
-                return Err("missing reserved header slice");
-            };
-            if res_bytes.iter().any(|&b| b != 0) {
-                return Err("deserializer accepted non-zero reserved header bytes");
             }
             let total_frames = prog
                 .arenas
@@ -77,7 +96,8 @@ pub(crate) fn prop_rl_header_deser_no_overflow_or_panic(
                 .saturating_add(total_frames.saturating_mul(16))
                 .saturating_add(prog.const_data.len())
                 .saturating_add(prog.link_meta.len())
-                .saturating_add(prog.ffi_meta.len());
+                .saturating_add(prog.ffi_meta.len())
+                .saturating_add(prog.export_meta.len());
             if accounted != len {
                 return Err("decoded section sizes do not equal input byte length");
             }
@@ -90,22 +110,15 @@ pub(crate) fn prop_rl_header_deser_no_overflow_or_panic(
                 }
                 return Ok(());
             }
-            if slice.get(0..8) != Some(&RL_MAGIC[..]) {
+            let magic = slice.get(0..8);
+            let is_v1_0 = magic == Some(&RL_MAGIC[..]);
+            let is_v1_1 = magic == Some(&RL_MAGIC_V1_1[..]);
+            if !is_v1_0 && !is_v1_1 {
                 if err != RulFormatError::BadMagic {
                     return Err("bad magic bytes did not return BadMagic");
                 }
                 return Ok(());
             }
-            let Some(res_bytes) = slice.get(52..64) else {
-                return Err("missing reserved header slice");
-            };
-            if res_bytes.iter().any(|&b| b != 0) {
-                if err != RulFormatError::InvalidReservedHeader {
-                    return Err("non-zero reserved header did not return InvalidReservedHeader");
-                }
-                return Ok(());
-            }
-            // Check section limit rejection when magic and reserved bytes are valid.
             let read_u32 = |off: usize| -> u32 {
                 let s = slice.get(off..off + 4);
                 match s.and_then(|b| <[u8; 4]>::try_from(b).ok()) {
@@ -113,6 +126,41 @@ pub(crate) fn prop_rl_header_deser_no_overflow_or_panic(
                     None => 0,
                 }
             };
+            let export_bytes = if is_v1_0 {
+                let Some(res_bytes) = slice.get(52..64) else {
+                    return Err("missing reserved header slice");
+                };
+                if res_bytes.iter().any(|&b| b != 0) {
+                    if err != RulFormatError::InvalidReservedHeader {
+                        return Err(
+                            "non-zero v1.0 reserved header did not return InvalidReservedHeader",
+                        );
+                    }
+                    return Ok(());
+                }
+                0u32
+            } else {
+                let Some(res_bytes) = slice.get(56..64) else {
+                    return Err("missing v1.1 reserved header slice");
+                };
+                if res_bytes.iter().any(|&b| b != 0) {
+                    if err != RulFormatError::InvalidReservedHeader {
+                        return Err(
+                            "non-zero v1.1 reserved header did not return InvalidReservedHeader",
+                        );
+                    }
+                    return Ok(());
+                }
+                let eb = read_u32(52);
+                if eb == 0 {
+                    if err != RulFormatError::BadMagic {
+                        return Err("minor=1 with zero export_meta_bytes did not return BadMagic");
+                    }
+                    return Ok(());
+                }
+                eb
+            };
+            // Check section limit rejection when magic and reserved bytes are valid.
             let arena_count = read_u32(24);
             let proof_count = read_u32(28);
             let node_count = read_u32(32);
@@ -124,7 +172,8 @@ pub(crate) fn prop_rl_header_deser_no_overflow_or_panic(
                 || node_count > MAX_SECTION_ITEMS
                 || const_bytes > MAX_CONST_DATA_BYTES
                 || link_bytes > MAX_LINK_META_BYTES
-                || ffi_bytes > MAX_FFI_META_BYTES)
+                || ffi_bytes > MAX_FFI_META_BYTES
+                || export_bytes > MAX_EXPORT_META_BYTES)
                 && err != RulFormatError::SectionTooLarge
             {
                 return Err("oversized section count did not return SectionTooLarge");
@@ -377,6 +426,7 @@ pub(crate) fn prop_affine_token_linear_ownership_and_version_cap(
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         let full_res = verify_program(&prog).map(|_| ());
         if full_res != kernel_res {
@@ -727,6 +777,7 @@ pub(crate) fn prop_region_typestate_transitions_and_branch_join(
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         let full_seq = verify_program(&seq_prog).map(|_| ());
         if full_seq != prod_seq {
@@ -800,6 +851,7 @@ pub(crate) fn prop_region_typestate_transitions_and_branch_join(
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         let full_join = verify_program(&join_prog).map(|_| ());
         if full_join != prod_join {
@@ -942,6 +994,7 @@ pub(crate) fn prop_slice_and_ffi_buf_bounds_arithmetic_soundness(
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         if verify_program(&slice_prog).is_ok() != slice_expected_ok {
             return Err("verify_program disagreed with verify_slice_bounds_proof");
@@ -967,6 +1020,7 @@ pub(crate) fn prop_slice_and_ffi_buf_bounds_arithmetic_soundness(
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         if verify_program(&reg_prog).is_ok() != reg_expected_ok {
             return Err("verify_program disagreed with verify_region_index_proof_on_slice");
@@ -1120,6 +1174,7 @@ pub(crate) fn prop_capability_mask_sandboxing_fail_closed(
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         match verify_program(&ffi_prog) {
             Err(diag)
@@ -1250,6 +1305,183 @@ fn proof_slice_and_ffi_buf_bounds_arithmetic_soundness() {
     );
 }
 
+/// Theorem 6 (`v1.1`): Section 5d (`RLFX` v1) zero-allocation header/record decoding and
+/// canonical single-record stack roundtrip, plus `validate_c_abi_slice_bounds_and_non_overlap`
+/// soundness (cross-checked against `ExportMetadata::from_bytes` <-> `to_bytes` under
+/// `#[cfg(not(kani))]`).
+pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
+    rlfx_buf: &[u8],
+    rlfx_len: usize,
+    s0: CAbiSliceCheck,
+    s1: CAbiSliceCheck,
+) -> Result<(), &'static str> {
+    if rlfx_len > rlfx_buf.len() {
+        return Err("rlfx_len exceeds bounded buffer capacity");
+    }
+    let Some(slice) = rlfx_buf.get(0..rlfx_len) else {
+        return Err("rlfx slice extraction failed");
+    };
+
+    // Zero-allocation stack verification of the production RLFX v1 header and record validators
+    // (`decode_rlfx_header`, `decode_rlfx_record`, `encode_rlfx_single_record_stack`).
+    if let Ok(export_count) = decode_rlfx_header(slice) {
+        if rlfx_len == 0 {
+            if export_count != 0 {
+                return Err("empty slice decoded non-zero export_count");
+            }
+        } else {
+            if export_count == 0 || export_count > MAX_C_EXPORTS {
+                return Err("non-empty RLFX slice decoded out-of-range export_count");
+            }
+            if rlfx_len < 12usize.saturating_add(export_count.saturating_mul(19)) {
+                return Err("decode_rlfx_header admitted slice shorter than 12 + count * 19");
+            }
+            if let Ok(rec) = decode_rlfx_record(slice, 12) {
+                if usize::from(rec.c_arity) > MAX_C_EXPORT_ARITY {
+                    return Err("decoded export c_arity exceeds 6");
+                }
+                if !is_valid_c_export_sym_bytes(rec.sym_bytes) {
+                    return Err("decoded export symbol failed ASCII identifier check");
+                }
+                let mut seen_slots = 0u64;
+                for (idx, (&p, &slot)) in rec.params.iter().zip(rec.bound_slots.iter()).enumerate()
+                {
+                    if idx < usize::from(rec.c_arity) {
+                        if p.is_buffer() {
+                            if usize::from(slot) >= MAX_REGION_SLOTS {
+                                return Err("decoded buffer slot >= 64");
+                            }
+                            let bit = 1u64 << slot;
+                            if (seen_slots & bit) != 0 {
+                                return Err("decoded export contains duplicate buffer slot");
+                            }
+                            seen_slots |= bit;
+                        } else if slot != 0 {
+                            return Err("decoded non-zero bound_slot on scalar slot");
+                        }
+                    } else if p != ExportParamKind::I64 || slot != 0 {
+                        return Err("decoded non-canonical unused param or bound_slot");
+                    }
+                }
+                if rec.next_offset != 30usize.saturating_add(rec.sym_bytes.len())
+                    || rec.next_offset > rlfx_len
+                {
+                    return Err("decoded RLFX record next_offset out of bounds");
+                }
+                if export_count == 1 && rec.next_offset == rlfx_len {
+                    let mut stack_out = [0u8; 158];
+                    let Some(written) = encode_rlfx_single_record_stack(&rec, &mut stack_out)
+                    else {
+                        return Err("canonical single-record stack encode failed");
+                    };
+                    if written != rlfx_len {
+                        return Err("single-record stack encode length mismatch");
+                    }
+                    let Some(encoded_slice) = stack_out.get(0..written) else {
+                        return Err("single-record stack slice extraction failed");
+                    };
+                    if encoded_slice != slice {
+                        return Err("single-record stack roundtrip byte mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    // Cross-check heap-allocating `ExportMetadata::from_bytes` <-> `to_bytes` under `cargo test`.
+    #[cfg(not(kani))]
+    if let Ok(meta) = ExportMetadata::from_bytes(slice) {
+        if rlfx_len == 0 {
+            if !meta.exports.is_empty() {
+                return Err("empty slice decoded non-empty ExportMetadata");
+            }
+        } else {
+            if meta.exports.is_empty() {
+                return Err("non-empty RLFX slice decoded zero exports");
+            }
+            if decode_rlfx_header(slice) != Ok(meta.exports.len()) {
+                return Err("decode_rlfx_header disagreed with ExportMetadata::from_bytes");
+            }
+            for exp in &meta.exports {
+                if usize::from(exp.c_arity) > MAX_C_EXPORT_ARITY {
+                    return Err("decoded export c_arity exceeds 6");
+                }
+                let mut seen_slots = 0u64;
+                for (idx, (&p, &slot)) in exp.params.iter().zip(exp.bound_slots.iter()).enumerate()
+                {
+                    if idx < usize::from(exp.c_arity) && p.is_buffer() {
+                        if usize::from(slot) >= MAX_REGION_SLOTS {
+                            return Err("decoded buffer slot >= 64");
+                        }
+                        let bit = 1u64 << slot;
+                        if (seen_slots & bit) != 0 {
+                            return Err("decoded export contains duplicate buffer slot");
+                        }
+                        seen_slots |= bit;
+                    } else if slot != 0 {
+                        return Err("decoded non-zero bound_slot on scalar/unused slot");
+                    }
+                }
+            }
+            let Ok(reencoded) = meta.to_bytes() else {
+                return Err("canonical ExportMetadata failed to re-encode");
+            };
+            if reencoded.as_slice() != slice {
+                return Err("ExportMetadata::from_bytes -> to_bytes roundtrip mismatch");
+            }
+        }
+    }
+
+    let checks = [s0, s1];
+    let status = validate_c_abi_slice_bounds_and_non_overlap(&checks);
+    match status {
+        RUL_ABI_OK => {
+            for s in &checks {
+                if s.desc_is_null {
+                    return Err("ABI validator accepted NULL descriptor");
+                }
+                if s.elem_bytes != 1 && s.elem_bytes != 8 {
+                    return Err("ABI validator accepted invalid elem_bytes");
+                }
+                if s.byte_len > 0 {
+                    if s.ptr == 0 || (s.ptr & (s.elem_bytes - 1)) != 0 {
+                        return Err("ABI validator accepted NULL or misaligned pointer");
+                    }
+                    if s.ptr.checked_add(s.byte_len).is_none() {
+                        return Err("ABI validator accepted overflowing [ptr, ptr + byte_len)");
+                    }
+                }
+                let (aligned, elem_len) = if s.elem_bytes == 8 {
+                    ((s.byte_len & 7) == 0, s.byte_len >> 3)
+                } else {
+                    (true, s.byte_len)
+                };
+                if !aligned {
+                    return Err("ABI validator accepted unaligned byte_len");
+                }
+                if elem_len < s.min_len || elem_len > s.max_len {
+                    return Err("ABI validator accepted out-of-range elem_len");
+                }
+            }
+            if s0.byte_len > 0 && s1.byte_len > 0 {
+                let end0 = s0.ptr.saturating_add(s0.byte_len);
+                let end1 = s1.ptr.saturating_add(s1.byte_len);
+                if s0.ptr < end1 && s1.ptr < end0 {
+                    return Err("ABI validator accepted overlapping non-empty slices");
+                }
+            }
+        }
+        RUL_ABI_ERR_NULL_DESC => {
+            if !s0.desc_is_null && !s1.desc_is_null {
+                return Err("returned NULL_DESC when both descriptors non-null");
+            }
+        }
+        RUL_ABI_ERR_BAD_PTR | RUL_ABI_ERR_BOUNDS | RUL_ABI_ERR_OVERLAP => {}
+        _ => return Err("unexpected ABI validation status code"),
+    }
+    Ok(())
+}
+
 #[cfg(kani)]
 #[kani::proof]
 #[kani::solver(cadical)]
@@ -1261,6 +1493,40 @@ fn proof_capability_mask_sandboxing_fail_closed() {
     kani::assert(
         prop_capability_mask_sandboxing_fail_closed(raw_op, proof_idx, capability_mask).is_ok(),
         "Verifier capability gate must fail closed across all 0..=255 opcodes and capability masks",
+    );
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(36)]
+fn kani_verify_rlfx_codec_and_abi_slice_bounds() {
+    // 32 bytes covers empty, truncated headers/records, trailing-byte payloads, and full
+    // 1-export `RLFX` v1 payloads (`12`-byte header + `18`-byte record + `1..=2`-byte symbol
+    // name), with `unwind(36)` strictly above the maximum byte-slice comparison trip count
+    // (`32 + 1 = 33`).
+    let rlfx_buf: [u8; 32] = kani::any();
+    let rlfx_len: usize = kani::any();
+    kani::assume(rlfx_len <= 32);
+    let s0 = CAbiSliceCheck {
+        desc_is_null: kani::any(),
+        ptr: kani::any(),
+        byte_len: kani::any(),
+        elem_bytes: if kani::any() { 8 } else { 1 },
+        min_len: kani::any(),
+        max_len: kani::any(),
+    };
+    let s1 = CAbiSliceCheck {
+        desc_is_null: kani::any(),
+        ptr: kani::any(),
+        byte_len: kani::any(),
+        elem_bytes: if kani::any() { 8 } else { 1 },
+        min_len: kani::any(),
+        max_len: kani::any(),
+    };
+    kani::assert(
+        prop_rlfx_codec_and_abi_slice_bounds(&rlfx_buf, rlfx_len, s0, s1).is_ok(),
+        "RLFX codec and C-ABI slice bounds/non-overlap validation must be sound and panic-free",
     );
 }
 
@@ -1288,6 +1554,7 @@ mod tests {
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         }
         .to_rl_bytes();
         if let (Some(dst), Some(src)) = (valid_empty.get_mut(0..80), empty_prog_bytes.get(0..80)) {
@@ -1535,6 +1802,238 @@ mod tests {
                 }
             }
         }
+
+        // 6. Property 6 (v1.1): >= 2,500 boundary + random RLFX codec and C-ABI slice validation cases
+        let valid_rlfx = ExportMetadata {
+            exports: vec![crate::bytecode::ExportSymbol {
+                func_id: 0,
+                sym: "rul_add".to_owned(),
+                c_arity: 2,
+                ret: crate::bytecode::ExportRetKind::I64,
+                params: [
+                    crate::bytecode::ExportParamKind::CallerBufRo,
+                    crate::bytecode::ExportParamKind::CallerBufMut,
+                    crate::bytecode::ExportParamKind::I64,
+                    crate::bytecode::ExportParamKind::I64,
+                    crate::bytecode::ExportParamKind::I64,
+                    crate::bytecode::ExportParamKind::I64,
+                ],
+                bound_slots: [0, 1, 0, 0, 0, 0],
+            }],
+        }
+        .to_bytes()
+        .map_err(|_e| "failed to encode valid RLFX fixture")?;
+        // Also test Theorem 1 on a valid v1.1 container with non-empty export_meta.
+        let v11_prog_bytes = RulProgram {
+            capability_mask: CAP_NONE,
+            arenas: Vec::new(),
+            proofs: Vec::new(),
+            nodes: vec![NodeFrame::const_i64(7, ScheduleHint::UNFUSED)],
+            output_node: 0,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+            export_meta: valid_rlfx.clone(),
+        }
+        .to_rl_bytes();
+        prop_rl_header_deser_no_overflow_or_panic(&v11_prog_bytes, v11_prog_bytes.len())?;
+        // Mutate v1.1 minor header to have export_meta_bytes == 0 -> must fail with BadMagic.
+        let mut bad_v11 = valid_empty;
+        if let Some(m) = bad_v11.get_mut(0..8) {
+            m.copy_from_slice(&RL_MAGIC_V1_1);
+        }
+        prop_rl_header_deser_no_overflow_or_panic(&bad_v11, 80)?;
+
+        for i in 0..2_500usize {
+            let mut buf = if i % 3 == 0 {
+                valid_rlfx.clone()
+            } else {
+                vec![0u8; 40]
+            };
+            if i % 3 != 0 {
+                for b in &mut buf {
+                    *b = rng.next_u8();
+                }
+            } else if !buf.is_empty() {
+                let pos = rng.next_usize(buf.len());
+                if let Some(b) = buf.get_mut(pos) {
+                    *b ^= 1u8 << (rng.next_u8() & 7);
+                }
+            }
+            let rlen = if i % 4 == 0 {
+                buf.len()
+            } else {
+                rng.next_usize(buf.len() + 1)
+            };
+            let mk_slice = |r: &mut SplitMix64| -> CAbiSliceCheck {
+                let elem_bytes = if r.gen_bool() { 8 } else { 1 };
+                let ptr = match r.next_usize(6) {
+                    0 => 0,
+                    1 => 0x1000,
+                    2 => 0x1004,
+                    3 => 0x1008,
+                    4 => u64::MAX - 8,
+                    _ => r.next_u64() & 0xFFFF,
+                };
+                let byte_len = match r.next_usize(6) {
+                    0 => 0,
+                    1 => 8,
+                    2 => 16,
+                    3 => 7,
+                    4 => 32,
+                    _ => r.next_u64() & 0x7F,
+                };
+                let min_len = r.next_u64() & 0x07;
+                let max_len = min_len.saturating_add(r.next_u64() & 0x1F);
+                CAbiSliceCheck {
+                    desc_is_null: r.next_usize(8) == 0,
+                    ptr,
+                    byte_len,
+                    elem_bytes,
+                    min_len,
+                    max_len,
+                }
+            };
+            let s0 = mk_slice(&mut rng);
+            let s1 = mk_slice(&mut rng);
+            prop_rlfx_codec_and_abi_slice_bounds(&buf, rlen, s0, s1)?;
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_v11_rlfx_zero_alloc_helpers_and_dup_scan_threshold() -> Result<(), &'static str> {
+        use crate::bytecode::{
+            is_valid_c_export_sym_name, ExportRetKind, ExportSymbol, MAX_C_EXPORT_SYM_LEN,
+        };
+
+        // 1. Raw-byte ASCII C identifier validation without UTF-8 decoding.
+        assert!(!is_valid_c_export_sym_bytes(b""));
+        assert!(!is_valid_c_export_sym_bytes(b"0abc"));
+        assert!(!is_valid_c_export_sym_bytes(&[0xFF, b'a']));
+        assert!(!is_valid_c_export_sym_bytes(b"foo-bar"));
+        assert!(!is_valid_c_export_sym_bytes(
+            &[b'a'; MAX_C_EXPORT_SYM_LEN + 1]
+        ));
+        assert!(is_valid_c_export_sym_bytes(b"a"));
+        assert!(is_valid_c_export_sym_bytes(b"_0"));
+        assert!(is_valid_c_export_sym_bytes(&[b'Z'; MAX_C_EXPORT_SYM_LEN]));
+        assert!(is_valid_c_export_sym_name("rul_fn_42"));
+        assert!(!is_valid_c_export_sym_name("9bad"));
+
+        // 2. Exact 31-byte (1-byte sym) and 32-byte (2-byte sym) stack roundtrip matching
+        // `kani_verify_rlfx_codec_and_abi_slice_bounds`'s `[u8; 32]` symbolic domain.
+        for sym in ["f", "_9"] {
+            let meta = ExportMetadata {
+                exports: vec![ExportSymbol {
+                    func_id: 3,
+                    sym: sym.to_owned(),
+                    c_arity: 2,
+                    ret: ExportRetKind::F64,
+                    params: [
+                        ExportParamKind::CallerBufRo,
+                        ExportParamKind::I64,
+                        ExportParamKind::I64,
+                        ExportParamKind::I64,
+                        ExportParamKind::I64,
+                        ExportParamKind::I64,
+                    ],
+                    bound_slots: [7, 0, 0, 0, 0, 0],
+                }],
+            };
+            let wire = meta.to_bytes().map_err(|_e| "encode short RLFX failed")?;
+            assert_eq!(wire.len(), 30 + sym.len());
+            assert_eq!(decode_rlfx_header(&wire), Ok(1));
+            let rec = decode_rlfx_record(&wire, 12).map_err(|_e| "decode_rlfx_record failed")?;
+            assert_eq!(rec.sym_bytes, sym.as_bytes());
+            assert_eq!(rec.next_offset, wire.len());
+            let mut stack_buf = [0u8; 158];
+            let written = encode_rlfx_single_record_stack(&rec, &mut stack_buf)
+                .ok_or("encode_rlfx_single_record_stack returned None")?;
+            assert_eq!(written, wire.len());
+            assert_eq!(stack_buf.get(0..written), Some(wire.as_slice()));
+            let dummy = CAbiSliceCheck {
+                desc_is_null: false,
+                ptr: 0x1000,
+                byte_len: 8,
+                elem_bytes: 8,
+                min_len: 1,
+                max_len: 4,
+            };
+            prop_rlfx_codec_and_abi_slice_bounds(&wire, wire.len(), dummy, dummy)?;
+        }
+
+        // 3. Linear duplicate scan (`<= 8` exports) vs `BTreeSet` duplicate check (`> 8` exports)
+        // in both `ExportMetadata::to_bytes` and `ExportMetadata::from_bytes`.
+        let make_exports = |count: usize, dup_last_to_first: bool| -> ExportMetadata {
+            let mut exports = Vec::with_capacity(count);
+            for i in 0..count {
+                let sym = if dup_last_to_first && i + 1 == count {
+                    "sym_0".to_owned()
+                } else {
+                    format!("sym_{i}")
+                };
+                exports.push(ExportSymbol {
+                    func_id: u16::try_from(i).unwrap_or(0),
+                    sym,
+                    c_arity: 0,
+                    ret: ExportRetKind::Void,
+                    params: [ExportParamKind::I64; MAX_C_EXPORT_ARITY],
+                    bound_slots: [0; MAX_C_EXPORT_ARITY],
+                });
+            }
+            ExportMetadata { exports }
+        };
+
+        for count in [2usize, 8, 9, 12] {
+            let unique_meta = make_exports(count, false);
+            let encoded = unique_meta
+                .to_bytes()
+                .map_err(|_e| "unique ExportMetadata to_bytes failed")?;
+            assert_eq!(decode_rlfx_header(&encoded), Ok(count));
+            let decoded = ExportMetadata::from_bytes(&encoded)
+                .map_err(|_e| "unique ExportMetadata from_bytes failed")?;
+            assert_eq!(decoded, unique_meta);
+
+            // Duplicate symbol must be rejected by `to_bytes`.
+            let dup_meta = make_exports(count, true);
+            assert!(matches!(
+                dup_meta.to_bytes(),
+                Err(RulFormatError::InvalidExportMetadata(_))
+            ));
+
+            // Craft raw wire buffer with last record's symbol mutated to match `sym_0`
+            // (preserving exact length when `count <= 10`, or building directly for any count).
+            if count <= 10 {
+                let mut mutated = encoded.clone();
+                // Last entry's symbol is "sym_<count-1>" (5 bytes, same length as "sym_0").
+                let tail_start = mutated.len().saturating_sub(5);
+                if let Some(tail) = mutated.get_mut(tail_start..) {
+                    tail.copy_from_slice(b"sym_0");
+                }
+                assert!(matches!(
+                    ExportMetadata::from_bytes(&mutated),
+                    Err(RulFormatError::InvalidExportMetadata(_))
+                ));
+            }
+        }
+
+        // Non-UTF8 raw byte inside symbol name must be rejected by `decode_rlfx_record` & `from_bytes`.
+        let mut bad_sym = make_exports(1, false)
+            .to_bytes()
+            .map_err(|_e| "encode 1-export RLFX failed")?;
+        if let Some(last) = bad_sym.last_mut() {
+            *last = 0xFF;
+        }
+        assert!(matches!(
+            decode_rlfx_record(&bad_sym, 12),
+            Err(RulFormatError::InvalidExportMetadata(_))
+        ));
+        assert!(matches!(
+            ExportMetadata::from_bytes(&bad_sym),
+            Err(RulFormatError::InvalidExportMetadata(_))
+        ));
 
         Ok(())
     }

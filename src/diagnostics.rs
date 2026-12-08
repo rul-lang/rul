@@ -26,8 +26,8 @@ use crate::linker::LinkError;
 use crate::transpiler::{RlsError, TranspileError};
 use crate::verifier::{ValueShape, VerifyDiagnostic, VerifyErrorKind};
 
-/// Total number of dense `RUL-E001`..=`RUL-E088` diagnostic codes across all four static stages.
-pub const DIAGNOSTIC_CODE_COUNT: usize = 88;
+/// Total number of dense `RUL-E001`..=`RUL-E092` diagnostic codes across all four static stages.
+pub const DIAGNOSTIC_CODE_COUNT: usize = 92;
 
 /// Machine-actionable structured diagnostic emitted on any static format, assembly, verification,
 /// or linking failure.
@@ -35,7 +35,7 @@ pub const DIAGNOSTIC_CODE_COUNT: usize = 88;
 pub struct StructuredDiagnostic {
     /// Static compiler stage: `"format"`, `"assemble"`, `"verify"`, or `"link"`.
     pub stage: &'static str,
-    /// Stable dense error code (`"RUL-E001"`..=`"RUL-E088"`).
+    /// Stable dense error code (`"RUL-E001"`..=`"RUL-E092"`).
     pub code: &'static str,
     /// Optional 1-based `.rls` source line (populated during `"assemble"` stage).
     pub line: Option<usize>,
@@ -407,6 +407,15 @@ pub fn diagnose_format_error(err: &RulFormatError) -> StructuredDiagnostic {
                 "Malformed Section 5c ffi_meta ({reason}). Declare C imports with canonical `ffi <id> lib=\"...\" sym=\"...\" params=... ret=...` directives."
             ),
             "ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64".to_owned(),
+        ),
+        RulFormatError::InvalidExportMetadata(reason) => (
+            "RUL-E089",
+            Some("valid Section 5d RLFX v1 C-ABI export metadata".to_owned()),
+            Some((*reason).to_owned()),
+            format!(
+                "Malformed Section 5d export_meta ({reason}). Declare C-ABI exports with canonical `c_export <id> func=<func_id> sym=\"<c_ident>\" params=<void|p0,...> ret=<void|i64|f64>` directives."
+            ),
+            "c_export 0 func=0 sym=\"rul_add\" params=i64,i64 ret=i64".to_owned(),
         ),
     };
 
@@ -1862,6 +1871,15 @@ fn diagnose_verify_with_ctx(
                 "node $res = FfiCall i64x1 a=0 b=$arg0 c=none d=none".to_owned(),
             )
         }
+        VerifyErrorKind::InvalidExportMetadata { reason } => (
+            "RUL-E090",
+            Some("valid Section 5d c_export matching FuncSig, Plain CallerBuf regions, and FuncRegionEffect".to_owned()),
+            Some((*reason).to_owned()),
+            format!(
+                "Invalid Section 5d c_export contract ({reason}). Ensure every `c_export` targets a local `Func`, matches `func_sig` scalar/return types, binds pairwise-distinct `Plain` `u8`/`i64`/`f64` regions with `pre=leased post=leased` for `buf_ro` and `pre=owned post=owned` for `buf_mut`, and touches no `Input`/`Output` regions."
+            ),
+            "c_export 0 func=0 sym=\"rul_compute\" params=buf_ro(0),buf_mut(1),i64 ret=i64".to_owned(),
+        ),
     };
 
     StructuredDiagnostic {
@@ -2206,6 +2224,37 @@ pub fn diagnose_link_error_with_modules(
                 inner.example_fix,
             )
         }
+        LinkError::InvalidExportMetadata {
+            module_index,
+            error,
+        } => {
+            let inner = diagnose_format_error(error);
+            (
+                "RUL-E091",
+                inner.expected,
+                Some(format!("module #{module_index}: {error}")),
+                format!(
+                    "Module #{module_index} has invalid export_meta: {}",
+                    inner.repair_hint
+                ),
+                inner.example_fix,
+            )
+        }
+        LinkError::DuplicateCExport {
+            sym,
+            first_module,
+            second_module,
+        } => (
+            "RUL-E092",
+            Some(format!("unique C-ABI export symbol '{sym}' across linked modules")),
+            Some(format!(
+                "duplicate c_export '{sym}' in modules #{first_module} and #{second_module}"
+            )),
+            format!(
+                "Modules #{first_module} and #{second_module} both declare `c_export` symbol `{sym}`. Rename or remove one duplicate `c_export` symbol before linking."
+            ),
+            format!("c_export 0 func=0 sym=\"{sym}_alt\" params=void ret=i64"),
+        ),
     };
 
     StructuredDiagnostic {

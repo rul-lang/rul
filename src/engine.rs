@@ -24,23 +24,28 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::aot::compile_ffi_bridge_worker_elf64;
+use crate::aot::{
+    compile_ffi_bridge_worker_elf64, AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED,
+    AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM,
+    AOT_EXIT_STACK_OVERFLOW,
+};
 use crate::bytecode::{
-    columnar_func_frame_units, func_frame_units, ChanKind, ElemType, ExecPolicy, FfiBufMode,
+    columnar_func_frame_units, func_frame_units, validate_c_abi_slice_bounds_and_non_overlap,
+    CAbiSliceCheck, ChanKind, ElemType, ExecPolicy, ExportParamKind, ExportRetKind, FfiBufMode,
     FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, NodeFrame, Opcode, ProofEntry,
     ProofRuleKind, RegionRole, RulProgram, ScheduleHint, ALLOWED_EPOLL_CREATE_FLAGS,
     ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
     ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
-    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS, SYS_AF_INET,
-    SYS_AF_INET6, SYS_AT_FDCWD, SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME,
-    SYS_EFD_NONBLOCK, SYS_EPOLLERR, SYS_EPOLLHUP, SYS_EPOLLIN, SYS_EPOLLOUT, SYS_EPOLL_CTL_ADD,
-    SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS, SYS_MAX_PATH_BYTES, SYS_O_APPEND,
-    SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_NONBLOCK, SYS_O_RDONLY, SYS_O_RDWR,
-    SYS_O_TRUNC, SYS_O_WRONLY, SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN, SYS_SOCKOPT_REUSEADDR,
-    SYS_SOCKOPT_REUSEPORT, SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK,
-    SYS_SOCK_STREAM,
+    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_LIVE_TASKS, MAX_REGION_SLOTS,
+    MAX_STACK_UNITS, RUL_ABI_OK, SYS_AF_INET, SYS_AF_INET6, SYS_AT_FDCWD, SYS_AT_SYMLINK_NOFOLLOW,
+    SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME, SYS_EFD_NONBLOCK, SYS_EPOLLERR, SYS_EPOLLHUP,
+    SYS_EPOLLIN, SYS_EPOLLOUT, SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD,
+    SYS_EPOLL_MAX_EVENTS, SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT, SYS_O_DIRECTORY,
+    SYS_O_EXCL, SYS_O_NONBLOCK, SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC, SYS_O_WRONLY,
+    SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN, SYS_SOCKOPT_REUSEADDR, SYS_SOCKOPT_REUSEPORT,
+    SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK, SYS_SOCK_STREAM,
 };
-use crate::verifier::{verify_program, VerifyDiagnostic};
+use crate::verifier::{verify_program, verify_shared_library, VerifyDiagnostic};
 
 /// L1-Cache Tile width (`1,024` `f64` elements = `8 KB`, fitting comfortably inside 32–48 KB L1d).
 pub const L1_TILE_LEN: usize = 1024;
@@ -3748,6 +3753,7 @@ struct Tier0Region {
     min_len: usize,
     max_len: usize,
     storage: RegionStorage,
+    pinned: bool,
 }
 
 enum Tier0ChanMsg {
@@ -4686,6 +4692,15 @@ fn eval_chan_op_tier0<'a>(
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.kind == ChanKind::Region {
+                let src_reg = regions
+                    .get(frame.in_b as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_b })?;
+                if src_reg.pinned {
+                    return Err(ExecError::RegionAllocationFailed { slot: frame.in_b });
+                }
+            }
             if is_blocking {
                 while !guard.closed
                     && guard.queue.len() >= guard.capacity
@@ -4753,6 +4768,15 @@ fn eval_chan_op_tier0<'a>(
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.kind == ChanKind::Region {
+                let dst_reg = regions
+                    .get(frame.in_b as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_b })?;
+                if dst_reg.pinned {
+                    return Err(ExecError::RegionAllocationFailed { slot: frame.in_b });
+                }
+            }
             if is_blocking {
                 while guard.queue.is_empty() && !guard.closed && !shared.is_terminated() {
                     guard = chan
@@ -4822,6 +4846,7 @@ fn init_tier0_worker_regions(program: &RulProgram) -> [Option<Tier0Region>; MAX_
                     min_len,
                     max_len,
                     storage: RegionStorage::empty(elem),
+                    pinned: false,
                 });
             }
         }
@@ -4838,6 +4863,22 @@ fn move_tier0_region_storage(
     let dst_idx = dst_slot as usize;
     if src_idx == dst_idx {
         return Err(ExecError::RegionAllocationFailed { slot: src_slot });
+    }
+    if regions
+        .get(src_idx)
+        .and_then(Option::as_ref)
+        .ok_or(ExecError::RegionAllocationFailed { slot: src_slot })?
+        .pinned
+    {
+        return Err(ExecError::RegionAllocationFailed { slot: src_slot });
+    }
+    if regions
+        .get(dst_idx)
+        .and_then(Option::as_ref)
+        .ok_or(ExecError::RegionAllocationFailed { slot: dst_slot })?
+        .pinned
+    {
+        return Err(ExecError::RegionAllocationFailed { slot: dst_slot });
     }
     let moved_storage = {
         let src_reg = regions
@@ -4897,6 +4938,7 @@ fn init_tier0_regions(
                 min_len,
                 max_len,
                 storage,
+                pinned: false,
             });
         }
     }
@@ -5173,21 +5215,408 @@ enum Tier0ThreadOutcome {
 
 type StructuredTier0WithIoOutput<'a> = (Vec<EvalValue<'a>>, usize, Option<Vec<u8>>, Option<i32>);
 
+/// Result matching the C-ABI `rul_abi_result_t` 16-byte struct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RulAbiResult {
+    /// `0` = OK, `70..=76` = Rul ISA trap code, `< 0` = C-ABI argument validation error (`-1..=-4`).
+    pub status: i32,
+    /// Reserved padding; always `0`.
+    pub reserved: u32,
+    /// Return payload bits (`i64` two's-complement or IEEE-754 `f64::to_bits()`; `0` on `void` or `status != 0`).
+    pub bits: u64,
+}
+
+/// Caller argument supplied to [`execute_tier0_export_call`].
+#[derive(Debug)]
+pub enum Tier0ExportArg<'a> {
+    /// 64-bit signed integer scalar (`ExportParamKind::I64`).
+    I64(i64),
+    /// 64-bit IEEE-754 floating-point scalar (`ExportParamKind::F64`).
+    F64(f64),
+    /// Read-only caller byte buffer (`ExportParamKind::CallerBufRo`).
+    BufRo(&'a [u8]),
+    /// Mutable caller byte buffer (`ExportParamKind::CallerBufMut`).
+    BufMut(&'a mut [u8]),
+    /// Synthetic raw buffer descriptor for testing fail-closed negative ABI status codes (`-1..=-4`).
+    RawBuf {
+        /// Whether the outer `const rul_slice_t *` / `rul_slice_mut_t *` pointer is `NULL`.
+        desc_is_null: bool,
+        /// Raw `ptr` field inside the descriptor.
+        ptr: u64,
+        /// Raw `byte_len` field inside the descriptor.
+        byte_len: u64,
+    },
+}
+
+fn map_exec_error_to_trap_status(err: &ExecError) -> Option<i32> {
+    match err {
+        ExecError::ContractAssertionFailed { .. } | ExecError::LoopBoundExceeded { .. } => {
+            Some(AOT_EXIT_CONTRACT_FAILED)
+        }
+        ExecError::GatherIndexOutOfBounds { .. }
+        | ExecError::RegionBoundsOutOfRange { .. }
+        | ExecError::ConstDataOutOfBounds { .. } => Some(AOT_EXIT_GATHER_OOB),
+        ExecError::IntegerDivisionError { .. } => Some(AOT_EXIT_INT_DIV_ERR),
+        ExecError::CastOutOfRange { .. } => Some(AOT_EXIT_CAST_ERR),
+        ExecError::RegionAllocationFailed { .. } => Some(AOT_EXIT_REGION_OOM),
+        ExecError::CallDepthExceeded { .. } => Some(AOT_EXIT_STACK_OVERFLOW),
+        ExecError::IndirectCallOutOfBounds { .. } => Some(AOT_EXIT_INDIRECT_CALL_OOB),
+        _ => None,
+    }
+}
+
+fn install_caller_bytes_into_region(
+    region: &mut Tier0Region,
+    bytes: &[u8],
+    slot: u32,
+) -> Result<(), ExecError> {
+    match &mut region.storage {
+        RegionStorage::U8(v) => {
+            v.clear();
+            v.try_reserve_exact(bytes.len())
+                .map_err(|_e| ExecError::RegionAllocationFailed { slot })?;
+            v.extend_from_slice(bytes);
+        }
+        RegionStorage::I64(v) => {
+            let count = bytes.len() / 8;
+            v.clear();
+            v.try_reserve_exact(count)
+                .map_err(|_e| ExecError::RegionAllocationFailed { slot })?;
+            for chunk in bytes.as_chunks::<8>().0 {
+                v.push(i64::from_le_bytes(*chunk));
+            }
+        }
+        RegionStorage::F64(v) => {
+            let count = bytes.len() / 8;
+            v.clear();
+            v.try_reserve_exact(count)
+                .map_err(|_e| ExecError::RegionAllocationFailed { slot })?;
+            for chunk in bytes.as_chunks::<8>().0 {
+                v.push(f64::from_le_bytes(*chunk));
+            }
+        }
+        RegionStorage::BoolMask(_) => {
+            return Err(ExecError::RegionAllocationFailed { slot });
+        }
+    }
+    region.pinned = true;
+    Ok(())
+}
+
+fn write_back_region_to_caller_bytes(region: &Tier0Region, dst: &mut [u8]) {
+    match &region.storage {
+        RegionStorage::U8(v) => {
+            let n = v.len().min(dst.len());
+            if let (Some(src_s), Some(dst_s)) = (v.get(..n), dst.get_mut(..n)) {
+                dst_s.copy_from_slice(src_s);
+            }
+        }
+        RegionStorage::I64(v) => {
+            for (val, chunk) in v.iter().zip(dst.as_chunks_mut::<8>().0) {
+                *chunk = val.to_le_bytes();
+            }
+        }
+        RegionStorage::F64(v) => {
+            for (val, chunk) in v.iter().zip(dst.as_chunks_mut::<8>().0) {
+                *chunk = val.to_le_bytes();
+            }
+        }
+        RegionStorage::BoolMask(_) => {}
+    }
+}
+
+/// **Tier 0 — C-ABI Shared-Library Reference Oracle (`Section 5d RLFX` v1)**.
+///
+/// Verifies `program` via [`verify_shared_library`], resolves exported C symbol `sym`, validates
+/// all caller buffer descriptors (`-1`..=`-4`) identically to native `ET_DYN` prologues, installs
+/// caller buffers as pinned regions (trapping `74` on `RegionNew`/`RegionGrow`/`RegionFree`),
+/// executes `exp.func_id`, catches Rul ISA traps `70..=76` into [`RulAbiResult`], and writes back
+/// in-place mutations to [`Tier0ExportArg::BufMut`].
+///
+/// # Errors
+/// Returns [`ExecError`] if static verification fails, `sym` is not exported, argument counts/kinds
+/// do not match the C export signature, or the graph uses unsupported shared-library opcodes
+/// (`SysExit`, `TaskSpawn`, `TaskJoin`).
 #[expect(
     clippy::too_many_lines,
-    reason = "heap-stack function-table reference interpreter with explicit depth and stack-unit guards"
+    reason = "complete Tier 0 C-ABI shared-library validation, execution, writeback, and trap-mapping oracle"
 )]
-fn eval_functions_tier0<'a>(
+pub fn execute_tier0_export_call(
     program: &RulProgram,
-    inputs: &[&'a [f64]],
-    input_bytes: &[u8],
-    fd_table: &Arc<Tier0FdTable>,
-) -> Result<StructuredTier0WithIoOutput<'a>, ExecError> {
-    let (mut regions, output_region_slot) = init_tier0_regions(program, input_bytes)?;
+    sym: &str,
+    args: &mut [Tier0ExportArg<'_>],
+) -> Result<RulAbiResult, ExecError> {
+    verify_shared_library(program).map_err(ExecError::VerificationFailed)?;
+
+    for (idx, frame) in program.nodes.iter().enumerate() {
+        if matches!(
+            frame.opcode,
+            Opcode::SysExit | Opcode::TaskSpawn | Opcode::TaskJoin
+        ) {
+            return Err(ExecError::InvalidOperandState(
+                u32::try_from(idx).unwrap_or(u32::MAX),
+            ));
+        }
+    }
+
+    let export_meta = program
+        .decode_export_meta()
+        .map_err(|_e| ExecError::InvalidOperandState(0))?;
+    let exp = export_meta
+        .exports
+        .iter()
+        .find(|e| e.sym == sym)
+        .ok_or(ExecError::InvalidOperandState(0))?;
+
+    let c_arity = usize::from(exp.c_arity);
+    if args.len() != c_arity {
+        return Err(ExecError::InvalidOperandState(0));
+    }
+
+    let mut reg_decls: [Option<(u64, u64, ElemType)>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
+    for proof in &program.proofs {
+        if proof.rule_kind == ProofRuleKind::RegionDecl {
+            if let Some((elem, _role)) = ProofEntry::decode_region_decl_witness(proof.witness_node)
+            {
+                if let Some(slot_entry) = reg_decls.get_mut(usize::from(proof.target_arena)) {
+                    *slot_entry =
+                        Some((u64::from(proof.bound_lo), u64::from(proof.bound_hi), elem));
+                }
+            }
+        }
+    }
+
+    let mut scalar_args = [0i64; 4];
+    let mut scalar_count: usize = 0;
+    let mut slice_checks: Vec<CAbiSliceCheck> = Vec::with_capacity(MAX_C_EXPORT_ARITY);
+    let mut bound_buf_args: Vec<(usize, usize, bool)> = Vec::with_capacity(MAX_C_EXPORT_ARITY);
+
+    for (arg_idx, ((&p, &slot_u8), arg)) in exp
+        .params
+        .iter()
+        .zip(exp.bound_slots.iter())
+        .take(c_arity)
+        .zip(args.iter())
+        .enumerate()
+    {
+        match (p, arg) {
+            (ExportParamKind::I64, Tier0ExportArg::I64(v)) => {
+                if let Some(dst) = scalar_args.get_mut(scalar_count) {
+                    *dst = *v;
+                    scalar_count += 1;
+                } else {
+                    return Err(ExecError::InvalidOperandState(0));
+                }
+            }
+            (ExportParamKind::F64, Tier0ExportArg::F64(v)) => {
+                if let Some(dst) = scalar_args.get_mut(scalar_count) {
+                    #[expect(
+                        clippy::cast_possible_wrap,
+                        reason = "exact bit-for-bit IEEE-754 f64 parameter reinterpretation"
+                    )]
+                    {
+                        *dst = v.to_bits() as i64;
+                    }
+                    scalar_count += 1;
+                } else {
+                    return Err(ExecError::InvalidOperandState(0));
+                }
+            }
+            (ExportParamKind::CallerBufRo, Tier0ExportArg::BufRo(slice)) => {
+                let slot = usize::from(slot_u8);
+                let (min_len, max_len, elem) = reg_decls
+                    .get(slot)
+                    .and_then(|d| *d)
+                    .ok_or(ExecError::InvalidOperandState(0))?;
+                let elem_bytes = elem.region_elem_bytes() as u64;
+                slice_checks.push(CAbiSliceCheck {
+                    desc_is_null: false,
+                    ptr: slice.as_ptr() as usize as u64,
+                    byte_len: slice.len() as u64,
+                    elem_bytes,
+                    min_len,
+                    max_len,
+                });
+                bound_buf_args.push((arg_idx, slot, false));
+            }
+            (ExportParamKind::CallerBufMut, Tier0ExportArg::BufMut(slice)) => {
+                let slot = usize::from(slot_u8);
+                let (min_len, max_len, elem) = reg_decls
+                    .get(slot)
+                    .and_then(|d| *d)
+                    .ok_or(ExecError::InvalidOperandState(0))?;
+                let elem_bytes = elem.region_elem_bytes() as u64;
+                slice_checks.push(CAbiSliceCheck {
+                    desc_is_null: false,
+                    ptr: slice.as_ptr() as usize as u64,
+                    byte_len: slice.len() as u64,
+                    elem_bytes,
+                    min_len,
+                    max_len,
+                });
+                bound_buf_args.push((arg_idx, slot, true));
+            }
+            (
+                ExportParamKind::CallerBufRo | ExportParamKind::CallerBufMut,
+                Tier0ExportArg::RawBuf {
+                    desc_is_null,
+                    ptr,
+                    byte_len,
+                },
+            ) => {
+                let slot = usize::from(slot_u8);
+                let (min_len, max_len, elem) = reg_decls
+                    .get(slot)
+                    .and_then(|d| *d)
+                    .ok_or(ExecError::InvalidOperandState(0))?;
+                let elem_bytes = elem.region_elem_bytes() as u64;
+                slice_checks.push(CAbiSliceCheck {
+                    desc_is_null: *desc_is_null,
+                    ptr: *ptr,
+                    byte_len: *byte_len,
+                    elem_bytes,
+                    min_len,
+                    max_len,
+                });
+            }
+            _ => return Err(ExecError::InvalidOperandState(0)),
+        }
+    }
+
+    let abi_status = validate_c_abi_slice_bounds_and_non_overlap(&slice_checks);
+    if abi_status != RUL_ABI_OK {
+        return Ok(RulAbiResult {
+            status: abi_status,
+            reserved: 0,
+            bits: 0,
+        });
+    }
+
+    if args
+        .iter()
+        .any(|a| matches!(a, Tier0ExportArg::RawBuf { .. }))
+    {
+        return Err(ExecError::InvalidOperandState(0));
+    }
+
+    let (mut regions, _out_slot) = init_tier0_regions(program, &[])?;
+    for &(arg_idx, slot, _is_mut) in &bound_buf_args {
+        let Some(region) = regions.get_mut(slot).and_then(Option::as_mut) else {
+            return Err(ExecError::RegionAllocationFailed {
+                slot: u32::try_from(slot).unwrap_or(0),
+            });
+        };
+        let slot_u32 = u32::try_from(slot).unwrap_or(0);
+        match args.get(arg_idx) {
+            Some(Tier0ExportArg::BufRo(slice)) => {
+                install_caller_bytes_into_region(region, slice, slot_u32)?;
+            }
+            Some(Tier0ExportArg::BufMut(slice)) => {
+                install_caller_bytes_into_region(region, slice, slot_u32)?;
+            }
+            _ => return Err(ExecError::InvalidOperandState(0)),
+        }
+    }
+
+    let io_env = Tier0IoEnv::default();
+    let fd_table = Arc::new(Tier0FdTable::new(&io_env, false));
     let shared_runtime = Arc::new(Tier0SharedRuntime::from_program(
         program,
-        Arc::clone(fd_table),
+        Arc::clone(&fd_table),
     ));
+    let compiled = compile_tier0_funcs(program, &[])?;
+
+    let outcome = match run_tier0_func_thread(
+        &compiled,
+        &shared_runtime,
+        usize::from(exp.func_id),
+        scalar_args,
+        scalar_count,
+        &mut regions,
+        0,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            for &(arg_idx, slot, is_mut) in &bound_buf_args {
+                if is_mut {
+                    if let (Some(region), Some(Tier0ExportArg::BufMut(dst))) = (
+                        regions.get(slot).and_then(Option::as_ref),
+                        args.get_mut(arg_idx),
+                    ) {
+                        write_back_region_to_caller_bytes(region, dst);
+                    }
+                }
+            }
+            if let Some(trap_code) = map_exec_error_to_trap_status(&e) {
+                return Ok(RulAbiResult {
+                    status: trap_code,
+                    reserved: 0,
+                    bits: 0,
+                });
+            }
+            return Err(e);
+        }
+    };
+
+    for &(arg_idx, slot, is_mut) in &bound_buf_args {
+        if is_mut {
+            if let (Some(region), Some(Tier0ExportArg::BufMut(dst))) = (
+                regions.get(slot).and_then(Option::as_ref),
+                args.get_mut(arg_idx),
+            ) {
+                write_back_region_to_caller_bytes(region, dst);
+            }
+        }
+    }
+
+    match outcome {
+        Tier0ThreadOutcome::Returned(val, _inter) => {
+            let bits = match (exp.ret, val) {
+                (ExportRetKind::Void, _) => 0u64,
+                (ExportRetKind::I64, EvalValue::ScalarI64(v)) => {
+                    #[expect(
+                        clippy::cast_sign_loss,
+                        reason = "exact two's-complement 64-bit ABI return bit pattern"
+                    )]
+                    {
+                        v as u64
+                    }
+                }
+                (ExportRetKind::F64, EvalValue::Scalar(v)) => v.to_bits(),
+                _ => return Err(ExecError::InvalidOperandState(0)),
+            };
+            Ok(RulAbiResult {
+                status: RUL_ABI_OK,
+                reserved: 0,
+                bits,
+            })
+        }
+        Tier0ThreadOutcome::EarlyExit(_) => Err(ExecError::InvalidOperandState(0)),
+        Tier0ThreadOutcome::Terminated => match shared_runtime.get_termination() {
+            Some(Tier0Termination::Trap(e)) => {
+                if let Some(trap_code) = map_exec_error_to_trap_status(&e) {
+                    Ok(RulAbiResult {
+                        status: trap_code,
+                        reserved: 0,
+                        bits: 0,
+                    })
+                } else {
+                    Err(e)
+                }
+            }
+            _ => Err(ExecError::InvalidOperandState(0)),
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "compiles function table metadata and structured jump targets in a single linear pass"
+)]
+fn compile_tier0_funcs(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+) -> Result<Arc<Tier0CompiledFuncs>, ExecError> {
     let Tier0ConstTables {
         const_segs,
         br_tables,
@@ -5403,11 +5832,8 @@ fn eval_functions_tier0<'a>(
         func_columnar_slots.push(col_slots);
     }
 
-    let entry_id = func_count
-        .checked_sub(1)
-        .ok_or(ExecError::InvalidOperandState(0))?;
     let owned_inputs: Vec<Vec<f64>> = inputs.iter().map(|s| s.to_vec()).collect();
-    let compiled = Arc::new(Tier0CompiledFuncs {
+    Ok(Arc::new(Tier0CompiledFuncs {
         program: program.clone(),
         inputs: owned_inputs,
         const_segs,
@@ -5419,7 +5845,27 @@ fn eval_functions_tier0<'a>(
         br_table_targets,
         funcs,
         func_columnar_slots,
-    });
+    }))
+}
+
+fn eval_functions_tier0<'a>(
+    program: &RulProgram,
+    inputs: &[&'a [f64]],
+    input_bytes: &[u8],
+    fd_table: &Arc<Tier0FdTable>,
+) -> Result<StructuredTier0WithIoOutput<'a>, ExecError> {
+    let (mut regions, output_region_slot) = init_tier0_regions(program, input_bytes)?;
+    let shared_runtime = Arc::new(Tier0SharedRuntime::from_program(
+        program,
+        Arc::clone(fd_table),
+    ));
+    let n = program.nodes.len();
+    let compiled = compile_tier0_funcs(program, inputs)?;
+    let entry_id = compiled
+        .funcs
+        .len()
+        .checked_sub(1)
+        .ok_or(ExecError::InvalidOperandState(0))?;
 
     let outcome = match run_tier0_func_thread(
         &compiled,
@@ -5573,10 +6019,42 @@ fn run_tier0_func_thread(
     }
 
     let init_args = [
-        EvalValue::ScalarI64(entry_args[0]),
-        EvalValue::ScalarI64(entry_args[1]),
-        EvalValue::ScalarI64(entry_args[2]),
-        EvalValue::ScalarI64(entry_args[3]),
+        if entry_arity > 0 && entry_meta.sig.params[0] == ElemType::F64 {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "exact bit-for-bit IEEE-754 f64 parameter reinterpretation"
+            )]
+            EvalValue::Scalar(f64::from_bits(entry_args[0] as u64))
+        } else {
+            EvalValue::ScalarI64(entry_args[0])
+        },
+        if entry_arity > 1 && entry_meta.sig.params[1] == ElemType::F64 {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "exact bit-for-bit IEEE-754 f64 parameter reinterpretation"
+            )]
+            EvalValue::Scalar(f64::from_bits(entry_args[1] as u64))
+        } else {
+            EvalValue::ScalarI64(entry_args[1])
+        },
+        if entry_arity > 2 && entry_meta.sig.params[2] == ElemType::F64 {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "exact bit-for-bit IEEE-754 f64 parameter reinterpretation"
+            )]
+            EvalValue::Scalar(f64::from_bits(entry_args[2] as u64))
+        } else {
+            EvalValue::ScalarI64(entry_args[2])
+        },
+        if entry_arity > 3 && entry_meta.sig.params[3] == ElemType::F64 {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "exact bit-for-bit IEEE-754 f64 parameter reinterpretation"
+            )]
+            EvalValue::Scalar(f64::from_bits(entry_args[3] as u64))
+        } else {
+            EvalValue::ScalarI64(entry_args[3])
+        },
     ];
     push_frame(
         entry_meta,
@@ -6002,6 +6480,9 @@ fn run_tier0_func_thread(
                         .get_mut(slot_idx)
                         .and_then(Option::as_mut)
                         .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_a })?;
+                    if region.pinned {
+                        return Err(ExecError::RegionAllocationFailed { slot: frame.in_a });
+                    }
                     let Ok(new_len) = usize::try_from(len_i64) else {
                         return Err(ExecError::RegionAllocationFailed { slot: frame.in_a });
                     };
@@ -6025,6 +6506,9 @@ fn run_tier0_func_thread(
                         .get_mut(slot_idx)
                         .and_then(Option::as_mut)
                         .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_a })?;
+                    if region.pinned {
+                        return Err(ExecError::RegionAllocationFailed { slot: frame.in_a });
+                    }
                     let Ok(add_len) = usize::try_from(add_i64) else {
                         return Err(ExecError::RegionAllocationFailed { slot: frame.in_a });
                     };
@@ -6191,6 +6675,9 @@ fn run_tier0_func_thread(
                         .get_mut(slot_idx)
                         .and_then(Option::as_mut)
                         .ok_or(ExecError::RegionAllocationFailed { slot: frame.in_a })?;
+                    if region.pinned {
+                        return Err(ExecError::RegionAllocationFailed { slot: frame.in_a });
+                    }
                     region.storage.free_storage();
                     act.pc += 1;
                     FuncStepAction::Continue

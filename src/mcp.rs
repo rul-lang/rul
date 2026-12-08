@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::aot::{
-    compile_rl_to_executable, compile_rl_to_executable_for_target, run_compiled_executable_with_io,
+    compile_rl_to_executable, compile_rl_to_executable_for_target,
+    compile_shared_lib_elf64_for_target, generate_c_header, run_compiled_executable_with_io,
     AotError, AotTarget,
 };
 use crate::bytecode::{
@@ -31,7 +32,7 @@ use crate::engine::{
     execute_tier2_with_zonemap, format_trace_table, trace_program, ArenaZoneMap, RuntimeValue,
     Tier0IoEnv,
 };
-use crate::linker::{link_modules, LinkError, LinkOptions, LinkReport};
+use crate::linker::{link_modules, link_shared_modules, LinkError, LinkOptions, LinkReport};
 use crate::mcp_catalog::{
     get_prompt_json, prompts_list_json, query_isa_reference, read_resource,
     resource_templates_list_json, resources_list_json, stdlib_module_source,
@@ -292,6 +293,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             let format = McpOutputFormat::parse(format_raw.as_deref(), McpOutputFormat::Json)?;
             let include_linked_rls = extract_json_bool_field(args_slice, "include_linked_rls")?;
             let output_rl_path = extract_json_string_field(args_slice, "output_rl_path");
+            let shared = extract_json_bool_field(args_slice, "shared")?.unwrap_or(false);
             tool_link_modules(
                 &modules,
                 &stdlib,
@@ -300,6 +302,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
                 format,
                 include_linked_rls,
                 output_rl_path.as_deref(),
+                shared,
             )
         }
         "rul_decompile_and_inspect" => {
@@ -346,13 +349,27 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
         }
         "rul_compile_standalone" => {
             let program = load_mcp_program_input(args_slice)?;
-            let out_path = extract_json_string_field(args_slice, "output_path")
-                .unwrap_or_else(|| "/tmp/rul_mcp_standalone.elf".to_string());
+            let shared = extract_json_bool_field(args_slice, "shared")?.unwrap_or(false);
+            let header_path = extract_json_string_field(args_slice, "header_path");
+            let out_path =
+                extract_json_string_field(args_slice, "output_path").unwrap_or_else(|| {
+                    if shared {
+                        "/tmp/librul_mcp_shared.so".to_string()
+                    } else {
+                        "/tmp/rul_mcp_standalone.elf".to_string()
+                    }
+                });
             let target = match extract_json_string_field(args_slice, "target") {
                 Some(raw) => AotTarget::parse(&raw)?,
                 None => AotTarget::host(),
             };
-            tool_compile_standalone(&program, Path::new(&out_path), target)
+            tool_compile_standalone(
+                &program,
+                Path::new(&out_path),
+                target,
+                shared,
+                header_path.as_deref().map(Path::new),
+            )
         }
         "rul_trace" => {
             let program = load_mcp_program_input(args_slice)?;
@@ -618,6 +635,10 @@ fn format_link_ok_json(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct MCP tool parameter mapping for rul_link_modules"
+)]
 fn tool_link_modules(
     user_modules: &[String],
     stdlib_names: &[String],
@@ -626,7 +647,15 @@ fn tool_link_modules(
     format: McpOutputFormat,
     include_linked_rls: Option<bool>,
     output_rl_path: Option<&str>,
+    shared: bool,
 ) -> Result<String, String> {
+    if shared && entry_export.is_some() {
+        let msg = "Arguments 'shared: true' and 'entry' are mutually exclusive in rul_link_modules";
+        return match format {
+            McpOutputFormat::Json => Err(format_mcp_link_err_json(None, msg, None)),
+            McpOutputFormat::Text => Err(msg.to_owned()),
+        };
+    }
     if user_modules.is_empty() {
         let msg = "Argument 'modules' must contain at least 1 .rls module source (1..=32)";
         return match format {
@@ -694,11 +723,16 @@ fn tool_link_modules(
         programs.push(prog);
     }
 
-    let options = LinkOptions {
-        entry_export,
-        capability_mask,
+    let link_res = if shared {
+        link_shared_modules(&programs, capability_mask)
+    } else {
+        let options = LinkOptions {
+            entry_export,
+            capability_mask,
+        };
+        link_modules(&programs, &options)
     };
-    let report = match link_modules(&programs, &options) {
+    let report = match link_res {
         Ok(r) => r,
         Err(link_err) => {
             let sdiag = diagnose_link_error_with_modules(&programs, &link_err);
@@ -1574,7 +1608,62 @@ fn tool_compile_standalone(
     program: &RulProgram,
     output_path: &Path,
     target: AotTarget,
+    shared: bool,
+    header_path: Option<&Path>,
 ) -> Result<String, String> {
+    if header_path.is_some() && !shared {
+        return Err(
+            "Argument 'header_path' requires 'shared: true' in rul_compile_standalone".to_owned(),
+        );
+    }
+    if shared {
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let report = compile_shared_lib_elf64_for_target(program, output_path, target).map_err(
+            |e| match e {
+                AotError::VerificationFailed(diag) => format_verify_error_text(program, &diag),
+                other => format!("AOT_COMPILE_ERROR: {other:?}"),
+            },
+        )?;
+        let mut header_bytes = 0usize;
+        if let Some(h_path) = header_path {
+            if let Some(parent) = h_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+                }
+            }
+            let header_src = generate_c_header(program).map_err(|e| match e {
+                AotError::VerificationFailed(diag) => format_verify_error_text(program, &diag),
+                other => format!("HEADER_GEN_ERROR: {other:?}"),
+            })?;
+            header_bytes = header_src.len();
+            std::fs::write(h_path, header_src.as_bytes())
+                .map_err(|e| format!("Failed to write C header {}: {e}", h_path.display()))?;
+        }
+        let export_count = program.decode_export_meta().map_or(0, |m| m.exports.len());
+        let mut out = String::with_capacity(320);
+        let _ = writeln!(out, "STATUS: AOT_ELF64_SHARED_COMPILED");
+        let _ = writeln!(out, "TARGET: {}", report.target);
+        let _ = writeln!(out, "LIBRARY_PATH: {}", output_path.display());
+        if let Some(h_path) = header_path {
+            let _ = writeln!(out, "HEADER_PATH: {}", h_path.display());
+            let _ = writeln!(out, "HEADER_BYTES: {header_bytes}");
+        }
+        let _ = writeln!(out, "EXPORTS: {export_count}");
+        let _ = writeln!(out, "ELF_BYTES: {}", report.elf_bytes);
+        let _ = writeln!(out, "MACHINE_CODE_BYTES: {}", report.machine_code_bytes);
+        let _ = writeln!(out, "SIMD_VECTORIZED: {}", report.simd_vectorized);
+        let _ = writeln!(out, "VERIFY_NS: {}", report.verify_ns);
+        let _ = writeln!(out, "CODEGEN_NS: {}", report.codegen_ns);
+        let _ = writeln!(out, "TOTAL_COMPILE_NS: {}", report.total_compile_ns);
+        return Ok(out);
+    }
+
     let report =
         compile_rl_to_executable_for_target(program, output_path, target).map_err(|e| match e {
             AotError::VerificationFailed(diag) => format_verify_error_text(program, &diag),
@@ -1627,11 +1716,11 @@ fn tools_list_json() -> &'static str {
         r#"{"name":"rul_isa_reference","description":"Read the embedded Rul v1.0 105-opcode ISA Reference Card, filter by topic (including aliases overview/quickstart/intro/summary/all -> isa_card) or case-insensitive opcode name, or inspect any built-in stdlib module (vec, string, hashmap, io, http, sqlite) with ready-to-paste caller import templates and optional verbatim .rls source.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["isa_card","headers","columnar","structured","ownership_dispatch","syscalls_net","tasks_ffi","linking","diagnostics","stdlib_catalog","examples","overview","quickstart","intro","summary","all"],"description":"Optional reference section (defaults to 'isa_card'; aliases 'overview', 'quickstart', 'intro', 'summary', 'all' resolve to 'isa_card')"},"opcode":{"type":"string","description":"Optional case-insensitive Rul opcode filter (e.g. 'ArenaMutate', 'FfiCall', 'ChanBindEventfd')"},"stdlib_module":{"type":"string","enum":["vec","string","hashmap","io","http","sqlite"],"description":"Optional built-in stdlib module to inspect"},"include_source":{"type":"boolean","description":"When true with stdlib_module, includes the full verbatim embedded .rls source (default false)"}}}},"#,
         r#"{"name":"rul_assemble_and_verify","description":"Assemble flat symbolic .rls IR into a 128-bit .rl binary program and run the O(N) linear verifier (< 0.1 ms). Supports optional 'mode' ('executable' | 'module') and 'format' ('text' | 'json').","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"mode":{"type":"string","enum":["executable","module"],"description":"Optional verification mode: 'executable' (default) or 'module' for linkable libraries"},"format":{"type":"string","enum":["text","json"],"description":"Optional output format: 'text' (default) or 'json' for structured diagnostics"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_diagnose_and_repair_hint","description":"Assemble and statically verify a .rls program or library module and return a deterministic JSON diagnostic with stable RUL-E* code, expected/actual context, actionable repair_hint, and concrete .rls example_fix.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"mode":{"type":"string","enum":["executable","module"],"description":"Optional verification mode: 'executable' (default) or 'module'"}},"required":["rls_source"]}},"#,
-        r#"{"name":"rul_link_modules","description":"Verify and deterministically link 1..=32 .rls modules in memory (with optional embedded stdlib modules prepended automatically) under zero-escalation capability enforcement, returning verified JSON/text summaries, optional lossless linked_rls, and optional .rl output file.","inputSchema":{"type":"object","properties":{"modules":{"type":"array","items":{"type":"string"},"description":"Array of 1..=32 .rls module source strings ordered library-first, entry-last"},"stdlib":{"type":"array","items":{"type":"string","enum":["vec","string","hashmap","io","http","sqlite"]},"description":"Optional built-in stdlib module names assembled from embedded sources and prepended before modules"},"entry":{"type":"string","description":"Optional exported 0-arity entry function symbol name"},"cap":{"type":"string","description":"Optional symbolic or hex capability ceiling (e.g. '0x0', 'STDIO|DIVERGE')"},"format":{"type":"string","enum":["json","text"],"description":"Optional output format: 'json' (default) or 'text'"},"include_linked_rls":{"type":"boolean","description":"Include lossless decompiled linked_rls (defaults to true when node_count <= 4096, false above 4096)"},"output_rl_path":{"type":"string","description":"Optional filesystem path to write the verified .rl binary"}},"required":["modules"]}},"#,
+        r#"{"name":"rul_link_modules","description":"Verify and deterministically link 1..=32 .rls modules in memory (with optional embedded stdlib modules prepended automatically) under zero-escalation capability enforcement, supporting both standalone executables and Section 5d RLFX shared libraries (shared: true), returning verified JSON/text summaries, optional lossless linked_rls, and optional .rl output file.","inputSchema":{"type":"object","properties":{"modules":{"type":"array","items":{"type":"string"},"description":"Array of 1..=32 .rls module source strings ordered library-first, entry-last"},"stdlib":{"type":"array","items":{"type":"string","enum":["vec","string","hashmap","io","http","sqlite"]},"description":"Optional built-in stdlib module names assembled from embedded sources and prepended before modules"},"entry":{"type":"string","description":"Optional exported 0-arity entry function symbol name (mutually exclusive with shared: true)"},"shared":{"type":"boolean","description":"When true, links a Section 5d RLFX v1 C-ABI shared library via link_shared_modules without requiring a 0-arity entry function"},"cap":{"type":"string","description":"Optional symbolic or hex capability ceiling (e.g. '0x0', 'STDIO|DIVERGE')"},"format":{"type":"string","enum":["json","text"],"description":"Optional output format: 'json' (default) or 'text'"},"include_linked_rls":{"type":"boolean","description":"Include lossless decompiled linked_rls (defaults to true when node_count <= 4096, false above 4096)"},"output_rl_path":{"type":"string","description":"Optional filesystem path to write the verified .rl binary"}},"required":["modules"]}},"#,
         r#"{"name":"rul_decompile_and_inspect","description":"Decode, verify, and losslessly decompile (.rls) or disassemble (128-bit NodeFrame table) a .rl binary (from rl_hex <= 512 KiB or rl_path) or .rls source, mapping malformed .rl bytes through RUL-E001..RUL-E013 diagnostics.","inputSchema":{"type":"object","properties":{"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rl_path and rls_source)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rl_hex and rls_source)"},"rls_source":{"type":"string","description":"Flat symbolic .rls source (mutually exclusive with rl_hex and rl_path)"},"mode":{"type":"string","enum":["decompile","inspect"],"description":"Output mode: 'decompile' (default, lossless .rls) or 'inspect' (128-bit NodeFrame disassembly)"},"verify_mode":{"type":"string","enum":["executable","module"],"description":"Verification mode: 'executable' (default) or 'module'"},"format":{"type":"string","enum":["text","json"],"description":"Output format: 'text' (default) or 'json'"}}}},"#,
         r#"{"name":"rul_test_differential","description":"Run differential execution comparing Tier 0 Interpreter vs native ELF64 AOT (for structured programs, supporting custom stdin_utf8, stdin_hex <= 256 KiB, and args <= 64 while forbidding CAP_FS_WRITE|CAP_NET|CAP_CLOCK|CAP_FFI) or Tier 0/1/2 on generated SYNTHETIC sample arenas (for columnar pipelines). Accepts exactly one of rls_source, rl_path (e.g. output_rl_path from rul_link_modules), or rl_hex (<= 512 KiB).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for synthetic columnar sample arenas"},"stdin_utf8":{"type":"string","description":"Optional UTF-8 stdin payload (<= 256 KiB; mutually exclusive with stdin_hex)"},"stdin_hex":{"type":"string","description":"Optional even-length hex stdin payload (decoded <= 256 KiB; mutually exclusive with stdin_utf8)"},"args":{"type":"array","items":{"type":"string"},"description":"Optional array of <= 64 user CLI arguments (<= 64 KiB total)"}}}},"#,
         r#"{"name":"rul_autotune_schedule","description":"Sweep ScheduleHint policies (AutoL1Tile, SimdStream, MultiCore) on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), pick the highest hardware reward score, and return the tuned .rls program. Accepts exactly one of rls_source, rl_path, or rl_hex (<= 512 KiB).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for autotuning"}}}},"#,
-        r#"{"name":"rul_compile_standalone","description":"Compile a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) directly into a zero-runtime standalone Linux ELF64 native executable (x86_64 or aarch64) in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"output_path":{"type":"string","description":"Output filesystem path for the standalone ELF64 binary"},"target":{"type":"string","enum":["x86_64","aarch64"],"description":"Optional target architecture ('x86_64' | 'amd64' | 'aarch64' | 'arm64'; defaults to host CPU)"}}}},"#,
+        r#"{"name":"rul_compile_standalone","description":"Compile a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) directly into a zero-runtime standalone Linux ELF64 native executable or position-independent ET_DYN C-ABI shared library (.so with optional C header when shared: true) for x86_64 or aarch64 in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"output_path":{"type":"string","description":"Output filesystem path for the standalone ELF64 binary or shared library (.so)"},"shared":{"type":"boolean","description":"When true, emits a position-independent ET_DYN shared library (.so) exporting Section 5d RLFX v1 symbols"},"header_path":{"type":"string","description":"Optional output path for the generated C99/C++ header (.h); requires shared: true"},"target":{"type":"string","enum":["x86_64","aarch64"],"description":"Optional target architecture ('x86_64' | 'amd64' | 'aarch64' | 'arm64'; defaults to host CPU)"}}}},"#,
         r#"{"name":"rul_trace","description":"Execute a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) in White-Box Trace mode on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), returning deterministic per-node statistics (min, max, sum/trues, NaN/Inf count, sample values) for every SSA node.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for sample arenas"}}}},"#,
         r#"{"name":"rul_cas_intrinsics","description":"List content-addressed 64-bit verified intrinsics (I64 Sort, HashJoin, GroupBy, U8 SIMD Scan) in rul-cas.","inputSchema":{"type":"object","properties":{}}}"#,
         r#"]}"#

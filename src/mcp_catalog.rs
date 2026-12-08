@@ -45,7 +45,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
 );
 
 /// Structured diagnostics & repair loop guide served by `rul://spec/diagnostics` and `rul_isa_reference`.
-pub const DIAGNOSTICS_GUIDE_MD: &str = r#"# Rul (`RUL-E001`..=`RUL-E088`) Structured Diagnostics & Repair Loop
+pub const DIAGNOSTICS_GUIDE_MD: &str = r#"# Rul (`RUL-E001`..=`RUL-E092`) Structured Diagnostics & Repair Loop
 
 Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$ verification, and multi-module linking emits a deterministic `StructuredDiagnostic` JSON object:
 
@@ -71,6 +71,7 @@ Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$
 - **`RUL-E014`..=`RUL-E018` (`stage: "assemble"`)**: Flat `.rls` syntax, directive, symbol, or operand assembly errors (`LineParse`, `EmptyProgram`, `Symbol(TranspileError)`). Surfaced by `rul_diagnose_and_repair_hint`, `rul_assemble_and_verify`, `rul_link_modules`, and all execution/compile tools.
 - **`RUL-E019`..=`RUL-E064` (`stage: "verify"`)**: Single-pass $O(N)$ verifier errors covering SSA order, types/shapes, linear `AffineToken` versions, `CapabilityMask` sandboxing (`RUL-E033`), `LoopBound` (`RUL-E038`), `FuncSig` (`RUL-E041..E042`), region typestate/leases (`RUL-E046..E050`), `ConstData`/`BrTable`/`CallIndirect` (`RUL-E051..E054`), syscalls/channels/tasks (`RUL-E055..E061`), and `CAP_FFI` `FfiBuf`/`FfiCall` aliasing & lease checks (`RUL-E062..E064`).
 - **`RUL-E065`..=`RUL-E088` (`stage: "link"`)**: Verified module linker errors (`EmptyInput`, `ModuleVerifyFailed` `RUL-E066` wrapping inner `RUL-E019..E064`, `ConflictingFfiImport` `RUL-E069`, `CapabilityEscalation` `RUL-E072`, `DuplicateExport` `RUL-E073`, `UnresolvedSymbol` `RUL-E074`, `UnknownEntryExport` `RUL-E075`, `InvalidEntryFunction` `RUL-E076`, `FuncSigMismatch` `RUL-E077`, `FuncRegionEffectMismatch` `RUL-E078`, `RegionDeclMismatch` `RUL-E079`, `ChanDeclMismatch` `RUL-E080`, `ConflictingIoRegion` `RUL-E083`, `ProofIndexOverflow` `RUL-E085`, `CycleWithoutDiverge` `RUL-E086`, `LinkedVerifyFailed` `RUL-E088`).
+- **`RUL-E089`..=`RUL-E092` (`v1.1` Section 5d `RLFX` v1 C-ABI Exports)**: Binary `export_meta` format error (`RUL-E089`, `stage: "format"`), verifier C-ABI export contract mismatch (`RUL-E090`, `stage: "verify"`), linker malformed `export_meta` (`RUL-E091`, `stage: "link"`), and duplicate C-ABI export symbol across linked modules (`RUL-E092`, `stage: "link"`).
 
 ## Single-Turn AI Repair Loop
 

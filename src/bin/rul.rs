@@ -28,9 +28,9 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use rul::aot::{
-    compile_rl_to_executable_for_target, run_compiled_executable, run_compiled_executable_with_io,
-    run_compiled_scalar_executable, run_compiled_structured_executable, write_arena_data_file,
-    AotTarget,
+    compile_rl_to_executable_for_target, compile_shared_lib_elf64_for_target, generate_c_header,
+    run_compiled_executable, run_compiled_executable_with_io, run_compiled_scalar_executable,
+    run_compiled_structured_executable, write_arena_data_file, AotTarget,
 };
 use rul::bytecode::{
     ElemType, RulProgram, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE,
@@ -46,10 +46,12 @@ use rul::engine::{
     execute_tier0_with_io, execute_tier2_fused, format_trace_table, scalars_equivalent_f64,
     trace_program, RuntimeValue, Tier0IoEnv,
 };
-use rul::linker::{link_modules, LinkError, LinkOptions, LinkReport};
+use rul::linker::{link_modules, link_shared_modules, LinkError, LinkOptions, LinkReport};
 use rul::suite10::{load_rl_file, save_rl_file, SuiteError, MAX_RL_FILE_BYTES};
 use rul::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
-use rul::verifier::{verify_module, verify_program, StaticCostSummary, VerifiedSummary};
+use rul::verifier::{
+    verify_module, verify_program, verify_shared_library, StaticCostSummary, VerifiedSummary,
+};
 
 const RUL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -337,9 +339,10 @@ fn format_text_err_with_diag(message: &str, diagnostic: Option<&StructuredDiagno
     }
 }
 
-fn parse_check_args(args: &[String]) -> Result<(bool, bool, Option<&str>), String> {
+fn parse_check_args(args: &[String]) -> Result<(bool, bool, bool, Option<&str>), String> {
     let mut json_mode = false;
     let mut module_mode = false;
+    let mut shared_mode = false;
     let mut file_arg: Option<&str> = None;
     for raw in args {
         let a = raw.as_str();
@@ -347,6 +350,8 @@ fn parse_check_args(args: &[String]) -> Result<(bool, bool, Option<&str>), Strin
             json_mode = true;
         } else if a == "--module" {
             module_mode = true;
+        } else if a == "--shared" {
+            shared_mode = true;
         } else if a.starts_with('-') {
             return Err(format!("unknown flag `{a}` for `rul check`"));
         } else if file_arg.is_none() {
@@ -355,12 +360,15 @@ fn parse_check_args(args: &[String]) -> Result<(bool, bool, Option<&str>), Strin
             return Err(format!("unexpected extra argument `{a}` for `rul check`"));
         }
     }
-    Ok((json_mode, module_mode, file_arg))
+    if module_mode && shared_mode {
+        return Err("cannot combine `--module` and `--shared` for `rul check`".to_owned());
+    }
+    Ok((json_mode, module_mode, shared_mode, file_arg))
 }
 
 fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     let json_hint = args.iter().any(|a| a == "--json");
-    let (json_mode, module_mode, file_arg) = match parse_check_args(args) {
+    let (json_mode, module_mode, shared_mode, file_arg) = match parse_check_args(args) {
         Ok(parsed) => parsed,
         Err(e) => {
             if json_hint {
@@ -398,7 +406,9 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
             return Err(format_text_err_with_diag(&msg, diag.as_deref()));
         }
     };
-    let verify_res = if module_mode {
+    let verify_res = if shared_mode {
+        verify_shared_library(&prog)
+    } else if module_mode {
         verify_module(&prog)
     } else {
         verify_program(&prog)
@@ -433,7 +443,13 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
         );
     } else {
         let cost_inline = format_static_cost_inline(summary.static_cost);
-        let mode_suffix = if module_mode { " | Mode=module" } else { "" };
+        let mode_suffix = if shared_mode {
+            " | Mode=shared"
+        } else if module_mode {
+            " | Mode=module"
+        } else {
+            ""
+        };
         println!(
             "[RUL CHECK OK] {} | Nodes={} | FusionGroups={} | OutputShape={:?} | ZeroBoundsChecks={} | {cost_inline}{mode_suffix} | Time={elapsed_ns} ns",
             entry.display(),
@@ -492,6 +508,7 @@ fn parse_cap_flag(raw: &str) -> Result<u64, String> {
 
 struct ParsedLinkArgs {
     json_mode: bool,
+    shared_mode: bool,
     input_paths: Vec<PathBuf>,
     out_path: PathBuf,
     entry_export: Option<String>,
@@ -500,6 +517,7 @@ struct ParsedLinkArgs {
 
 fn parse_link_args(args: &[String]) -> Result<ParsedLinkArgs, String> {
     let mut json_mode = false;
+    let mut shared_mode = false;
     let mut input_paths: Vec<PathBuf> = Vec::new();
     let mut out_path: Option<PathBuf> = None;
     let mut entry_export: Option<String> = None;
@@ -513,6 +531,9 @@ fn parse_link_args(args: &[String]) -> Result<ParsedLinkArgs, String> {
         match tok {
             "--json" => {
                 json_mode = true;
+            }
+            "--shared" => {
+                shared_mode = true;
             }
             "-o" | "--output" => {
                 if out_path.is_some() {
@@ -554,19 +575,23 @@ fn parse_link_args(args: &[String]) -> Result<ParsedLinkArgs, String> {
         i += 1;
     }
 
+    if shared_mode && entry_export.is_some() {
+        return Err("cannot combine `--shared` and `--entry` for `rul link`".to_owned());
+    }
     if input_paths.is_empty() {
         return Err(
-            "usage: rul link [--json] <mod1> <mod2> ... -o <out.rl> [--entry <name>] [--cap <hex>]"
+            "usage: rul link [--json] [--shared] <mod1> <mod2> ... -o <out.rl> [--entry <name>] [--cap <hex>]"
                 .to_owned(),
         );
     }
     let out_file = out_path.ok_or_else(|| {
-        "missing required `-o <out.rl>` output path (usage: rul link [--json] <mod1> <mod2> ... -o <out.rl> [--entry <name>] [--cap <hex>])"
+        "missing required `-o <out.rl>` output path (usage: rul link [--json] [--shared] <mod1> <mod2> ... -o <out.rl> [--entry <name>] [--cap <hex>])"
             .to_owned()
     })?;
 
     Ok(ParsedLinkArgs {
         json_mode,
+        shared_mode,
         input_paths,
         out_path: out_file,
         entry_export,
@@ -579,12 +604,14 @@ fn link_error_module_index(err: &LinkError) -> Option<usize> {
         LinkError::ModuleVerifyFailed { module_index, .. }
         | LinkError::InvalidLinkMetadata { module_index, .. }
         | LinkError::InvalidFfiMetadata { module_index, .. }
+        | LinkError::InvalidExportMetadata { module_index, .. }
         | LinkError::UnsupportedColumnarModule { module_index }
         | LinkError::UnsupportedNonFunctionModule { module_index }
         | LinkError::CapabilityEscalation { module_index, .. }
         | LinkError::UnresolvedSymbol { module_index, .. } => Some(*module_index),
         LinkError::DuplicateExport { second_module, .. }
-        | LinkError::ConflictingFfiImport { second_module, .. } => Some(*second_module),
+        | LinkError::ConflictingFfiImport { second_module, .. }
+        | LinkError::DuplicateCExport { second_module, .. } => Some(*second_module),
         LinkError::FuncSigMismatch {
             importer_module, ..
         }
@@ -639,11 +666,16 @@ fn cmd_link(args: &[String]) -> Result<ExitCode, String> {
         }
     }
 
-    let options = LinkOptions {
-        entry_export: parsed.entry_export,
-        capability_mask: parsed.capability_mask,
+    let link_res = if parsed.shared_mode {
+        link_shared_modules(&modules, parsed.capability_mask)
+    } else {
+        let options = LinkOptions {
+            entry_export: parsed.entry_export,
+            capability_mask: parsed.capability_mask,
+        };
+        link_modules(&modules, &options)
     };
-    let report = match link_modules(&modules, &options) {
+    let report = match link_res {
         Ok(r) => r,
         Err(link_err) => {
             let msg = link_err.to_string();
@@ -716,9 +748,20 @@ fn cmd_link(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn parse_build_args(args: &[String]) -> Result<(Option<&str>, AotTarget), String> {
+struct ParsedBuildArgs<'a> {
+    file_arg: Option<&'a str>,
+    target: AotTarget,
+    shared: bool,
+    header_path: Option<PathBuf>,
+    output_path: Option<PathBuf>,
+}
+
+fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
     let mut file_arg: Option<&str> = None;
     let mut target = AotTarget::host();
+    let mut shared = false;
+    let mut header_path: Option<PathBuf> = None;
+    let mut output_path: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         let Some(arg) = args.get(i).map(String::as_str) else {
@@ -733,37 +776,154 @@ fn parse_build_args(args: &[String]) -> Result<(Option<&str>, AotTarget), String
         } else if let Some(val) = arg.strip_prefix("--target=") {
             target = AotTarget::parse(val)?;
             i += 1;
+        } else if arg == "--shared" {
+            shared = true;
+            i += 1;
+        } else if arg == "--header" {
+            let val = args
+                .get(i + 1)
+                .map(String::as_str)
+                .ok_or_else(|| "missing path after `--header` (expected `<out.h>`)".to_owned())?;
+            header_path = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--header=") {
+            header_path = Some(PathBuf::from(val));
+            i += 1;
+        } else if arg == "-o" || arg == "--output" {
+            let val = args
+                .get(i + 1)
+                .map(String::as_str)
+                .ok_or_else(|| "missing path after `-o` / `--output`".to_owned())?;
+            output_path = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(val) = arg
+            .strip_prefix("-o=")
+            .or_else(|| arg.strip_prefix("--output="))
+        {
+            output_path = Some(PathBuf::from(val));
+            i += 1;
         } else if arg.starts_with('-') {
             return Err(format!(
-                "unknown flag `{arg}` for `rul build` (supported: `--target x86_64|aarch64`)"
+                "unknown flag `{arg}` for `rul build` (supported: `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64`)"
             ));
         } else if file_arg.is_none() {
             file_arg = Some(arg);
             i += 1;
         } else {
             return Err(format!(
-                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--target x86_64|aarch64] [file]`)"
+                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--shared] [--header <path.h>] [-o <out>] [--target x86_64|aarch64] [file]`)"
             ));
         }
     }
-    Ok((file_arg, target))
+    if header_path.is_some() && !shared {
+        return Err("`--header <path.h>` requires `--shared` for `rul build`".to_owned());
+    }
+    Ok(ParsedBuildArgs {
+        file_arg,
+        target,
+        shared,
+        header_path,
+        output_path,
+    })
 }
 
 fn cmd_build(args: &[String]) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
-    let (file_arg, target) = parse_build_args(args)?;
-    build_program_for_target(file_arg, target, false)
+    let parsed = parse_build_args(args)?;
+    if parsed.shared {
+        build_shared_library_for_target(
+            parsed.file_arg,
+            parsed.target,
+            parsed.output_path,
+            parsed.header_path,
+        )
+    } else {
+        build_program_for_target_with_out(parsed.file_arg, parsed.target, parsed.output_path, false)
+    }
+}
+
+fn build_shared_library_for_target(
+    arg: Option<&str>,
+    target: AotTarget,
+    output_path: Option<PathBuf>,
+    header_path: Option<PathBuf>,
+) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
+    let entry = resolve_entry_path(arg)?;
+    let t0 = Instant::now();
+    let prog = load_program(&entry)?;
+    let summary = verify_shared_library(&prog).map_err(|e| {
+        let sdiag = diagnose_verify_error(&prog, &e);
+        format_text_err_with_diag(&e.to_string(), Some(&sdiag))
+    })?;
+
+    let stem = entry
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("program");
+    let (rl_out, so_out) = if let Some(custom_so) = output_path {
+        if let Some(parent) = custom_so.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        (entry.clone(), custom_so)
+    } else {
+        let build_dir = PathBuf::from("build");
+        fs::create_dir_all(&build_dir).map_err(|e| format!("failed to create build/: {e}"))?;
+        let rl_path = build_dir.join(format!("{stem}.rl"));
+        let rl_str = rl_path
+            .to_str()
+            .ok_or_else(|| "invalid UTF-8 output path".to_owned())?;
+        let _ = save_rl_file(rl_str, &prog).map_err(|e| e.to_string())?;
+        (rl_path, build_dir.join(format!("lib{stem}.so")))
+    };
+
+    let aot_rep =
+        compile_shared_lib_elf64_for_target(&prog, &so_out, target).map_err(|e| e.to_string())?;
+
+    let header_note = if let Some(ref h_path) = header_path {
+        if let Some(parent) = h_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let header_src = generate_c_header(&prog).map_err(|e| e.to_string())?;
+        fs::write(h_path, header_src.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", h_path.display()))?;
+        format!(" + {} ({} B C header)", h_path.display(), header_src.len())
+    } else {
+        String::new()
+    };
+
+    let total_us = t0.elapsed().as_secs_f64() * 1e6;
+    let export_count = prog.decode_export_meta().map_or(0, |m| m.exports.len());
+    println!(
+        "[RUL BUILD SHARED OK] {} -> {} ({} B ELF64 ET_DYN {}, Exports={export_count}, SIMD={}, AVX2={}){header_note} | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+        entry.display(),
+        so_out.display(),
+        aot_rep.elf_bytes,
+        aot_rep.target,
+        aot_rep.simd_vectorized,
+        aot_rep.avx2_vectorized,
+        summary.node_count,
+        aot_rep.verify_ns,
+        aot_rep.codegen_ns
+    );
+    Ok((rl_out, so_out, prog, summary))
 }
 
 fn build_program(
     arg: Option<&str>,
     status_to_stderr: bool,
 ) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
-    build_program_for_target(arg, AotTarget::host(), status_to_stderr)
+    build_program_for_target_with_out(arg, AotTarget::host(), None, status_to_stderr)
 }
 
-fn build_program_for_target(
+fn build_program_for_target_with_out(
     arg: Option<&str>,
     target: AotTarget,
+    output_path: Option<PathBuf>,
     status_to_stderr: bool,
 ) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
     let entry = resolve_entry_path(arg)?;
@@ -775,15 +935,25 @@ fn build_program_for_target(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("program");
-    let build_dir = PathBuf::from("build");
-    fs::create_dir_all(&build_dir).map_err(|e| format!("failed to create build/: {e}"))?;
-
-    let rl_out = build_dir.join(format!("{stem}.rl"));
-    let exe_out = build_dir.join(stem);
-    let rl_out_str = rl_out
-        .to_str()
-        .ok_or_else(|| "invalid UTF-8 output path".to_owned())?;
-    let rl_bytes = save_rl_file(rl_out_str, &prog).map_err(|e| e.to_string())?;
+    let (rl_out, exe_out, rl_bytes) = if let Some(custom_exe) = output_path {
+        if let Some(parent) = custom_exe.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let rl_len = prog.to_rl_bytes().len();
+        (entry.clone(), custom_exe, rl_len)
+    } else {
+        let build_dir = PathBuf::from("build");
+        fs::create_dir_all(&build_dir).map_err(|e| format!("failed to create build/: {e}"))?;
+        let rl_path = build_dir.join(format!("{stem}.rl"));
+        let rl_str = rl_path
+            .to_str()
+            .ok_or_else(|| "invalid UTF-8 output path".to_owned())?;
+        let n = save_rl_file(rl_str, &prog).map_err(|e| e.to_string())?;
+        (rl_path, build_dir.join(stem), n)
+    };
     let aot_rep =
         compile_rl_to_executable_for_target(&prog, &exe_out, target).map_err(|e| e.to_string())?;
     let total_us = t0.elapsed().as_secs_f64() * 1e6;

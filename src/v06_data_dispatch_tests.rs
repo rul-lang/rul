@@ -156,6 +156,7 @@ fn test_v06_const_data_format_hash_cas_and_rls_roundtrip() -> Result<(), String>
         const_data: Vec::new(),
         link_meta: Vec::new(),
         ffi_meta: Vec::new(),
+        export_meta: Vec::new(),
     };
     assert_eq!(base_prog.compute_graph_hash(), legacy_v05_hash(&base_prog));
     let base_bytes = base_prog.to_rl_bytes();
@@ -288,6 +289,7 @@ fn test_v06_const_data_format_hash_cas_and_rls_roundtrip() -> Result<(), String>
         const_data: Vec::new(),
         link_meta: Vec::new(),
         ffi_meta: Vec::new(),
+        export_meta: Vec::new(),
     };
     let h_b = CasHash::from_program(&prog_b);
     let summary_a = verify_program(&prog_a).map_err(|e| format!("verify a: {e}"))?;
@@ -578,6 +580,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
         const_data: vec![0u8; 16],
         link_meta: Vec::new(),
         ffi_meta: Vec::new(),
+        export_meta: Vec::new(),
     };
     assert!(matches!(
         verify_program(&prog_overlap).map_err(|d| d.kind),
@@ -744,6 +747,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         const_data: vec![0u8; 12],
         link_meta: Vec::new(),
         ffi_meta: Vec::new(),
+        export_meta: Vec::new(),
     };
     assert!(matches!(
         verify_program(&prog_overlap_bt).map_err(|d| d.kind),
@@ -911,6 +915,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         const_data: big_const,
         link_meta: Vec::new(),
         ffi_meta: Vec::new(),
+        export_meta: Vec::new(),
     };
     assert_eq!(run_tier0_eq_aot_i64(&big_bt_prog, "br_table_4096")?, 12345);
 
@@ -1627,6 +1632,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         const_data,
         link_meta: Vec::new(),
         ffi_meta: Vec::new(),
+        export_meta: Vec::new(),
     };
     let t0 = Instant::now();
     let dos_summary = verify_program(&dos_prog).map_err(|e| format!("verify dos_prog: {e}"))?;

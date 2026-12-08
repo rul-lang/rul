@@ -22,28 +22,32 @@
 use std::time::Instant;
 
 use crate::aot::{
-    align_up_4096, analyze_columnar_program, sc_analyze_unit, sc_region_off, AotBrTable,
-    AotCallTable, AotChanDecl, AotColMeta, AotCompileReport, AotConstSeg, AotDispatchTables,
-    AotError, AotNodePhase, AotReduction, AotRegionDecl, AotTarget, ColumnarAnalysis, ScHome,
-    ScLocalHome, ScProgramFlags, ScUnitMeta, ScUnitScratch, AOT_EXIT_CAST_ERR,
-    AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
-    AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW, ELF_BASE_VADDR,
-    ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT, MATH_CONST_TABLE,
-    MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3, MATH_EXP_C4, MATH_EXP_C5,
-    MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9, MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO,
-    MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1, MATH_LG2, MATH_LG3, MATH_LG4,
-    MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO, MATH_LOG2_E, MATH_MANT_MASK,
-    MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF, MATH_TWO52_BITS, MATH_TWO52_PLUS_1022,
-    MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO, SC_INIT_RSP_OFF, SC_R15_SAVE_OFF,
-    SC_SCRATCH_IO_OFF,
+    align_up_4096, analyze_columnar_program, append_shared_lib_section_headers, build_sysv_dt_hash,
+    sc_analyze_unit, sc_region_off, AotBrTable, AotCallTable, AotChanDecl, AotColMeta,
+    AotCompileReport, AotConstSeg, AotDispatchTables, AotError, AotNodePhase, AotReduction,
+    AotRegionDecl, AotTarget, ColumnarAnalysis, ScHome, ScLocalHome, ScProgramFlags, ScUnitMeta,
+    ScUnitScratch, AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB,
+    AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW,
+    ELF_BASE_VADDR, ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT,
+    MATH_CONST_TABLE, MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3,
+    MATH_EXP_C4, MATH_EXP_C5, MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9,
+    MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO, MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1,
+    MATH_LG2, MATH_LG3, MATH_LG4, MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO,
+    MATH_LOG2_E, MATH_MANT_MASK, MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF,
+    MATH_TWO52_BITS, MATH_TWO52_PLUS_1022, MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO,
+    SC_CALLER_PINNED_MASK_OFF, SC_INIT_RSP_OFF, SC_LANDING_IP_OFF, SC_LANDING_SP_OFF,
+    SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_SCRATCH_IO_OFF, SC_SHARED_ZERO_ARGC_OFF,
+    SC_STACK_BASE_OFF,
 };
 use crate::bytecode::{
     chan_block_bytes, columnar_func_frame_units, func_frame_units, ChanDeclInfo, ChanKind,
-    ElemType, FfiBufMode, FfiImport, FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, NodeFrame,
-    Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS,
-    ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
-    ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
-    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
+    ElemType, ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode, FfiImport,
+    FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, NodeFrame, Opcode, ProofEntry,
+    ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
+    ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
+    CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, MAX_CALL_DEPTH,
+    MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
+    RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS, RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP,
     SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC,
     SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
 };
@@ -223,12 +227,14 @@ const CC_LE: u8 = 0xD; // signed <=
 
 struct Arm64Asm {
     code: Vec<u8>,
+    shared_lib_trap: bool,
 }
 
 impl Arm64Asm {
     fn with_capacity(cap: usize) -> Self {
         Self {
             code: Vec::with_capacity(cap),
+            shared_lib_trap: false,
         }
     }
 
@@ -1714,12 +1720,18 @@ impl Arm64Asm {
 
     // ---- Linux AArch64 Syscall Snippets ----
 
-    /// Emits `SYS_exit_group(status)` (3 instructions = 12 bytes).
+    /// Emits `SYS_exit_group(status)` in standalone mode or a 12-byte indirect jump to
+    /// `[x28 + SC_LANDING_IP_OFF]` in shared-library mode (exact 3 instructions = 12 bytes).
     #[inline]
     fn sys_exit_group(&mut self, status: u32) {
         self.movz(X0, status as u16, 0);
-        self.movz(X8, SYS_EXIT_GROUP as u16, 0);
-        self.svc0();
+        if self.shared_lib_trap {
+            self.ldr_x_uoff(X16, X28_META, SC_LANDING_IP_OFF as u32);
+            self.br(X16);
+        } else {
+            self.movz(X8, SYS_EXIT_GROUP as u16, 0);
+            self.svc0();
+        }
     }
 
     /// Emits single-thread `SYS_exit(status)` (`93`, triggers `CLONE_CHILD_CLEARTID` + `FUTEX_WAKE`).
@@ -2228,9 +2240,21 @@ pub(crate) fn compile_aarch64_to_elf64_bytes(
     t_cg: Instant,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if program.uses_structured_control_or_locals() {
-        return compile_aarch64_structured(program, summary, verify_ns, t_cg);
+        return compile_aarch64_structured(program, summary, verify_ns, t_cg, None);
     }
     compile_aarch64_columnar(program, verify_ns, t_cg)
+}
+
+pub(crate) fn compile_shared_lib_aarch64_elf64_bytes(
+    program: &RulProgram,
+    summary: &VerifiedSummary,
+    verify_ns: u64,
+    t_cg: Instant,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    let export_meta = program
+        .decode_export_meta()
+        .map_err(|_e| AotError::UnsupportedGraph("invalid Section 5d export_meta"))?;
+    compile_aarch64_structured(program, summary, verify_ns, t_cg, Some(&export_meta))
 }
 
 // =========================================================================
@@ -4238,10 +4262,24 @@ fn emit_a64_region_startup(
     Ok(())
 }
 
+/// Emits a fail-closed pinned-buffer check on `slot_off_reg` (`slot * 32`): if
+/// `((pinned_mask >> (slot_off >> 5)) & 1) != 0`, traps with `74` without clobbering `x0..x4`.
+fn emit_a64_check_not_pinned(asm: &mut Arm64Asm, slot_off_reg: u8) {
+    asm.lsr_imm(X9, slot_off_reg, 5);
+    asm.ldr_x_uoff(X10, X28_META, SC_CALLER_PINNED_MASK_OFF as u32);
+    asm.lsrv_x(X10, X10, X9);
+    asm.tst_bit(X10, 0);
+    asm.b_cond_insns(CC_EQ, 4);
+    asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+}
+
 /// Shared out-of-line stub for `RegionNew`.
 /// Calling convention: `x0 = len`, `x1 = slot_off`, `x2 = elem_shift (0|3)`, `x3 = min_len`, `x4 = max_len`.
-fn emit_a64_region_new_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
+fn emit_a64_region_new_stub(asm: &mut Arm64Asm, shared_lib: bool) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
+    if shared_lib {
+        emit_a64_check_not_pinned(asm, X1);
+    }
     asm.mov_x(X19, X0); // x19 = len
     asm.add_x(X20, X28_META, X1); // x20 = &desc
 
@@ -4299,8 +4337,11 @@ fn emit_a64_region_new_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
 /// Shared out-of-line stub for `RegionGrow`.
 /// Calling convention: `x0 = add_len`, `x1 = slot_off`, `x2 = elem_shift (0|3)`, `x3 = max_len`;
 /// returns `x0 = new_len`.
-fn emit_a64_region_grow_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
+fn emit_a64_region_grow_stub(asm: &mut Arm64Asm, shared_lib: bool) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
+    if shared_lib {
+        emit_a64_check_not_pinned(asm, X1);
+    }
     asm.mov_x(X19, X0); // x19 = add_len
     asm.add_x(X20, X28_META, X1); // x20 = &desc
     asm.mov_x(X21, X2); // x21 = elem_shift
@@ -4381,8 +4422,11 @@ fn emit_a64_region_grow_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
 
 /// Shared out-of-line stub for `RegionFree` and `RegionDrop`.
 /// Calling convention: `x0 = slot_off`.
-fn emit_a64_region_free_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
+fn emit_a64_region_free_stub(asm: &mut Arm64Asm, shared_lib: bool) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
+    if shared_lib {
+        emit_a64_check_not_pinned(asm, X0);
+    }
     asm.add_x(X19, X28_META, X0);
     asm.ldr_x_uoff(X1, X19, 16);
     let skip_patch = asm.cbz_placeholder(X1);
@@ -4399,6 +4443,14 @@ fn emit_a64_region_free_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
 }
 
 fn emit_a64_region_move(asm: &mut Arm64Asm, src_slot: usize, dst_slot: usize) {
+    if asm.shared_lib_trap {
+        let check_mask = (1u64 << src_slot) | (1u64 << dst_slot);
+        asm.mov_imm64(X16, check_mask);
+        asm.ldr_x_uoff(X17, X28_META, SC_CALLER_PINNED_MASK_OFF as u32);
+        asm.tst_x(X17, X16);
+        asm.b_cond_insns(CC_EQ, 4);
+        asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+    }
     let s0 = sc_region_off(src_slot, 0) as u32;
     let s8 = sc_region_off(src_slot, 8) as u32;
     let s16 = sc_region_off(src_slot, 16) as u32;
@@ -6743,8 +6795,15 @@ fn emit_a64_chan_send_or_trysend(
 
 /// Shared out-of-line stub for `ChanSend` / `ChanTrySend` on `ChanKind::Region` channels.
 /// Calling convention: `X0 = chan.byte_offset`, `X1 = slot_off`, returns `X0`.
-fn emit_a64_chan_send_region_stub(asm: &mut Arm64Asm, is_blocking: bool) -> Result<(), AotError> {
+fn emit_a64_chan_send_region_stub(
+    asm: &mut Arm64Asm,
+    is_blocking: bool,
+    shared_lib: bool,
+) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
+    if shared_lib {
+        emit_a64_check_not_pinned(asm, X1);
+    }
     asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
     asm.add_x(X19, X19, X0); // chan_base
     asm.add_x(X20, X28_META, X1); // &region_desc
@@ -6933,8 +6992,15 @@ fn emit_a64_chan_recv_or_tryrecv(
 
 /// Shared out-of-line stub for `ChanRecv` / `ChanTryRecv` on `ChanKind::Region` channels.
 /// Calling convention: `X0 = chan.byte_offset`, `X1 = slot_off`, returns `X0`.
-fn emit_a64_chan_recv_region_stub(asm: &mut Arm64Asm, is_blocking: bool) -> Result<(), AotError> {
+fn emit_a64_chan_recv_region_stub(
+    asm: &mut Arm64Asm,
+    is_blocking: bool,
+    shared_lib: bool,
+) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
+    if shared_lib {
+        emit_a64_check_not_pinned(asm, X1);
+    }
     asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
     asm.add_x(X19, X19, X0); // chan_base
     asm.add_x(X20, X28_META, X1); // &dst_desc
@@ -7669,7 +7735,9 @@ struct A64DynamicElfPrep {
     phnum: u16,
     interp_off: usize,
     hash_off: usize,
+    hash_sz: usize,
     dynsym_off: usize,
+    dynsym_count: usize,
     dynstr_off: usize,
     dynstr_sz: usize,
     rela_off: usize,
@@ -7781,7 +7849,9 @@ fn prepare_aarch64_dynamic_elf64_prefix(
         phnum,
         interp_off,
         hash_off,
+        hash_sz: (3usize.saturating_add(import_count.saturating_add(1))).saturating_mul(4),
         dynsym_off,
+        dynsym_count: import_count.saturating_add(1),
         dynstr_off,
         dynstr_sz,
         rela_off,
@@ -7792,6 +7862,823 @@ fn prepare_aarch64_dynamic_elf64_prefix(
         lib_str_offs,
         prefix_bytes: prefix,
     })
+}
+
+/// Builds the read-only `PT_LOAD(R)` `ET_DYN` shared-library prefix on `AArch64` (`base_vaddr = 0`,
+/// no `PT_INTERP`, populated SysV `.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`) with 64 KiB `PT_LOAD`
+/// `p_vaddr == p_offset (mod 0x10000)` congruence.
+fn prepare_aarch64_shared_lib_elf64_prefix(
+    ffi_meta: &FfiMetadata,
+    export_meta: &ExportMetadata,
+    has_rodata: bool,
+) -> Result<A64DynamicElfPrep, AotError> {
+    // Phdrs: PT_PHDR, PT_LOAD(R hdr+dyn), PT_LOAD(RX text), [PT_LOAD(R rodata)],
+    //        PT_LOAD(RW .dynamic+.got), PT_DYNAMIC, PT_GNU_STACK
+    let phnum: u16 = if has_rodata { 7 } else { 6 };
+    let hdr_bytes = ELF_EHDR_SIZE.saturating_add(usize::from(phnum).saturating_mul(ELF_PHDR_SIZE));
+    let mut prefix = vec![0u8; hdr_bytes];
+
+    let import_count = ffi_meta.imports.len();
+    let export_count = export_meta.exports.len();
+
+    // 1. Populated SysV `.hash` (4-byte aligned)
+    while (prefix.len() & 3) != 0 {
+        prefix.push(0);
+    }
+    let hash_off = prefix.len();
+    let hash_bytes = build_sysv_dt_hash(export_meta, import_count)?;
+    let hash_sz = hash_bytes.len();
+    prefix.extend_from_slice(&hash_bytes);
+
+    // 2. `.dynstr`
+    let mut dynstr: Vec<u8> = Vec::with_capacity(256);
+    dynstr.push(0);
+    let mut lib_str_offs = Vec::with_capacity(ffi_meta.libs.len());
+    for lib in &ffi_meta.libs {
+        let off = u64::try_from(dynstr.len())
+            .map_err(|_e| AotError::UnsupportedGraph(".dynstr overflow"))?;
+        lib_str_offs.push(off);
+        dynstr.extend_from_slice(lib.as_bytes());
+        dynstr.push(0);
+    }
+    let mut imp_sym_offs = Vec::with_capacity(import_count);
+    for imp in &ffi_meta.imports {
+        let off = u32::try_from(dynstr.len())
+            .map_err(|_e| AotError::UnsupportedGraph(".dynstr overflow"))?;
+        imp_sym_offs.push(off);
+        dynstr.extend_from_slice(imp.sym.as_bytes());
+        dynstr.push(0);
+    }
+    let mut exp_sym_offs = Vec::with_capacity(export_count);
+    for exp in &export_meta.exports {
+        let off = u32::try_from(dynstr.len())
+            .map_err(|_e| AotError::UnsupportedGraph(".dynstr overflow"))?;
+        exp_sym_offs.push(off);
+        dynstr.extend_from_slice(exp.sym.as_bytes());
+        dynstr.push(0);
+    }
+
+    // 3. `.dynsym` (8-byte aligned)
+    while (prefix.len() & 7) != 0 {
+        prefix.push(0);
+    }
+    let dynsym_off = prefix.len();
+    prefix.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+    for &st_name in &imp_sym_offs {
+        prefix.extend_from_slice(&st_name.to_le_bytes());
+        prefix.push(0x12); // STB_GLOBAL | STT_FUNC
+        prefix.push(0x00); // STV_DEFAULT
+        prefix.extend_from_slice(&0u16.to_le_bytes()); // SHN_UNDEF
+        prefix.extend_from_slice(&0u64.to_le_bytes());
+        prefix.extend_from_slice(&0u64.to_le_bytes());
+    }
+    for &st_name in &exp_sym_offs {
+        prefix.extend_from_slice(&st_name.to_le_bytes());
+        prefix.push(0x12); // STB_GLOBAL | STT_FUNC
+        prefix.push(0x00); // STV_DEFAULT
+        prefix.extend_from_slice(&1u16.to_le_bytes()); // st_shndx = 1 (.text)
+        prefix.extend_from_slice(&0u64.to_le_bytes()); // st_value (patched on finalize)
+        prefix.extend_from_slice(&0u64.to_le_bytes()); // st_size (patched on finalize)
+    }
+
+    // 4. `.dynstr`
+    let dynstr_off = prefix.len();
+    let dynstr_sz = dynstr.len();
+    prefix.extend_from_slice(&dynstr);
+
+    // 5. `.rela.dyn` (8-byte aligned): M x R_AARCH64_GLOB_DAT = 1025
+    while (prefix.len() & 7) != 0 {
+        prefix.push(0);
+    }
+    let rela_off = prefix.len();
+    for k in 0..import_count {
+        let sym_idx = u64::try_from(k.saturating_add(1))
+            .map_err(|_e| AotError::UnsupportedGraph("FFI symbol index overflow"))?;
+        let r_info = (sym_idx << 32) | R_AARCH64_GLOB_DAT;
+        prefix.extend_from_slice(&0u64.to_le_bytes());
+        prefix.extend_from_slice(&r_info.to_le_bytes());
+        prefix.extend_from_slice(&0i64.to_le_bytes());
+    }
+
+    let prefix_filesz = prefix.len();
+    let text_file_offset = usize::try_from(align_up_4096(prefix_filesz as u64))
+        .map_err(|_e| AotError::UnsupportedGraph("AArch64 shared text offset overflow"))?;
+    prefix.resize(text_file_offset, 0);
+    let text_vaddr = a64_next_seg_vaddr(prefix_filesz as u64, text_file_offset as u64);
+
+    Ok(A64DynamicElfPrep {
+        phnum,
+        interp_off: 0,
+        hash_off,
+        hash_sz,
+        dynsym_off,
+        dynsym_count: 1usize
+            .saturating_add(import_count)
+            .saturating_add(export_count),
+        dynstr_off,
+        dynstr_sz,
+        rela_off,
+        rela_count: import_count,
+        prefix_filesz,
+        text_file_offset,
+        text_vaddr,
+        lib_str_offs,
+        prefix_bytes: prefix,
+    })
+}
+
+/// Finalizes a position-independent `ET_DYN` `ELF64` shared library on `AArch64` (`base_vaddr = 0`,
+/// 64 KiB `PT_LOAD` congruence, populated `.dynsym` + `DT_HASH`, and section headers).
+fn finalize_aarch64_shared_lib_elf64(
+    elf: &mut Vec<u8>,
+    prep: &A64DynamicElfPrep,
+    text_len: usize,
+    rodata_segment: Option<(u64, u64, u64)>,
+    got_patches: &[(usize, u16)],
+    export_stub_spans: &[(usize, usize)],
+) -> Result<(), AotError> {
+    // 1. Patch `.dynsym` export entries M+1..=M+E with `st_value = text_vaddr + stub_start` and `st_size`.
+    let first_export_sym = 1usize.saturating_add(prep.rela_count);
+    for (e_idx, &(stub_start, stub_len)) in export_stub_spans.iter().enumerate() {
+        let sym_off = prep
+            .dynsym_off
+            .saturating_add(first_export_sym.saturating_add(e_idx).saturating_mul(24));
+        let st_val = prep.text_vaddr.saturating_add(stub_start as u64);
+        let val_dst = elf
+            .get_mut(sym_off.saturating_add(8)..sym_off.saturating_add(16))
+            .ok_or(AotError::UnsupportedGraph(".dynsym export st_value OOB"))?;
+        val_dst.copy_from_slice(&st_val.to_le_bytes());
+        let sz_dst = elf
+            .get_mut(sym_off.saturating_add(16)..sym_off.saturating_add(24))
+            .ok_or(AotError::UnsupportedGraph(".dynsym export st_size OOB"))?;
+        sz_dst.copy_from_slice(&(stub_len as u64).to_le_bytes());
+    }
+
+    // 2. Append 64 KiB-congruent RW `.dynamic` + `.got` segment (`base_vaddr = 0`).
+    let prev_vaddr_end = if let Some((_, ro_vaddr, ro_len)) = rodata_segment {
+        ro_vaddr.saturating_add(ro_len)
+    } else {
+        prep.text_vaddr.saturating_add(text_len as u64)
+    };
+    let rw_file_offset = usize::try_from(align_up_4096(elf.len() as u64))
+        .map_err(|_e| AotError::UnsupportedGraph("AArch64 shared RW segment offset overflow"))?;
+    elf.resize(rw_file_offset, 0);
+    let rw_vaddr = a64_next_seg_vaddr(prev_vaddr_end, rw_file_offset as u64);
+
+    let dyn_start = elf.len();
+    for &lib_off in &prep.lib_str_offs {
+        push_a64_elf64_dyn(elf, 1, lib_off); // DT_NEEDED
+    }
+    push_a64_elf64_dyn(elf, 4, prep.hash_off as u64); // DT_HASH
+    push_a64_elf64_dyn(elf, 5, prep.dynstr_off as u64); // DT_STRTAB
+    push_a64_elf64_dyn(elf, 6, prep.dynsym_off as u64); // DT_SYMTAB
+    push_a64_elf64_dyn(elf, 10, prep.dynstr_sz as u64); // DT_STRSZ
+    push_a64_elf64_dyn(elf, 11, 24); // DT_SYMENT
+    if prep.rela_count > 0 {
+        push_a64_elf64_dyn(elf, 7, prep.rela_off as u64); // DT_RELA
+        push_a64_elf64_dyn(elf, 8, (prep.rela_count.saturating_mul(24)) as u64); // DT_RELASZ
+        push_a64_elf64_dyn(elf, 9, 24); // DT_RELAENT
+    }
+    push_a64_elf64_dyn(elf, 0, 0); // DT_NULL
+    let dyn_bytes = elf.len().saturating_sub(dyn_start);
+
+    let got_file_offset = elf.len();
+    let got_vaddr =
+        rw_vaddr.saturating_add((got_file_offset.saturating_sub(rw_file_offset)) as u64);
+    elf.resize(
+        got_file_offset.saturating_add(prep.rela_count.saturating_mul(8)),
+        0,
+    );
+    let rw_total_bytes = elf.len().saturating_sub(rw_file_offset);
+
+    // 3. Patch `.rela.dyn` `r_offset` entries (0-based vaddr).
+    for k in 0..prep.rela_count {
+        let entry_off = prep.rela_off.saturating_add(k.saturating_mul(24));
+        let slot_vaddr = got_vaddr.saturating_add((k.saturating_mul(8)) as u64);
+        let dst = elf
+            .get_mut(entry_off..entry_off.saturating_add(8))
+            .ok_or(AotError::UnsupportedGraph(".rela.dyn patch out of bounds"))?;
+        dst.copy_from_slice(&slot_vaddr.to_le_bytes());
+    }
+
+    // 4. Patch all `ADRP+ADD` GOT address loads in `.text`.
+    for &(adrp_code_off, ffi_id) in got_patches {
+        let idx = usize::from(ffi_id);
+        if idx >= prep.rela_count {
+            return Err(AotError::UnsupportedGraph("GOT patch ffi_id out of range"));
+        }
+        let adrp_file_pos = prep.text_file_offset.saturating_add(adrp_code_off);
+        let pc_vaddr = prep.text_vaddr.saturating_add(adrp_code_off as u64);
+        let slot_vaddr = got_vaddr.saturating_add((idx.saturating_mul(8)) as u64);
+        patch_adrp_add_vaddr(elf, adrp_file_pos, pc_vaddr, slot_vaddr)?;
+    }
+
+    // 5. Append `.shstrtab` + 7-entry ELF64 Section Header Table for `-l` linking & `readelf`/`llvm-objdump`.
+    let (shoff, shnum, shstrndx) = append_shared_lib_section_headers(
+        elf,
+        prep.text_file_offset as u64,
+        prep.text_vaddr,
+        text_len as u64,
+        prep.dynstr_off as u64,
+        prep.dynstr_off as u64,
+        prep.dynstr_sz as u64,
+        prep.dynsym_off as u64,
+        prep.dynsym_off as u64,
+        (prep.dynsym_count.saturating_mul(24)) as u64,
+        prep.hash_off as u64,
+        prep.hash_off as u64,
+        prep.hash_sz as u64,
+        rw_file_offset as u64,
+        rw_vaddr,
+        dyn_bytes as u64,
+    );
+
+    // 6. Write `Elf64_Ehdr` (`ET_DYN = 3`, `EM_AARCH64 = 183`, `e_entry = 0`) + `Phdr`s.
+    let hdr_len =
+        ELF_EHDR_SIZE.saturating_add(usize::from(prep.phnum).saturating_mul(ELF_PHDR_SIZE));
+    let mut hdr = Vec::with_capacity(hdr_len);
+    hdr.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    hdr.extend_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    hdr.extend_from_slice(&183u16.to_le_bytes()); // EM_AARCH64 (183)
+    hdr.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    hdr.extend_from_slice(&0u64.to_le_bytes()); // e_entry = 0
+    hdr.extend_from_slice(&(ELF_EHDR_SIZE as u64).to_le_bytes()); // e_phoff = 64
+    hdr.extend_from_slice(&shoff.to_le_bytes()); // e_shoff
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    hdr.extend_from_slice(&(ELF_EHDR_SIZE as u16).to_le_bytes());
+    hdr.extend_from_slice(&(ELF_PHDR_SIZE as u16).to_le_bytes());
+    hdr.extend_from_slice(&prep.phnum.to_le_bytes());
+    hdr.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    hdr.extend_from_slice(&shnum.to_le_bytes()); // e_shnum = 7
+    hdr.extend_from_slice(&shstrndx.to_le_bytes()); // e_shstrndx = 6
+
+    let phdr_table_bytes = (usize::from(prep.phnum).saturating_mul(ELF_PHDR_SIZE)) as u64;
+    // Phdr 0: PT_PHDR (6)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 6,
+            p_flags: 4,
+            p_offset: ELF_EHDR_SIZE as u64,
+            p_vaddr: ELF_EHDR_SIZE as u64,
+            p_filesz: phdr_table_bytes,
+            p_memsz: phdr_table_bytes,
+            p_align: 8,
+        },
+    );
+    // Phdr 1: PT_LOAD R (headers + .hash + .dynsym + .dynstr + .rela.dyn)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 1,
+            p_flags: 4,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: prep.prefix_filesz as u64,
+            p_memsz: prep.prefix_filesz as u64,
+            p_align: A64_ELF_PAGE_ALIGN,
+        },
+    );
+    // Phdr 2: PT_LOAD RX (pure 4-byte ARM64 `.text`, 64 KiB congruent)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 1,
+            p_flags: 5,
+            p_offset: prep.text_file_offset as u64,
+            p_vaddr: prep.text_vaddr,
+            p_filesz: text_len as u64,
+            p_memsz: text_len as u64,
+            p_align: A64_ELF_PAGE_ALIGN,
+        },
+    );
+    // Optional Phdr 3: PT_LOAD R (rodata)
+    if let Some((ro_off, ro_vaddr, ro_len)) = rodata_segment {
+        push_a64_elf64_phdr(
+            &mut hdr,
+            A64ElfPhdrSpec {
+                p_type: 1,
+                p_flags: 4,
+                p_offset: ro_off,
+                p_vaddr: ro_vaddr,
+                p_filesz: ro_len,
+                p_memsz: ro_len,
+                p_align: A64_ELF_PAGE_ALIGN,
+            },
+        );
+    }
+    // PT_LOAD RW (.dynamic + .got)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 1,
+            p_flags: 6,
+            p_offset: rw_file_offset as u64,
+            p_vaddr: rw_vaddr,
+            p_filesz: rw_total_bytes as u64,
+            p_memsz: rw_total_bytes as u64,
+            p_align: A64_ELF_PAGE_ALIGN,
+        },
+    );
+    // PT_DYNAMIC (2)
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 2,
+            p_flags: 6,
+            p_offset: rw_file_offset as u64,
+            p_vaddr: rw_vaddr,
+            p_filesz: dyn_bytes as u64,
+            p_memsz: dyn_bytes as u64,
+            p_align: 8,
+        },
+    );
+    // PT_GNU_STACK (0x6474_E551), non-executable RW stack
+    push_a64_elf64_phdr(
+        &mut hdr,
+        A64ElfPhdrSpec {
+            p_type: 0x6474_E551,
+            p_flags: 6,
+            p_offset: 0,
+            p_vaddr: 0,
+            p_filesz: 0,
+            p_memsz: 0,
+            p_align: 16,
+        },
+    );
+
+    let dst = elf
+        .get_mut(..hdr_len)
+        .ok_or(AotError::UnsupportedGraph("AArch64 shared ELF header OOB"))?;
+    dst.copy_from_slice(&hdr);
+    Ok(())
+}
+
+/// Emits AAPCS64 host callee-saved register restore (`add sp, #208`, pop `q8..=q15`, pop `x19..=x30`, `ret`).
+fn emit_a64_shared_host_epilogue_ret(asm: &mut Arm64Asm) {
+    asm.add_sp(208);
+    asm.ldp_q_post(14, 15, SP, 32);
+    asm.ldp_q_post(12, 13, SP, 32);
+    asm.ldp_q_post(10, 11, SP, 32);
+    asm.ldp_q_post(8, 9, SP, 32);
+    asm.ldp_post(X29_FP, X30_LR, SP, 16);
+    asm.ldp_post(X27_BUDGET, X28_META, SP, 16);
+    asm.ldp_post(X25, X26, SP, 16);
+    asm.ldp_post(X23, X24, SP, 16);
+    asm.ldp_post(X21, X22, SP, 16);
+    asm.ldp_post(X19, X20, SP, 16);
+    asm.ret();
+}
+
+/// Emits the shared AArch64 trap landing pad (`x0 = trap_code`, clears `x1 = 0`) followed by the
+/// shared epilogue & cleanup routine (`x0 = status`, `x1 = bits`, `x28 = meta_base`).
+fn emit_a64_shared_trap_and_epilogue(
+    asm: &mut Arm64Asm,
+    needs_vfd_table: bool,
+    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    total_chan_bytes: u64,
+    stack_total_bytes: u64,
+) -> Result<usize, AotError> {
+    // Trap landing pad entry: `x0 = trap_code`, clear `x1 = 0`, fall through to epilogue.
+    asm.movz(X1, 0, 0);
+
+    let epilogue_off = asm.pos();
+    // Restore host `sp` and preserve `(status, bits)` in `(x19, x20)`.
+    asm.ldr_x_uoff(X9, X28_META, SC_LANDING_SP_OFF as u32);
+    asm.mov_to_sp(X9);
+    asm.mov_x(X19, X0);
+    asm.mov_x(X20, X1);
+
+    // 1. Close open guest VFDs (`fd = 3..1024`) when `needs_vfd_table`.
+    // Each VFD slot has canonical layout `[os_fd: i32 (+0), tag_flags: u32 (+4)]`.
+    if needs_vfd_table {
+        asm.addr_uoff(X21, X28_META, A64_VFD_TABLE_OFF + 24);
+        asm.movz(X22, (A64_VFD_MAX_FDS - 3) as u16, 0);
+        let vfd_loop = asm.pos();
+        asm.ldr_w_uoff(X9, X21, 4); // tag_flags
+        asm.tst_bit(X9, 31); // skip CLAIMING (0x8000_0000)
+        let skip_vfd_0 = asm.b_cond_placeholder(CC_NE);
+        asm.movz(X10, 0x0F, 0);
+        asm.tst_x(X9, X10);
+        let skip_vfd_1 = asm.b_cond_placeholder(CC_EQ);
+        asm.ldrsw_uoff(X0, X21, 0); // os_fd (sign-extended)
+        asm.tst_bit(X0, 31);
+        let skip_vfd_2 = asm.b_cond_placeholder(CC_NE);
+        asm.movz(X8, SYS_CLOSE as u16, 0);
+        asm.svc0();
+        let vfd_next = asm.pos();
+        asm.patch_b_cond(skip_vfd_0, vfd_next)?;
+        asm.patch_b_cond(skip_vfd_1, vfd_next)?;
+        asm.patch_b_cond(skip_vfd_2, vfd_next)?;
+        asm.add_imm(X21, X21, 8);
+        asm.sub_imm(X22, X22, 1);
+        let back = asm.cbnz_placeholder(X22);
+        asm.patch_b_cond(back, vfd_loop)?;
+    }
+
+    // 2. Unmap all unpinned regions (`slot = 0..64`).
+    asm.ldr_x_uoff(X21, X28_META, SC_CALLER_PINNED_MASK_OFF as u32);
+    asm.movz(X22, 0, 0);
+    let reg_loop = asm.pos();
+    asm.lsrv_x(X9, X21, X22);
+    asm.tst_bit(X9, 0);
+    let skip_reg_1 = asm.b_cond_placeholder(CC_NE); // pinned caller buffer!
+    asm.lsl_imm(X9, X22, 5);
+    asm.add_x(X9, X28_META, X9);
+    asm.ldr_x_uoff(X1, X9, 16); // cap
+    let skip_reg_2 = asm.cbz_placeholder(X1);
+    asm.ldr_x_uoff(X0, X9, 0); // ptr
+    asm.sys_munmap_x0_x1();
+    let reg_next = asm.pos();
+    asm.patch_b_cond(skip_reg_1, reg_next)?;
+    asm.patch_b_cond(skip_reg_2, reg_next)?;
+    asm.add_imm(X22, X22, 1);
+    asm.cmp_imm(X22, MAX_REGION_SLOTS as u16);
+    let reg_back = asm.b_cond_placeholder(CC_LO);
+    asm.patch_b_cond(reg_back, reg_loop)?;
+
+    // 3. Drain queued `ChanKind::Region` buffers and unmap optional channel arena.
+    if total_chan_bytes > 0 {
+        asm.ldr_x_uoff(X21, X28_META, A64_SHARED_CONC_OFF);
+        let skip_chan = asm.cbz_placeholder(X21);
+        for chan_opt in chans {
+            let Some(chan) = *chan_opt else {
+                continue;
+            };
+            if chan.kind != ChanKind::Region {
+                continue;
+            }
+            if chan.byte_offset == 0 {
+                asm.mov_x(X22, X21);
+            } else {
+                asm.mov_imm64(X9, chan.byte_offset);
+                asm.add_x(X22, X21, X9);
+            }
+            asm.ldr_w_uoff(X23, X22, A64_CHAN_OFF_COUNT);
+            let chan_done_p = asm.cbz_w_placeholder(X23);
+            asm.ldr_w_uoff(X24, X22, A64_CHAN_OFF_HEAD);
+            let drain_loop = asm.pos();
+            asm.add_imm(X9, X22, 64);
+            asm.add_x_lsl(X9, X9, X24, 5);
+            asm.ldr_x_uoff(X1, X9, 16); // cap
+            let skip_unmap_p = asm.cbz_placeholder(X1);
+            asm.ldr_x_uoff(X0, X9, 0); // base
+            asm.sys_munmap_x0_x1();
+            let drain_next = asm.pos();
+            asm.patch_b_cond(skip_unmap_p, drain_next)?;
+            asm.add_w_imm(X24, X24, 1);
+            asm.ldr_w_uoff(X10, X22, A64_CHAN_OFF_CAP);
+            asm.cmp_w(X24, X10);
+            asm.csel_w(X24, XZR, X24, CC_EQ);
+            asm.sub_w_imm(X23, X23, 1);
+            let back = asm.cbnz_w_placeholder(X23);
+            asm.patch_b_cond(back, drain_loop)?;
+            let chan_done_pos = asm.pos();
+            asm.patch_b_cond(chan_done_p, chan_done_pos)?;
+        }
+        asm.mov_x(X0, X21);
+        asm.mov_imm64(X1, total_chan_bytes);
+        asm.sys_munmap_x0_x1();
+        let skip_chan_pos = asm.pos();
+        asm.patch_b_cond(skip_chan, skip_chan_pos)?;
+    }
+
+    // 4. Unmap private guarded stack if mapped.
+    asm.ldr_x_uoff(X0, X28_META, SC_STACK_BASE_OFF as u32);
+    let skip_stack = asm.cbz_placeholder(X0);
+    asm.mov_imm64(X1, stack_total_bytes);
+    asm.sys_munmap_x0_x1();
+    let skip_stack_pos = asm.pos();
+    asm.patch_b_cond(skip_stack, skip_stack_pos)?;
+
+    // 5. Unmap `x28` metadata page(s).
+    asm.mov_x(X0, X28_META);
+    asm.ldr_x_uoff(X1, X28_META, SC_META_BYTES_OFF as u32);
+    asm.sys_munmap_x0_x1();
+
+    // 6. Populate `rul_abi_result_t` (`x0 = zero_ext(w19)`, `x1 = x20`) and restore host state.
+    asm.mov_w(X0, X19);
+    asm.mov_x(X1, X20);
+    emit_a64_shared_host_epilogue_ret(asm);
+    Ok(epilogue_off)
+}
+
+/// Emits one position-independent AAPCS64 C-ABI export stub for `exp`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "complete AAPCS64 C-ABI prologue, argument validation, isolated context setup, call, and return stub"
+)]
+fn emit_a64_shared_export_stub(
+    asm: &mut Arm64Asm,
+    exp: &ExportSymbol,
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    tables: &AotDispatchTables,
+    needs_path_scratch: bool,
+    needs_vfd_table: bool,
+    stack_total_bytes: u64,
+    epilogue_off: usize,
+    landing_adrp_patches: &mut Vec<usize>,
+    patches: &mut A64PatchLists,
+) -> Result<(), AotError> {
+    // 1. Save host callee-saved registers (`x19..=x30`, `q8..=q15`) and allocate 208-byte host frame.
+    asm.stp_pre(X19, X20, SP, -16);
+    asm.stp_pre(X21, X22, SP, -16);
+    asm.stp_pre(X23, X24, SP, -16);
+    asm.stp_pre(X25, X26, SP, -16);
+    asm.stp_pre(X27_BUDGET, X28_META, SP, -16);
+    asm.stp_pre(X29_FP, X30_LR, SP, -16);
+    asm.stp_q_pre(8, 9, SP, -32);
+    asm.stp_q_pre(10, 11, SP, -32);
+    asm.stp_q_pre(12, 13, SP, -32);
+    asm.stp_q_pre(14, 15, SP, -32);
+    asm.sub_sp(208);
+
+    // 2. Spill all incoming AAPCS64 C-ABI arguments onto the host stack frame.
+    let c_arity = usize::from(exp.c_arity);
+    let mut int_idx: usize = 0;
+    let mut fp_idx: usize = 0;
+    let mut scalar_count: usize = 0;
+    let mut buf_specs: Vec<(usize, AotRegionDecl)> = Vec::with_capacity(MAX_C_EXPORT_ARITY);
+    let mut pinned_mask: u64 = 0;
+
+    for (&p, &slot_u8) in exp.params.iter().zip(exp.bound_slots.iter()).take(c_arity) {
+        match p {
+            ExportParamKind::I64 => {
+                let gpr = A64_FFI_INT_ARG_GPRS.get(int_idx).copied().ok_or(
+                    AotError::UnsupportedGraph("AArch64 C export int arg overflow"),
+                )?;
+                int_idx += 1;
+                let off = u32::try_from(scalar_count.saturating_mul(8)).unwrap_or(0);
+                asm.str_x_uoff(gpr, SP, off);
+                scalar_count += 1;
+            }
+            ExportParamKind::F64 => {
+                let dreg = u8::try_from(fp_idx)
+                    .map_err(|_e| AotError::UnsupportedGraph("AArch64 C export fp arg overflow"))?;
+                fp_idx += 1;
+                let off = u32::try_from(scalar_count.saturating_mul(8)).unwrap_or(0);
+                asm.fmov_x_d(X9, dreg);
+                asm.str_x_uoff(X9, SP, off);
+                scalar_count += 1;
+            }
+            ExportParamKind::CallerBufRo | ExportParamKind::CallerBufMut => {
+                let gpr = A64_FFI_INT_ARG_GPRS.get(int_idx).copied().ok_or(
+                    AotError::UnsupportedGraph("AArch64 C export buf arg overflow"),
+                )?;
+                int_idx += 1;
+                let slot = usize::from(slot_u8);
+                let decl = regions
+                    .get(slot)
+                    .and_then(|r| *r)
+                    .ok_or(AotError::UnsupportedGraph(
+                        "C export references undeclared region",
+                    ))?;
+                let buf_idx = buf_specs.len();
+                let off =
+                    u32::try_from(32usize.saturating_add(buf_idx.saturating_mul(8))).unwrap_or(32);
+                asm.str_x_uoff(gpr, SP, off);
+                buf_specs.push((slot, decl));
+                pinned_mask |= 1u64 << slot;
+            }
+        }
+    }
+
+    // 3. Validate all CallerBuf* descriptors BEFORE any `mmap` syscall.
+    let mut fail_null_patches: Vec<usize> = Vec::new();
+    let mut fail_bad_ptr_patches: Vec<usize> = Vec::new();
+    let mut fail_bounds_patches: Vec<usize> = Vec::new();
+    let mut fail_overlap_patches: Vec<usize> = Vec::new();
+
+    for (b_idx, &(_slot, decl)) in buf_specs.iter().enumerate() {
+        let desc_off = u32::try_from(32 + b_idx * 8).unwrap_or(32);
+        let ptr_off = u32::try_from(80 + b_idx * 8).unwrap_or(80);
+        let len_off = u32::try_from(128 + b_idx * 8).unwrap_or(128);
+        let elem_bytes = decl.elem.region_elem_bytes();
+
+        asm.ldr_x_uoff(X9, SP, desc_off);
+        fail_null_patches.push(asm.cbz_placeholder(X9));
+
+        asm.ldr_x_uoff(X10, X9, 0); // ptr
+        asm.ldr_x_uoff(X11, X9, 8); // byte_len
+        asm.str_x_uoff(X10, SP, ptr_off);
+        asm.str_x_uoff(X11, SP, len_off);
+
+        let skip_ptr_patch = asm.cbz_placeholder(X11);
+        fail_bad_ptr_patches.push(asm.cbz_placeholder(X10));
+        if elem_bytes == 8 {
+            asm.movz(X12, 7, 0);
+            asm.tst_x(X10, X12);
+            fail_bad_ptr_patches.push(asm.b_cond_placeholder(CC_NE));
+        }
+        asm.adds_x(X12, X10, X11);
+        fail_bad_ptr_patches.push(asm.b_cond_placeholder(CC_HS)); // carry set -> u64 overflow
+
+        let skip_ptr_pos = asm.pos();
+        asm.patch_b_cond(skip_ptr_patch, skip_ptr_pos)?;
+
+        if elem_bytes == 8 {
+            asm.movz(X12, 7, 0);
+            asm.tst_x(X11, X12);
+            fail_bounds_patches.push(asm.b_cond_placeholder(CC_NE));
+            asm.lsr_imm(X11, X11, 3);
+        }
+        if decl.min_len > 0 {
+            asm.mov_imm64(X12, decl.min_len);
+            asm.cmp_x(X11, X12);
+            fail_bounds_patches.push(asm.b_cond_placeholder(CC_LO));
+        }
+        asm.mov_imm64(X12, decl.max_len);
+        asm.cmp_x(X11, X12);
+        fail_bounds_patches.push(asm.b_cond_placeholder(CC_HI));
+    }
+
+    // Pairwise non-overlap across all active buffer params.
+    for i in 0..buf_specs.len() {
+        for j in (i + 1)..buf_specs.len() {
+            let len_i_off = u32::try_from(128 + i * 8).unwrap_or(128);
+            let len_j_off = u32::try_from(128 + j * 8).unwrap_or(128);
+            let ptr_i_off = u32::try_from(80 + i * 8).unwrap_or(80);
+            let ptr_j_off = u32::try_from(80 + j * 8).unwrap_or(80);
+
+            asm.ldr_x_uoff(X12, SP, len_i_off);
+            let ok_1 = asm.cbz_placeholder(X12);
+            asm.ldr_x_uoff(X13, SP, len_j_off);
+            let ok_2 = asm.cbz_placeholder(X13);
+            asm.ldr_x_uoff(X9, SP, ptr_i_off);
+            asm.ldr_x_uoff(X10, SP, ptr_j_off);
+            asm.add_x(X14, X9, X12); // end_i
+            asm.add_x(X15, X10, X13); // end_j
+            asm.cmp_x(X9, X15);
+            let ok_3 = asm.b_cond_placeholder(CC_HS);
+            asm.cmp_x(X10, X14);
+            let ok_4 = asm.b_cond_placeholder(CC_HS);
+            fail_overlap_patches.push(asm.b_placeholder());
+
+            let ok_pos = asm.pos();
+            asm.patch_b_cond(ok_1, ok_pos)?;
+            asm.patch_b_cond(ok_2, ok_pos)?;
+            asm.patch_b_cond(ok_3, ok_pos)?;
+            asm.patch_b_cond(ok_4, ok_pos)?;
+        }
+    }
+
+    // 4. Map isolated `x28` metadata page(s); on OOM before `x28` is set, return 74 on host stack.
+    let x28_len: u64 = if needs_vfd_table {
+        16384
+    } else if needs_path_scratch {
+        8192
+    } else {
+        4096
+    };
+    asm.movz(X0, 0, 0);
+    asm.mov_imm64(X1, x28_len);
+    asm.movz(X2, 3, 0);
+    asm.movz(X3, 0x22, 0);
+    asm.movn(X4, 0, 0);
+    asm.movz(X5, 0, 0);
+    asm.movz(X8, SYS_MMAP as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4095);
+    let fail_x28_oom_patch = asm.b_cond_placeholder(CC_HS);
+
+    asm.mov_x(X28_META, X0);
+    asm.mov_imm64(X9, x28_len);
+    asm.str_x_uoff(X9, X28_META, SC_META_BYTES_OFF as u32);
+    asm.mov_from_sp(X9);
+    asm.str_x_uoff(X9, X28_META, SC_LANDING_SP_OFF as u32);
+    asm.addr_uoff(X9, X28_META, SC_SHARED_ZERO_ARGC_OFF as u32);
+    asm.str_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
+    let adrp_pos = asm.adrp_add_placeholder(X9);
+    landing_adrp_patches.push(adrp_pos);
+    asm.str_x_uoff(X9, X28_META, SC_LANDING_IP_OFF as u32);
+    asm.mov_imm64(X9, pinned_mask);
+    asm.str_x_uoff(X9, X28_META, SC_CALLER_PINNED_MASK_OFF as u32);
+    if needs_vfd_table {
+        asm.addr_uoff(X9, X28_META, A64_VFD_TABLE_OFF);
+        asm.str_x_uoff(X9, X28_META, A64_VFD_BASE_OFF);
+    }
+
+    // 5. Map private guarded execution stack + `PROT_NONE` bottom guard page.
+    asm.mov_imm64(X1, stack_total_bytes);
+    asm.sys_mmap_anon_x1();
+    asm.str_x_uoff(X0, X28_META, SC_STACK_BASE_OFF as u32);
+    asm.movz(X1, 4096, 0);
+    asm.movz(X2, 0, 0);
+    asm.movz(X8, SYS_MPROTECT as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4095);
+    asm.b_cond_insns(CC_LO, 4);
+    asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+    // 6. Pre-map unbound `Plain` regions (`min_len > 0`) and optional channel arena.
+    for (slot, decl_opt) in regions.iter().enumerate() {
+        let Some(decl) = *decl_opt else {
+            continue;
+        };
+        if ((pinned_mask >> slot) & 1) != 0 {
+            continue;
+        }
+        if decl.role == RegionRole::Plain && decl.min_len > 0 {
+            let elem_bytes = decl.elem.region_elem_bytes() as u64;
+            let cap_bytes = align_up_4096(decl.min_len.saturating_mul(elem_bytes));
+            asm.mov_imm64(X1, cap_bytes);
+            asm.sys_mmap_anon_x1();
+            asm.str_x_uoff(X0, X28_META, sc_region_off(slot, 0) as u32);
+            asm.mov_imm64(X9, decl.min_len);
+            asm.str_x_uoff(X9, X28_META, sc_region_off(slot, 8) as u32);
+            asm.mov_imm64(X9, cap_bytes);
+            asm.str_x_uoff(X9, X28_META, sc_region_off(slot, 16) as u32);
+        }
+    }
+    if tables.total_chan_bytes > 0 {
+        emit_a64_chan_startup(
+            asm,
+            &tables.chans,
+            tables.task_table_offset,
+            tables.has_task_table,
+            tables.total_chan_bytes,
+        )?;
+    }
+
+    // 7. Install validated CallerBuf* slices into `[x28 + slot * 32]`.
+    for (b_idx, &(slot, decl)) in buf_specs.iter().enumerate() {
+        let ptr_off = u32::try_from(80 + b_idx * 8).unwrap_or(80);
+        let len_off = u32::try_from(128 + b_idx * 8).unwrap_or(128);
+        asm.ldr_x_uoff(X9, SP, ptr_off);
+        asm.str_x_uoff(X9, X28_META, sc_region_off(slot, 0) as u32);
+        asm.ldr_x_uoff(X10, SP, len_off);
+        asm.str_x_uoff(X10, X28_META, sc_region_off(slot, 16) as u32);
+        if decl.elem.region_elem_bytes() == 8 {
+            asm.lsr_imm(X10, X10, 3);
+        }
+        asm.str_x_uoff(X10, X28_META, sc_region_off(slot, 8) as u32);
+    }
+
+    // 8. Load Rul scalar parameters into `x0..=x3` BEFORE switching `sp`!
+    for s_idx in 0..scalar_count {
+        if let Some(&dst_reg) = A64_FFI_INT_ARG_GPRS.get(s_idx) {
+            let off = u32::try_from(s_idx * 8).unwrap_or(0);
+            asm.ldr_x_uoff(dst_reg, SP, off);
+        }
+    }
+
+    // 9. Switch to private guarded stack, initialize `x27` budget, and `bl exp.func_id`.
+    asm.ldr_x_uoff(X9, X28_META, SC_STACK_BASE_OFF as u32);
+    asm.mov_imm64(X10, stack_total_bytes);
+    asm.add_x(X9, X9, X10);
+    asm.mov_to_sp(X9);
+    asm.mov_x(X29_FP, X9);
+    let init_budget = (u64::from(MAX_CALL_DEPTH) << 22) | u64::from(MAX_STACK_UNITS);
+    asm.mov_imm64(X27_BUDGET, init_budget);
+
+    let bl_pos = asm.bl_placeholder();
+    patches
+        .call_patches
+        .push((bl_pos, usize::from(exp.func_id)));
+
+    // 10. Normal return: pack return bits into `x1`, `x0 = 0`, branch to `epilogue_off`.
+    match exp.ret {
+        ExportRetKind::Void => asm.movz(X1, 0, 0),
+        ExportRetKind::I64 | ExportRetKind::F64 => asm.mov_x(X1, X0),
+    }
+    asm.movz(X0, 0, 0);
+    let ok_epilogue_b = asm.b_placeholder();
+    asm.patch_b(ok_epilogue_b, epilogue_off)?;
+
+    // 11. Cold host-stack early-exit blocks (`-1..-4` and `74` before `x28` is mapped).
+    let emit_early_err = |asm: &mut Arm64Asm,
+                          cond_patches: &[usize],
+                          uncond_patches: &[usize],
+                          status: i32|
+     -> Result<(), AotError> {
+        if cond_patches.is_empty() && uncond_patches.is_empty() {
+            return Ok(());
+        }
+        let target = asm.pos();
+        for &p in cond_patches {
+            asm.patch_b_cond(p, target)?;
+        }
+        for &p in uncond_patches {
+            asm.patch_b(p, target)?;
+        }
+        #[expect(
+            clippy::cast_sign_loss,
+            reason = "32-bit two's-complement status zero-extended into 64-bit x0 clears reserved=0"
+        )]
+        let status_u32 = status as u32;
+        asm.mov_imm64(X0, u64::from(status_u32));
+        asm.movz(X1, 0, 0);
+        emit_a64_shared_host_epilogue_ret(asm);
+        Ok(())
+    };
+    emit_early_err(asm, &fail_null_patches, &[], RUL_ABI_ERR_NULL_DESC)?;
+    emit_early_err(asm, &fail_bad_ptr_patches, &[], RUL_ABI_ERR_BAD_PTR)?;
+    emit_early_err(asm, &fail_bounds_patches, &[], RUL_ABI_ERR_BOUNDS)?;
+    emit_early_err(asm, &[], &fail_overlap_patches, RUL_ABI_ERR_OVERLAP)?;
+    emit_early_err(asm, &[fail_x28_oom_patch], &[], AOT_EXIT_REGION_OOM)?;
+
+    Ok(())
 }
 
 /// Appends the 64 KiB-congruent RW `.dynamic` + `.got` segment, patches `.rela.dyn` GOT offsets
@@ -8660,7 +9547,10 @@ fn sc_emit_unit_aarch64(
     if body_buf.capacity() < desired_body_cap {
         body_buf.reserve(desired_body_cap.saturating_sub(body_buf.capacity()));
     }
-    let mut body = Arm64Asm { code: body_buf };
+    let mut body = Arm64Asm {
+        code: body_buf,
+        shared_lib_trap: asm.shared_lib_trap,
+    };
     let mut ctrl_stack: Vec<A64CtrlFrame> = Vec::new();
     let mut epilogue_patches: Vec<usize> = Vec::new();
     let mut pending_call_args: Option<(u32, u32)> = None;
@@ -12693,7 +13583,9 @@ fn compile_aarch64_structured(
     summary: &VerifiedSummary,
     verify_ns: u64,
     t_cg: Instant,
+    export_meta: Option<&ExportMetadata>,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    let shared_lib = export_meta.is_some();
     if !program.arenas.is_empty() {
         return Err(AotError::UnsupportedGraph(
             "structured control-flow AOT requires scalar-only programs without columnar arenas",
@@ -12908,7 +13800,13 @@ fn compile_aarch64_structured(
         || !tables.call_tables.is_empty()
         || has_any_ln_or_exp;
 
-    let dyn_prep = if program.ffi_meta.is_empty() {
+    let dyn_prep = if let Some(exports) = export_meta {
+        Some(prepare_aarch64_shared_lib_elf64_prefix(
+            &tables.ffi_meta,
+            exports,
+            has_rodata,
+        )?)
+    } else if program.ffi_meta.is_empty() {
         None
     } else {
         Some(prepare_aarch64_dynamic_elf64_prefix(
@@ -12930,6 +13828,7 @@ fn compile_aarch64_structured(
     };
 
     let mut asm = Arm64Asm::with_capacity(512 + program.nodes.len().saturating_mul(6));
+    asm.shared_lib_trap = shared_lib;
     let mut patches = A64PatchLists {
         call_patches: Vec::new(),
         func_addr_patches: Vec::new(),
@@ -12973,70 +13872,110 @@ fn compile_aarch64_structured(
         .as_mut()
         .ok_or(AotError::UnsupportedGraph("missing scratch pool"))?;
     let mut any_simd_vectorized = false;
+    let mut export_stub_spans: Vec<(usize, usize)> = Vec::new();
+    let mut landing_adrp_patches: Vec<usize> = Vec::new();
+    let mut trap_landing_off: usize = 0;
 
     if flags.func_mode {
-        // 1. Entry stub `_start`: map global `x28` page(s) (4K/8K/16K), save initial `sp`.
-        asm.mov_from_sp(X19);
-        emit_a64_map_x28(&mut asm, flags.needs_path_scratch, flags.needs_vfd_table);
-        asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
-
-        // 2. Map private stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` guard page.
-        let stack_total_bytes = u64::from(MAX_STACK_UNITS)
-            .saturating_mul(8)
-            .saturating_add(4096);
-        asm.mov_imm64(X1, stack_total_bytes);
-        asm.sys_mmap_anon_x1();
-        asm.mov_x(X19, X0); // stack base
-                            // SYS_mprotect(base, 4096, PROT_NONE=0)
-        asm.movz(X1, 4096, 0);
-        asm.movz(X2, 0, 0);
-        asm.movz(X8, SYS_MPROTECT as u16, 0);
-        asm.svc0();
-        asm.cmn_imm(X0, 4095);
-        asm.b_cond_insns(CC_LO, 4);
-        asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
-
-        // Switch `sp` and `fp` to top of private guarded stack (already 4096-byte -> 16-byte aligned!).
-        asm.mov_imm64(X9, stack_total_bytes);
-        asm.add_x(X19, X19, X9);
-        asm.mov_to_sp(X19);
-        asm.mov_x(X29_FP, X19);
-
-        if has_any_region {
-            emit_a64_region_startup(&mut asm, &regions)?;
-        }
-        if tables.total_chan_bytes > 0 {
-            emit_a64_chan_startup(
+        if let Some(exports) = export_meta {
+            let stack_total_bytes = u64::from(MAX_STACK_UNITS)
+                .saturating_mul(8)
+                .saturating_add(4096);
+            while (asm.pos() & 15) != 0 {
+                asm.nop();
+            }
+            trap_landing_off = asm.pos();
+            let epilogue_off = emit_a64_shared_trap_and_epilogue(
                 &mut asm,
+                flags.needs_vfd_table,
                 &tables.chans,
-                tables.task_table_offset,
-                tables.has_task_table,
                 tables.total_chan_bytes,
+                stack_total_bytes,
             )?;
-        }
-
-        // 3. Initialize packed remaining depth + stack-unit budget in `x27`.
-        let init_budget = (u64::from(MAX_CALL_DEPTH) << 22) | u64::from(MAX_STACK_UNITS);
-        asm.mov_imm64(X27_BUDGET, init_budget);
-
-        // 4. Call entry function (`func_count - 1`).
-        let entry_func_id = func_count
-            .checked_sub(1)
-            .ok_or(AotError::UnsupportedGraph("empty function table"))?;
-        let bl_entry = asm.bl_placeholder();
-        patches.call_patches.push((bl_entry, entry_func_id));
-
-        if let Some(out_slot) = output_region_slot {
-            asm.ldr_x_uoff(X9, X28_META, sc_region_off(out_slot, 0) as u32);
-            asm.ldr_x_uoff(X10, X28_META, sc_region_off(out_slot, 8) as u32);
-            asm.emit_write_all_stdout(X9, X10)?;
-            asm.sys_exit_group(0);
+            for exp in &exports.exports {
+                while (asm.pos() & 15) != 0 {
+                    asm.nop();
+                }
+                let stub_start = asm.pos();
+                emit_a64_shared_export_stub(
+                    &mut asm,
+                    exp,
+                    &regions,
+                    &tables,
+                    flags.needs_path_scratch,
+                    flags.needs_vfd_table,
+                    stack_total_bytes,
+                    epilogue_off,
+                    &mut landing_adrp_patches,
+                    &mut patches,
+                )?;
+                let stub_len = asm.pos().saturating_sub(stub_start);
+                export_stub_spans.push((stub_start, stub_len));
+            }
         } else {
-            asm.str_x_uoff(X0, X28_META, SC_SCRATCH_IO_OFF as u32);
-            asm.addr_uoff(X9, X28_META, SC_SCRATCH_IO_OFF as u32);
-            asm.movz(X10, 8, 0);
-            asm.emit_write_all_stdout(X9, X10)?;
-            asm.sys_exit_group(0);
+            // 1. Entry stub `_start`: map global `x28` page(s) (4K/8K/16K), save initial `sp`.
+            asm.mov_from_sp(X19);
+            emit_a64_map_x28(&mut asm, flags.needs_path_scratch, flags.needs_vfd_table);
+            asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
+
+            // 2. Map private stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` guard page.
+            let stack_total_bytes = u64::from(MAX_STACK_UNITS)
+                .saturating_mul(8)
+                .saturating_add(4096);
+            asm.mov_imm64(X1, stack_total_bytes);
+            asm.sys_mmap_anon_x1();
+            asm.mov_x(X19, X0); // stack base
+                                // SYS_mprotect(base, 4096, PROT_NONE=0)
+            asm.movz(X1, 4096, 0);
+            asm.movz(X2, 0, 0);
+            asm.movz(X8, SYS_MPROTECT as u16, 0);
+            asm.svc0();
+            asm.cmn_imm(X0, 4095);
+            asm.b_cond_insns(CC_LO, 4);
+            asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+            // Switch `sp` and `fp` to top of private guarded stack (already 4096-byte -> 16-byte aligned!).
+            asm.mov_imm64(X9, stack_total_bytes);
+            asm.add_x(X19, X19, X9);
+            asm.mov_to_sp(X19);
+            asm.mov_x(X29_FP, X19);
+
+            if has_any_region {
+                emit_a64_region_startup(&mut asm, &regions)?;
+            }
+            if tables.total_chan_bytes > 0 {
+                emit_a64_chan_startup(
+                    &mut asm,
+                    &tables.chans,
+                    tables.task_table_offset,
+                    tables.has_task_table,
+                    tables.total_chan_bytes,
+                )?;
+            }
+
+            // 3. Initialize packed remaining depth + stack-unit budget in `x27`.
+            let init_budget = (u64::from(MAX_CALL_DEPTH) << 22) | u64::from(MAX_STACK_UNITS);
+            asm.mov_imm64(X27_BUDGET, init_budget);
+
+            // 4. Call entry function (`func_count - 1`).
+            let entry_func_id = func_count
+                .checked_sub(1)
+                .ok_or(AotError::UnsupportedGraph("empty function table"))?;
+            let bl_entry = asm.bl_placeholder();
+            patches.call_patches.push((bl_entry, entry_func_id));
+
+            if let Some(out_slot) = output_region_slot {
+                asm.ldr_x_uoff(X9, X28_META, sc_region_off(out_slot, 0) as u32);
+                asm.ldr_x_uoff(X10, X28_META, sc_region_off(out_slot, 8) as u32);
+                asm.emit_write_all_stdout(X9, X10)?;
+                asm.sys_exit_group(0);
+            } else {
+                asm.str_x_uoff(X0, X28_META, SC_SCRATCH_IO_OFF as u32);
+                asm.addr_uoff(X9, X28_META, SC_SCRATCH_IO_OFF as u32);
+                asm.movz(X10, 8, 0);
+                asm.emit_write_all_stdout(X9, X10)?;
+                asm.sys_exit_group(0);
+            }
         }
 
         // 5. Emit each `Func..End` unit.
@@ -13163,9 +14102,9 @@ fn compile_aarch64_structured(
             *slot = Some(off);
         }
         match kind {
-            A64StubKind::RegionNew => emit_a64_region_new_stub(&mut asm)?,
-            A64StubKind::RegionGrow => emit_a64_region_grow_stub(&mut asm)?,
-            A64StubKind::RegionFree => emit_a64_region_free_stub(&mut asm)?,
+            A64StubKind::RegionNew => emit_a64_region_new_stub(&mut asm, shared_lib)?,
+            A64StubKind::RegionGrow => emit_a64_region_grow_stub(&mut asm, shared_lib)?,
+            A64StubKind::RegionFree => emit_a64_region_free_stub(&mut asm, shared_lib)?,
             A64StubKind::ExitOob71 => asm.sys_exit_group(AOT_EXIT_GATHER_OOB as u32),
             A64StubKind::NeonLn => math_adrp_patches.push(emit_neon_ln_subroutine(&mut asm)),
             A64StubKind::NeonExp => math_adrp_patches.push(emit_neon_exp_subroutine(&mut asm)),
@@ -13205,10 +14144,18 @@ fn compile_aarch64_structured(
                 emit_a64_sys_epoll_ctl_body(&mut asm, flags.needs_vfd_table)?;
                 asm.ret();
             }
-            A64StubKind::ChanSendRegion => emit_a64_chan_send_region_stub(&mut asm, true)?,
-            A64StubKind::ChanTrySendRegion => emit_a64_chan_send_region_stub(&mut asm, false)?,
-            A64StubKind::ChanRecvRegion => emit_a64_chan_recv_region_stub(&mut asm, true)?,
-            A64StubKind::ChanTryRecvRegion => emit_a64_chan_recv_region_stub(&mut asm, false)?,
+            A64StubKind::ChanSendRegion => {
+                emit_a64_chan_send_region_stub(&mut asm, true, shared_lib)?;
+            }
+            A64StubKind::ChanTrySendRegion => {
+                emit_a64_chan_send_region_stub(&mut asm, false, shared_lib)?;
+            }
+            A64StubKind::ChanRecvRegion => {
+                emit_a64_chan_recv_region_stub(&mut asm, true, shared_lib)?;
+            }
+            A64StubKind::ChanTryRecvRegion => {
+                emit_a64_chan_recv_region_stub(&mut asm, false, shared_lib)?;
+            }
             A64StubKind::ChanBindEventfd => {
                 emit_a64_chan_bind_eventfd_body(&mut asm, flags.needs_vfd_table)?;
                 asm.ret();
@@ -13254,6 +14201,17 @@ fn compile_aarch64_structured(
         elf.resize(code_offset, 0);
     }
     elf.extend_from_slice(&asm.code);
+
+    // Patch `ADRP+ADD` trap landing-pad addresses for shared-library export stubs.
+    let trap_landing_vaddr = text_vaddr.saturating_add(trap_landing_off as u64);
+    for adrp_pos in landing_adrp_patches {
+        patch_adrp_add_vaddr(
+            &mut elf,
+            code_offset.saturating_add(adrp_pos),
+            text_vaddr.saturating_add(adrp_pos as u64),
+            trap_landing_vaddr,
+        )?;
+    }
 
     // Patch `TaskSpawn` `ADRP+ADD` function address materializations against true `text_vaddr`.
     for (adrp_pos, target_id) in patches.func_addr_patches {
@@ -13392,13 +14350,24 @@ fn compile_aarch64_structured(
         };
 
     if let Some(ref prep) = dyn_prep {
-        finalize_aarch64_dynamic_elf64(
-            &mut elf,
-            prep,
-            machine_code_bytes,
-            rodata_segment,
-            &patches.got_patches,
-        )?;
+        if shared_lib {
+            finalize_aarch64_shared_lib_elf64(
+                &mut elf,
+                prep,
+                machine_code_bytes,
+                rodata_segment,
+                &patches.got_patches,
+                &export_stub_spans,
+            )?;
+        } else {
+            finalize_aarch64_dynamic_elf64(
+                &mut elf,
+                prep,
+                machine_code_bytes,
+                rodata_segment,
+                &patches.got_patches,
+            )?;
+        }
     } else {
         let mut hdr = Vec::with_capacity(code_offset);
         write_aarch64_elf64_headers(&mut hdr, code_offset, machine_code_bytes, rodata_segment);

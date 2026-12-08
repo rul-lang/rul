@@ -16,15 +16,16 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::bytecode::{
-    ChanDeclInfo, ChanKind, FfiImport, FfiMetadata, FuncSigInfo, LinkDirection, LinkSymbolKind,
-    NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError,
-    RulProgram, CALL_ARG_SENTINEL, CAP_DIVERGE, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES,
-    MAX_FFI_IMPORTS, MAX_FFI_LIBS, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
+    ChanDeclInfo, ChanKind, ExportMetadata, ExportSymbol, FfiImport, FfiMetadata, FuncSigInfo,
+    LinkDirection, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole,
+    RegionState, RulFormatError, RulProgram, CALL_ARG_SENTINEL, CAP_DIVERGE, MAX_CHAN_SLOTS,
+    MAX_CONST_DATA_BYTES, MAX_C_EXPORTS, MAX_FFI_IMPORTS, MAX_FFI_LIBS, MAX_REGION_SLOTS,
+    MAX_SECTION_ITEMS,
 };
 use crate::verifier::{
     declared_region_mask, func_sig_matches, scan_chan_decls, scan_func_region_contracts,
-    scan_func_sigs, scan_region_decls, verify_module, verify_program, FuncRegionContract,
-    RegionDeclInfo, VerifiedSummary, VerifyDiagnostic, VerifyMode,
+    scan_func_sigs, scan_region_decls, verify_module, verify_program, verify_shared_library,
+    FuncRegionContract, RegionDeclInfo, VerifiedSummary, VerifyDiagnostic, VerifyMode,
 };
 
 /// Maximum number of deduplicated node-referenced sidecar proofs addressable by 1-based `u8` `proof_idx`.
@@ -226,8 +227,24 @@ pub enum LinkError {
         /// Specific bounded limit exceeded.
         reason: &'static str,
     },
-    /// Defense-in-depth failure if the final linked `.rl` image fails [`verify_program`].
+    /// Defense-in-depth failure if the final linked `.rl` image fails [`verify_program`] or [`verify_shared_library`].
     LinkedVerifyFailed(VerifyDiagnostic),
+    /// Input module contains malformed Section 5d (`export_meta`) metadata.
+    InvalidExportMetadata {
+        /// Zero-based index of the offending input module.
+        module_index: usize,
+        /// Format decoding error.
+        error: RulFormatError,
+    },
+    /// Two input modules declared the same Section 5d C-ABI exported symbol name.
+    DuplicateCExport {
+        /// Conflicting C-ABI symbol name.
+        sym: String,
+        /// Module index of the first C export declaration.
+        first_module: usize,
+        /// Module index of the conflicting C export declaration.
+        second_module: usize,
+    },
 }
 
 impl fmt::Display for LinkError {
@@ -352,6 +369,18 @@ impl fmt::Display for LinkError {
             Self::LinkedVerifyFailed(diag) => {
                 write!(f, "linked program failed final verification: {diag}")
             }
+            Self::InvalidExportMetadata {
+                module_index,
+                error,
+            } => write!(f, "module #{module_index} has invalid export_meta: {error}"),
+            Self::DuplicateCExport {
+                sym,
+                first_module,
+                second_module,
+            } => write!(
+                f,
+                "duplicate C-ABI export symbol '{sym}' across module #{first_module} and module #{second_module}"
+            ),
         }
     }
 }
@@ -375,6 +404,7 @@ struct ParsedModule {
     imported_chans: [Option<String>; MAX_CHAN_SLOTS],
     exported_chans: Vec<(String, u16)>,
     ffi_meta: FfiMetadata,
+    export_meta: ExportMetadata,
     func_bodies: Vec<Option<Range<usize>>>,
     call_tables: Vec<RawCallTable>,
     seg_count: usize,
@@ -396,6 +426,12 @@ fn parse_and_verify_module(
     if !prog.arenas.is_empty() {
         return Err(LinkError::UnsupportedColumnarModule { module_index });
     }
+    let export_meta =
+        prog.decode_export_meta()
+            .map_err(|error| LinkError::InvalidExportMetadata {
+                module_index,
+                error,
+            })?;
     verify_module(prog).map_err(|diagnostic| LinkError::ModuleVerifyFailed {
         module_index,
         diagnostic,
@@ -549,6 +585,7 @@ fn parse_and_verify_module(
         imported_chans,
         exported_chans,
         ffi_meta,
+        export_meta,
         func_bodies,
         call_tables,
         seg_count,
@@ -587,18 +624,20 @@ fn order_functions_deterministic(
     parsed: &[ParsedModule],
     defined_funcs: &[DefinedFunc],
     local_func_to_def: &[Vec<usize>],
-    entry_def_id: usize,
+    entry_def_id: Option<usize>,
     allow_diverge: bool,
 ) -> Result<Vec<usize>, LinkError> {
     let v_count = defined_funcs.len();
     if allow_diverge {
         let mut ordered = Vec::with_capacity(v_count);
         for def_id in 0..v_count {
-            if def_id != entry_def_id {
+            if Some(def_id) != entry_def_id {
                 ordered.push(def_id);
             }
         }
-        ordered.push(entry_def_id);
+        if let Some(eid) = entry_def_id {
+            ordered.push(eid);
+        }
         return Ok(ordered);
     }
 
@@ -675,7 +714,7 @@ fn order_functions_deterministic(
     // Give `entry_def_id` the maximal sort key so it always pops last whenever no cycle exists
     // and no other function depends on `entry_def_id`.
     let make_key = |def_id: usize| -> (usize, u16, usize) {
-        if def_id == entry_def_id {
+        if Some(def_id) == entry_def_id {
             (usize::MAX, u16::MAX, def_id)
         } else if let Some(df) = defined_funcs.get(def_id) {
             (df.module_index, df.orig_func_id, def_id)
@@ -709,10 +748,12 @@ fn order_functions_deterministic(
     if ordered.len() != v_count {
         return Err(LinkError::CycleWithoutDiverge);
     }
-    if ordered.last().copied() != Some(entry_def_id) {
-        return Err(LinkError::InvalidEntryFunction {
-            reason: "entry function cannot be called by another function without CAP_DIVERGE",
-        });
+    if let Some(eid) = entry_def_id {
+        if ordered.last().copied() != Some(eid) {
+            return Err(LinkError::InvalidEntryFunction {
+                reason: "entry function cannot be called by another function without CAP_DIVERGE",
+            });
+        }
     }
     Ok(ordered)
 }
@@ -766,13 +807,45 @@ fn relocate_node_proof(
 /// Returns a typed [`LinkError`] if any module fails verification, requests capabilities above the
 /// allowed ceiling, has unresolved/duplicate/mismatched symbols, exceeds region/proof/function bounds,
 /// or forms a call cycle without [`CAP_DIVERGE`].
+pub fn link_modules(
+    modules: &[RulProgram],
+    options: &LinkOptions,
+) -> Result<LinkReport, LinkError> {
+    link_modules_core(modules, options, false)
+}
+
+/// Links one or more separately verified Rul modules into a single self-contained, verified `.rl`
+/// `v1.1` C-ABI shared library (`Section 5d RLFX` v1) without requiring a dummy `arity == 0`
+/// standalone executable entry function.
+///
+/// Relocates every module's `ExportMetadata` (`func_id` and `CallerBuf*` region slots), rejects
+/// duplicate C export symbols ([`LinkError::DuplicateCExport`]), enforces zero silent capability
+/// escalation against `capability_mask` (defaulting to the last input module's capability mask),
+/// and verifies the linked output via [`verify_shared_library`].
+///
+/// # Errors
+/// Returns a typed [`LinkError`] if any module fails verification, has malformed/conflicting
+/// metadata, escalates capabilities, has unresolved symbols, or fails post-link shared-library
+/// verification.
+pub fn link_shared_modules(
+    modules: &[RulProgram],
+    capability_mask: Option<u64>,
+) -> Result<LinkReport, LinkError> {
+    let options = LinkOptions {
+        entry_export: None,
+        capability_mask,
+    };
+    link_modules_core(modules, &options, true)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "linear multi-stage module linker with explicit fail-closed validation and relocation"
 )]
-pub fn link_modules(
+fn link_modules_core(
     modules: &[RulProgram],
     options: &LinkOptions,
+    shared_mode: bool,
 ) -> Result<LinkReport, LinkError> {
     if modules.is_empty() {
         return Err(LinkError::EmptyInput);
@@ -824,14 +897,15 @@ pub fn link_modules(
         }
     }
 
-    // Stage 3: Select entry function and enforce zero silent capability escalation.
-    let (entry_mod_idx, entry_orig_func_id) = if let Some(ref entry_name) = options.entry_export {
-        func_exports
-            .get(entry_name)
-            .copied()
-            .ok_or_else(|| LinkError::UnknownEntryExport {
+    // Stage 3: Select entry function (executable mode) and enforce zero silent capability escalation.
+    let entry_target: Option<(usize, u16)> = if shared_mode {
+        None
+    } else if let Some(ref entry_name) = options.entry_export {
+        Some(func_exports.get(entry_name).copied().ok_or_else(|| {
+            LinkError::UnknownEntryExport {
                 name: entry_name.clone(),
-            })?
+            }
+        })?)
     } else {
         let last_mod = modules.len() - 1;
         let last_pm = parsed.get(last_mod).ok_or(LinkError::EmptyInput)?;
@@ -844,11 +918,12 @@ pub fn link_modules(
         let fid = last_local_fid.ok_or(LinkError::InvalidEntryFunction {
             reason: "entry module defines no local function",
         })?;
-        (last_mod, fid)
+        Some((last_mod, fid))
     };
 
+    let cap_source_mod_idx = entry_target.map_or(modules.len() - 1, |(m, _)| m);
     let entry_module_cap = modules
-        .get(entry_mod_idx)
+        .get(cap_source_mod_idx)
         .map_or(0, |prog| prog.capability_mask);
     let final_cap = options.capability_mask.unwrap_or(entry_module_cap);
     for (mod_idx, prog) in modules.iter().enumerate() {
@@ -861,8 +936,8 @@ pub fn link_modules(
         }
     }
 
-    // Validate entry function arity, return type, and Owned entry precondition.
-    {
+    // Validate entry function arity, return type, and Owned entry precondition (executable mode only).
+    if let Some((entry_mod_idx, entry_orig_func_id)) = entry_target {
         let entry_pm = parsed
             .get(entry_mod_idx)
             .ok_or(LinkError::InvalidEntryFunction {
@@ -1328,14 +1403,19 @@ pub fn link_modules(
         }
     }
 
-    // Stage 6: Deterministically order linked functions with entry last (`total_funcs - 1`).
-    let entry_def_id = local_func_to_def
-        .get(entry_mod_idx)
-        .and_then(|m| m.get(usize::from(entry_orig_func_id)))
-        .copied()
-        .ok_or(LinkError::InvalidEntryFunction {
-            reason: "entry function definition not found",
-        })?;
+    // Stage 6: Deterministically order linked functions (placing entry last in executable mode).
+    let entry_def_id: Option<usize> = match entry_target {
+        Some((entry_mod_idx, entry_orig_func_id)) => Some(
+            local_func_to_def
+                .get(entry_mod_idx)
+                .and_then(|m| m.get(usize::from(entry_orig_func_id)))
+                .copied()
+                .ok_or(LinkError::InvalidEntryFunction {
+                    reason: "entry function definition not found",
+                })?,
+        ),
+        None => None,
+    };
     let allow_diverge = (final_cap & CAP_DIVERGE) != 0;
     let ordered = order_functions_deterministic(
         modules,
@@ -1571,7 +1651,7 @@ pub fn link_modules(
             needed: ordered.len(),
             max: usize::from(u16::MAX) + 1,
         })?;
-        if def_id == entry_def_id {
+        if entry_def_id.is_none() || Some(def_id) == entry_def_id {
             entry_start_node = u32::try_from(linked_nodes.len()).map_err(|_e| {
                 LinkError::ResourceLimitExceeded {
                     reason: "linked node count exceeds u32::MAX",
@@ -1981,7 +2061,81 @@ pub fn link_modules(
         });
     }
 
-    // Stage 10: Construct self-contained executable with stripped imports and verify via `verify_program`.
+    // Stage 9b: Relocate and deduplicate Section 5d (`export_meta`) C-ABI exports across modules.
+    let mut linked_c_exports: Vec<ExportSymbol> = Vec::new();
+    let mut seen_c_exports: HashMap<String, usize> = HashMap::new();
+    for (mod_idx, pm) in parsed.iter().enumerate() {
+        let fmap = func_maps
+            .get(mod_idx)
+            .ok_or(LinkError::ResourceLimitExceeded {
+                reason: "missing function relocation map for export_meta",
+            })?;
+        let rmap = region_maps
+            .get(mod_idx)
+            .ok_or(LinkError::ResourceLimitExceeded {
+                reason: "missing region relocation map for export_meta",
+            })?;
+        for exp in &pm.export_meta.exports {
+            if let Some(&first_module) = seen_c_exports.get(&exp.sym) {
+                return Err(LinkError::DuplicateCExport {
+                    sym: exp.sym.clone(),
+                    first_module,
+                    second_module: mod_idx,
+                });
+            }
+            if linked_c_exports.len() >= MAX_C_EXPORTS {
+                return Err(LinkError::ResourceLimitExceeded {
+                    reason: "combined C export count exceeds MAX_C_EXPORTS (4096)",
+                });
+            }
+            let new_func_id = fmap.get(usize::from(exp.func_id)).copied().ok_or(
+                LinkError::ResourceLimitExceeded {
+                    reason: "c_export func_id missing from relocation map",
+                },
+            )?;
+            let mut new_bound_slots = [0u8; crate::bytecode::MAX_C_EXPORT_ARITY];
+            let c_arity = usize::from(exp.c_arity);
+            for (dst_slot, (&p, &orig_slot)) in new_bound_slots
+                .iter_mut()
+                .zip(exp.params.iter().zip(exp.bound_slots.iter()))
+                .take(c_arity)
+            {
+                if p.is_buffer() {
+                    let global_slot = rmap.get(usize::from(orig_slot)).and_then(|s| *s).ok_or(
+                        LinkError::ResourceLimitExceeded {
+                            reason: "c_export buffer slot missing from region relocation map",
+                        },
+                    )?;
+                    *dst_slot = u8::try_from(global_slot).map_err(|_e| {
+                        LinkError::ResourceLimitExceeded {
+                            reason: "relocated c_export region slot exceeds u8::MAX",
+                        }
+                    })?;
+                }
+            }
+            seen_c_exports.insert(exp.sym.clone(), mod_idx);
+            linked_c_exports.push(ExportSymbol {
+                func_id: new_func_id,
+                sym: exp.sym.clone(),
+                c_arity: exp.c_arity,
+                ret: exp.ret,
+                params: exp.params,
+                bound_slots: new_bound_slots,
+            });
+        }
+    }
+    let linked_export_meta = ExportMetadata {
+        exports: linked_c_exports,
+    }
+    .to_bytes()
+    .map_err(|e| LinkError::ResourceLimitExceeded {
+        reason: match e {
+            RulFormatError::InvalidExportMetadata(reason) => reason,
+            _ => "combined Section 5d export_meta serialization failed",
+        },
+    })?;
+
+    // Stage 10: Construct self-contained executable or shared library with stripped imports and verify.
     let const_data_bytes = linked_const_data.len();
     let linked_program = RulProgram {
         capability_mask: final_cap,
@@ -1992,9 +2146,14 @@ pub fn link_modules(
         const_data: linked_const_data,
         link_meta: Vec::new(),
         ffi_meta: linked_ffi_meta,
+        export_meta: linked_export_meta,
     };
 
-    let summary = verify_program(&linked_program).map_err(LinkError::LinkedVerifyFailed)?;
+    let summary = if shared_mode {
+        verify_shared_library(&linked_program).map_err(LinkError::LinkedVerifyFailed)?
+    } else {
+        verify_program(&linked_program).map_err(LinkError::LinkedVerifyFailed)?
+    };
 
     Ok(LinkReport {
         program: linked_program,

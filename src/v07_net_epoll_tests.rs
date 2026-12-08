@@ -2218,6 +2218,7 @@ output $out
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         }
     };
     let prog_4k = build_net_scaling_prog(4_000);

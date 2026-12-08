@@ -664,6 +664,7 @@ fn test_v10_binary_freeze_golden_vectors_and_portability() -> Result<(), String>
         const_data: Vec::new(),
         link_meta: Vec::new(),
         ffi_meta: Vec::new(),
+        export_meta: Vec::new(),
     };
     verify_program(&tier1_v04).map_err(|e| format!("tier1_v04 verify: {e}"))?;
 

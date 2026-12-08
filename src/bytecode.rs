@@ -5,8 +5,11 @@
 
 use std::fmt;
 
-/// Magic header bytes identifying a Rul v0.1 `.rl` binary image.
+/// Magic header bytes identifying a Rul v0.1–v1.0 `.rl` binary image (`minor = 0`).
 pub const RL_MAGIC: [u8; 8] = *b"RUL\x00\x01\x00\x00\x00";
+
+/// Magic header bytes identifying a Rul v1.1 `.rl` binary image (`minor = 1`).
+pub const RL_MAGIC_V1_1: [u8; 8] = *b"RUL\x00\x01\x01\x00\x00";
 
 /// Size in bytes of the fixed `RulHeader`.
 pub const RL_HEADER_SIZE: usize = 64;
@@ -114,6 +117,115 @@ pub const MAX_FFI_SYM_NAME_LEN: usize = 128;
 
 /// Maximum permitted parameter count (`0..=6`) for a System V AMD64 C ABI foreign function.
 pub const MAX_FFI_ARITY: usize = 6;
+
+/// Maximum permitted byte length of Section 5d (`export_meta`: `2 MiB`).
+pub const MAX_EXPORT_META_BYTES: u32 = 2 * 1024 * 1024;
+
+/// Magic header bytes identifying canonical Section 5d (`export_meta`) C-ABI export table.
+pub const EXPORT_META_MAGIC: [u8; 4] = *b"RLFX";
+
+/// Binary schema version of Section 5d (`export_meta`).
+pub const EXPORT_META_VERSION: u8 = 1;
+
+/// Maximum permitted number of C-ABI exported symbols in Section 5d (`export_meta`).
+pub const MAX_C_EXPORTS: usize = 4096;
+
+/// Maximum permitted ASCII byte length of a single C-ABI exported symbol identifier in Section 5d.
+pub const MAX_C_EXPORT_SYM_LEN: usize = 128;
+
+/// Maximum permitted C-ABI parameter count (`0..=6`) for an exported shared-library function.
+pub const MAX_C_EXPORT_ARITY: usize = 6;
+
+/// C-ABI status code: exported function completed normally.
+pub const RUL_ABI_OK: i32 = 0;
+
+/// C-ABI status code: `const rul_slice_t *` or `rul_slice_mut_t *` descriptor pointer was `NULL`.
+pub const RUL_ABI_ERR_NULL_DESC: i32 = -1;
+
+/// C-ABI status code: `byte_len > 0` with `ptr == NULL`, misaligned `ptr`, or `ptr + byte_len` overflow.
+pub const RUL_ABI_ERR_BAD_PTR: i32 = -2;
+
+/// C-ABI status code: `byte_len` not a multiple of element width or element length outside `[min_len, max_len]`.
+pub const RUL_ABI_ERR_BOUNDS: i32 = -3;
+
+/// C-ABI status code: two active caller buffers with `byte_len > 0` have overlapping byte ranges.
+pub const RUL_ABI_ERR_OVERLAP: i32 = -4;
+
+/// Pure descriptor of a caller buffer argument checked at the C-ABI shared-library boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CAbiSliceCheck {
+    /// Whether the outer `rul_slice_t *` / `rul_slice_mut_t *` pointer is `NULL`.
+    pub desc_is_null: bool,
+    /// Raw byte address `desc->ptr`.
+    pub ptr: u64,
+    /// Raw byte length `desc->byte_len`.
+    pub byte_len: u64,
+    /// Element width in bytes (`1` for `U8`, `8` for `I64`/`F64`).
+    pub elem_bytes: u64,
+    /// Declared minimum element length (`RegionDecl.min_len`).
+    pub min_len: u64,
+    /// Declared maximum element length (`RegionDecl.max_len`).
+    pub max_len: u64,
+}
+
+/// Validates C-ABI caller buffer descriptors before entering a Rul exported function.
+///
+/// Enforces deterministic fail-closed status codes matching the native `x86_64` and `AArch64`
+/// `ET_DYN` export prologues:
+/// - `0` ([`RUL_ABI_OK`]): all descriptors are valid and pairwise non-overlapping.
+/// - `-1` ([`RUL_ABI_ERR_NULL_DESC`]): descriptor pointer is `NULL`.
+/// - `-2` ([`RUL_ABI_ERR_BAD_PTR`]): `byte_len > 0` with `ptr == 0`, misaligned `ptr`, or `ptr + byte_len` overflow.
+/// - `-3` ([`RUL_ABI_ERR_BOUNDS`]): `byte_len % elem_bytes != 0` or `elem_len` outside `[min_len, max_len]`.
+/// - `-4` ([`RUL_ABI_ERR_OVERLAP`]): two active slices with `byte_len > 0` overlap in address space.
+#[must_use]
+pub fn validate_c_abi_slice_bounds_and_non_overlap(slices: &[CAbiSliceCheck]) -> i32 {
+    for s in slices {
+        if s.desc_is_null {
+            return RUL_ABI_ERR_NULL_DESC;
+        }
+        if s.elem_bytes != 1 && s.elem_bytes != 8 {
+            return RUL_ABI_ERR_BAD_PTR;
+        }
+        if s.byte_len > 0 {
+            if s.ptr == 0 {
+                return RUL_ABI_ERR_BAD_PTR;
+            }
+            if (s.ptr & (s.elem_bytes - 1)) != 0 {
+                return RUL_ABI_ERR_BAD_PTR;
+            }
+            if s.ptr.checked_add(s.byte_len).is_none() {
+                return RUL_ABI_ERR_BAD_PTR;
+            }
+        }
+        if (s.byte_len & (s.elem_bytes - 1)) != 0 {
+            return RUL_ABI_ERR_BOUNDS;
+        }
+        let elem_len = if s.elem_bytes == 8 {
+            s.byte_len >> 3
+        } else {
+            s.byte_len
+        };
+        if elem_len < s.min_len || elem_len > s.max_len {
+            return RUL_ABI_ERR_BOUNDS;
+        }
+    }
+    for (i, a) in slices.iter().enumerate() {
+        if a.byte_len == 0 {
+            continue;
+        }
+        let a_end = a.ptr.saturating_add(a.byte_len);
+        for b in slices.iter().skip(i + 1) {
+            if b.byte_len == 0 {
+                continue;
+            }
+            let b_end = b.ptr.saturating_add(b.byte_len);
+            if a.ptr < b_end && b.ptr < a_end {
+                return RUL_ABI_ERR_OVERLAP;
+            }
+        }
+    }
+    RUL_ABI_OK
+}
 
 /// Maximum permitted number of table entries in a [`ProofRuleKind::BrTableSpec`] or [`ProofRuleKind::CallTable`].
 pub const MAX_TABLE_ENTRIES: u32 = 4096;
@@ -2535,6 +2647,544 @@ impl FfiMetadata {
     }
 }
 
+/// Validates a canonical Section 5d (`export_meta`) C-ABI exported symbol identifier
+/// (`[A-Za-z_][A-Za-z0-9_]*`, `1..=128` ASCII bytes) directly on raw bytes without
+/// invoking UTF-8 validation.
+#[must_use]
+pub fn is_valid_c_export_sym_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_C_EXPORT_SYM_LEN {
+        return false;
+    }
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Validates a canonical Section 5d (`export_meta`) C-ABI exported symbol identifier
+/// (`[A-Za-z_][A-Za-z0-9_]*`, `1..=128` bytes).
+#[must_use]
+pub fn is_valid_c_export_sym_name(name: &str) -> bool {
+    is_valid_c_export_sym_bytes(name.as_bytes())
+}
+
+/// C-ABI parameter kind declared in Section 5d (`RLFX` v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ExportParamKind {
+    /// 64-bit signed integer (`int64_t`).
+    I64 = 0,
+    /// 64-bit IEEE-754 floating-point value (`double`).
+    F64 = 1,
+    /// Read-only caller buffer (`const rul_slice_t *`) bound as `Leased` to `bound_slots[i]`.
+    CallerBufRo = 2,
+    /// Mutable caller buffer (`rul_slice_mut_t *`) bound as pinned-capacity `Owned` to `bound_slots[i]`.
+    CallerBufMut = 3,
+}
+
+impl ExportParamKind {
+    /// Decodes a raw byte into an [`ExportParamKind`].
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidExportMetadata`] if the discriminant is invalid.
+    pub const fn from_u8(raw: u8) -> Result<Self, RulFormatError> {
+        match raw {
+            0 => Ok(Self::I64),
+            1 => Ok(Self::F64),
+            2 => Ok(Self::CallerBufRo),
+            3 => Ok(Self::CallerBufMut),
+            _ => Err(RulFormatError::InvalidExportMetadata(
+                "invalid C export parameter kind discriminant",
+            )),
+        }
+    }
+
+    /// Returns `true` if this parameter binds a caller-provided memory buffer (`CallerBufRo` or `CallerBufMut`).
+    #[must_use]
+    pub const fn is_buffer(self) -> bool {
+        matches!(self, Self::CallerBufRo | Self::CallerBufMut)
+    }
+}
+
+/// C-ABI return kind declared in Section 5d (`RLFX` v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ExportRetKind {
+    /// Void return (`rul_abi_result_t.bits == 0`).
+    Void = 0,
+    /// 64-bit signed integer return (`rul_abi_result_t.bits` holds `i64` bit pattern).
+    I64 = 1,
+    /// 64-bit IEEE-754 floating-point return (`rul_abi_result_t.bits` holds `f64::to_bits()`).
+    F64 = 2,
+}
+
+impl ExportRetKind {
+    /// Decodes a raw byte into an [`ExportRetKind`].
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidExportMetadata`] if the discriminant is invalid.
+    pub const fn from_u8(raw: u8) -> Result<Self, RulFormatError> {
+        match raw {
+            0 => Ok(Self::Void),
+            1 => Ok(Self::I64),
+            2 => Ok(Self::F64),
+            _ => Err(RulFormatError::InvalidExportMetadata(
+                "invalid C export return kind discriminant",
+            )),
+        }
+    }
+}
+
+/// Zero-allocation view of a validated Section 5d (`RLFX` v1) wire export record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodedRlfxRecord<'a> {
+    pub(crate) func_id: u16,
+    pub(crate) c_arity: u8,
+    pub(crate) ret: ExportRetKind,
+    pub(crate) params: [ExportParamKind; MAX_C_EXPORT_ARITY],
+    pub(crate) bound_slots: [u8; MAX_C_EXPORT_ARITY],
+    pub(crate) sym_bytes: &'a [u8],
+    pub(crate) next_offset: usize,
+}
+
+/// Decodes and validates the 12-byte Section 5d (`RLFX` v1) wire header with zero heap
+/// allocations.
+///
+/// Returns `Ok(0)` for an empty byte slice and `Ok(export_count)` (`1..=4096`) when header
+/// magic, version, reserved bytes, and minimum record byte budget (`12 + export_count * 19`)
+/// are valid.
+///
+/// # Errors
+/// Returns [`RulFormatError::InvalidExportMetadata`] if the buffer exceeds
+/// [`MAX_EXPORT_META_BYTES`], is truncated, has bad magic/version/reserved bytes, declares
+/// zero exports in a non-empty buffer, or declares more exports than fit in `bytes`.
+pub(crate) fn decode_rlfx_header(bytes: &[u8]) -> Result<usize, RulFormatError> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    if bytes.len() > (MAX_EXPORT_META_BYTES as usize) {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "export_meta exceeds MAX_EXPORT_META_BYTES (2 MiB)",
+        ));
+    }
+    let header: &[u8; 12] = bytes.get(0..12).and_then(|s| s.try_into().ok()).ok_or(
+        RulFormatError::InvalidExportMetadata("truncated export_meta header"),
+    )?;
+    if [header[0], header[1], header[2], header[3]] != EXPORT_META_MAGIC {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "invalid export_meta magic (expected RLFX)",
+        ));
+    }
+    if header[4] != EXPORT_META_VERSION {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "unsupported export_meta version (expected 1)",
+        ));
+    }
+    if header[5] != 0 || [header[8], header[9], header[10], header[11]] != [0u8; 4] {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "non-zero reserved bytes in export_meta header",
+        ));
+    }
+    let export_count = usize::from(u16::from_le_bytes([header[6], header[7]]));
+    if export_count == 0 {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "non-empty export_meta must declare at least one export",
+        ));
+    }
+    if export_count > MAX_C_EXPORTS {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "export_meta export count exceeds 4096",
+        ));
+    }
+    // Each export record occupies at least 19 bytes (`18` fixed header + `>= 1` sym byte).
+    // Reject impossible counts up front before any caller allocates.
+    let min_required_bytes = 12usize.saturating_add(export_count.saturating_mul(19));
+    if bytes.len() < min_required_bytes {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "truncated export_meta record header",
+        ));
+    }
+    Ok(export_count)
+}
+
+/// Decodes and validates a single Section 5d (`RLFX` v1) wire export record at `offset` with
+/// zero heap allocations.
+///
+/// Validates the 18-byte fixed record, `c_arity <= 6`, [`ExportRetKind`], all 6 `params` and
+/// `bound_slots` with a 64-bit `used_slots` bitmask, `1 <= sym_len <= 128`, and raw ASCII
+/// symbol identifier syntax via [`is_valid_c_export_sym_bytes`].
+///
+/// # Errors
+/// Returns [`RulFormatError::InvalidExportMetadata`] if any field, bound, or identifier is
+/// malformed.
+pub(crate) fn decode_rlfx_record(
+    bytes: &[u8],
+    offset: usize,
+) -> Result<DecodedRlfxRecord<'_>, RulFormatError> {
+    let fixed_end = offset
+        .checked_add(18)
+        .ok_or(RulFormatError::InvalidExportMetadata(
+            "export_meta record offset overflow",
+        ))?;
+    let fixed: &[u8; 18] = bytes
+        .get(offset..fixed_end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(RulFormatError::InvalidExportMetadata(
+            "truncated export_meta record header",
+        ))?;
+
+    let func_id = u16::from_le_bytes([fixed[0], fixed[1]]);
+    let c_arity = fixed[2];
+    if usize::from(c_arity) > MAX_C_EXPORT_ARITY {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "export_meta c_arity exceeds 6",
+        ));
+    }
+    let ret = ExportRetKind::from_u8(fixed[3])?;
+
+    let mut params = [ExportParamKind::I64; MAX_C_EXPORT_ARITY];
+    let mut bound_slots = [0u8; MAX_C_EXPORT_ARITY];
+    let mut used_slots: u64 = 0;
+    for (idx, (dst_p, dst_slot)) in params.iter_mut().zip(bound_slots.iter_mut()).enumerate() {
+        let raw_p = fixed.get(4 + idx).copied().unwrap_or(0);
+        let raw_slot = fixed.get(10 + idx).copied().unwrap_or(0);
+        if idx < usize::from(c_arity) {
+            let kind = ExportParamKind::from_u8(raw_p)?;
+            if kind.is_buffer() {
+                if usize::from(raw_slot) >= MAX_REGION_SLOTS {
+                    return Err(RulFormatError::InvalidExportMetadata(
+                        "export_meta buffer slot out of bounds (must be < 64)",
+                    ));
+                }
+                let bit = 1u64 << raw_slot;
+                if (used_slots & bit) != 0 {
+                    return Err(RulFormatError::InvalidExportMetadata(
+                        "duplicate buffer region slot in export_meta entry",
+                    ));
+                }
+                used_slots |= bit;
+            } else if raw_slot != 0 {
+                return Err(RulFormatError::InvalidExportMetadata(
+                    "non-zero bound_slot for scalar parameter in export_meta",
+                ));
+            }
+            *dst_p = kind;
+            *dst_slot = raw_slot;
+        } else if raw_p != 0 || raw_slot != 0 {
+            return Err(RulFormatError::InvalidExportMetadata(
+                "non-zero unused parameter or bound_slot in export_meta entry",
+            ));
+        }
+    }
+
+    let sym_len = usize::from(u16::from_le_bytes([fixed[16], fixed[17]]));
+    if sym_len == 0 || sym_len > MAX_C_EXPORT_SYM_LEN {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "export_meta symbol name length must be in 1..=128",
+        ));
+    }
+    let sym_end = fixed_end
+        .checked_add(sym_len)
+        .ok_or(RulFormatError::InvalidExportMetadata(
+            "export_meta symbol name offset overflow",
+        ))?;
+    let sym_bytes = bytes
+        .get(fixed_end..sym_end)
+        .ok_or(RulFormatError::InvalidExportMetadata(
+            "truncated export_meta symbol name",
+        ))?;
+    if !is_valid_c_export_sym_bytes(sym_bytes) {
+        return Err(RulFormatError::InvalidExportMetadata(
+            "invalid C export symbol identifier",
+        ));
+    }
+
+    Ok(DecodedRlfxRecord {
+        func_id,
+        c_arity,
+        ret,
+        params,
+        bound_slots,
+        sym_bytes,
+        next_offset: sym_end,
+    })
+}
+
+/// Encodes a canonical 1-export Section 5d (`RLFX` v1) payload onto a stack buffer
+/// (`12 + 18 + 128 = 158` bytes) with zero heap allocations.
+#[cfg(any(test, kani))]
+#[must_use]
+pub(crate) fn encode_rlfx_single_record_stack(
+    rec: &DecodedRlfxRecord<'_>,
+    out: &mut [u8; 158],
+) -> Option<usize> {
+    let sym_len = rec.sym_bytes.len();
+    if sym_len == 0
+        || sym_len > MAX_C_EXPORT_SYM_LEN
+        || usize::from(rec.c_arity) > MAX_C_EXPORT_ARITY
+    {
+        return None;
+    }
+    let sym_len_u16 = u16::try_from(sym_len).ok()?;
+    let total = 30usize.checked_add(sym_len)?;
+    if total > out.len() {
+        return None;
+    }
+
+    out[0] = EXPORT_META_MAGIC[0];
+    out[1] = EXPORT_META_MAGIC[1];
+    out[2] = EXPORT_META_MAGIC[2];
+    out[3] = EXPORT_META_MAGIC[3];
+    out[4] = EXPORT_META_VERSION;
+    out[5] = 0; // flags = 0
+    out[6] = 1; // export_count = 1 (LE low byte)
+    out[7] = 0; // export_count = 1 (LE high byte)
+    out[8] = 0;
+    out[9] = 0;
+    out[10] = 0;
+    out[11] = 0;
+
+    let fid = rec.func_id.to_le_bytes();
+    out[12] = fid[0];
+    out[13] = fid[1];
+    out[14] = rec.c_arity;
+    out[15] = rec.ret as u8;
+    out[16] = rec.params[0] as u8;
+    out[17] = rec.params[1] as u8;
+    out[18] = rec.params[2] as u8;
+    out[19] = rec.params[3] as u8;
+    out[20] = rec.params[4] as u8;
+    out[21] = rec.params[5] as u8;
+    out[22] = rec.bound_slots[0];
+    out[23] = rec.bound_slots[1];
+    out[24] = rec.bound_slots[2];
+    out[25] = rec.bound_slots[3];
+    out[26] = rec.bound_slots[4];
+    out[27] = rec.bound_slots[5];
+    let sl = sym_len_u16.to_le_bytes();
+    out[28] = sl[0];
+    out[29] = sl[1];
+
+    let dst = out.get_mut(30..total)?;
+    dst.copy_from_slice(rec.sym_bytes);
+    Some(total)
+}
+
+/// Single C-ABI exported function descriptor in Section 5d (`RLFX` v1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExportSymbol {
+    /// Locally defined target Rul function identifier (`0..func_count`).
+    pub func_id: u16,
+    /// Exported C symbol name (`[A-Za-z_][A-Za-z0-9_]*`, `1..=128` bytes).
+    pub sym: String,
+    /// Number of C-ABI parameters (`0..=6`).
+    pub c_arity: u8,
+    /// C-ABI return kind (`Void`, `I64`, or `F64`).
+    pub ret: ExportRetKind,
+    /// Parameter kinds (`0..c_arity` active; trailing `c_arity..6` canonically [`ExportParamKind::I64`]).
+    pub params: [ExportParamKind; MAX_C_EXPORT_ARITY],
+    /// Target region slot (`0..64`) for `CallerBufRo`/`CallerBufMut` parameters; `0` for scalars and unused slots.
+    pub bound_slots: [u8; MAX_C_EXPORT_ARITY],
+}
+
+/// Decoded Section 5d (`export_meta`, `RLFX` v1) C-ABI shared-library export table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportMetadata {
+    /// Dense `0..N` table of C-ABI exported symbols.
+    pub exports: Vec<ExportSymbol>,
+}
+
+impl ExportMetadata {
+    /// Encodes the C-ABI export table into canonical Section 5d bytes (`RLFX` v1).
+    ///
+    /// An empty table (`exports.is_empty()`) encodes to `Vec::new()` to preserve
+    /// 100% byte-for-byte `.rl` `v1.0` (`minor = 0`) compatibility.
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidExportMetadata`] if counts, C identifiers, arities,
+    /// unused slots, duplicate buffer slots, duplicate symbol names, or total byte size are invalid.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, RulFormatError> {
+        if self.exports.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.exports.len() > MAX_C_EXPORTS {
+            return Err(RulFormatError::InvalidExportMetadata(
+                "export_meta export count exceeds 4096",
+            ));
+        }
+
+        let mut total_bytes: usize = 12;
+        let mut seen_syms = if self.exports.len() > 8 {
+            Some(std::collections::BTreeSet::new())
+        } else {
+            None
+        };
+        for (exp_idx, exp) in self.exports.iter().enumerate() {
+            let arity = usize::from(exp.c_arity);
+            if arity > MAX_C_EXPORT_ARITY {
+                return Err(RulFormatError::InvalidExportMetadata(
+                    "export_meta c_arity exceeds 6",
+                ));
+            }
+            let mut used_slots: u64 = 0;
+            for (idx, (&p, &slot)) in exp.params.iter().zip(exp.bound_slots.iter()).enumerate() {
+                if idx < arity {
+                    if p.is_buffer() {
+                        if usize::from(slot) >= MAX_REGION_SLOTS {
+                            return Err(RulFormatError::InvalidExportMetadata(
+                                "export_meta buffer slot out of bounds (must be < 64)",
+                            ));
+                        }
+                        let bit = 1u64 << slot;
+                        if (used_slots & bit) != 0 {
+                            return Err(RulFormatError::InvalidExportMetadata(
+                                "duplicate buffer region slot in export_meta entry",
+                            ));
+                        }
+                        used_slots |= bit;
+                    } else if slot != 0 {
+                        return Err(RulFormatError::InvalidExportMetadata(
+                            "non-zero bound_slot for scalar parameter in export_meta",
+                        ));
+                    }
+                } else if p != ExportParamKind::I64 || slot != 0 {
+                    return Err(RulFormatError::InvalidExportMetadata(
+                        "non-zero unused parameter or bound_slot in export_meta entry",
+                    ));
+                }
+            }
+            if !is_valid_c_export_sym_name(&exp.sym) {
+                return Err(RulFormatError::InvalidExportMetadata(
+                    "invalid C export symbol identifier",
+                ));
+            }
+            if let Some(ref mut set) = seen_syms {
+                if !set.insert(exp.sym.as_str()) {
+                    return Err(RulFormatError::InvalidExportMetadata(
+                        "duplicate C export symbol name in export_meta",
+                    ));
+                }
+            } else if self
+                .exports
+                .get(0..exp_idx)
+                .is_some_and(|prev| prev.iter().any(|p| p.sym == exp.sym))
+            {
+                return Err(RulFormatError::InvalidExportMetadata(
+                    "duplicate C export symbol name in export_meta",
+                ));
+            }
+            total_bytes = total_bytes
+                .checked_add(18)
+                .and_then(|v| v.checked_add(exp.sym.len()))
+                .ok_or(RulFormatError::InvalidExportMetadata(
+                    "export_meta byte length overflow",
+                ))?;
+        }
+
+        if total_bytes > (MAX_EXPORT_META_BYTES as usize) {
+            return Err(RulFormatError::InvalidExportMetadata(
+                "export_meta exceeds MAX_EXPORT_META_BYTES (2 MiB)",
+            ));
+        }
+
+        let export_count = u16::try_from(self.exports.len()).map_err(|_e| {
+            RulFormatError::InvalidExportMetadata("export_meta export count exceeds u16::MAX")
+        })?;
+
+        let mut out = Vec::with_capacity(total_bytes);
+        out.extend_from_slice(&EXPORT_META_MAGIC);
+        out.push(EXPORT_META_VERSION);
+        out.push(0); // flags = 0
+        out.extend_from_slice(&export_count.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]); // reserved = [0; 4]
+
+        for exp in &self.exports {
+            let sym_len = u16::try_from(exp.sym.len()).map_err(|_e| {
+                RulFormatError::InvalidExportMetadata("export_meta symbol name exceeds 128 bytes")
+            })?;
+            out.extend_from_slice(&exp.func_id.to_le_bytes());
+            out.push(exp.c_arity);
+            out.push(exp.ret as u8);
+            for p in exp.params {
+                out.push(p as u8);
+            }
+            out.extend_from_slice(&exp.bound_slots);
+            out.extend_from_slice(&sym_len.to_le_bytes());
+            out.extend_from_slice(exp.sym.as_bytes());
+        }
+
+        Ok(out)
+    }
+
+    /// Decodes and validates canonical Section 5d (`export_meta`) bytes (`RLFX` v1).
+    ///
+    /// An empty byte slice decodes to an empty [`ExportMetadata`].
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidExportMetadata`] if header fields, reserved bytes, bounds,
+    /// parameter/return kinds, bound slots, C symbol identifiers, duplicates, or trailing bytes are invalid.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, RulFormatError> {
+        let export_count = decode_rlfx_header(bytes)?;
+        if export_count == 0 {
+            return Ok(Self::default());
+        }
+
+        let mut offset: usize = 12;
+        let mut exports: Vec<ExportSymbol> = Vec::with_capacity(export_count);
+        let mut seen_syms: Option<std::collections::BTreeSet<&[u8]>> = if export_count > 8 {
+            Some(std::collections::BTreeSet::new())
+        } else {
+            None
+        };
+        for _ in 0..export_count {
+            let rec = decode_rlfx_record(bytes, offset)?;
+            offset = rec.next_offset;
+
+            if let Some(ref mut set) = seen_syms {
+                if !set.insert(rec.sym_bytes) {
+                    return Err(RulFormatError::InvalidExportMetadata(
+                        "duplicate C export symbol name in export_meta",
+                    ));
+                }
+            } else if exports
+                .iter()
+                .any(|prev| prev.sym.as_bytes() == rec.sym_bytes)
+            {
+                return Err(RulFormatError::InvalidExportMetadata(
+                    "duplicate C export symbol name in export_meta",
+                ));
+            }
+
+            let mut sym = String::with_capacity(rec.sym_bytes.len());
+            for &b in rec.sym_bytes {
+                sym.push(char::from(b));
+            }
+
+            exports.push(ExportSymbol {
+                func_id: rec.func_id,
+                sym,
+                c_arity: rec.c_arity,
+                ret: rec.ret,
+                params: rec.params,
+                bound_slots: rec.bound_slots,
+            });
+        }
+
+        if offset != bytes.len() {
+            return Err(RulFormatError::InvalidExportMetadata(
+                "trailing bytes after export_meta entries",
+            ));
+        }
+
+        Ok(Self { exports })
+    }
+}
+
 /// Complete in-memory representation of a `.rl` binary program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RulProgram {
@@ -2554,14 +3204,23 @@ pub struct RulProgram {
     pub link_meta: Vec<u8>,
     /// Section 5c: foreign-function import table (`RLFF` v1, `<= MAX_FFI_META_BYTES`).
     pub ffi_meta: Vec<u8>,
+    /// Section 5d: C-ABI shared-library export table (`RLFX` v1, `<= MAX_EXPORT_META_BYTES`).
+    pub export_meta: Vec<u8>,
 }
 
 impl RulProgram {
-    /// Returns `true` if any node, proof, or constant-data/FFI section uses structured control flow, functions, typed scalar ops, locals, declared regions, constant data, or FFI.
+    /// Returns `true` if this program requires the `.rl` `v1.1` container (`minor = 1`).
+    #[must_use]
+    pub fn requires_v1_1_container(&self) -> bool {
+        !self.export_meta.is_empty()
+    }
+
+    /// Returns `true` if any node, proof, or constant-data/FFI/export section uses structured control flow, functions, typed scalar ops, locals, declared regions, constant data, FFI, or C-ABI exports.
     #[must_use]
     pub fn uses_structured_control_or_locals(&self) -> bool {
         !self.const_data.is_empty()
             || !self.ffi_meta.is_empty()
+            || !self.export_meta.is_empty()
             || self.nodes.iter().any(|node| {
                 node.opcode.is_structured_or_local() || node.type_lane.elem == ElemType::U8
             })
@@ -2595,6 +3254,14 @@ impl RulProgram {
     /// Returns [`RulFormatError::InvalidFfiMetadata`] if `ffi_meta` is non-empty and does not match the `RLFF` v1 schema.
     pub fn decode_ffi_meta(&self) -> Result<FfiMetadata, RulFormatError> {
         FfiMetadata::from_bytes(&self.ffi_meta)
+    }
+
+    /// Decodes and validates Section 5d (`export_meta`) C-ABI shared-library export table declarations.
+    ///
+    /// # Errors
+    /// Returns [`RulFormatError::InvalidExportMetadata`] if `export_meta` is non-empty and does not match the `RLFX` v1 schema.
+    pub fn decode_export_meta(&self) -> Result<ExportMetadata, RulFormatError> {
+        ExportMetadata::from_bytes(&self.export_meta)
     }
 
     /// Returns `true` if the program contains any v0.9 FFI opcode (`FfiBuf` or `FfiCall`).
@@ -2744,6 +3411,12 @@ impl RulProgram {
             mix(&len.to_le_bytes());
             mix(&self.ffi_meta);
         }
+        if !self.export_meta.is_empty() {
+            mix(&[0xD8]);
+            let len = u64::try_from(self.export_meta.len()).unwrap_or(u64::MAX);
+            mix(&len.to_le_bytes());
+            mix(&self.export_meta);
+        }
         hash
     }
 
@@ -2754,7 +3427,8 @@ impl RulProgram {
             + (self.arenas.len() + self.proofs.len() + self.nodes.len()) * RL_FRAME_SIZE
             + self.const_data.len()
             + self.link_meta.len()
-            + self.ffi_meta.len();
+            + self.ffi_meta.len()
+            + self.export_meta.len();
         let mut buf = Vec::with_capacity(total_bytes);
 
         let graph_hash = self.compute_graph_hash();
@@ -2764,8 +3438,14 @@ impl RulProgram {
         let const_data_bytes = u32::try_from(self.const_data.len()).unwrap_or(u32::MAX);
         let link_meta_bytes = u32::try_from(self.link_meta.len()).unwrap_or(u32::MAX);
         let ffi_meta_bytes = u32::try_from(self.ffi_meta.len()).unwrap_or(u32::MAX);
+        let export_meta_bytes = u32::try_from(self.export_meta.len()).unwrap_or(u32::MAX);
+        let is_v1_1 = self.requires_v1_1_container();
 
-        buf.extend_from_slice(&RL_MAGIC);
+        if is_v1_1 {
+            buf.extend_from_slice(&RL_MAGIC_V1_1);
+        } else {
+            buf.extend_from_slice(&RL_MAGIC);
+        }
         buf.extend_from_slice(&graph_hash.to_le_bytes());
         buf.extend_from_slice(&self.capability_mask.to_le_bytes());
         buf.extend_from_slice(&arena_count.to_le_bytes());
@@ -2775,7 +3455,12 @@ impl RulProgram {
         buf.extend_from_slice(&const_data_bytes.to_le_bytes());
         buf.extend_from_slice(&link_meta_bytes.to_le_bytes());
         buf.extend_from_slice(&ffi_meta_bytes.to_le_bytes());
-        buf.extend_from_slice(&[0u8; 12]);
+        if is_v1_1 {
+            buf.extend_from_slice(&export_meta_bytes.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 8]);
+        } else {
+            buf.extend_from_slice(&[0u8; 12]);
+        }
 
         for arena in &self.arenas {
             buf.extend_from_slice(&arena.to_bytes());
@@ -2789,6 +3474,7 @@ impl RulProgram {
         buf.extend_from_slice(&self.const_data);
         buf.extend_from_slice(&self.link_meta);
         buf.extend_from_slice(&self.ffi_meta);
+        buf.extend_from_slice(&self.export_meta);
         buf
     }
 
@@ -2802,9 +3488,15 @@ impl RulProgram {
             .and_then(|s| s.try_into().ok())
             .ok_or(RulFormatError::TruncatedSection("RulHeader"))?;
 
-        if header[0..8] != RL_MAGIC {
+        if header[0..4] != *b"RUL\0"
+            || header[4] != 1
+            || header[5] > 1
+            || header[6] != 0
+            || header[7] != 0
+        {
             return Err(RulFormatError::BadMagic);
         }
+        let minor = header[5];
 
         let expected_hash = u64::from_le_bytes([
             header[8], header[9], header[10], header[11], header[12], header[13], header[14],
@@ -2822,9 +3514,21 @@ impl RulProgram {
         let link_meta_bytes = u32::from_le_bytes([header[44], header[45], header[46], header[47]]);
         let ffi_meta_bytes = u32::from_le_bytes([header[48], header[49], header[50], header[51]]);
 
-        if header[52..64].iter().any(|&b| b != 0) {
-            return Err(RulFormatError::InvalidReservedHeader);
-        }
+        let export_meta_bytes = if minor == 0 {
+            if header[52..64].iter().any(|&b| b != 0) {
+                return Err(RulFormatError::InvalidReservedHeader);
+            }
+            0u32
+        } else {
+            if header[56..64].iter().any(|&b| b != 0) {
+                return Err(RulFormatError::InvalidReservedHeader);
+            }
+            let len = u32::from_le_bytes([header[52], header[53], header[54], header[55]]);
+            if len == 0 {
+                return Err(RulFormatError::BadMagic);
+            }
+            len
+        };
 
         if arena_count > MAX_SECTION_ITEMS
             || proof_count > MAX_SECTION_ITEMS
@@ -2832,6 +3536,7 @@ impl RulProgram {
             || const_data_bytes > MAX_CONST_DATA_BYTES
             || link_meta_bytes > MAX_LINK_META_BYTES
             || ffi_meta_bytes > MAX_FFI_META_BYTES
+            || export_meta_bytes > MAX_EXPORT_META_BYTES
         {
             return Err(RulFormatError::SectionTooLarge);
         }
@@ -2848,6 +3553,7 @@ impl RulProgram {
             .and_then(|v| v.checked_add(const_data_bytes as usize))
             .and_then(|v| v.checked_add(link_meta_bytes as usize))
             .and_then(|v| v.checked_add(ffi_meta_bytes as usize))
+            .and_then(|v| v.checked_add(export_meta_bytes as usize))
             .ok_or(RulFormatError::SectionTooLarge)?;
         if bytes.len() != expected_len {
             return Err(RulFormatError::LengthMismatch {
@@ -2866,6 +3572,7 @@ impl RulProgram {
                 const_data: Vec::new(),
                 link_meta: Vec::new(),
                 ffi_meta: Vec::new(),
+                export_meta: Vec::new(),
             };
             let actual_hash = program.compute_graph_hash();
             if actual_hash != expected_hash {
@@ -2924,6 +3631,13 @@ impl RulProgram {
             .get(offset..offset + ffi_len)
             .ok_or(RulFormatError::TruncatedSection("FfiMeta"))?
             .to_vec();
+        offset += ffi_len;
+
+        let export_len = export_meta_bytes as usize;
+        let export_meta = bytes
+            .get(offset..offset + export_len)
+            .ok_or(RulFormatError::TruncatedSection("ExportMeta"))?
+            .to_vec();
 
         let program = Self {
             capability_mask,
@@ -2934,6 +3648,7 @@ impl RulProgram {
             const_data,
             link_meta,
             ffi_meta,
+            export_meta,
         };
         let actual_hash = program.compute_graph_hash();
         if actual_hash != expected_hash {
@@ -2986,6 +3701,8 @@ pub enum RulFormatError {
     InvalidLinkMetadata(&'static str),
     /// Malformed or out-of-bounds Section 5c (`ffi_meta`) foreign-function import table.
     InvalidFfiMetadata(&'static str),
+    /// Malformed or out-of-bounds Section 5d (`export_meta`) C-ABI shared-library export table.
+    InvalidExportMetadata(&'static str),
 }
 
 impl fmt::Display for RulFormatError {
@@ -3019,6 +3736,9 @@ impl fmt::Display for RulFormatError {
             }
             Self::InvalidFfiMetadata(reason) => {
                 write!(f, "invalid Section 5c ffi_meta: {reason}")
+            }
+            Self::InvalidExportMetadata(reason) => {
+                write!(f, "invalid Section 5d export_meta: {reason}")
             }
         }
     }

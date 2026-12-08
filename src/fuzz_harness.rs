@@ -564,6 +564,7 @@ output $f1
         const_data: Vec::new(),
         link_meta: Vec::new(),
         ffi_meta: Vec::new(),
+        export_meta: Vec::new(),
     });
     let module_base = assemble_rls(main_mod_rls).unwrap_or_else(|_| partner_module.clone());
     rl_seeds.push(module_base.to_rl_bytes());
@@ -620,6 +621,7 @@ output $c
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: meta.to_bytes().unwrap_or_default(),
+            export_meta: Vec::new(),
         }
     });
     rl_seeds.push(ffi_base.to_rl_bytes());
@@ -1094,6 +1096,12 @@ pub fn run_adversarial_fuzz(config: AdversarialFuzzConfig) -> AdversarialFuzzRep
                 // 1. Adversarial .rl binary mutation
                 report.rl_mutations += 1;
                 let bytes = mutate_rl_binary(&mut rng, &corpus);
+                if let Err(err) = crate::bytecode::ExportMetadata::from_bytes(&bytes) {
+                    let sd = diagnose_format_error(&err);
+                    if !sd.to_json().is_empty() {
+                        report.diagnostics_checked += 1;
+                    }
+                }
                 match RulProgram::from_rl_bytes(&bytes) {
                     Ok(prog) => {
                         report.decoded_ok += 1;
