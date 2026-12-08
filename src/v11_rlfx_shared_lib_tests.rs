@@ -693,7 +693,8 @@ output $f0
 /// Runs the native C host interop tests (both `dlopen`/`dlsym` AND direct `-L/-l` linking)
 /// against a compiled `ET_DYN` `.so` + generated `.h` header on the current host architecture.
 fn run_native_c_host_shared_lib_suite(program: &RulProgram, tmp_dir: &Path) -> Result<(), String> {
-    let so_path = tmp_dir.join("librul_v11_test.so");
+    let ext = AotTarget::host().shared_lib_extension();
+    let so_path = tmp_dir.join(format!("librul_v11_test.{ext}"));
     let hdr_path = tmp_dir.join("rul_v11_test.h");
     let _rep = compile_shared_lib_elf64_for_target(program, &so_path, AotTarget::host())
         .map_err(|e| format!("compile_shared_lib_elf64_for_target: {e}"))?;
@@ -943,6 +944,10 @@ fn run_native_c_host_shared_lib_suite(program: &RulProgram, tmp_dir: &Path) -> R
         r#"
 #include <dlfcn.h>
 #include <math.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -950,6 +955,30 @@ fn run_native_c_host_shared_lib_suite(program: &RulProgram, tmp_dir: &Path) -> R
 #include "rul_v11_test.h"
 
 static int count_proc_maps_lines(void) {{
+#ifdef __APPLE__
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    int lines = 0;
+    for (;;) {{
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = mach_vm_region(
+            mach_task_self(),
+            &addr,
+            &size,
+            VM_REGION_BASIC_INFO_64,
+            (vm_region_info_t)&info,
+            &count,
+            &obj);
+        if (kr != KERN_SUCCESS) break;
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        lines++;
+        if (addr + size < addr) break;
+        addr += size;
+    }}
+    return lines;
+#else
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return -1;
     int lines = 0;
@@ -959,6 +988,7 @@ static int count_proc_maps_lines(void) {{
     }}
     fclose(f);
     return lines;
+#endif
 }}
 
 static uint64_t f64_to_bits(double v) {{
@@ -1396,7 +1426,8 @@ fn run_v11_shared_lib_safety_regressions(
     program: &RulProgram,
     tmp_dir: &Path,
 ) -> Result<(), String> {
-    let so_path = tmp_dir.join("librul_v11_safety.so");
+    let ext = AotTarget::host().shared_lib_extension();
+    let so_path = tmp_dir.join(format!("librul_v11_safety.{ext}"));
     let hdr_path = tmp_dir.join("rul_v11_safety.h");
     let _rep = compile_shared_lib_elf64_for_target(program, &so_path, AotTarget::host())
         .map_err(|e| format!("compile safety shared lib: {e}"))?;
@@ -1497,6 +1528,9 @@ fn run_v11_shared_lib_safety_regressions(
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1508,7 +1542,11 @@ fn run_v11_shared_lib_safety_regressions(
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "SAFETY FAIL: %s (line %d, errno=%d)\n", (msg), __LINE__, errno); return 1; } } while (0)
 
 static int count_open_fds(void) {
+#ifdef __APPLE__
+    DIR *d = opendir("/dev/fd");
+#else
     DIR *d = opendir("/proc/self/fd");
+#endif
     if (!d) return -1;
     int count = 0;
     struct dirent *ent;
@@ -1520,12 +1558,26 @@ static int count_open_fds(void) {
 }
 
 static long read_statm_size_pages(void) {
+#ifdef __APPLE__
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    kern_return_t kr = task_info(
+        mach_task_self(),
+        MACH_TASK_BASIC_INFO,
+        (task_info_t)&info,
+        &count);
+    if (kr != KERN_SUCCESS) return -1;
+    long pg = sysconf(_SC_PAGESIZE);
+    uint64_t pg_u64 = (pg > 0) ? (uint64_t)pg : 16384ULL;
+    return (long)(info.virtual_size / pg_u64);
+#else
     FILE *f = fopen("/proc/self/statm", "r");
     if (!f) return -1;
     long size = -1;
     if (fscanf(f, "%ld", &size) != 1) size = -1;
     fclose(f);
     return size;
+#endif
 }
 
 int main(int argc, char **argv) {
@@ -1575,23 +1627,29 @@ int main(int argc, char **argv) {
 
     /* 2. Pinned caller-buffer guards on RegionMove and ChanKind::Region:
        Allocate a dedicated mmap page so any accidental SYS_munmap is caught by mincore AND value check. */
-    void *caller_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    long raw_pg = sysconf(_SC_PAGESIZE);
+    size_t page_sz = (raw_pg > 0) ? (size_t)raw_pg : 4096U;
+    void *caller_page = mmap(NULL, page_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(caller_page != MAP_FAILED, "mmap caller_page");
     uint64_t *caller_words = (uint64_t *)caller_page;
     caller_words[0] = 0x1122334455667788ULL;
     caller_words[1] = 0xAABBCCDDEEFF0011ULL;
     rul_slice_mut_t pinned_s = { caller_page, 16 };
+#ifdef __APPLE__
+    char vec_byte = 0;
+#else
     unsigned char vec_byte = 0;
+#endif
 
     fn_mut_t pinned_probes[4] = { f_mv_pin, f_ch_pin, f_ch_cl, f_ch_try };
     for (int i = 0; i < 4; i++) {
         rul_abi_result_t r = pinned_probes[i](&pinned_s);
         CHECK(r.status == RUL_TRAP_REGION_OOM && r.reserved == 0 && r.bits == 0, "pinned probe must trap 74");
-        CHECK(mincore(caller_page, 4096, &vec_byte) == 0, "caller page must remain mapped after pinned trap");
+        CHECK(mincore(caller_page, page_sz, &vec_byte) == 0, "caller page must remain mapped after pinned trap");
         CHECK(caller_words[0] == 0x1122334455667788ULL && caller_words[1] == 0xAABBCCDDEEFF0011ULL,
               "caller page contents must remain untouched");
     }
-    munmap(caller_page, 4096);
+    munmap(caller_page, page_sz);
 
     /* 3. Queued ChanKind::Region buffer draining: 100 normal + 100 trapped calls -> zero page leaks! */
     /* Warm up once so any lazy loader allocations settle before baseline measurement. */
@@ -1929,8 +1987,8 @@ fn test_v11_rlfx_aarch64_et_dyn() -> Result<(), String> {
         );
     }
 
-    // 5. Execute natively on AArch64 hosts (e.g., `ubuntu-24.04-arm` CI!).
-    if cfg!(target_arch = "aarch64") {
+    // 5. Execute natively on Linux AArch64 hosts (e.g., `ubuntu-24.04-arm` CI!).
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         let res = run_native_c_host_shared_lib_suite(&program, &tmp_dir)
             .and_then(|()| run_v11_shared_lib_safety_regressions(&safety_prog, &tmp_dir));
         let _ = fs::remove_dir_all(&tmp_dir);

@@ -676,10 +676,15 @@ fn build_tls_errno_isolation_program(with_c_export: bool) -> Result<RulProgram, 
     } else {
         ""
     };
+    let errno_sym = if cfg!(target_os = "macos") {
+        "__error"
+    } else {
+        "__errno_location"
+    };
     let rls = format!(
         r#"
 cap TASK|DIVERGE|FFI
-ffi 0 lib="libc.so.6" sym="__errno_location" params=none ret=i64 worker_safe=true
+ffi 0 lib="libc.so.6" sym="{errno_sym}" params=none ret=i64 worker_safe=true
 ffi 1 lib="libc.so.6" sym="memcpy" params=i64,ptr_ro,i64 ret=i64 worker_safe=true
 ffi 2 lib="libc.so.6" sym="memmove" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
 {export_line}
@@ -1335,12 +1340,9 @@ output $f10
 fn test_v11_worker_ffi_pthread_tls_sqlite_sha256_and_so_traps() -> Result<(), String> {
     let dir = TempDirGuard::new("ac2")?;
     let host_target = AotTarget::host();
-    let (host_machine, host_reloc, host_exec_base) = match host_target {
-        AotTarget::X86_64Linux => (62u16, 6u64, 0x0040_0000u64),
-        AotTarget::AArch64Linux => (183u16, 1025u64, 0x0040_0000u64),
-    };
 
-    // 1. Pure non-FFI ET_EXEC with TaskSpawn preserves 100% static zero-libc SYS_clone (0 PT_INTERP, 0 PT_DYNAMIC).
+    // 1. Pure non-FFI ET_EXEC with TaskSpawn preserves 100% static zero-libc SYS_clone on Linux
+    //    (0 PT_INTERP, 0 PT_DYNAMIC), or valid Mach-O 64 on macOS.
     let static_task_prog = assemble_rls(
         r#"
 cap TASK|DIVERGE
@@ -1364,17 +1366,39 @@ output $f1
     .map_err(|e| format!("assemble static_task_prog: {e}"))?;
     let (static_elf, _) = compile_to_elf64_bytes_for_target(&static_task_prog, host_target)
         .map_err(|e| format!("compile static_task_prog: {e}"))?;
-    let (s_libs, s_syms, s_interp) =
-        parse_elf64_dynamic_imports(&static_elf, 2, host_machine, host_reloc, host_exec_base)?;
-    assert!(!s_interp, "pure non-FFI ET_EXEC must have zero PT_INTERP");
-    assert!(
-        s_libs.is_empty(),
-        "pure non-FFI ET_EXEC must have zero DT_NEEDED"
-    );
-    assert!(
-        s_syms.is_empty(),
-        "pure non-FFI ET_EXEC must have zero dynamic relocs"
-    );
+    match host_target {
+        AotTarget::X86_64Linux | AotTarget::AArch64Linux => {
+            let (host_machine, host_reloc, host_exec_base) = match host_target {
+                AotTarget::X86_64Linux => (62u16, 6u64, 0x0040_0000u64),
+                AotTarget::AArch64Linux => (183u16, 1025u64, 0x0040_0000u64),
+                AotTarget::AArch64Macos => (183u16, 0u64, 0u64),
+            };
+            let (s_libs, s_syms, s_interp) = parse_elf64_dynamic_imports(
+                &static_elf,
+                2,
+                host_machine,
+                host_reloc,
+                host_exec_base,
+            )?;
+            assert!(!s_interp, "pure non-FFI ET_EXEC must have zero PT_INTERP");
+            assert!(
+                s_libs.is_empty(),
+                "pure non-FFI ET_EXEC must have zero DT_NEEDED"
+            );
+            assert!(
+                s_syms.is_empty(),
+                "pure non-FFI ET_EXEC must have zero dynamic relocs"
+            );
+        }
+        AotTarget::AArch64Macos => {
+            let info = crate::aot_macos::validate_macho64_image(
+                &static_elf,
+                false,
+                "v11_static_task_macos",
+            )?;
+            assert_eq!(info.loaded_dylibs, vec!["/usr/lib/libSystem.B.dylib"]);
+        }
+    }
 
     // 2. Per-thread `libc` TLS isolation (`__errno_location()` across 8 concurrent workers):
     //    `Tier 0 == ET_EXEC == dlopen(ET_DYN .so)` -> 1008.
@@ -1553,6 +1577,10 @@ output $f1
     let c_host = r#"
 #include <dlfcn.h>
 #include <inttypes.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1569,6 +1597,30 @@ typedef rul_abi_result_t (*fn0_t)(void);
 typedef rul_abi_result_t (*fn1_i64_t)(int64_t);
 
 static int count_proc_maps_lines(void) {
+#ifdef __APPLE__
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t size = 0;
+    int count = 0;
+    for (;;) {
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t info_cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = mach_vm_region(
+            mach_task_self(),
+            &addr,
+            &size,
+            VM_REGION_BASIC_INFO_64,
+            (vm_region_info_t)&info,
+            &info_cnt,
+            &obj);
+        if (kr != KERN_SUCCESS) break;
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        count++;
+        if (addr + size < addr) break;
+        addr += size;
+    }
+    return count;
+#else
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return -1;
     int count = 0;
@@ -1578,9 +1630,25 @@ static int count_proc_maps_lines(void) {
     }
     fclose(f);
     return count;
+#endif
 }
 
 static int read_proc_threads(void) {
+#ifdef __APPLE__
+    thread_act_array_t list = NULL;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return -1;
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        mach_port_deallocate(mach_task_self(), list[i]);
+    }
+    if (list && count > 0) {
+        vm_deallocate(
+            mach_task_self(),
+            (vm_address_t)list,
+            (vm_size_t)count * sizeof(thread_act_t));
+    }
+    return (int)count;
+#else
     FILE *f = fopen("/proc/self/status", "r");
     if (!f) return -1;
     char buf[256];
@@ -1593,11 +1661,12 @@ static int read_proc_threads(void) {
     }
     fclose(f);
     return threads;
+#endif
 }
 
-static int wait_proc_threads_settled(int max_wait_ms) {
+static int wait_proc_threads_settled(int max_wait_ms, int expected_threads) {
     int threads = read_proc_threads();
-    for (int waited = 0; waited < max_wait_ms && threads != 1; waited++) {
+    for (int waited = 0; waited < max_wait_ms && threads > expected_threads; waited++) {
         usleep(1000);
         threads = read_proc_threads();
     }
@@ -1660,7 +1729,7 @@ int main(int argc, char **argv) {
         if (r.status != 0 || r.reserved != 0 || r.bits != 42ULL) return 16;
     }
 
-    int threads_before = wait_proc_threads_settled(200);
+    int threads_before = wait_proc_threads_settled(200, 1);
     int maps_before = count_proc_maps_lines();
 
     for (int i = 0; i < 100; i++) {
@@ -1693,14 +1762,18 @@ int main(int argc, char **argv) {
         }
     }
 
-    int threads_after = wait_proc_threads_settled(200);
+    int threads_after = wait_proc_threads_settled(200, threads_before);
     int maps_after = count_proc_maps_lines();
 
+#ifdef __APPLE__
+    if (threads_before < 1 || threads_after > threads_before) {
+#else
     if (threads_before != 1 || threads_after != 1) {
+#endif
         fprintf(stderr, "thread leak detected: before=%d after=%d\n", threads_before, threads_after);
         return 30;
     }
-    if (maps_after > maps_before + 4) {
+    if (maps_before <= 0 || maps_after <= 0 || maps_after > maps_before + 4) {
         fprintf(stderr, "mmap VMA leak detected: before=%d after=%d\n", maps_before, maps_after);
         return 31;
     }
@@ -2030,8 +2103,8 @@ output $f1
     assert!(st_libs.is_empty());
     assert!(st_syms.is_empty());
 
-    // 6. Native AArch64 execution verification when running on an `aarch64` host (e.g. ubuntu-24.04-arm).
-    #[cfg(target_arch = "aarch64")]
+    // 6. Native Linux AArch64 execution verification when running on an `aarch64` Linux host.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let a64_exe_path = dir.0.join("a64_sqlite_sha256.elf");
         compile_rl_to_executable(&exec_prog, &a64_exe_path)

@@ -1716,7 +1716,13 @@ output $f
         Err(AotError::UnsupportedGraph("missing LoopBound proof"))
     ));
     assert!(matches!(
-        compile_aarch64_to_elf64_bytes(&oow_loop, &dummy_summary, 0, Instant::now()),
+        compile_aarch64_to_elf64_bytes(
+            &oow_loop,
+            &dummy_summary,
+            0,
+            Instant::now(),
+            crate::aot::AotTarget::AArch64Linux,
+        ),
         Err(AotError::UnsupportedGraph("missing LoopBound proof"))
     ));
 

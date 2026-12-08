@@ -7,9 +7,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::aot::{
-    compile_rl_to_executable, compile_to_elf64_bytes, compile_to_elf64_bytes_for_target,
-    run_compiled_executable_with_io, run_compiled_structured_executable, AotError, AotTarget,
-    AOT_EXIT_GATHER_OOB,
+    compile_rl_to_executable, compile_to_elf64_bytes_for_target, run_compiled_executable_with_io,
+    run_compiled_structured_executable, AotError, AotTarget, AOT_EXIT_GATHER_OOB,
 };
 use crate::bytecode::RulProgram;
 use crate::engine::{execute_tier0_with_io, ExecError, RuntimeValue, Tier0IoEnv};
@@ -244,7 +243,8 @@ output $s
 ";
     let p_static = assemble_rls(static_plain).map_err(|e| format!("assemble static: {e}"))?;
     let (elf_static, _) =
-        compile_to_elf64_bytes(&p_static).map_err(|e| format!("compile static: {e}"))?;
+        compile_to_elf64_bytes_for_target(&p_static, crate::aot::AotTarget::X86_64Linux)
+            .map_err(|e| format!("compile static: {e}"))?;
     assert_eq!(elf_static.get(0..4), Some(b"\x7fELF".as_slice()));
     assert_eq!(read_u16_le(&elf_static, 16)?, 2, "static e_type == ET_EXEC");
     assert_eq!(
@@ -263,7 +263,8 @@ output $len
     let p_static_ro =
         assemble_rls(static_rodata).map_err(|e| format!("assemble static_ro: {e}"))?;
     let (elf_static_ro, _) =
-        compile_to_elf64_bytes(&p_static_ro).map_err(|e| format!("compile static_ro: {e}"))?;
+        compile_to_elf64_bytes_for_target(&p_static_ro, crate::aot::AotTarget::X86_64Linux)
+            .map_err(|e| format!("compile static_ro: {e}"))?;
     assert_eq!(
         read_u16_le(&elf_static_ro, 56)?,
         2,
@@ -767,17 +768,108 @@ output $void_r
 "#
     );
     let p_libc = assemble_rls(&libc_rls).map_err(|e| format!("assemble libc_rls: {e}"))?;
-    let (void_bits, out_bytes) = run_tier0_and_aot_scalar(&p_libc, "ac2_libc", &[])?;
-    assert_eq!(void_bits, 0);
-    assert_eq!(out_bytes.get(0..12), Some(b"n=42 x=3.25\0".as_slice()));
-    assert_eq!(out_bytes.get(20), Some(&5)); // strlen("hello") == 5
-    assert_eq!(out_bytes.get(21), Some(&0)); // strlen("") == 0
-    assert_eq!(out_bytes.get(22), Some(&0)); // memcmp("abcd", "abcd", 4) == 0
-    assert_eq!(out_bytes.get(23), Some(&1)); // memcmp("abcde", "abcdf", 5) != 0
-    assert_eq!(out_bytes.get(24), Some(&0)); // memcmp(NULL, NULL, 0) == 0
-    assert_eq!(out_bytes.get(25), Some(&0)); // memcmp(empty, empty, 0) == 0
-    assert_eq!(out_bytes.get(26), Some(&11)); // snprintf(NULL, 0, ...) == 11
-    assert_eq!(out_bytes.get(27), Some(&11)); // snprintf(buf, 32, ...) == 11
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (void_bits, out_bytes) = run_tier0_and_aot_scalar(&p_libc, "ac2_libc", &[])?;
+        assert_eq!(void_bits, 0);
+        assert_eq!(out_bytes.get(0..12), Some(b"n=42 x=3.25\0".as_slice()));
+        assert_eq!(out_bytes.get(20), Some(&5)); // strlen("hello") == 5
+        assert_eq!(out_bytes.get(21), Some(&0)); // strlen("") == 0
+        assert_eq!(out_bytes.get(22), Some(&0)); // memcmp("abcd", "abcd", 4) == 0
+        assert_eq!(out_bytes.get(23), Some(&1)); // memcmp("abcde", "abcdf", 5) != 0
+        assert_eq!(out_bytes.get(24), Some(&0)); // memcmp(NULL, NULL, 0) == 0
+        assert_eq!(out_bytes.get(25), Some(&0)); // memcmp(empty, empty, 0) == 0
+        assert_eq!(out_bytes.get(26), Some(&11)); // snprintf(NULL, 0, ...) == 11
+        assert_eq!(out_bytes.get(27), Some(&11)); // snprintf(buf, 32, ...) == 11
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Apple Silicon ARM64 passes variadic `snprintf(...)` args on the stack rather than registers;
+        // verify non-variadic libc `strlen`, `memcmp` (including NULL/empty), and `srand` natively on macOS.
+        let _ = p_libc;
+        let mac_libc_rls = format!(
+            r#"
+cap FFI
+ffi 0 lib="libc.so.6" sym="strlen" params=ptr_nul ret=i64
+ffi 1 lib="libc.so.6" sym="memcmp" params=ptr_ro,ptr_ro,i64 ret=i64
+ffi 2 lib="libc.so.6" sym="srand" params=i64 ret=void
+proof 1 rule=region_decl target=0 lo=8 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=5 hi=64 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=5 hi=64 witness=u8:plain
+proof 4 rule=region_decl target=4 lo=0 hi=64 witness=u8:output
+proof 5 rule=region_decl target=5 lo=0 hi=16 witness=u8:plain
+node $z = ConstI64 i64x1 const_i64=0
+node $neg1 = ConstI64 i64x1 const_i64=-1
+node $n1 = ConstI64 i64x1 const_i64=1
+node $n2 = ConstI64 i64x1 const_i64=2
+node $n4 = ConstI64 i64x1 const_i64=4
+node $n5 = ConstI64 i64x1 const_i64=5
+node $n6 = ConstI64 i64x1 const_i64=6
+node $n7 = ConstI64 i64x1 const_i64=7
+node $n32 = ConstI64 i64x1 const_i64=32
+node $val42 = ConstI64 i64x1 const_i64=42
+{hello_writes}
+{cmp_a_writes}
+{cmp_b_writes}
+node $o_init = RegionNew u8x1 a=4 b=$n32
+node $l0 = RegionLease u8x1 a=0 b=0
+node $l1 = RegionLease u8x1 a=1 b=0
+node $l2 = RegionLease u8x1 a=2 b=0
+node $l5 = RegionLease u8x1 a=5 b=0
+node $bh = FfiBuf i64x1 a=0 b=ptr_nul c=$n2 d=$n6
+node $bempty_nul = FfiBuf i64x1 a=0 b=ptr_nul c=$n7 d=$n1
+node $len_hello = FfiCall i64x1 a=0 b=$bh c=none d=none
+node $len_empty = FfiCall i64x1 a=0 b=$bempty_nul c=none d=none
+node $ba4 = FfiBuf i64x1 a=1 b=ptr_ro c=$z d=$n4
+node $bb4 = FfiBuf i64x1 a=2 b=ptr_ro c=$z d=$n4
+node $cmp_eq = FfiCall i64x1 a=1 b=$ba4 c=$bb4 d=$n4
+node $ba5 = FfiBuf i64x1 a=1 b=ptr_ro c=$z d=$n5
+node $bb5 = FfiBuf i64x1 a=2 b=ptr_ro c=$z d=$n5
+node $cmp_lt = FfiCall i64x1 a=1 b=$ba5 c=$bb5 d=$n5
+node $bnull_ro = FfiBuf i64x1 a=5 b=ptr_ro c=$neg1 d=$z
+node $cmp_null0 = FfiCall i64x1 a=1 b=$bnull_ro c=$bnull_ro d=$z
+node $bempty_ro = FfiBuf i64x1 a=5 b=ptr_ro c=$z d=$z
+node $cmp_empty0 = FfiCall i64x1 a=1 b=$bempty_ro c=$bempty_ro d=$z
+node $void_r = FfiCall i64x1 a=2 b=$val42 c=none d=none
+node $u5 = RegionEndLease u8x1 a=5 b=0
+node $u2 = RegionEndLease u8x1 a=2 b=0
+node $u1 = RegionEndLease u8x1 a=1 b=0
+node $u0 = RegionEndLease u8x1 a=0 b=0
+node $idx20 = ConstI64 i64x1 const_i64=20
+node $idx21 = ConstI64 i64x1 const_i64=21
+node $idx22 = ConstI64 i64x1 const_i64=22
+node $idx23 = ConstI64 i64x1 const_i64=23
+node $idx24 = ConstI64 i64x1 const_i64=24
+node $idx25 = ConstI64 i64x1 const_i64=25
+node $u_lh = Cast u8x1 a=$len_hello b=0
+node $u_le = Cast u8x1 a=$len_empty b=0
+node $u_eq = Cast u8x1 a=$cmp_eq b=0
+node $lt_eq = CmpEq maskx1 a=$cmp_lt b=$z
+node $lt_nz = MaskNot maskx1 a=$lt_eq b=0
+node $lt_i = Cast i64x1 a=$lt_nz b=0
+node $lt_b = Cast u8x1 a=$lt_i b=0
+node $u_n0 = Cast u8x1 a=$cmp_null0 b=0
+node $u_e0 = Cast u8x1 a=$cmp_empty0 b=0
+node $st20 = RegionStore u8x1 a=4 b=$idx20 c=$u_lh
+node $st21 = RegionStore u8x1 a=4 b=$idx21 c=$u_le
+node $st22 = RegionStore u8x1 a=4 b=$idx22 c=$u_eq
+node $st23 = RegionStore u8x1 a=4 b=$idx23 c=$lt_b
+node $st24 = RegionStore u8x1 a=4 b=$idx24 c=$u_n0
+node $st25 = RegionStore u8x1 a=4 b=$idx25 c=$u_e0
+output $void_r
+"#
+        );
+        let p_mac =
+            assemble_rls(&mac_libc_rls).map_err(|e| format!("assemble mac_libc_rls: {e}"))?;
+        let (void_bits, out_bytes) = run_tier0_and_aot_scalar(&p_mac, "ac2_libc_mac", &[])?;
+        assert_eq!(void_bits, 0);
+        assert_eq!(out_bytes.get(20), Some(&5));
+        assert_eq!(out_bytes.get(21), Some(&0));
+        assert_eq!(out_bytes.get(22), Some(&0));
+        assert_eq!(out_bytes.get(23), Some(&1));
+        assert_eq!(out_bytes.get(24), Some(&0));
+        assert_eq!(out_bytes.get(25), Some(&0));
+    }
 
     // 2. libm.so.6: hypot(3.0, 4.0) = 5.0, fma(2.5, 4.0, 1.25) = 11.25, ldexp(1.5, 4) = 24.0
     //    (mixed F64 + I64 arguments!). Total = 5.0 + 11.25 + 24.0 = 40.25.

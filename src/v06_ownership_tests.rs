@@ -1545,12 +1545,66 @@ output $ld
 ";
     let p_base = assemble_rls(base_no_lease).map_err(|e| e.to_string())?;
     let p_lease = assemble_rls(with_lease).map_err(|e| e.to_string())?;
-    let (elf_base, _) = crate::aot::compile_to_elf64_bytes(&p_base).map_err(|e| e.to_string())?;
-    let (elf_lease, _) = crate::aot::compile_to_elf64_bytes(&p_lease).map_err(|e| e.to_string())?;
+    for target in [
+        crate::aot::AotTarget::X86_64Linux,
+        crate::aot::AotTarget::AArch64Linux,
+    ] {
+        let (elf_base, _) = crate::aot::compile_to_elf64_bytes_for_target(&p_base, target)
+            .map_err(|e| e.to_string())?;
+        let (elf_lease, _) = crate::aot::compile_to_elf64_bytes_for_target(&p_lease, target)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            elf_base, elf_lease,
+            "RegionLease/RegionEndLease must emit zero runtime instructions on {target:?}"
+        );
+    }
+    let (host_base, rep_base) =
+        crate::aot::compile_to_elf64_bytes(&p_base).map_err(|e| e.to_string())?;
+    let (host_lease, rep_lease) =
+        crate::aot::compile_to_elf64_bytes(&p_lease).map_err(|e| e.to_string())?;
     assert_eq!(
-        elf_base, elf_lease,
-        "RegionLease/RegionEndLease must emit zero runtime instructions"
+        rep_base.machine_code_bytes, rep_lease.machine_code_bytes,
+        "RegionLease/RegionEndLease must emit identical machine_code_bytes on host"
     );
+    if !crate::aot::AotTarget::host().is_macho() {
+        assert_eq!(
+            host_base, host_lease,
+            "RegionLease/RegionEndLease must emit zero runtime instructions"
+        );
+    } else {
+        // On Mach-O 64, LC_UUID (and page-0 LC_CODE_SIGNATURE) hash `graph_hash`, so compare
+        // the emitted `(__text, __TEXT)` machine-code bytes directly.
+        fn macho_text_slice(img: &[u8]) -> Option<&[u8]> {
+            let ncmds = u32::from_le_bytes(img.get(16..20)?.try_into().ok()?);
+            let mut off = 32usize;
+            for _ in 0..ncmds {
+                let cmd = u32::from_le_bytes(img.get(off..off + 4)?.try_into().ok()?);
+                let cmdsize = usize::try_from(u32::from_le_bytes(
+                    img.get(off + 4..off + 8)?.try_into().ok()?,
+                ))
+                .ok()?;
+                if cmd == 0x19 && img.get(off + 8..off + 14) == Some(b"__TEXT") {
+                    let sect_off = off + 72;
+                    let sz = usize::try_from(u64::from_le_bytes(
+                        img.get(sect_off + 40..sect_off + 48)?.try_into().ok()?,
+                    ))
+                    .ok()?;
+                    let fileoff = usize::try_from(u32::from_le_bytes(
+                        img.get(sect_off + 48..sect_off + 52)?.try_into().ok()?,
+                    ))
+                    .ok()?;
+                    return img.get(fileoff..fileoff + sz);
+                }
+                off = off.checked_add(cmdsize)?;
+            }
+            None
+        }
+        assert_eq!(
+            macho_text_slice(&host_base),
+            macho_text_slice(&host_lease),
+            "RegionLease/RegionEndLease must emit identical Mach-O __text bytes"
+        );
+    }
 
     // Non-aliasing check: move slot 0 -> slot 1, then re-allocate slot 0 with different data.
     let move_reinit_rls = "\

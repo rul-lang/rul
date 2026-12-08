@@ -96,19 +96,60 @@ output $s
     );
     assert_eq!(read_e_machine(&expected_exe)?, 62);
 
-    // 4. Default (no `--target`) matches host architecture.
+    // 3b. `--target aarch64-macos` and `--target=arm64-macos` -> Mach-O 64 `MH_EXECUTE` ARM64.
+    for flag_args in [
+        vec!["build", "--target", "aarch64-macos", "sample.rls"],
+        vec!["build", "--target=arm64-macos", "sample.rls"],
+    ] {
+        let out_macos = Command::new(bin)
+            .current_dir(&work)
+            .args(&flag_args)
+            .output()
+            .map_err(|e| format!("run rul {flag_args:?}: {e}"))?;
+        assert!(
+            out_macos.status.success(),
+            "rul {flag_args:?} failed: {}",
+            String::from_utf8_lossy(&out_macos.stderr)
+        );
+        let stdout_macos = String::from_utf8_lossy(&out_macos.stdout);
+        assert!(
+            stdout_macos.contains("Mach-O 64 aarch64-macos"),
+            "unexpected stdout for {flag_args:?}: {stdout_macos}"
+        );
+        let macos_bytes = fs::read(&expected_exe).map_err(|e| format!("read Mach-O exe: {e}"))?;
+        assert_eq!(
+            macos_bytes.get(0..4),
+            Some(&0xFEED_FACF_u32.to_le_bytes()[..])
+        );
+        assert_eq!(
+            macos_bytes.get(4..8),
+            Some(&0x0100_000C_u32.to_le_bytes()[..])
+        );
+        assert_eq!(macos_bytes.get(12..16), Some(&2u32.to_le_bytes()[..]));
+    }
+
+    // 4. Default (no `--target`) matches host architecture/OS.
     let out_host = Command::new(bin)
         .current_dir(&work)
         .args(["build", "sample.rls"])
         .output()
         .map_err(|e| format!("run rul build default target: {e}"))?;
     assert!(out_host.status.success());
-    let expected_host_machine = if cfg!(target_arch = "aarch64") {
-        183u16
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let host_bytes = fs::read(&expected_exe).map_err(|e| format!("read host Mach-O: {e}"))?;
+        assert_eq!(
+            host_bytes.get(0..4),
+            Some(&0xFEED_FACF_u32.to_le_bytes()[..]),
+            "expected Mach-O 64 magic on macOS ARM64"
+        );
     } else {
-        62u16
-    };
-    assert_eq!(read_e_machine(&expected_exe)?, expected_host_machine);
+        let expected_host_machine = if cfg!(target_arch = "aarch64") {
+            183u16
+        } else {
+            62u16
+        };
+        assert_eq!(read_e_machine(&expected_exe)?, expected_host_machine);
+    }
 
     // 5. Unknown target rejected with clear diagnostic.
     let out_bad = Command::new(bin)
@@ -138,7 +179,9 @@ fn test_install_sh_clean_extraction_and_sha256_verification() -> Result<(), Stri
     fs::create_dir_all(&stage).map_err(|e| format!("create stage: {e}"))?;
     fs::create_dir_all(&dist).map_err(|e| format!("create dist: {e}"))?;
 
-    let tarball_name = if cfg!(target_arch = "aarch64") {
+    let tarball_name = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "rul-macos-aarch64.tar.gz"
+    } else if cfg!(target_arch = "aarch64") {
         "rul-linux-aarch64.tar.gz"
     } else {
         "rul-linux-x86_64.tar.gz"
@@ -174,12 +217,19 @@ fn test_install_sh_clean_extraction_and_sha256_verification() -> Result<(), Stri
         .map_err(|e| format!("run tar: {e}"))?;
     assert!(tar_status.success(), "tar packaging failed");
 
-    let sha_out = Command::new("sha256sum")
+    let sha_out = match Command::new("sha256sum")
         .current_dir(&dist)
         .arg(tarball_name)
         .output()
-        .map_err(|e| format!("run sha256sum: {e}"))?;
-    assert!(sha_out.status.success(), "sha256sum failed");
+    {
+        Ok(out) if out.status.success() => out,
+        _ => Command::new("shasum")
+            .current_dir(&dist)
+            .args(["-a", "256", tarball_name])
+            .output()
+            .map_err(|e| format!("run sha256sum/shasum: {e}"))?,
+    };
+    assert!(sha_out.status.success(), "sha256sum/shasum failed");
     let sha_path = dist.join(format!("{tarball_name}.sha256"));
     fs::write(&sha_path, &sha_out.stdout).map_err(|e| format!("write .sha256: {e}"))?;
 

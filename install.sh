@@ -30,6 +30,13 @@ if [ "$OS" = "Linux" ]; then
             ARCH_LABEL="Linux AArch64"
             ;;
     esac
+elif [ "$OS" = "Darwin" ]; then
+    case "$ARCH" in
+        arm64|aarch64)
+            TARBALL="rul-macos-aarch64.tar.gz"
+            ARCH_LABEL="macOS AArch64"
+            ;;
+    esac
 fi
 
 if [ -n "$TARBALL" ] && command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then

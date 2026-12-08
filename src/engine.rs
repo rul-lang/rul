@@ -1556,7 +1556,15 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
 }
 
 fn io_err_to_neg_errno(err: &std::io::Error) -> i64 {
-    -i64::from(err.raw_os_error().unwrap_or(5))
+    let raw = err.raw_os_error().unwrap_or(5);
+    #[cfg(target_os = "macos")]
+    {
+        -i64::from(crate::aot_macos::darwin_errno_to_portable(raw))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        -i64::from(raw)
+    }
 }
 
 pub(crate) fn check_region_slice_bounds(
@@ -1789,18 +1797,45 @@ fn eval_sys_op_tier0<'a>(
                 }
                 _ => return Ok(SysEvalOutcome::Value(-22)),
             }
-            let mut extra_flags =
-                flags & (SYS_O_CREAT | SYS_O_EXCL | SYS_O_TRUNC | SYS_O_APPEND | SYS_O_NONBLOCK);
-            if (flags & SYS_O_DIRECTORY) != 0 {
-                #[cfg(target_arch = "aarch64")]
-                {
-                    extra_flags |= 0x4000;
+            #[cfg(target_os = "macos")]
+            let extra_flags: i64 = {
+                let mut df: i64 = 0;
+                if (flags & SYS_O_CREAT) != 0 {
+                    df |= crate::aot_macos::DARWIN_O_CREAT as i64;
                 }
-                #[cfg(not(target_arch = "aarch64"))]
-                {
-                    extra_flags |= SYS_O_DIRECTORY;
+                if (flags & SYS_O_EXCL) != 0 {
+                    df |= crate::aot_macos::DARWIN_O_EXCL as i64;
                 }
-            }
+                if (flags & SYS_O_TRUNC) != 0 {
+                    df |= crate::aot_macos::DARWIN_O_TRUNC as i64;
+                }
+                if (flags & SYS_O_APPEND) != 0 {
+                    df |= crate::aot_macos::DARWIN_O_APPEND as i64;
+                }
+                if (flags & SYS_O_NONBLOCK) != 0 {
+                    df |= crate::aot_macos::DARWIN_O_NONBLOCK as i64;
+                }
+                if (flags & SYS_O_DIRECTORY) != 0 {
+                    df |= crate::aot_macos::DARWIN_O_DIRECTORY as i64;
+                }
+                df
+            };
+            #[cfg(not(target_os = "macos"))]
+            let extra_flags: i64 = {
+                let mut lf = flags
+                    & (SYS_O_CREAT | SYS_O_EXCL | SYS_O_TRUNC | SYS_O_APPEND | SYS_O_NONBLOCK);
+                if (flags & SYS_O_DIRECTORY) != 0 {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        lf |= 0x4000;
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        lf |= SYS_O_DIRECTORY;
+                    }
+                }
+                lf
+            };
             let extra_i32 = extra_flags as i32;
             opts.custom_flags(extra_i32);
             #[expect(
@@ -3877,7 +3912,7 @@ impl Tier0FfiBridge {
         let tmp_dir = std::env::temp_dir();
         let candidate_dir = tmp_dir.join(format!("rul_ffi_{pid}_{seq}_{ts_short:x}"));
         let candidate_sock = candidate_dir.join("s");
-        let (sock_dir, sock_path) = if candidate_sock.as_os_str().as_bytes().len() <= 104 {
+        let (sock_dir, sock_path) = if candidate_sock.as_os_str().as_bytes().len() <= 102 {
             (candidate_dir, candidate_sock)
         } else {
             let dir = PathBuf::from(format!("/tmp/rf_{pid}_{seq}_{ts_short:x}"));
@@ -3953,13 +3988,17 @@ impl Tier0FfiBridge {
                 }
             }
         };
-        // Unlink binary immediately after successful execve so no temp binary can survive a host crash.
+        // On Linux, unlink immediately after successful execve so no temp binary can survive a host
+        // crash. On macOS, keep `exe_path` until `Drop` so XNU lazy code-signing page-ins never
+        // race an unlinked file.
+        #[cfg(not(target_os = "macos"))]
         let _ = fs::remove_file(&exe_path);
 
         let stderr_pipe = Mutex::new(child.stderr.take());
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = fs::remove_file(&exe_path);
             let _ = fs::remove_file(&sock_path);
             let _ = fs::remove_dir(&sock_dir);
             return Err(ExecError::FfiBridgeFailed(
@@ -3973,6 +4012,7 @@ impl Tier0FfiBridge {
             let _ = child.kill();
             let _ = child.wait();
             let stderr_note = Self::drain_stderr(&stderr_pipe);
+            let _ = fs::remove_file(&exe_path);
             let _ = fs::remove_file(&sock_path);
             let _ = fs::remove_dir(&sock_dir);
             return Err(ExecError::FfiBridgeFailed(format!(
@@ -3983,6 +4023,7 @@ impl Tier0FfiBridge {
             let _ = child.kill();
             let _ = child.wait();
             let stderr_note = Self::drain_stderr(&stderr_pipe);
+            let _ = fs::remove_file(&exe_path);
             let _ = fs::remove_file(&sock_path);
             let _ = fs::remove_dir(&sock_dir);
             return Err(ExecError::FfiBridgeFailed(format!(

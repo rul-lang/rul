@@ -777,9 +777,14 @@ fn test_v08_http_kv_server_multicore_tier0_vs_aot_vs_rust() -> Result<(), String
 
     let aot_rep: AotCompileReport = compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile http_kv_server ELF64: {e}"))?;
+    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+        131_072
+    } else {
+        65_536
+    };
     assert!(
-        aot_rep.elf_bytes <= 65_536,
-        "http_kv_server ELF64 size {} B exceeds 65,536 B (64 KiB) ceiling",
+        aot_rep.elf_bytes <= max_bin_bytes,
+        "http_kv_server binary size {} B exceeds {max_bin_bytes} B ceiling",
         aot_rep.elf_bytes
     );
     if let Ok(f) = File::open(&aot_exe) {
@@ -1259,15 +1264,20 @@ fn test_v08_http_kv_vs_go_and_axum_gate() -> Result<(), String> {
     println!(
         "Rul vs Axum : RPS={rps_vs_axum:.2}x (gate >= 0.85x), p99={p99_vs_axum:.2}x (gate <= 1.50x)"
     );
+    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+        131_072
+    } else {
+        65_536
+    };
     println!(
-        "Rul ELF64   : {elf_bytes} B (gate <= 65536 B), AOT codegen={rul_cg_us:.2} us (gate < 1000.0 us)"
+        "Rul AOT     : {elf_bytes} B (gate <= {max_bin_bytes} B), AOT codegen={rul_cg_us:.2} us (gate < 1000.0 us)"
     );
 
     drop(tmp_dir);
 
     let mut failures = Vec::new();
-    if elf_bytes > 65_536 {
-        failures.push(format!("Rul ELF64 size {elf_bytes} B > 65536 B"));
+    if elf_bytes > max_bin_bytes {
+        failures.push(format!("Rul AOT size {elf_bytes} B > {max_bin_bytes} B"));
     }
     if best_cg_ns >= 1_000_000 {
         failures.push(format!(

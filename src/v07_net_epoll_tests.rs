@@ -43,7 +43,7 @@ fn unique_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn ipv6_loopback_available() -> bool {
+pub(crate) fn ipv6_loopback_available() -> bool {
     TcpListener::bind("[::1]:0").is_ok()
 }
 
@@ -56,7 +56,7 @@ fn scalar_i64_of(rv: &RuntimeValue) -> Result<i64, String> {
 
 type IoDiffOutcome = (i32, Vec<u8>, Vec<u8>, Option<i64>);
 
-fn assert_tier0_eq_aot_io(
+pub(crate) fn assert_tier0_eq_aot_io(
     program: &RulProgram,
     tag: &str,
     args: &[Vec<u8>],
@@ -951,6 +951,7 @@ output $out
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=128 hi=128 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=8 hi=8 witness=i64:plain
 node $af4 = ConstI64 i64x1 const_i64=2
 node $tcp = ConstI64 i64x1 const_i64=1
 node $nb = ConstI64 i64x1 const_i64=2048
@@ -962,6 +963,7 @@ node $six = ConstI64 i64x1 const_i64=6
 node $sixteen = ConstI64 i64x1 const_i64=16
 node $off32 = ConstI64 i64x1 const_i64=32
 node $off64 = ConstI64 i64x1 const_i64=64
+node $t2000 = ConstI64 i64x1 const_i64=2000
 {write_v4}
 
 # Pre-fill region0[48..60] with 0xFF so we prove SysAccept zeroes trailing bytes [16..28) for AF_INET!
@@ -1017,11 +1019,18 @@ node $ls = SysListen i64x1 a=$srv b=$sixteen
 # Idle non-blocking accept -> -11 (-EAGAIN)
 node $ac_eagain = SysAccept i64x1 a=$srv b=0 c=$off32 d=$nb
 
-# Client connects, server accepts with peer sockaddr at region0[32..60]
+# Client connects; await EPOLLIN on non-blocking listener before accept (Darwin XNU lo0 is async)
+node $ep = SysEpollCreate i64x1 a=$z b=0
+node $ca_ep_s = CallArg i64x1 a=$one b=$z
+node $ep_add_s = SysEpollCtl i64x1 a=$ep b=$one c=$srv
 node $cli = SysSocket i64x1 a=$af4 b=$tcp c=$z
 node $o3 = SysSetsockopt i64x1 a=$cli b=$two c=$one
 node $cn = SysConnect i64x1 a=$cli b=0 c=$z d=$sixteen
+node $cw_ac = CallArg i64x1 a=$one b=$t2000
+node $ew_ac = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $acc = SysAccept i64x1 a=$srv b=0 c=$off32 d=$nb
+node $ca_ep_ds = CallArg i64x1 a=$z b=$z
+node $ep_del_s = SysEpollCtl i64x1 a=$ep b=$two c=$srv
 
 # Verify peer sockaddr family == 2 and trailing bytes [48] & [59] were zeroed
 node $pfam_u = RegionLoad u8x1 a=0 b=$off32
@@ -1034,17 +1043,26 @@ node $tz2 = Cast i64x1 a=$tz2_u
 # Idle non-blocking read -> -11 (-EAGAIN)
 node $rd_eagain = SysRead i64x1 a=$acc b=1 c=$off64 d=$sixteen
 
-# Multi-chunk write ('hello' + '_world') -> read -> echo to stdout!
+# Register accepted socket on epoll and await EPOLLIN after each write before non-blocking read
+node $ca_ep_a = CallArg i64x1 a=$one b=$z
+node $ep_add_a = SysEpollCtl i64x1 a=$ep b=$one c=$acc
+
+# Multi-chunk write ('hello' + '_world') -> await EPOLLIN -> read -> echo to stdout!
 node $w1 = SysWrite i64x1 a=$cli b=1 c=$z d=$five
+node $cw1 = CallArg i64x1 a=$one b=$t2000
+node $ew1 = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $r1 = SysRead i64x1 a=$acc b=1 c=$off64 d=$five
 node $echo1 = SysWrite i64x1 a=$one b=1 c=$off64 d=$r1
 node $w2 = SysWrite i64x1 a=$cli b=1 c=$five d=$six
+node $cw2 = CallArg i64x1 a=$one b=$t2000
+node $ew2 = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $r2 = SysRead i64x1 a=$acc b=1 c=$off64 d=$six
 node $echo2 = SysWrite i64x1 a=$one b=1 c=$off64 d=$r2
 
 node $cl1 = SysClose i64x1 a=$acc b=0
 node $cl2 = SysClose i64x1 a=$cli b=0
 node $cl3 = SysClose i64x1 a=$srv b=0
+node $cl4 = SysClose i64x1 a=$ep b=0
 
 node $a1 = Add i64x1 a=$o1 b=$o2
 node $a2 = Add i64x1 a=$o3 b=$bn
@@ -1080,6 +1098,7 @@ output $out
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=128 hi=128 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=8 hi=8 witness=i64:plain
 node $af4 = ConstI64 i64x1 const_i64=2
 node $udp = ConstI64 i64x1 const_i64=2
 node $nb = ConstI64 i64x1 const_i64=2048
@@ -1091,6 +1110,7 @@ node $four = ConstI64 i64x1 const_i64=4
 node $sixteen = ConstI64 i64x1 const_i64=16
 node $off32 = ConstI64 i64x1 const_i64=32
 node $off64 = ConstI64 i64x1 const_i64=64
+node $t2000 = ConstI64 i64x1 const_i64=2000
 {write_srv}
 {write_cli}
 
@@ -1120,9 +1140,15 @@ node $cli = SysSocket i64x1 a=$af4 b=$udp c=$nb
 node $cb = SysBind i64x1 a=$cli b=0 c=$off32 d=$sixteen
 node $cg = SysGetsockname i64x1 a=$cli b=0 c=$off32 d=$sixteen
 
-# Client sends 'PING' to server
+node $ep = SysEpollCreate i64x1 a=$z b=0
+node $ca_ep_s = CallArg i64x1 a=$one b=$z
+node $ep_add_s = SysEpollCtl i64x1 a=$ep b=$one c=$srv
+
+# Client sends 'PING' to server; await EPOLLIN on server before non-blocking recvfrom
 node $ca_s1 = CallArg i64x1 a=0 b=$z c=$sixteen
 node $n_s1 = SysSendTo i64x1 a=$cli b=1 c=$z d=$four
+node $cw1 = CallArg i64x1 a=$one b=$t2000
+node $ew1 = SysEpollWait i64x1 a=$ep b=2 c=$z
 
 # Server receives 'PING' + sender sockaddr at region0[64..80]
 node $ca_r1 = CallArg i64x1 a=0 b=$off64 c=$sixteen
@@ -1144,15 +1170,22 @@ node $pp_lo_i = Cast i64x1 a=$pp_lo
 node $d_hi = Sub i64x1 a=$cp_hi_i b=$pp_hi_i
 node $d_lo = Sub i64x1 a=$cp_lo_i b=$pp_lo_i
 
-# Server replies back to captured sender sockaddr; client receives and echoes to stdout!
+# Switch epoll watch from server to client, reply, await EPOLLIN on client, receive, and echo!
+node $ca_ep_ds = CallArg i64x1 a=$z b=$z
+node $ep_del_s = SysEpollCtl i64x1 a=$ep b=$two c=$srv
+node $ca_ep_c = CallArg i64x1 a=$one b=$z
+node $ep_add_c = SysEpollCtl i64x1 a=$ep b=$one c=$cli
 node $ca_s2 = CallArg i64x1 a=0 b=$off64 c=$sixteen
 node $n_s2 = SysSendTo i64x1 a=$srv b=1 c=$off32 d=$n_r1
+node $cw2 = CallArg i64x1 a=$one b=$t2000
+node $ew2 = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $ca_r2 = CallArg i64x1 a=none b=none c=none
 node $n_r2 = SysRecvFrom i64x1 a=$cli b=1 c=$off64 d=$sixteen
 node $echo = SysWrite i64x1 a=$one b=1 c=$off64 d=$n_r2
 
 node $cl1 = SysClose i64x1 a=$cli b=0
 node $cl2 = SysClose i64x1 a=$srv b=0
+node $cl3 = SysClose i64x1 a=$ep b=0
 
 node $x1 = Add i64x1 a=$sg b=$cg
 node $x2 = Add i64x1 a=$rf_eag b=$n_s1
@@ -1184,6 +1217,7 @@ output $out
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=128 hi=128 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=8 hi=8 witness=i64:plain
 node $af6 = ConstI64 i64x1 const_i64=10
 node $tcp = ConstI64 i64x1 const_i64=1
 node $nb = ConstI64 i64x1 const_i64=2048
@@ -1194,6 +1228,7 @@ node $three = ConstI64 i64x1 const_i64=3
 node $twentyeight = ConstI64 i64x1 const_i64=28
 node $off32 = ConstI64 i64x1 const_i64=32
 node $off64 = ConstI64 i64x1 const_i64=64
+node $t2000 = ConstI64 i64x1 const_i64=2000
 {write_v6}
 
 # Payload 'V6!' at buf[0..3]
@@ -1212,17 +1247,29 @@ node $o1 = SysSetsockopt i64x1 a=$srv b=$one c=$one
 node $bn = SysBind i64x1 a=$srv b=0 c=$z d=$twentyeight
 node $gs = SysGetsockname i64x1 a=$srv b=0 c=$z d=$twentyeight
 node $ls = SysListen i64x1 a=$srv b=$twentyeight
+node $ep = SysEpollCreate i64x1 a=$z b=0
+node $ca_ep_s = CallArg i64x1 a=$one b=$z
+node $ep_add_s = SysEpollCtl i64x1 a=$ep b=$one c=$srv
 node $cli = SysSocket i64x1 a=$af6 b=$tcp c=$z
 node $cn = SysConnect i64x1 a=$cli b=0 c=$z d=$twentyeight
+node $cw_ac = CallArg i64x1 a=$one b=$t2000
+node $ew_ac = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $acc = SysAccept i64x1 a=$srv b=0 c=$off32 d=$nb
+node $ca_ep_ds = CallArg i64x1 a=$z b=$z
+node $ep_del_s = SysEpollCtl i64x1 a=$ep b=$two c=$srv
+node $ca_ep_a = CallArg i64x1 a=$one b=$z
+node $ep_add_a = SysEpollCtl i64x1 a=$ep b=$one c=$acc
 node $pfam_u = RegionLoad u8x1 a=0 b=$off32
 node $pfam = Cast i64x1 a=$pfam_u
 node $nw = SysWrite i64x1 a=$cli b=1 c=$z d=$three
+node $cw_rd = CallArg i64x1 a=$one b=$t2000
+node $ew_rd = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $nr = SysRead i64x1 a=$acc b=1 c=$off64 d=$three
 node $echo = SysWrite i64x1 a=$one b=1 c=$off64 d=$nr
 node $cl1 = SysClose i64x1 a=$acc b=0
 node $cl2 = SysClose i64x1 a=$cli b=0
 node $cl3 = SysClose i64x1 a=$srv b=0
+node $cl4 = SysClose i64x1 a=$ep b=0
 node $a1 = Add i64x1 a=$gs b=$pfam
 node $a2 = Add i64x1 a=$nw b=$nr
 node $a3 = Add i64x1 a=$echo b=$cn
@@ -1247,6 +1294,7 @@ output $out
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=128 hi=128 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=8 hi=8 witness=i64:plain
 node $af6 = ConstI64 i64x1 const_i64=10
 node $udp = ConstI64 i64x1 const_i64=2
 node $nb = ConstI64 i64x1 const_i64=2048
@@ -1257,6 +1305,7 @@ node $three = ConstI64 i64x1 const_i64=3
 node $twentyeight = ConstI64 i64x1 const_i64=28
 node $off32 = ConstI64 i64x1 const_i64=32
 node $off64 = ConstI64 i64x1 const_i64=64
+node $t2000 = ConstI64 i64x1 const_i64=2000
 {write_s6}
 {write_c6}
 
@@ -1277,8 +1326,13 @@ node $sg = SysGetsockname i64x1 a=$srv b=0 c=$z d=$twentyeight
 node $cli = SysSocket i64x1 a=$af6 b=$udp c=$nb
 node $cb = SysBind i64x1 a=$cli b=0 c=$off32 d=$twentyeight
 node $cg = SysGetsockname i64x1 a=$cli b=0 c=$off32 d=$twentyeight
+node $ep = SysEpollCreate i64x1 a=$z b=0
+node $ca_ep = CallArg i64x1 a=$one b=$z
+node $ep_add = SysEpollCtl i64x1 a=$ep b=$one c=$srv
 node $ca_s = CallArg i64x1 a=0 b=$z c=$twentyeight
 node $ns = SysSendTo i64x1 a=$cli b=1 c=$z d=$three
+node $cw_r = CallArg i64x1 a=$one b=$t2000
+node $ew_r = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $ca_r = CallArg i64x1 a=0 b=$off64 c=$twentyeight
 node $nr = SysRecvFrom i64x1 a=$srv b=1 c=$off32 d=$twentyeight
 node $echo = SysWrite i64x1 a=$one b=1 c=$off32 d=$nr
@@ -1303,6 +1357,7 @@ node $d2 = Sub i64x1 a=$c_lo_i b=$p_lo_i
 
 node $cl1 = SysClose i64x1 a=$cli b=0
 node $cl2 = SysClose i64x1 a=$srv b=0
+node $cl3 = SysClose i64x1 a=$ep b=0
 
 node $x1 = Add i64x1 a=$sg b=$cg
 node $x2 = Add i64x1 a=$ns b=$nr
@@ -1707,8 +1762,12 @@ output $out
     // -> sorted (token, events) set equality across Tier 0 == ELF64 AOT; EPOLL_CTL_MOD token update;
     // TCP write readiness; peer close readiness -> EOF 0; EPOLL_CTL_DEL stops further wakeups).
     // Plus 12 live I64 + 4 live F64 values inside Func mode proving GPR/XMM preservation across epoll!
-    let epoll_mux_rls = format!(
-        "\
+    // Executed both with `max_events=8` (combined delivery) and `max_events=1` (forced 1+1 split
+    // delivery, matching Darwin XNU `lo0` asynchronous loopback) to prove `EPOLL_CTL_MOD(events=0)`
+    // prevents duplicate level-triggered wakeups of the first socket.
+    let build_epoll_mux_rls = |both_max_events: &str| {
+        format!(
+            "\
 cap NET|STDIO|DIVERGE
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=128 hi=128 witness=u8:plain
@@ -1730,7 +1789,7 @@ node $three = ConstI64 i64x1 const_i64=3
 node $eight = ConstI64 i64x1 const_i64=8
 node $sixteen = ConstI64 i64x1 const_i64=16
 node $off32 = ConstI64 i64x1 const_i64=32
-node $t200 = ConstI64 i64x1 const_i64=200
+node $t2000 = ConstI64 i64x1 const_i64=2000
 node $tok_tcp = ConstI64 i64x1 const_i64=1001
 node $tok_udp = ConstI64 i64x1 const_i64=2002
 node $tok_conn1 = ConstI64 i64x1 const_i64=3003
@@ -1792,12 +1851,14 @@ node $ucli = SysSocket i64x1 a=$af4 b=$udp c=$z
 node $ca_us1 = CallArg i64x1 a=0 b=$off32 c=$sixteen
 node $us1 = SysSendTo i64x1 a=$ucli b=1 c=$z d=$two
 
-# Poll epoll until both events arrive (handles split 1+1 or combined 2 delivery deterministically)
+# Poll epoll until both events arrive (handles split 1+1 or combined 2 delivery deterministically).
+# Silence each collected level-triggered socket via EPOLL_CTL_MOD(events=0) so iteration 2 waits
+# for the remaining socket instead of re-firing the first socket before XNU lo0 delivers the other.
 # Store received (ev, tok) pairs into region2[16..20] and sort by token so Tier 0 == AOT checks
 # the exact sorted set `[(1001, 1), (2002, 1)]`!
 node $got_cnt_init = LocalSet i64x1 a=0 b=$z
 node $lp = Loop i64x1 a=0 b=0
-node $cw_both = CallArg i64x1 a=$eight b=$t200
+node $cw_both = CallArg i64x1 a={both_max_events} b=$t2000
 node $n_both = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $cur_cnt = LocalGet i64x1 a=0 b=0
 node $has1 = CmpGt maskx1 a=$n_both b=$z
@@ -1809,6 +1870,14 @@ node $dst0_e = Add i64x1 a=$sixteen b=$c0_2
 node $dst0_t = Add i64x1 a=$dst0_e b=$one
 node $st0_e = RegionStore i64x1 a=2 b=$dst0_e c=$ev0_e
 node $st0_t = RegionStore i64x1 a=2 b=$dst0_t c=$ev0_t
+node $is_t0 = CmpEq maskx1 a=$ev0_t b=$tok_tcp
+node $if_s0 = If i64x1 a=$is_t0 b=0
+node $ca_s0t = CallArg i64x1 a=$z b=$tok_tcp
+node $r_s0t = SysEpollCtl i64x1 a=$ep b=$three c=$lsock
+node $el_s0 = Else i64x1 a=0 b=0
+node $ca_s0u = CallArg i64x1 a=$z b=$tok_udp
+node $r_s0u = SysEpollCtl i64x1 a=$ep b=$three c=$usock
+node $end_s0 = End i64x1 a=0 b=0
 node $cnt1 = Add i64x1 a=$cur_cnt b=$one
 node $set_c1 = LocalSet i64x1 a=0 b=$cnt1
 node $is_two = CmpEq maskx1 a=$n_both b=$two
@@ -1820,6 +1889,14 @@ node $dst1_e = Add i64x1 a=$sixteen b=$c1_2
 node $dst1_t = Add i64x1 a=$dst1_e b=$one
 node $st1_e = RegionStore i64x1 a=2 b=$dst1_e c=$ev1_e
 node $st1_t = RegionStore i64x1 a=2 b=$dst1_t c=$ev1_t
+node $is_t1 = CmpEq maskx1 a=$ev1_t b=$tok_tcp
+node $if_s1 = If i64x1 a=$is_t1 b=0
+node $ca_s1t = CallArg i64x1 a=$z b=$tok_tcp
+node $r_s1t = SysEpollCtl i64x1 a=$ep b=$three c=$lsock
+node $el_s1 = Else i64x1 a=0 b=0
+node $ca_s1u = CallArg i64x1 a=$z b=$tok_udp
+node $r_s1u = SysEpollCtl i64x1 a=$ep b=$three c=$usock
+node $end_s1 = End i64x1 a=0 b=0
 node $cnt2 = Add i64x1 a=$cnt1 b=$one
 node $set_c2 = LocalSet i64x1 a=0 b=$cnt2
 node $end_if2 = End i64x1 a=0 b=0
@@ -1873,7 +1950,7 @@ node $r_mc = SysEpollCtl i64x1 a=$ep b=$three c=$conn
 
 # Client writes 'OK' -> epoll wakes with (1, 3030) -> server reads and echoes to stdout
 node $tw = SysWrite i64x1 a=$tcli b=1 c=$z d=$two
-node $cw_rd = CallArg i64x1 a=$eight b=$t200
+node $cw_rd = CallArg i64x1 a=$eight b=$t2000
 node $n_rd = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $rd_ev = RegionLoad i64x1 a=2 b=$z
 node $rd_tok = RegionLoad i64x1 a=2 b=$one
@@ -1882,7 +1959,7 @@ node $echo = SysWrite i64x1 a=$one b=1 c=$off32 d=$tr
 
 # Step D: Client closes -> epoll wakes on EOF with (1, 3030) -> SysRead returns 0
 node $cl_tcli = SysClose i64x1 a=$tcli b=0
-node $cw_eof = CallArg i64x1 a=$eight b=$t200
+node $cw_eof = CallArg i64x1 a=$eight b=$t2000
 node $n_eof = SysEpollWait i64x1 a=$ep b=2 c=$z
 node $eof_ev = RegionLoad i64x1 a=2 b=$z
 node $eof_tok = RegionLoad i64x1 a=2 b=$one
@@ -1936,22 +2013,29 @@ node $out = Add i64x1 a=$m6 b=$ltot
 node $e0 = End i64x1 a=$out b=1
 output $f0
 ",
-        write_tcp = rls_write_ipv4_loopback_zero("et", 0, 0),
-        write_udp = rls_write_ipv4_loopback_zero("eu", 0, 32),
-    );
-    let epoll_mux_prog =
-        assemble_rls(&epoll_mux_rls).map_err(|e| format!("assemble epoll mux: {e}"))?;
-    let (code, stdout, stderr, ret) =
-        assert_tier0_eq_aot_io(&epoll_mux_prog, "epoll_mux_func", &[], &[], None, None)?;
-    assert_eq!(code, 0);
-    assert_eq!(stdout, b"OK");
-    assert!(stderr.is_empty());
-    // Exact deterministic verification:
-    // sorted_pairs_sig = 1001 + 1*10 + 2002*100 + 1*1000 = 202_211
-    // n_idle(0) + sorted_pairs_sig(202_211) + after_cnt(2) + n_rd(1) + rd_ev(1) + rd_tok(3030)
-    // + n_eof(1) + eof_ev(1) + eof_tok(3030) + tr_eof(0) + n_after_del(0) + ur1(2) + echo(2)
-    // + ftot_i(18) + ltot(545) = 208_844.
-    assert_eq!(ret, Some(208_844));
+            write_tcp = rls_write_ipv4_loopback_zero("et", 0, 0),
+            write_udp = rls_write_ipv4_loopback_zero("eu", 0, 32),
+        )
+    };
+    for (tag, max_events_node) in [
+        ("epoll_mux_func", "$eight"),
+        ("epoll_mux_func_split_1plus1", "$one"),
+    ] {
+        let epoll_mux_rls = build_epoll_mux_rls(max_events_node);
+        let epoll_mux_prog =
+            assemble_rls(&epoll_mux_rls).map_err(|e| format!("assemble {tag}: {e}"))?;
+        let (code, stdout, stderr, ret) =
+            assert_tier0_eq_aot_io(&epoll_mux_prog, tag, &[], &[], None, None)?;
+        assert_eq!(code, 0);
+        assert_eq!(stdout, b"OK");
+        assert!(stderr.is_empty());
+        // Exact deterministic verification:
+        // sorted_pairs_sig = 1001 + 1*10 + 2002*100 + 1*1000 = 202_211
+        // n_idle(0) + sorted_pairs_sig(202_211) + after_cnt(2) + n_rd(1) + rd_ev(1) + rd_tok(3030)
+        // + n_eof(1) + eof_ev(1) + eof_tok(3030) + tr_eof(0) + n_after_del(0) + ur1(2) + echo(2)
+        // + ftot_i(18) + ltot(545) = 208_844.
+        assert_eq!(ret, Some(208_844));
+    }
 
     // 3. Fail-closed OOB region bounds traps on SysEpollWait (`out_off < 0` and `out_off + 2*max_events > len`).
     let epoll_oob_neg = "\
@@ -2227,8 +2311,13 @@ output $out
         compile_to_elf64_bytes(&prog_4k).map_err(|e| format!("compile 4k net: {e}"))?;
     let (elf_16k, rep_16k) =
         compile_to_elf64_bytes(&prog_16k).map_err(|e| format!("compile 16k net: {e}"))?;
-    assert!(elf_4k.starts_with(b"\x7fELF"));
-    assert!(elf_16k.starts_with(b"\x7fELF"));
+    let expected_magic: &[u8] = if crate::aot::AotTarget::host().is_macho() {
+        &0xFEED_FACF_u32.to_le_bytes()
+    } else {
+        b"\x7fELF"
+    };
+    assert!(elf_4k.starts_with(expected_magic));
+    assert!(elf_16k.starts_with(expected_magic));
     assert!(
         rep_16k.machine_code_bytes.saturating_mul(10)
             <= rep_4k.machine_code_bytes.saturating_mul(42),

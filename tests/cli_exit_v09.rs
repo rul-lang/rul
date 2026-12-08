@@ -230,9 +230,14 @@ fn test_v09_cli_check_link_build_run_and_persist_sqlite_service() -> Result<(), 
     let elf_size = fs::metadata(&built_elf)
         .map_err(|e| format!("stat {}: {e}", built_elf.display()))?
         .len();
+    let max_bin_bytes: u64 = if cfg!(target_os = "macos") {
+        131_072
+    } else {
+        65_536
+    };
     assert!(
-        elf_size <= 65_536,
-        "rul build ELF64 size {elf_size} B exceeds 65,536 B (64 KiB)"
+        elf_size <= max_bin_bytes,
+        "rul build binary size {elf_size} B exceeds {max_bin_bytes} B"
     );
 
     // 4. Server 1: PUT rows, verify SHA-256 + GET + /stats, then POST /shutdown

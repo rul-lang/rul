@@ -1917,8 +1917,13 @@ fn test_v07_sys_write_linear_aot_codegen_scaling() -> Result<(), String> {
     let (elf_16k, report_16k) = compile_to_elf64_bytes(&prog_16k)
         .map_err(|e| format!("compile 16k SysWrite failed: {e}"))?;
 
-    assert!(elf_4k.starts_with(b"\x7fELF"));
-    assert!(elf_16k.starts_with(b"\x7fELF"));
+    let expected_magic: &[u8] = if crate::aot::AotTarget::host().is_macho() {
+        &0xFEED_FACF_u32.to_le_bytes()
+    } else {
+        b"\x7fELF"
+    };
+    assert!(elf_4k.starts_with(expected_magic));
+    assert!(elf_16k.starts_with(expected_magic));
     assert!(report_4k.machine_code_bytes > 0);
     assert!(report_16k.machine_code_bytes > 0);
 

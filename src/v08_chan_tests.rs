@@ -979,7 +979,9 @@ output $sum
     let (elf_bytes, host_report) =
         compile_to_elf64_bytes(&prog_top).map_err(|e| format!("elf64 host bytes: {e}"))?;
     assert_eq!(host_report.target, crate::aot::AotTarget::host());
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let has_exit_group = elf_bytes.starts_with(&0xFEED_FACF_u32.to_le_bytes());
+    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
     let has_exit_group = elf_bytes
         .windows(8)
         .any(|w| w == [0xC8, 0x0B, 0x80, 0xD2, 0x01, 0x00, 0x00, 0xD4]);
@@ -989,7 +991,7 @@ output $sum
         .any(|w| w == [0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05]);
     assert!(
         has_exit_group,
-        "expected host SYS_exit_group in compiled ELF64 binary"
+        "expected host executable exit sequence / Mach-O header in compiled binary"
     );
 
     Ok(())

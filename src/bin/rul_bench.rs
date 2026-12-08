@@ -481,7 +481,7 @@ fn handle_fuzz_cli(args: &[String]) -> Result<(), String> {
         adig = adv.digest,
     );
     println!(
-        "[DIFF OK] Columnar={col} (Tier0==Tier1==Tier2==HostAOT + x64/a64 ELF64) | Structured={st} (Tier0==HostAOT + x64/a64 ELF64) | AArch64Objdump={obj} | DiffDigest={ddig:#018x} | Elapsed={elapsed_ms:.1} ms",
+        "[DIFF OK] Columnar={col} (Tier0==Tier1==Tier2==HostAOT + x64/a64 ELF64 + macOS Mach-O64) | Structured={st} (Tier0==HostAOT + x64/a64 ELF64 + macOS Mach-O64) | AArch64Objdump={obj} | DiffDigest={ddig:#018x} | Elapsed={elapsed_ms:.1} ms",
         col = diff.columnar_passed,
         st = diff.structured_passed,
         obj = diff.aarch64_disassembled,

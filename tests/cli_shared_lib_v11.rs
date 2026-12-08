@@ -136,11 +136,83 @@ fn test_cli_v11_shared_link_check_build_and_dlopen() -> Result<(), String> {
         );
     }
 
+    // 3b. Cross-compile `aarch64-macos` `.dylib` via CLI (both explicit `-o` and default `build/lib<stem>.dylib`).
+    let dylib_macos = dir.join("libdemo_macos.dylib");
+    let build_macos = Command::new(rul_bin)
+        .arg("build")
+        .arg("--shared")
+        .arg("-o")
+        .arg(&dylib_macos)
+        .arg("--target")
+        .arg("aarch64-macos")
+        .arg(&linked_rl)
+        .output()
+        .map_err(|e| format!("run rul build --shared --target aarch64-macos: {e}"))?;
+    assert!(
+        build_macos.status.success(),
+        "rul build --shared --target aarch64-macos failed: {}",
+        String::from_utf8_lossy(&build_macos.stderr)
+    );
+    let macos_bytes =
+        fs::read(&dylib_macos).map_err(|e| format!("read aarch64-macos .dylib: {e}"))?;
+    assert_eq!(
+        macos_bytes.get(0..4),
+        Some(&0xFEED_FACF_u32.to_le_bytes()[..]),
+        "expected MH_MAGIC_64"
+    );
+    assert_eq!(
+        macos_bytes.get(12..16),
+        Some(&6u32.to_le_bytes()[..]),
+        "expected MH_DYLIB"
+    );
+
+    let default_macos = Command::new(rul_bin)
+        .current_dir(&dir)
+        .arg("build")
+        .arg("--shared")
+        .arg("--target")
+        .arg("aarch64-macos")
+        .arg(&linked_rl)
+        .output()
+        .map_err(|e| format!("run default rul build --shared --target aarch64-macos: {e}"))?;
+    assert!(
+        default_macos.status.success(),
+        "default rul build --shared --target aarch64-macos failed: {}",
+        String::from_utf8_lossy(&default_macos.stderr)
+    );
+    let default_dylib = dir.join("build").join("liblibdemo.dylib");
+    let default_bytes = fs::read(&default_dylib)
+        .map_err(|e| format!("read default build/liblibdemo.dylib: {e}"))?;
+    assert_eq!(
+        default_bytes.get(0..4),
+        Some(&0xFEED_FACF_u32.to_le_bytes()[..]),
+        "expected MH_MAGIC_64 for default dylib"
+    );
+    assert_eq!(
+        default_bytes.get(12..16),
+        Some(&6u32.to_le_bytes()[..]),
+        "expected MH_DYLIB for default dylib"
+    );
+    assert!(
+        macos_bytes
+            .windows(b"@rpath/libdemo_macos.dylib\0".len())
+            .any(|w| w == b"@rpath/libdemo_macos.dylib\0"),
+        "expected LC_ID_DYLIB @rpath/libdemo_macos.dylib"
+    );
+    assert!(
+        default_bytes
+            .windows(b"@rpath/liblibdemo.dylib\0".len())
+            .any(|w| w == b"@rpath/liblibdemo.dylib\0"),
+        "expected LC_ID_DYLIB @rpath/liblibdemo.dylib"
+    );
+
     let hdr_text = fs::read_to_string(&hdr_path).map_err(|e| format!("read header: {e}"))?;
     assert!(hdr_text.contains("rul_abi_result_t rul_cli_triple_plus(int64_t arg0, int64_t arg1);"));
 
-    // 4. Execute host `.so` from a compiled C harness!
-    let host_so = if cfg!(target_arch = "aarch64") {
+    // 4. Execute host shared library (`.so` on Linux, `.dylib` on macOS) from a compiled C harness!
+    let host_so = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &dylib_macos
+    } else if cfg!(target_arch = "aarch64") {
         &so_a64
     } else {
         &so_x86
