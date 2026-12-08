@@ -610,6 +610,7 @@ output $c
                 arity: 1,
                 params: [FfiParamKind::I64; MAX_FFI_ARITY],
                 ret: FfiRetKind::I64,
+                import_flags: 0,
             }],
         };
         RulProgram {

@@ -10,15 +10,16 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{
     Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket,
 };
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
@@ -3820,21 +3821,32 @@ impl Tier0TaskSlot {
 
 static TIER0_FFI_WORKER_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Out-of-process dynamically linked `ELF64` FFI bridge worker owned by a single `Tier 0` run.
+/// Out-of-process dynamically linked `ELF64` multi-threaded `AF_UNIX` FFI bridge server owned by
+/// a single `Tier 0` run.
 ///
-/// Isolates foreign C state/crashes outside the zero-unsafe Rust host while preserving stateful C
-/// handles (`sqlite3*`, `sqlite3_stmt*`, etc.) across sequential `FfiCall` invocations.
+/// Isolates foreign C state/crashes outside the zero-unsafe Rust host while spawning one persistent
+/// POSIX `pthread` inside the bridge process per connected `Tier 0` thread (`main` + every
+/// `TaskSpawn` worker) — giving all `Tier 0` threads one shared C virtual address space, 1-to-1
+/// `pthread` TLS/`errno` affinity, and true parallel blocking C execution with zero mutex contention.
 struct Tier0FfiBridge {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
+    child: Mutex<Child>,
+    sock_dir: PathBuf,
+    sock_path: PathBuf,
     exe_path: PathBuf,
+    stderr_pipe: Mutex<Option<ChildStderr>>,
+}
+
+/// Per-thread dedicated `AF_UNIX` `SOCK_STREAM` connection bound 1-to-1 to a persistent `pthread`
+/// inside [`Tier0FfiBridge`].
+struct Tier0FfiConn {
+    stream: UnixStream,
+    bridge: Arc<Tier0FfiBridge>,
 }
 
 type FfiWritebackBuffers = [Option<Vec<u8>>; 6];
 
 impl Tier0FfiBridge {
-    fn spawn(ffi_meta: &FfiMetadata) -> Result<Self, ExecError> {
+    fn spawn(ffi_meta: &FfiMetadata) -> Result<Arc<Self>, ExecError> {
         let elf_bytes = compile_ffi_bridge_worker_elf64(ffi_meta)
             .map_err(|e| ExecError::FfiBridgeFailed(format!("worker ELF64 build failed: {e}")))?;
         let seq = TIER0_FFI_WORKER_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -3842,36 +3854,67 @@ impl Tier0FfiBridge {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
+        let ts_short = (ts & 0xFFFF_FFFF) as u32;
         let tmp_dir = std::env::temp_dir();
-        let tmp_path = tmp_dir.join(format!("rul_ffi_worker_{pid}_{seq}_{ts}.tmp"));
-        let exe_path = tmp_dir.join(format!("rul_ffi_worker_{pid}_{seq}_{ts}.elf"));
+        let candidate_dir = tmp_dir.join(format!("rul_ffi_{pid}_{seq}_{ts_short:x}"));
+        let candidate_sock = candidate_dir.join("s");
+        let (sock_dir, sock_path) = if candidate_sock.as_os_str().as_bytes().len() <= 104 {
+            (candidate_dir, candidate_sock)
+        } else {
+            let dir = PathBuf::from(format!("/tmp/rf_{pid}_{seq}_{ts_short:x}"));
+            let sock = dir.join("s");
+            (dir, sock)
+        };
+        let tmp_path = sock_dir.join("w.tmp");
+        let exe_path = sock_dir.join("w.elf");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&sock_dir)
+            .map_err(|e| {
+                ExecError::FfiBridgeFailed(format!("create FFI bridge socket dir failed: {e}"))
+            })?;
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            let _ = fs::remove_dir(&sock_dir);
+            ExecError::FfiBridgeFailed(format!("chmod 0700 FFI bridge socket dir failed: {e}"))
+        })?;
 
         {
-            let mut f = File::create(&tmp_path).map_err(|e| {
-                ExecError::FfiBridgeFailed(format!("create worker temp binary failed: {e}"))
-            })?;
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    let _ = fs::remove_dir(&sock_dir);
+                    ExecError::FfiBridgeFailed(format!("create worker temp binary failed: {e}"))
+                })?;
             f.write_all(&elf_bytes).map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_dir(&sock_dir);
                 ExecError::FfiBridgeFailed(format!("write worker temp binary failed: {e}"))
             })?;
             f.flush().map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_dir(&sock_dir);
                 ExecError::FfiBridgeFailed(format!("flush worker temp binary failed: {e}"))
             })?;
         }
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o700)).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_dir(&sock_dir);
             ExecError::FfiBridgeFailed(format!("chmod 0700 worker temp binary failed: {e}"))
         })?;
         fs::rename(&tmp_path, &exe_path).map_err(|e| {
             let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_dir(&sock_dir);
             ExecError::FfiBridgeFailed(format!("rename worker temp binary failed: {e}"))
         })?;
 
         let mut attempt = 0u32;
         let mut child = loop {
             match Command::new(&exe_path)
-                .stdin(Stdio::piped())
+                .arg(&sock_path)
+                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -3883,38 +3926,111 @@ impl Tier0FfiBridge {
                 }
                 Err(e) => {
                     let _ = fs::remove_file(&exe_path);
+                    let _ = fs::remove_file(&sock_path);
+                    let _ = fs::remove_dir(&sock_dir);
                     return Err(ExecError::FfiBridgeFailed(format!(
                         "spawn FFI bridge worker failed: {e}"
                     )));
                 }
             }
         };
-        // Unlink immediately after successful execve so no temp binary can survive a host crash.
+        // Unlink binary immediately after successful execve so no temp binary can survive a host crash.
         let _ = fs::remove_file(&exe_path);
 
-        let Some(stdin) = child.stdin.take() else {
+        let stderr_pipe = Mutex::new(child.stderr.take());
+        let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(ExecError::FfiBridgeFailed(
-                "FFI bridge worker missing stdin pipe".to_owned(),
-            ));
-        };
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = fs::remove_file(&sock_path);
+            let _ = fs::remove_dir(&sock_dir);
             return Err(ExecError::FfiBridgeFailed(
                 "FFI bridge worker missing stdout pipe".to_owned(),
             ));
         };
 
-        Ok(Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
+        // Wait for the bridge server's single `'R'` ready byte indicating `bind()` + `listen()` succeeded.
+        let mut ready = [0u8; 1];
+        if let Err(e) = stdout.read_exact(&mut ready) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr_note = Self::drain_stderr(&stderr_pipe);
+            let _ = fs::remove_file(&sock_path);
+            let _ = fs::remove_dir(&sock_dir);
+            return Err(ExecError::FfiBridgeFailed(format!(
+                "FFI bridge worker failed before AF_UNIX listen ready: {e}{stderr_note}"
+            )));
+        }
+        if ready[0] != b'R' {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr_note = Self::drain_stderr(&stderr_pipe);
+            let _ = fs::remove_file(&sock_path);
+            let _ = fs::remove_dir(&sock_dir);
+            return Err(ExecError::FfiBridgeFailed(format!(
+                "FFI bridge worker sent unexpected ready byte {:#x}{stderr_note}",
+                ready[0]
+            )));
+        }
+        drop(stdout);
+
+        Ok(Arc::new(Self {
+            child: Mutex::new(child),
+            sock_dir,
+            sock_path,
             exe_path,
+            stderr_pipe,
+        }))
+    }
+
+    fn connect(self: &Arc<Self>) -> Result<Tier0FfiConn, ExecError> {
+        let stream = UnixStream::connect(&self.sock_path).map_err(|e| {
+            let stderr_note = self.collect_stderr_note();
+            ExecError::FfiBridgeFailed(format!(
+                "connect to FFI bridge AF_UNIX socket failed: {e}{stderr_note}"
+            ))
+        })?;
+        Ok(Tier0FfiConn {
+            stream,
+            bridge: Arc::clone(self),
         })
     }
 
+    fn drain_stderr(stderr_pipe: &Mutex<Option<ChildStderr>>) -> String {
+        let mut msg = String::new();
+        let taken = stderr_pipe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut err_pipe) = taken {
+            let mut s = String::new();
+            let _ = err_pipe.read_to_string(&mut s);
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                msg.push_str(" (worker stderr: ");
+                msg.push_str(trimmed);
+                msg.push(')');
+            }
+        }
+        msg
+    }
+
+    fn collect_stderr_note(&self) -> String {
+        let exited = {
+            let mut child = self
+                .child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            matches!(child.try_wait(), Ok(Some(_)))
+        };
+        if exited {
+            Self::drain_stderr(&self.stderr_pipe)
+        } else {
+            String::new()
+        }
+    }
+}
+
+impl Tier0FfiConn {
     fn invoke(
         &mut self,
         ffi_id: u16,
@@ -3935,31 +4051,30 @@ impl Tier0FfiBridge {
                 dst.copy_from_slice(&val.to_le_bytes());
             }
         }
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| ExecError::FfiBridgeFailed("worker stdin already closed".to_owned()))?;
-        stdin.write_all(&hdr).map_err(|e| {
-            ExecError::FfiBridgeFailed(format!("write FFI request header failed: {e}"))
+        self.stream.write_all(&hdr).map_err(|e| {
+            let stderr_note = self.bridge.collect_stderr_note();
+            ExecError::FfiBridgeFailed(format!("write FFI request header failed: {e}{stderr_note}"))
         })?;
         for (i, &kind) in arg_kinds.iter().enumerate() {
             if kind == 2 || kind == 3 {
                 if let Some(Some(bytes)) = payloads.get(i) {
-                    stdin.write_all(bytes).map_err(|e| {
+                    self.stream.write_all(bytes).map_err(|e| {
+                        let stderr_note = self.bridge.collect_stderr_note();
                         ExecError::FfiBridgeFailed(format!(
-                            "write FFI request payload arg#{i} failed: {e}"
+                            "write FFI request payload arg#{i} failed: {e}{stderr_note}"
                         ))
                     })?;
                 }
             }
         }
-        stdin.flush().map_err(|e| {
-            ExecError::FfiBridgeFailed(format!("flush FFI request pipe failed: {e}"))
+        self.stream.flush().map_err(|e| {
+            let stderr_note = self.bridge.collect_stderr_note();
+            ExecError::FfiBridgeFailed(format!("flush FFI request socket failed: {e}{stderr_note}"))
         })?;
 
         let mut ret_buf = [0u8; 8];
-        if let Err(e) = self.stdout.read_exact(&mut ret_buf) {
-            let stderr_note = self.collect_stderr_note();
+        if let Err(e) = self.stream.read_exact(&mut ret_buf) {
+            let stderr_note = self.bridge.collect_stderr_note();
             return Err(ExecError::FfiBridgeFailed(format!(
                 "read FFI response return value failed: {e}{stderr_note}"
             )));
@@ -3974,8 +4089,8 @@ impl Tier0FfiBridge {
                         ExecError::FfiBridgeFailed("PtrMut response length overflow".to_owned())
                     })?;
                 let mut buf = vec![0u8; byte_len];
-                if let Err(e) = self.stdout.read_exact(&mut buf) {
-                    let stderr_note = self.collect_stderr_note();
+                if let Err(e) = self.stream.read_exact(&mut buf) {
+                    let stderr_note = self.bridge.collect_stderr_note();
                     return Err(ExecError::FfiBridgeFailed(format!(
                         "read FFI PtrMut writeback arg#{i} failed: {e}{stderr_note}"
                     )));
@@ -3987,30 +4102,25 @@ impl Tier0FfiBridge {
         }
         Ok((raw_ret, updated))
     }
-
-    fn collect_stderr_note(&mut self) -> String {
-        let mut msg = String::new();
-        if let Some(mut err_pipe) = self.child.stderr.take() {
-            let mut s = String::new();
-            let _ = err_pipe.read_to_string(&mut s);
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                msg.push_str(" (worker stderr: ");
-                msg.push_str(trimmed);
-                msg.push(')');
-            }
-        }
-        msg
-    }
 }
 
 impl Drop for Tier0FfiBridge {
     fn drop(&mut self) {
-        // Close stdin first to signal clean EOF exit to the worker loop.
-        let _ = self.stdin.take();
+        // Send a clean process-wide shutdown header (`ffi_id = 0xFFFF`) over AF_UNIX.
+        if let Ok(mut ctrl) = UnixStream::connect(&self.sock_path) {
+            let mut shutdown_hdr = [0u8; 64];
+            shutdown_hdr[0] = 0xFF;
+            shutdown_hdr[1] = 0xFF;
+            let _ = ctrl.write_all(&shutdown_hdr);
+            let _ = ctrl.flush();
+        }
+        let child = self
+            .child
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut exited = false;
         for _ in 0..40 {
-            match self.child.try_wait() {
+            match child.try_wait() {
                 Ok(Some(_)) => {
                     exited = true;
                     break;
@@ -4020,10 +4130,12 @@ impl Drop for Tier0FfiBridge {
             }
         }
         if !exited {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        let _ = fs::remove_file(&self.sock_path);
         let _ = fs::remove_file(&self.exe_path);
+        let _ = fs::remove_dir(&self.sock_dir);
     }
 }
 
@@ -4143,6 +4255,7 @@ fn eval_ffi_call_tier0(
     regions: &mut [Option<Tier0Region>],
     pending_call_args: &mut Option<(u32, u32)>,
     shared_runtime: &Arc<Tier0SharedRuntime>,
+    ffi_conn: &mut Option<Tier0FfiConn>,
 ) -> Result<EvalValue<'static>, ExecError> {
     let (ffi_id_raw, arg0_raw) = frame.decode_in_a_u16_pair();
     let (arg1_raw, arg2_raw) = frame.decode_u16_pair();
@@ -4303,19 +4416,14 @@ fn eval_ffi_call_tier0(
         }
     }
 
-    let (raw_ret, updated) = {
-        let mut guard = shared_runtime
-            .ffi_bridge
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(Tier0FfiBridge::spawn(&shared_runtime.ffi_meta)?);
-        }
-        let bridge = guard
-            .as_mut()
-            .ok_or_else(|| ExecError::FfiBridgeFailed("missing FFI bridge instance".to_owned()))?;
-        bridge.invoke(ffi_id, &arg_kinds, &arg_vals, &payloads)?
-    };
+    if ffi_conn.is_none() {
+        let bridge = shared_runtime.get_or_spawn_ffi_bridge()?;
+        *ffi_conn = Some(bridge.connect()?);
+    }
+    let conn = ffi_conn.as_mut().ok_or_else(|| {
+        ExecError::FfiBridgeFailed("missing per-thread FFI connection".to_owned())
+    })?;
+    let (raw_ret, updated) = conn.invoke(ffi_id, &arg_kinds, &arg_vals, &payloads)?;
 
     for i in 0..arity {
         let (Some((slot, off, len)), Some(bytes)) = (
@@ -4385,7 +4493,7 @@ pub(crate) struct Tier0SharedRuntime {
     tasks: [Tier0TaskSlot; MAX_LIVE_TASKS],
     fd_table: Arc<Tier0FdTable>,
     ffi_meta: FfiMetadata,
-    ffi_bridge: Mutex<Option<Tier0FfiBridge>>,
+    ffi_bridge: Mutex<Option<Arc<Tier0FfiBridge>>>,
     terminated: AtomicBool,
     termination: Mutex<Option<Tier0Termination>>,
 }
@@ -4459,6 +4567,43 @@ impl Tier0SharedRuntime {
             }
         }
         self.wake_all_for_termination();
+    }
+
+    fn get_or_spawn_ffi_bridge(&self) -> Result<Arc<Tier0FfiBridge>, ExecError> {
+        let mut guard = self
+            .ffi_bridge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref existing) = *guard {
+            return Ok(Arc::clone(existing));
+        }
+        let spawned = Tier0FfiBridge::spawn(&self.ffi_meta)?;
+        *guard = Some(Arc::clone(&spawned));
+        Ok(spawned)
+    }
+
+    fn join_all_workers(&self) {
+        self.wake_all_for_termination();
+        loop {
+            let mut joined_any = false;
+            for ts in &self.tasks {
+                let handle_opt = {
+                    let mut g = ts
+                        .inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.join_handle.take()
+                };
+                if let Some(jh) = handle_opt {
+                    let _ = jh.join();
+                    joined_any = true;
+                }
+            }
+            if !joined_any {
+                break;
+            }
+            self.wake_all_for_termination();
+        }
     }
 
     fn get_termination(&self) -> Option<Tier0Termination> {
@@ -5335,8 +5480,8 @@ fn write_back_region_to_caller_bytes(region: &Tier0Region, dst: &mut [u8]) {
 ///
 /// # Errors
 /// Returns [`ExecError`] if static verification fails, `sym` is not exported, argument counts/kinds
-/// do not match the C export signature, or the graph uses unsupported shared-library opcodes
-/// (`SysExit`, `TaskSpawn`, `TaskJoin`).
+/// do not match the C export signature, or the graph uses the unsupported shared-library opcode
+/// (`SysExit`).
 #[expect(
     clippy::too_many_lines,
     reason = "complete Tier 0 C-ABI shared-library validation, execution, writeback, and trap-mapping oracle"
@@ -5349,10 +5494,7 @@ pub fn execute_tier0_export_call(
     verify_shared_library(program).map_err(ExecError::VerificationFailed)?;
 
     for (idx, frame) in program.nodes.iter().enumerate() {
-        if matches!(
-            frame.opcode,
-            Opcode::SysExit | Opcode::TaskSpawn | Opcode::TaskJoin
-        ) {
+        if frame.opcode == Opcode::SysExit {
             return Err(ExecError::InvalidOperandState(
                 u32::try_from(idx).unwrap_or(u32::MAX),
             ));
@@ -5535,8 +5677,13 @@ pub fn execute_tier0_export_call(
         &mut regions,
         0,
     ) {
-        Ok(o) => o,
+        Ok(o) => {
+            shared_runtime.join_all_workers();
+            o
+        }
         Err(e) => {
+            shared_runtime.signal_termination(Tier0Termination::Trap(e.clone()));
+            shared_runtime.join_all_workers();
             for &(arg_idx, slot, is_mut) in &bound_buf_args {
                 if is_mut {
                     if let (Some(region), Some(Tier0ExportArg::BufMut(dst))) = (
@@ -5567,6 +5714,17 @@ pub fn execute_tier0_export_call(
                 write_back_region_to_caller_bytes(region, dst);
             }
         }
+    }
+
+    if let Some(Tier0Termination::Trap(e)) = shared_runtime.get_termination() {
+        if let Some(trap_code) = map_exec_error_to_trap_status(&e) {
+            return Ok(RulAbiResult {
+                status: trap_code,
+                reserved: 0,
+                bits: 0,
+            });
+        }
+        return Err(e);
     }
 
     match outcome {
@@ -5910,8 +6068,8 @@ fn eval_functions_tier0<'a>(
                     Tier0Termination::Trap(e) => Err(e),
                 };
             }
-            // Wake any unjoined background workers blocked in channels or epoll before returning.
-            shared_runtime.wake_all_for_termination();
+            // Wake and join any unjoined background workers before returning.
+            shared_runtime.join_all_workers();
             let mut out_values: Vec<EvalValue<'a>> = vec![EvalValue::Unused; n];
             if let Some(slot) = out_values.get_mut(program.output_node as usize) {
                 *slot = val;
@@ -5948,6 +6106,7 @@ fn run_tier0_func_thread(
     let funcs = compiled.funcs.as_slice();
     let func_columnar_slots = compiled.func_columnar_slots.as_slice();
     let mut last_chan_val: i64 = 0;
+    let mut ffi_conn: Option<Tier0FfiConn> = None;
 
     let entry_meta = funcs
         .get(entry_func_id)
@@ -6868,6 +7027,7 @@ fn run_tier0_func_thread(
                         regions,
                         &mut act.pending_call_args,
                         shared_runtime,
+                        &mut ffi_conn,
                     )?;
                     let slot = act
                         .values
@@ -7314,6 +7474,7 @@ fn eval_structured_tier0_with_io<'a>(
     let mut arena_state: Vec<Cow<'a, [f64]>> = inputs.iter().map(|&s| Cow::Borrowed(s)).collect();
     let mut loop_fuel: Vec<u32> = vec![0; n];
     let mut pending_call_args: Option<(u32, u32)> = None;
+    let mut ffi_conn: Option<Tier0FfiConn> = None;
     let mut intermediate_bytes = 0usize;
     let mut pc = 0usize;
 
@@ -7786,6 +7947,7 @@ fn eval_structured_tier0_with_io<'a>(
                     &mut regions,
                     &mut pending_call_args,
                     &shared_runtime,
+                    &mut ffi_conn,
                 )?;
                 let slot = values
                     .get_mut(pc)
@@ -10452,4 +10614,89 @@ pub fn format_trace_table(report: &ProgramTraceReport) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tier0_ffi_bridge_tests {
+    use super::*;
+    use crate::bytecode::{FfiImport, FFI_IMPORT_WORKER_SAFE};
+
+    #[test]
+    fn test_tier0_ffi_bridge_single_conn_drop_does_not_block_on_stderr() -> Result<(), String> {
+        let ffi_meta = FfiMetadata {
+            libs: vec!["libc.so.6".to_owned()],
+            imports: vec![FfiImport {
+                lib_idx: 0,
+                arity: 1,
+                ret: FfiRetKind::I64,
+                params: [
+                    FfiParamKind::PtrRo,
+                    FfiParamKind::I64,
+                    FfiParamKind::I64,
+                    FfiParamKind::I64,
+                    FfiParamKind::I64,
+                    FfiParamKind::I64,
+                ],
+                import_flags: FFI_IMPORT_WORKER_SAFE,
+                sym: "strlen".to_owned(),
+            }],
+        };
+
+        let bridge =
+            Tier0FfiBridge::spawn(&ffi_meta).map_err(|e| format!("spawn bridge failed: {e}"))?;
+
+        // Verify socket directory has strict 0700 permissions.
+        let dir_mode = fs::metadata(&bridge.sock_dir)
+            .map_err(|e| format!("stat sock_dir failed: {e}"))?
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "AF_UNIX socket dir must be 0700");
+
+        let mut conn1 = bridge
+            .connect()
+            .map_err(|e| format!("connect conn1 failed: {e}"))?;
+        let mut conn2 = bridge
+            .connect()
+            .map_err(|e| format!("connect conn2 failed: {e}"))?;
+
+        // Warm up conn1 with a normal buffer call so buf_slots[0] is allocated.
+        let hello = b"hello\0".to_vec();
+        let (len1, _) = conn1
+            .invoke(
+                0,
+                &[2, 0, 0, 0, 0, 0],
+                &[u64::try_from(hello.len()).unwrap_or(0), 0, 0, 0, 0, 0],
+                &[Some(hello), None, None, None, None, None],
+            )
+            .map_err(|e| format!("conn1 warm call failed: {e}"))?;
+        assert_eq!(len1, 5);
+
+        // Trigger per-connection `conn_cleanup` via an overflowing buffer length (`u64::MAX`) while
+        // the bridge process remains alive. `invoke` must return `Err(FfiBridgeFailed)` without
+        // blocking indefinitely on `stderr.read_to_string()`.
+        let err = conn1.invoke(
+            0,
+            &[2, 0, 0, 0, 0, 0],
+            &[u64::MAX, 0, 0, 0, 0, 0],
+            &[None, None, None, None, None, None],
+        );
+        assert!(
+            matches!(err, Err(ExecError::FfiBridgeFailed(_))),
+            "expected FfiBridgeFailed when single conn drops, got {err:?}"
+        );
+
+        // A second live connection on the same bridge must still succeed cleanly.
+        let world = b"world!\0".to_vec();
+        let (len2, _) = conn2
+            .invoke(
+                0,
+                &[2, 0, 0, 0, 0, 0],
+                &[u64::try_from(world.len()).unwrap_or(0), 0, 0, 0, 0, 0],
+                &[Some(world), None, None, None, None, None],
+            )
+            .map_err(|e| format!("conn2 call after conn1 drop failed: {e}"))?;
+        assert_eq!(len2, 6);
+        Ok(())
+    }
 }

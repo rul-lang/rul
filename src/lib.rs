@@ -81,6 +81,8 @@ mod v10_fuzz_tests;
 mod v10_mcp_rc2_tests;
 #[cfg(test)]
 mod v11_rlfx_shared_lib_tests;
+#[cfg(test)]
+mod v11_worker_ffi_pthread_tests;
 
 #[cfg(test)]
 mod tests {

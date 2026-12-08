@@ -2359,8 +2359,9 @@ output $f0
                 "libm.so.6",
                 "libcrypto.so.3",
                 "libsqlite3.so.0",
+                "libpthread.so.0",
             ],
-            4,
+            6,
             "v09_ffi_bridge_worker_a64",
         )?;
         if has_llvm_objdump() {

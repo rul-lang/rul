@@ -19,8 +19,9 @@ use crate::bytecode::{
     LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RegionState,
     RulFormatError, RulProgram, SimdWidth, TokenMode, TokenOp, TypeLane, CALL_ARG_SENTINEL,
     CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO,
-    CAP_TASK, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES, MAX_FUNC_NODES,
-    MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
+    CAP_TASK, FFI_IMPORT_WORKER_SAFE, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES,
+    MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
+    MAX_TABLE_ENTRIES,
 };
 
 /// Shape and static length inferred in $O(1)$ per node during the single-pass scan.
@@ -524,7 +525,8 @@ pub(crate) struct FuncRegionContract {
     pub(crate) pre_leased: u64,
     pub(crate) post_owned: u64,
     pub(crate) post_leased: u64,
-    pub(crate) has_ffi: bool,
+    pub(crate) has_main_only_ffi: bool,
+    pub(crate) has_worker_safe_ffi: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1520,7 +1522,8 @@ pub(crate) fn scan_func_region_contracts(
                 pre_leased: 0,
                 post_owned: declared_mask,
                 post_leased: 0,
-                has_ffi: false,
+                has_main_only_ffi: false,
+                has_worker_safe_ffi: false,
             }
         } else if r.has_none {
             FuncRegionContract {
@@ -1529,7 +1532,8 @@ pub(crate) fn scan_func_region_contracts(
                 pre_leased: 0,
                 post_owned: 0,
                 post_leased: 0,
-                has_ffi: false,
+                has_main_only_ffi: false,
+                has_worker_safe_ffi: false,
             }
         } else {
             FuncRegionContract {
@@ -1538,7 +1542,8 @@ pub(crate) fn scan_func_region_contracts(
                 pre_leased: r.pre_leased,
                 post_owned: r.post_owned,
                 post_leased: r.post_leased,
-                has_ffi: false,
+                has_main_only_ffi: false,
+                has_worker_safe_ffi: false,
             }
         };
         contracts.push(c);
@@ -2470,7 +2475,7 @@ fn verify_program_core(
         br_tables,
         call_tables,
     } = scan_const_data_tables(program, &func_sigs, &func_contracts, &imported_funcs)?;
-    propagate_func_has_ffi(program, &call_tables, &mut func_contracts);
+    propagate_func_has_ffi(program, &call_tables, &ffi_meta, &mut func_contracts);
     let br_table_used = vec![false; br_tables.len()];
     let sandbox_mode = (program.capability_mask & CAP_DIVERGE) == 0;
     let next_func_id = advance_next_func_id(0, &imported_funcs);
@@ -3186,12 +3191,30 @@ fn check_ffi_buf_typestate(
     }
 }
 
-/// Precomputes transitive per-function `has_ffi` reachability in strictly linear $O(N + E)$ time
-/// via reverse-BFS across direct `Call` and indirect `CallIndirect`/`CallTable` edges so every
-/// `TaskSpawn` site checks `worker_contract.has_ffi` in $O(1)$.
+/// Classifies an `FfiCall` target's `import_flags` into `(is_main_only, is_worker_safe)` with
+/// fail-closed semantics: unknown imports or imports without [`FFI_IMPORT_WORKER_SAFE`] are
+/// classified as main-thread only.
+#[inline]
+#[must_use]
+pub(crate) const fn classify_ffi_call_worker_safety(import_flags: Option<u16>) -> (bool, bool) {
+    match import_flags {
+        Some(flags) if (flags & FFI_IMPORT_WORKER_SAFE) != 0 => (false, true),
+        _ => (true, false),
+    }
+}
+
+/// Precomputes transitive per-function `has_main_only_ffi` and `has_worker_safe_ffi` reachability
+/// in strictly linear $O(N + E)$ time via reverse-BFS across direct `Call` and indirect
+/// `CallIndirect`/`CallTable` edges so every `TaskSpawn` site checks
+/// `worker_contract.has_main_only_ffi` in $O(1)$.
+///
+/// Note: `Opcode::FfiBuf` constructs a non-escaping region slice descriptor without calling C and
+/// intentionally does NOT seed `has_main_only_ffi`, permitting workers to pass worker-owned
+/// `Plain` region buffers to `worker_safe=true` `FfiCall` imports.
 fn propagate_func_has_ffi(
     program: &RulProgram,
     call_tables: &[CallTableSummary],
+    ffi_meta: &FfiMetadata,
     func_contracts: &mut [FuncRegionContract],
 ) {
     let n_funcs = func_contracts.len();
@@ -3200,8 +3223,11 @@ fn propagate_func_has_ffi(
     }
     let total_nodes = n_funcs.saturating_add(call_tables.len());
     let mut rev_edges: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
-    let mut visited: Vec<bool> = vec![false; total_nodes];
-    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut main_only_visited: Vec<bool> = vec![false; total_nodes];
+    let mut worker_safe_visited: Vec<bool> = vec![false; total_nodes];
+    let mut main_only_queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    let mut worker_safe_queue: std::collections::VecDeque<usize> =
+        std::collections::VecDeque::new();
     let mut table_node_map: HashMap<u16, usize, VerifierBuildHasher> =
         HashMap::with_capacity_and_hasher(call_tables.len(), VerifierBuildHasher::default());
 
@@ -3243,11 +3269,24 @@ fn propagate_func_has_ffi(
             continue;
         };
         match frame.opcode {
-            Opcode::FfiCall | Opcode::FfiBuf => {
-                if let Some(flag) = visited.get_mut(caller_fid) {
-                    if !*flag {
-                        *flag = true;
-                        queue.push_back(caller_fid);
+            Opcode::FfiCall => {
+                let ffi_id = (frame.in_a & 0xFFFF) as usize;
+                let import_flags = ffi_meta.imports.get(ffi_id).map(|imp| imp.import_flags);
+                let (is_main_only, is_worker_safe) = classify_ffi_call_worker_safety(import_flags);
+                if is_main_only {
+                    if let Some(flag) = main_only_visited.get_mut(caller_fid) {
+                        if !*flag {
+                            *flag = true;
+                            main_only_queue.push_back(caller_fid);
+                        }
+                    }
+                }
+                if is_worker_safe {
+                    if let Some(flag) = worker_safe_visited.get_mut(caller_fid) {
+                        if !*flag {
+                            *flag = true;
+                            worker_safe_queue.push_back(caller_fid);
+                        }
                     }
                 }
             }
@@ -3271,13 +3310,26 @@ fn propagate_func_has_ffi(
         }
     }
 
-    while let Some(u) = queue.pop_front() {
+    while let Some(u) = main_only_queue.pop_front() {
         if let Some(callers) = rev_edges.get(u) {
             for &caller in callers {
-                if let Some(flag) = visited.get_mut(caller) {
+                if let Some(flag) = main_only_visited.get_mut(caller) {
                     if !*flag {
                         *flag = true;
-                        queue.push_back(caller);
+                        main_only_queue.push_back(caller);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some(u) = worker_safe_queue.pop_front() {
+        if let Some(callers) = rev_edges.get(u) {
+            for &caller in callers {
+                if let Some(flag) = worker_safe_visited.get_mut(caller) {
+                    if !*flag {
+                        *flag = true;
+                        worker_safe_queue.push_back(caller);
                     }
                 }
             }
@@ -3285,7 +3337,8 @@ fn propagate_func_has_ffi(
     }
 
     for (fid, contract) in func_contracts.iter_mut().enumerate() {
-        contract.has_ffi = visited.get(fid).copied().unwrap_or(false);
+        contract.has_main_only_ffi = main_only_visited.get(fid).copied().unwrap_or(false);
+        contract.has_worker_safe_ffi = worker_safe_visited.get(fid).copied().unwrap_or(false);
     }
 }
 
@@ -6964,7 +7017,8 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
-                    has_ffi: false,
+                    has_main_only_ffi: false,
+                    has_worker_safe_ffi: false,
                 });
             state.region_owned = contract.pre_owned;
             state.region_leased = contract.pre_leased;
@@ -7540,7 +7594,8 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
-                    has_ffi: false,
+                    has_main_only_ffi: false,
+                    has_worker_safe_ffi: false,
                 });
             let callee_contract = state
                 .func_contracts
@@ -7552,7 +7607,8 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
-                    has_ffi: false,
+                    has_main_only_ffi: false,
+                    has_worker_safe_ffi: false,
                 });
             let extra_mask = callee_contract.dom_mask & !caller_contract.dom_mask;
             if extra_mask != 0 {
@@ -8069,7 +8125,8 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
-                    has_ffi: false,
+                    has_main_only_ffi: false,
+                    has_worker_safe_ffi: false,
                 });
             let callee_contract = table.contract;
             let extra_mask = callee_contract.dom_mask & !caller_contract.dom_mask;
@@ -10088,9 +10145,10 @@ fn verify_node_semantics(
                     pre_leased: 0,
                     post_owned: 0,
                     post_leased: 0,
-                    has_ffi: false,
+                    has_main_only_ffi: false,
+                    has_worker_safe_ffi: false,
                 });
-            if worker_contract.has_ffi {
+            if worker_contract.has_main_only_ffi {
                 return Err(VerifyDiagnostic {
                     node_idx,
                     kind: VerifyErrorKind::FfiInTaskWorker {

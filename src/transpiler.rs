@@ -16,8 +16,8 @@ use crate::bytecode::{
     ProofEntry, ProofRuleKind, RegionRole, RegionState, RulProgram, ScheduleHint, SimdWidth,
     TokenMode, TokenOp, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
     CAP_FS_WRITE, CAP_GPU_DISPATCH, CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_STORAGE_DMA,
-    CAP_TASK, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_FFI_ARITY, MAX_REGION_SLOTS,
-    REGION_FOOTPRINT_NONE,
+    CAP_TASK, FFI_IMPORT_WORKER_SAFE, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_FFI_ARITY,
+    MAX_REGION_SLOTS, REGION_FOOTPRINT_NONE,
 };
 
 /// Error returned when resolving symbolic labels in [`SymbolicGraphBuilder`].
@@ -375,9 +375,14 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
                 .map_or("<invalid>", String::as_str);
             let params_s = format_ffi_params(imp.arity, &imp.params);
             let ret_s = format_ffi_ret(imp.ret);
+            let ws_tag = if imp.is_worker_safe() {
+                " [worker_safe]"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "FFI[{idx}]: Lib=\"{lib}\" | Sym=\"{}\" | Params={params_s} | Ret={ret_s}",
+                "FFI[{idx}]: Lib=\"{lib}\" | Sym=\"{}\" | Params={params_s} | Ret={ret_s}{ws_tag}",
                 imp.sym
             );
         }
@@ -748,9 +753,14 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                     if let Some(lib) = meta.libs.get(usize::from(imp.lib_idx)) {
                         let params_s = format_ffi_params(imp.arity, &imp.params);
                         let ret_s = format_ffi_ret(imp.ret);
+                        let ws_s = if imp.is_worker_safe() {
+                            " worker_safe=true"
+                        } else {
+                            ""
+                        };
                         let _ = writeln!(
                             out,
-                            "ffi {id} lib=\"{lib}\" sym=\"{}\" params={params_s} ret={ret_s}",
+                            "ffi {id} lib=\"{lib}\" sym=\"{}\" params={params_s} ret={ret_s}{ws_s}",
                             imp.sym
                         );
                     }
@@ -4359,6 +4369,7 @@ fn parse_ffi_line(
     let mut sym_val: Option<String> = None;
     let mut params_val: Option<(u8, [FfiParamKind; MAX_FFI_ARITY])> = None;
     let mut ret_val: Option<FfiRetKind> = None;
+    let mut worker_safe_val: Option<bool> = None;
 
     for kv in iter {
         let Some((k, v)) = kv.split_once('=') else {
@@ -4421,6 +4432,27 @@ fn parse_ffi_line(
             "ret" => {
                 ret_val = Some(parse_ffi_ret(line_no, v)?);
             }
+            "worker_safe" => {
+                if worker_safe_val.is_some() {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "duplicate worker_safe attribute in ffi directive".to_owned(),
+                    });
+                }
+                let parsed_bool = match v {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(RlsError::LineParse {
+                            line: line_no,
+                            message: format!(
+                                "invalid ffi worker_safe value '{v}' (expected true or false)"
+                            ),
+                        });
+                    }
+                };
+                worker_safe_val = Some(parsed_bool);
+            }
             _ => {
                 return Err(RlsError::LineParse {
                     line: line_no,
@@ -4480,6 +4512,11 @@ fn parse_ffi_line(
         arity,
         params,
         ret,
+        import_flags: if worker_safe_val.unwrap_or(false) {
+            FFI_IMPORT_WORKER_SAFE
+        } else {
+            0
+        },
     });
     Ok(())
 }

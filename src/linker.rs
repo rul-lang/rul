@@ -615,7 +615,8 @@ fn remap_contract(
         pre_leased: remap_region_mask(c.pre_leased, map),
         post_owned: remap_region_mask(c.post_owned, map),
         post_leased: remap_region_mask(c.post_leased, map),
-        has_ffi: c.has_ffi,
+        has_main_only_ffi: c.has_main_only_ffi,
+        has_worker_safe_ffi: c.has_worker_safe_ffi,
     }
 }
 
@@ -1214,6 +1215,7 @@ fn link_modules_core(
                 if existing.arity != imp.arity
                     || existing.params != imp.params
                     || existing.ret != imp.ret
+                    || existing.import_flags != imp.import_flags
                 {
                     return Err(LinkError::ConflictingFfiImport {
                         lib: lib_name.clone(),
@@ -1258,6 +1260,7 @@ fn link_modules_core(
                     arity: imp.arity,
                     params: imp.params,
                     ret: imp.ret,
+                    import_flags: imp.import_flags,
                 });
                 global_ffi_import_map.insert(key, (global_id, mod_idx));
                 mod_ffi_map.push(global_id);

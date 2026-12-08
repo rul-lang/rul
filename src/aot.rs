@@ -18,15 +18,15 @@ use std::time::Instant;
 
 use crate::bytecode::{
     chan_block_bytes, columnar_func_frame_units, func_frame_units, ChanKind, ElemType,
-    ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode, FfiMetadata,
-    FfiParamKind, FfiRetKind, FuncSigInfo, Opcode, ProofEntry, ProofRuleKind, RegionRole,
-    RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS,
-    ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ,
-    CAP_FS_WRITE, CAP_NET, CAP_STDIO, COLUMNAR_MATH_TOTAL_SLOTS, MAX_CALL_DEPTH, MAX_CHAN_SLOTS,
-    MAX_C_EXPORT_ARITY, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS, RUL_ABI_ERR_BAD_PTR,
-    RUL_ABI_ERR_BOUNDS, RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP, RUL_ABI_OK, SYS_EFD_CLOEXEC,
-    SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_TRUNC,
-    SYS_SOCK_CLOEXEC,
+    ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode, FfiImport,
+    FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, Opcode, ProofEntry, ProofRuleKind,
+    RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
+    ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
+    CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, COLUMNAR_MATH_TOTAL_SLOTS,
+    FFI_IMPORT_WORKER_SAFE, MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_FFI_ARITY,
+    MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS, RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS,
+    RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP, RUL_ABI_OK, SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC,
+    SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
 };
 use crate::verifier::{
     verify_program, verify_shared_library, ValueShape, VerifiedSummary, VerifyDiagnostic,
@@ -543,7 +543,7 @@ pub fn compile_shared_lib_elf64_bytes(
 ///
 /// # Errors
 /// Returns [`AotError`] if verification fails, `export_meta` is empty/invalid, or the graph uses
-/// `SysExit`, `TaskSpawn`, or `TaskJoin` (deferred to Slice 2 `pthread` worker FFI).
+/// `SysExit`.
 pub fn compile_shared_lib_elf64_bytes_for_target(
     program: &RulProgram,
     target: AotTarget,
@@ -553,18 +553,10 @@ pub fn compile_shared_lib_elf64_bytes_for_target(
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
     for frame in &program.nodes {
-        match frame.opcode {
-            Opcode::SysExit => {
-                return Err(AotError::UnsupportedGraph(
-                    "Opcode::SysExit is forbidden in ET_DYN shared libraries (must never terminate host process)",
-                ));
-            }
-            Opcode::TaskSpawn | Opcode::TaskJoin => {
-                return Err(AotError::UnsupportedGraph(
-                    "Opcode::TaskSpawn/TaskJoin in ET_DYN shared libraries requires pthread worker TLS (Slice 2)",
-                ));
-            }
-            _ => {}
+        if frame.opcode == Opcode::SysExit {
+            return Err(AotError::UnsupportedGraph(
+                "Opcode::SysExit is forbidden in ET_DYN shared libraries (must never terminate host process)",
+            ));
         }
     }
 
@@ -1646,11 +1638,13 @@ const TASK_STATE_JOINING: u8 = 2;
 const TASK_STATE_SPAWNING: u8 = 3;
 const TASK_OFF_GEN: u8 = 4;
 const TASK_OFF_KERNEL_TID: u8 = 8;
+const TASK_OFF_PTHREAD_ID: u8 = 8;
 const TASK_OFF_RET_VAL: u8 = 16;
 const TASK_OFF_STACK_BASE: u8 = 24;
 const TASK_OFF_STACK_LEN: u8 = 32;
 const TASK_OFF_R15_BASE: u8 = 40;
 const TASK_OFF_R15_LEN: u8 = 48;
+const TASK_OFF_TRAP_CODE: u8 = 56;
 
 const SC_NET_SCRATCH_OFF: i32 = 2400;
 const SC_EPOLL_EVENTS_OFF: i32 = 2432;
@@ -1661,6 +1655,7 @@ pub(crate) const SC_STACK_BASE_OFF: i32 = 3600;
 pub(crate) const SC_META_BYTES_OFF: i32 = 3608;
 pub(crate) const SC_CALLER_PINNED_MASK_OFF: i32 = 3616;
 pub(crate) const SC_SHARED_ZERO_ARGC_OFF: i32 = 3624;
+pub(crate) const SC_WORKER_SLOT_PTR_OFF: i32 = 3632;
 const SC_PATH_SCRATCH_OFF: i32 = 4096;
 const SC_VFD_TABLE_OFF: i32 = 8192;
 const SC_VFD_MAX_FDS: i32 = 1024;
@@ -1894,9 +1889,70 @@ pub(crate) struct AotDispatchTables {
     pub(crate) call_tables: Vec<AotCallTable>,
     pub(crate) chans: [Option<AotChanDecl>; MAX_CHAN_SLOTS],
     pub(crate) task_table_offset: u64,
+    pub(crate) shared_trap_code_offset: u64,
     pub(crate) has_task_table: bool,
     pub(crate) total_chan_bytes: u64,
     pub(crate) ffi_meta: FfiMetadata,
+    pub(crate) pthread_create_got_id: Option<u16>,
+    pub(crate) pthread_join_got_id: Option<u16>,
+    pub(crate) shared_lib: bool,
+}
+
+/// Builds an augmented internal [`FfiMetadata`] for dynamic ELF64 emission that preserves all user
+/// `0..M` import indices unchanged, ensures `"libpthread.so.0"` and `"libc.so.6"` appear in
+/// `DT_NEEDED` (compatible across both `glibc < 2.34` and `glibc >= 2.34`), and resolves or
+/// appends `"pthread_create"` plus either `"pthread_join"` (`use_detach == false`) or
+/// `"pthread_detach"` (`use_detach == true`) after user imports `0..M`.
+pub(crate) fn build_pthread_augmented_ffi_meta(
+    base: &FfiMetadata,
+    use_detach: bool,
+) -> Result<(FfiMetadata, u16, u16), AotError> {
+    let mut libs = base.libs.clone();
+    let mut imports = base.imports.clone();
+
+    let ensure_lib = |libs: &mut Vec<String>, name: &str| -> Result<u16, AotError> {
+        if let Some(pos) = libs.iter().position(|l| l == name) {
+            return u16::try_from(pos)
+                .map_err(|_e| AotError::UnsupportedGraph("FFI library index exceeds u16"));
+        }
+        let idx = u16::try_from(libs.len())
+            .map_err(|_e| AotError::UnsupportedGraph("FFI library count exceeds u16"))?;
+        libs.push(name.to_owned());
+        Ok(idx)
+    };
+
+    let libpthread_idx = ensure_lib(&mut libs, "libpthread.so.0")?;
+    let _libc_idx = ensure_lib(&mut libs, "libc.so.6")?;
+
+    let ensure_sym =
+        |imports: &mut Vec<FfiImport>, sym: &str, arity: u8| -> Result<u16, AotError> {
+            if let Some(pos) = imports.iter().position(|imp| imp.sym == sym) {
+                return u16::try_from(pos)
+                    .map_err(|_e| AotError::UnsupportedGraph("FFI symbol index exceeds u16"));
+            }
+            let idx = u16::try_from(imports.len())
+                .map_err(|_e| AotError::UnsupportedGraph("FFI import count exceeds u16"))?;
+            imports.push(FfiImport {
+                lib_idx: libpthread_idx,
+                sym: sym.to_owned(),
+                arity,
+                params: [FfiParamKind::I64; MAX_FFI_ARITY],
+                ret: FfiRetKind::I64,
+                import_flags: FFI_IMPORT_WORKER_SAFE,
+            });
+            Ok(idx)
+        };
+
+    let pt_create_id = ensure_sym(&mut imports, "pthread_create", 4)?;
+    let second_sym = if use_detach {
+        "pthread_detach"
+    } else {
+        "pthread_join"
+    };
+    let second_arity = if use_detach { 1 } else { 2 };
+    let pt_second_id = ensure_sym(&mut imports, second_sym, second_arity)?;
+
+    Ok((FfiMetadata { libs, imports }, pt_create_id, pt_second_id))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6793,6 +6849,179 @@ fn emit_store_r9_disp(code: &mut Vec<u8>, src_reg: u8, disp: i32) {
     code.extend_from_slice(&disp.to_le_bytes());
 }
 
+/// Closes and wakes all declared MPMC channels in `shared_conc` (preserving `rbx`, `r12`, `r13`, `r14`).
+fn emit_sc_close_all_chans(
+    code: &mut Vec<u8>,
+    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+) -> Result<(), AotError> {
+    if !chans.iter().any(Option::is_some) {
+        return Ok(());
+    }
+    // Save rbx, r12, r13, r14 (4 pushes = 32 bytes, keeps rsp alignment unchanged).
+    code.extend_from_slice(&[0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56]);
+    for chan_opt in chans {
+        let Some(chan) = *chan_opt else {
+            continue;
+        };
+        emit_chan_load_base_rbx(code, chan);
+        emit_chan_lock_rbx(code);
+        code.extend_from_slice(&[0xC7, 0x43, CHAN_OFF_CLOSED, 0x01, 0x00, 0x00, 0x00]);
+        code.extend_from_slice(&[
+            0xFF,
+            0x43,
+            CHAN_OFF_NOT_EMPTY_SEQ,
+            0xFF,
+            0x43,
+            CHAN_OFF_NOT_FULL_SEQ,
+        ]);
+        code.extend_from_slice(&[0x44, 0x8B, 0x6B, CHAN_OFF_WAKEUP_FD]);
+        emit_chan_wakeup_eventfd_r13d(code)?;
+        emit_chan_unlock_rbx(code);
+        emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_EMPTY_SEQ, i32::MAX as u32);
+        emit_chan_futex_wake_rbx(code, CHAN_OFF_NOT_FULL_SEQ, i32::MAX as u32);
+    }
+    code.extend_from_slice(&[0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B]);
+    Ok(())
+}
+
+/// Invokes `SYS_mmap(NULL, rsi, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)`, branching
+/// to `fail_patches` if `rax >= -4095` instead of trapping directly (allowing slot cleanup first).
+fn emit_sc_sys_mmap_anon_or_branch(code: &mut Vec<u8>, fail_patches: &mut Vec<usize>) {
+    code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
+    code.extend_from_slice(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov edx, 3
+    code.extend_from_slice(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]); // mov r10d, 0x22
+    code.extend_from_slice(&[0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov r8, -1
+    code.extend_from_slice(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+    code.extend_from_slice(&[0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mmap
+    code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x0F, 0x83, 0, 0, 0, 0]);
+    fail_patches.push(code.len() - 4);
+}
+
+/// Emits the shared POSIX `pthread_create` worker entry trampoline (`void *fn(void *startup_ptr)`).
+///
+/// Preserves `libc`'s native TLS block (`%fs`) and System V AMD64 callee-saved registers on the
+/// `pthread` stack, switches to Rul's `PROT_NONE`-guarded `8 MiB + 4 KiB` execution stack to invoke
+/// `target_func(arg0..arg3)`, catches runtime traps (`70..=76`) cleanly in `ET_DYN` shared-library
+/// mode without terminating the host process, unmaps worker-local `Plain` regions, restores the
+/// `pthread` stack and callee-saved registers, and returns `NULL` (`0`) to `libc`.
+fn emit_sc_pthread_worker_trampoline(
+    code: &mut Vec<u8>,
+    shared_lib: bool,
+    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    shared_trap_code_offset: u64,
+) -> Result<(), AotError> {
+    // 1. Save System V callee-saved GPRs on pthread's stack (`rsp % 16 == 8` on entry).
+    //    6 pushes (48 bytes) + sub rsp, 8 -> `rsp % 16 == 0`.
+    code.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+
+    // 2. Load worker metadata and slot pointer from `[rdi]` (`startup_ptr`).
+    code.extend_from_slice(&[0x4C, 0x8B, 0x7F, 0x10]); // mov r15, [rdi + 16] (worker_r15)
+    code.extend_from_slice(&[0x4C, 0x8B, 0x67, 0x08]); // mov r12, [rdi + 8]  (task_slot_ptr)
+    code.extend_from_slice(&[0x4C, 0x8B, 0x6F, 0x18]); // mov r13, [rdi + 24] (is_void_flag)
+
+    // Save pthread's `rsp` in `[r15 + SC_LANDING_SP_OFF]` (used on normal return and ET_DYN trap).
+    code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+    emit_store_r15_reg(code, REG_RAX, SC_LANDING_SP_OFF);
+
+    let worker_trap_ip_patch = if shared_lib {
+        code.extend_from_slice(&[0x48, 0x8D, 0x05, 0, 0, 0, 0]); // lea rax, [rip + worker_trap_landing]
+        let p = code.len() - 4;
+        emit_store_r15_reg(code, REG_RAX, SC_LANDING_IP_OFF);
+        Some(p)
+    } else {
+        None
+    };
+
+    // 3. Atomically publish `(Spawning | gen) -> (Running | gen)` via 64-bit `lock cmpxchg`.
+    emit_mov_gpr_gpr(code, REG_RBX, REG_R12);
+    emit_load_reg_r15(code, REG_RAX, SC_TASK_SELF_OFF);
+    code.extend_from_slice(&[0x48, 0xC1, 0xE8, 16]); // shr rax, 16 (gen)
+    code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32 (gen << 32)
+    emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
+    code.extend_from_slice(&[0x48, 0x83, 0xC8, TASK_STATE_SPAWNING]); // or rax, 3
+    code.extend_from_slice(&[0x48, 0x83, 0xCA, TASK_STATE_RUNNING]); // or rdx, 1
+    code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg qword ptr [rbx], rdx
+
+    // 4. Switch `rsp` to Rul's guarded stack (`startup_ptr`), load target + arg0..arg3, call.
+    code.extend_from_slice(&[0x48, 0x89, 0xFC]); // mov rsp, rdi
+    code.extend_from_slice(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp + 0]  (func_entry_addr)
+    code.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x20]); // mov rdi, [rsp + 32] (arg0)
+    code.extend_from_slice(&[0x48, 0x8B, 0x74, 0x24, 0x28]); // mov rsi, [rsp + 40] (arg1)
+    code.extend_from_slice(&[0x48, 0x8B, 0x54, 0x24, 0x30]); // mov rdx, [rsp + 48] (arg2)
+    code.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, 0x38]); // mov rcx, [rsp + 56] (arg3)
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x40]); // add rsp, 64 (16-byte aligned stack_top)
+    code.extend_from_slice(&[0x31, 0xED]); // xor ebp, ebp
+    let init_budget = (u64::from(MAX_CALL_DEPTH) << 22) | u64::from(MAX_STACK_UNITS);
+    emit_movabs_reg(code, REG_R14, init_budget);
+    code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+
+    // 5. Normal return: normalize void return, store `ret_val`, restore pthread's `rsp`.
+    code.extend_from_slice(&[0x4D, 0x85, 0xED, 0x74, 0x02, 0x31, 0xC0]); // test r13, r13; jz +2; xor eax, eax
+    emit_mov_gpr_gpr(code, REG_RBX, REG_R12);
+    code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_RET_VAL]); // mov [rbx + 16], rax
+    emit_load_reg_r15(code, REG_RSP, SC_LANDING_SP_OFF);
+
+    let normal_to_cleanup_patch = if let Some(ip_patch) = worker_trap_ip_patch {
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp worker_cleanup
+        let j = code.len() - 4;
+
+        // 5b. ET_DYN worker trap landing pad (`edi = trap_code`, `r15 = worker_r15`).
+        let trap_pos = code.len();
+        patch_rel32(code, ip_patch, trap_pos)?;
+        emit_load_reg_r15(code, REG_RSP, SC_LANDING_SP_OFF);
+        code.extend_from_slice(&[0x41, 0x89, 0xFC]); // mov r12d, edi (zero-extended trap_code)
+        emit_load_reg_r15(code, REG_RBX, SC_WORKER_SLOT_PTR_OFF);
+        code.extend_from_slice(&[0x4C, 0x89, 0x63, TASK_OFF_TRAP_CODE]); // mov [rbx + 56], r12
+                                                                         // Atomically record first non-zero trap_code in `[shared_conc + shared_trap_code_offset]`.
+        emit_load_reg_r15(code, REG_RBX, SC_SHARED_CONC_OFF);
+        if shared_trap_code_offset > 0 {
+            emit_movabs_reg(code, REG_RCX, shared_trap_code_offset);
+            code.extend_from_slice(&[0x48, 0x01, 0xCB]); // add rbx, rcx
+        }
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (expected = 0)
+        code.extend_from_slice(&[0xF0, 0x4C, 0x0F, 0xB1, 0x23]); // lock cmpxchg qword ptr [rbx], r12
+        emit_sc_close_all_chans(code, chans)?;
+        Some(j)
+    } else {
+        None
+    };
+
+    // 6. Common worker cleanup: unmap un-dropped worker-local regions `[r15 + 0..2048)` and return NULL.
+    let cleanup_pos = code.len();
+    if let Some(j) = normal_to_cleanup_patch {
+        patch_rel32(code, j, cleanup_pos)?;
+    }
+    emit_mov_gpr_gpr(code, REG_R13, REG_R15);
+    emit_lea_r15_disp(code, REG_R14, 2048);
+    let unmap_loop = code.len();
+    emit_alu64_rr(code, 0x3B, REG_R13, REG_R14); // cmp r13, r14
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae unmap_done
+    let unmap_done_patch = code.len() - 4;
+    code.extend_from_slice(&[0x49, 0x8B, 0x75, 0x10]); // mov rsi, [r13 + 16]
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test rsi, rsi; jz unmap_next
+    let skip1_patch = code.len() - 4;
+    code.extend_from_slice(&[0x49, 0x8B, 0x7D, 0x00]); // mov rdi, [r13 + 0]
+    code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]); // test rdi, rdi; jz unmap_next
+    let skip2_patch = code.len() - 4;
+    emit_sc_sys_munmap(code);
+    let unmap_next_pos = code.len();
+    patch_rel32(code, skip1_patch, unmap_next_pos)?;
+    patch_rel32(code, skip2_patch, unmap_next_pos)?;
+    code.extend_from_slice(&[0x49, 0x83, 0xC5, 32]); // add r13, 32
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp unmap_loop
+    let unmap_back_patch = code.len() - 4;
+    patch_rel32(code, unmap_back_patch, unmap_loop)?;
+
+    let unmap_done_pos = code.len();
+    patch_rel32(code, unmap_done_patch, unmap_done_pos)?;
+    code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+    code.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B]);
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret (return NULL to libc)
+    Ok(())
+}
+
 /// Emits the shared child-thread entry trampoline jumped to by `SYS_clone` (`rax == 0`).
 /// Expects a 64-byte startup frame at `[rsp..rsp+64)`:
 /// `[0] func_entry_addr`, `[8] task_slot_ptr`, `[16] worker_r15_base`, `[24] is_void_flag`,
@@ -6862,16 +7091,22 @@ fn emit_sc_worker_trampoline(code: &mut Vec<u8>) -> Result<(), AotError> {
 }
 
 /// Emits `TaskSpawn(target_func_id, arg0..arg3)` claiming a free `TaskSlot` into `Spawning (3)`
-/// via `lock cmpxchg`, zeroing `slot.kernel_tid`, mapping a private `PROT_NONE`-guarded stack and
-/// 8192-byte `worker_r15`, invoking `SYS_clone(56)` with `CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID`,
-/// publishing `Spawning (3) -> Running (1)` after `SYS_clone > 0`, and returning the
-/// generation-tagged handle `(gen << 16) | slot` or `-11` (`-EAGAIN`) in `REG_RAX`.
+/// via `lock cmpxchg`, mapping a private `PROT_NONE`-guarded stack and 8192-byte `worker_r15`,
+/// invoking either raw `SYS_clone(56)` (`pthread_create_got_id == None`) or POSIX `pthread_create`
+/// via `.got` (`pthread_create_got_id == Some(id)`), publishing `Spawning (3) -> Running (1)`,
+/// and returning the generation-tagged handle `(gen << 16) | slot` or `-11` (`-EAGAIN`) in `REG_RAX`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "handles both static zero-libc SYS_clone and dynamic pthread_create worker lifecycle"
+)]
 fn emit_sc_task_spawn(
     code: &mut Vec<u8>,
     target_func_id: usize,
     is_void_return: bool,
     arg_homes: &[Option<ScHome>; 4],
     task_table_offset: u64,
+    pthread_create_got_id: Option<u16>,
     spill_base_slot: u32,
     patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
@@ -6917,116 +7152,260 @@ fn emit_sc_task_spawn(
     let claimed_pos = code.len();
     patch_rel32(code, claimed_patch, claimed_pos)?;
 
-    // Zero slot.kernel_tid while in Spawning (3) before SYS_clone sets it via CLONE_PARENT_SETTID.
-    code.extend_from_slice(&[0xC7, 0x43, TASK_OFF_KERNEL_TID, 0x00, 0x00, 0x00, 0x00]); // mov dword ptr [rbx + 8], 0
-
     // 2. Compute generation-tagged handle `(gen << 16) | (slot_idx + 1)` in r13.
     code.extend_from_slice(&[0x44, 0x8B, 0x6B, TASK_OFF_GEN]); // mov r13d, dword ptr [rbx + 4]
     code.extend_from_slice(&[0x49, 0xC1, 0xE5, 16]); // shl r13, 16
     code.extend_from_slice(&[0x49, 0x8D, 0x40, 0x01]); // lea rax, [r8 + 1]
     emit_alu64_rr(code, 0x0B, REG_R13, REG_RAX); // or r13, rax
 
-    // 3. Map private worker stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` guard page.
     let stack_total_bytes = u64::from(MAX_STACK_UNITS)
         .saturating_mul(8)
         .saturating_add(4096);
-    emit_movabs_reg(code, REG_RSI, stack_total_bytes);
-    emit_sc_sys_mmap_anon(code);
-    emit_mov_gpr_gpr(code, REG_R12, REG_RAX); // r12 = stack_mmap_base
-    code.extend_from_slice(&[0x4C, 0x89, 0x63, TASK_OFF_STACK_BASE]); // mov [rbx + 24], r12
-    emit_movabs_reg(code, REG_RAX, stack_total_bytes);
-    code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_STACK_LEN]); // mov [rbx + 32], rax
-    emit_mov_gpr_gpr(code, REG_RDI, REG_R12);
-    code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
-    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (PROT_NONE)
-    code.extend_from_slice(&[0xB8, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mprotect
-    code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
-    emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
 
-    // 4. Map private 8192-byte `worker_r15` (zeroed `[0..2048)` regions + private scratch + path scratch).
-    code.extend_from_slice(&[0xBE, 0x00, 0x20, 0x00, 0x00]); // mov esi, 8192
-    emit_sc_sys_mmap_anon(code);
-    emit_mov_gpr_gpr(code, REG_R9, REG_RAX); // r9 = worker_r15_base
-    code.extend_from_slice(&[0x4C, 0x89, 0x4B, TASK_OFF_R15_BASE]); // mov [rbx + 40], r9
-    code.extend_from_slice(&[0xB8, 0x00, 0x20, 0x00, 0x00]); // mov eax, 8192
-    code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_R15_LEN]); // mov [rbx + 48], rax
-
-    // Populate shared pointers and `TaskSelf` handle in `worker_r15`.
-    emit_load_reg_r15(code, REG_RAX, SC_SHARED_CONC_OFF);
-    emit_store_r9_disp(code, REG_RAX, SC_SHARED_CONC_OFF);
-    emit_load_reg_r15(code, REG_RAX, SC_VFD_BASE_OFF);
-    emit_store_r9_disp(code, REG_RAX, SC_VFD_BASE_OFF);
-    emit_load_reg_r15(code, REG_RAX, SC_INIT_RSP_OFF);
-    emit_store_r9_disp(code, REG_RAX, SC_INIT_RSP_OFF);
-    emit_store_r9_disp(code, REG_R13, SC_TASK_SELF_OFF);
-
-    // 5. Build 64-byte startup frame at `rsi = stack_mmap_base + stack_total_bytes - 64`.
-    emit_movabs_reg(code, REG_RSI, stack_total_bytes - 64);
-    emit_alu64_rr(code, 0x03, REG_RSI, REG_R12); // add rsi, r12
-    code.extend_from_slice(&[0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00]); // lea rax, [rip + disp32]
-    patches.call_patches.push((code.len() - 4, target_func_id));
-    code.extend_from_slice(&[0x48, 0x89, 0x06]); // mov [rsi + 0], rax (func_entry_addr)
-    code.extend_from_slice(&[0x48, 0x89, 0x5E, 0x08]); // mov [rsi + 8], rbx (task_slot_ptr)
-    code.extend_from_slice(&[0x4C, 0x89, 0x4E, 0x10]); // mov [rsi + 16], r9 (worker_r15_base)
-    if is_void_return {
-        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
-    } else {
+    if let Some(pt_create_id) = pthread_create_got_id {
+        // Zero 64-bit `pthread_id`, `trap_code`, `stack_base`, `r15_base` while in Spawning (3).
         code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_PTHREAD_ID]);
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_STACK_BASE]);
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_R15_BASE]);
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_TRAP_CODE]);
+
+        let mut oom_patches: Vec<usize> = Vec::new();
+
+        // 3. Map private guarded stack (`8 * MAX_STACK_UNITS + 4096`) + `PROT_NONE` bottom page.
+        emit_movabs_reg(code, REG_RSI, stack_total_bytes);
+        emit_sc_sys_mmap_anon_or_branch(code, &mut oom_patches);
+        emit_mov_gpr_gpr(code, REG_R12, REG_RAX); // r12 = stack_mmap_base
+        code.extend_from_slice(&[0x4C, 0x89, 0x63, TASK_OFF_STACK_BASE]);
+        emit_movabs_reg(code, REG_RAX, stack_total_bytes);
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_STACK_LEN]);
+        emit_mov_gpr_gpr(code, REG_RDI, REG_R12);
+        code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
+        code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (PROT_NONE)
+        code.extend_from_slice(&[0xB8, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mprotect
+        code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x0F, 0x83, 0, 0, 0, 0]);
+        oom_patches.push(code.len() - 4);
+
+        // 4. Map private 8192-byte `worker_r15`.
+        code.extend_from_slice(&[0xBE, 0x00, 0x20, 0x00, 0x00]); // mov esi, 8192
+        emit_sc_sys_mmap_anon_or_branch(code, &mut oom_patches);
+        emit_mov_gpr_gpr(code, REG_R9, REG_RAX); // r9 = worker_r15_base
+        code.extend_from_slice(&[0x4C, 0x89, 0x4B, TASK_OFF_R15_BASE]);
+        code.extend_from_slice(&[0xB8, 0x00, 0x20, 0x00, 0x00]); // mov eax, 8192
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_R15_LEN]);
+
+        // Populate shared pointers, `TaskSelf`, and `SC_WORKER_SLOT_PTR_OFF` in `worker_r15`.
+        emit_load_reg_r15(code, REG_RAX, SC_SHARED_CONC_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_SHARED_CONC_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_VFD_BASE_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_VFD_BASE_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_INIT_RSP_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_INIT_RSP_OFF);
+        emit_store_r9_disp(code, REG_R13, SC_TASK_SELF_OFF);
+        emit_store_r9_disp(code, REG_RBX, SC_WORKER_SLOT_PTR_OFF);
+
+        // 5. Build 64-byte startup frame at `r10 = stack_mmap_base + stack_total_bytes - 64`.
+        emit_movabs_reg(code, REG_R10, stack_total_bytes - 64);
+        emit_alu64_rr(code, 0x03, REG_R10, REG_R12); // add r10, r12
+        code.extend_from_slice(&[0x48, 0x8D, 0x05, 0, 0, 0, 0]); // lea rax, [rip + func_entry]
+        patches.call_patches.push((code.len() - 4, target_func_id));
+        code.extend_from_slice(&[0x49, 0x89, 0x02]); // mov [r10 + 0], rax
+        code.extend_from_slice(&[0x49, 0x89, 0x5A, 0x08]); // mov [r10 + 8], rbx
+        code.extend_from_slice(&[0x4D, 0x89, 0x4A, 0x10]); // mov [r10 + 16], r9
+        if is_void_return {
+            code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+        } else {
+            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        }
+        code.extend_from_slice(&[0x49, 0x89, 0x42, 0x18]); // mov [r10 + 24], rax
+        for i in 0..4i32 {
+            emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG0_OFF + i * 8);
+            let frame_off = u8::try_from(32 + i * 8).unwrap_or(32);
+            code.extend_from_slice(&[0x49, 0x89, 0x42, frame_off]); // mov [r10 + 32 + i*8], rax
+        }
+
+        // 6. Publish frame before calling `pthread_create(&slot.pthread_id, NULL, trampoline, startup_ptr)`.
+        code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
+        code.extend_from_slice(&[0x48, 0x8D, 0x7B, TASK_OFF_PTHREAD_ID]); // lea rdi, [rbx + 8]
+        code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (attr = NULL)
+        code.extend_from_slice(&[0x48, 0x8D, 0x15, 0, 0, 0, 0]); // lea rdx, [rip + trampoline]
+        patches.worker_trampoline_patches.push(code.len() - 4);
+        code.extend_from_slice(&[0x4C, 0x89, 0xD1]); // mov rcx, r10 (startup_ptr)
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+                                               // 16-byte stack alignment around GOT call:
+        emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
+        code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+        emit_push_gpr(code, REG_R11);
+        code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_create]
+        patches.got_patches.push((code.len() - 4, pt_create_id));
+        code.push(0x5C); // pop rsp
+
+        code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz pt_fail
+        let pt_fail_patch = code.len() - 4;
+
+        // Parent success: publish `pthread_id` and CAS `(Spawning | gen) -> (Running | gen)`.
+        code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
+        emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
+        code.extend_from_slice(&[0x48, 0xC1, 0xE8, 16]);
+        code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]);
+        emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
+        code.extend_from_slice(&[0x48, 0x83, 0xC8, TASK_STATE_SPAWNING]);
+        code.extend_from_slice(&[0x48, 0x83, 0xCA, TASK_STATE_RUNNING]);
+        code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]);
+        emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        done_patches.push(code.len() - 4);
+
+        // OOM during stack/worker_r15 mapping: release slot to Free before trapping 74 so ET_DYN epilogue never hangs on Spawning!
+        let oom_pos = code.len();
+        for p in oom_patches {
+            patch_rel32(code, p, oom_pos)?;
+        }
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_STACK_BASE]);
+        code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]);
+        let skip_oom_unmap = code.len() - 4;
+        code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_STACK_LEN]);
+        emit_sc_sys_munmap(code);
+        let skip_oom_unmap_pos = code.len();
+        patch_rel32(code, skip_oom_unmap, skip_oom_unmap_pos)?;
+        code.extend_from_slice(&[
+            0xC7,
+            0x03,
+            TASK_STATE_FREE,
+            0x00,
+            0x00,
+            0x00,
+            0x0F,
+            0xAE,
+            0xF0,
+        ]);
+        emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+
+        // `pthread_create` failed: unmap worker_r15 + stack, release slot to Free, return -EAGAIN.
+        let pt_fail_pos = code.len();
+        patch_rel32(code, pt_fail_patch, pt_fail_pos)?;
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_R15_BASE]);
+        code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_R15_LEN]);
+        emit_sc_sys_munmap(code);
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_STACK_BASE]);
+        code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_STACK_LEN]);
+        emit_sc_sys_munmap(code);
+        code.extend_from_slice(&[
+            0xC7,
+            0x03,
+            TASK_STATE_FREE,
+            0x00,
+            0x00,
+            0x00,
+            0x0F,
+            0xAE,
+            0xF0,
+        ]);
+    } else {
+        // Pure static zero-libc `SYS_clone` path (unchanged from v1.0).
+        // Zero slot.kernel_tid while in Spawning (3) before SYS_clone sets it via CLONE_PARENT_SETTID.
+        code.extend_from_slice(&[0xC7, 0x43, TASK_OFF_KERNEL_TID, 0x00, 0x00, 0x00, 0x00]); // mov dword ptr [rbx + 8], 0
+
+        // 3. Map private worker stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` guard page.
+        emit_movabs_reg(code, REG_RSI, stack_total_bytes);
+        emit_sc_sys_mmap_anon(code);
+        emit_mov_gpr_gpr(code, REG_R12, REG_RAX); // r12 = stack_mmap_base
+        code.extend_from_slice(&[0x4C, 0x89, 0x63, TASK_OFF_STACK_BASE]); // mov [rbx + 24], r12
+        emit_movabs_reg(code, REG_RAX, stack_total_bytes);
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_STACK_LEN]); // mov [rbx + 32], rax
+        emit_mov_gpr_gpr(code, REG_RDI, REG_R12);
+        code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
+        code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (PROT_NONE)
+        code.extend_from_slice(&[0xB8, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mprotect
+        code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
+        emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+
+        // 4. Map private 8192-byte `worker_r15` (zeroed `[0..2048)` regions + private scratch + path scratch).
+        code.extend_from_slice(&[0xBE, 0x00, 0x20, 0x00, 0x00]); // mov esi, 8192
+        emit_sc_sys_mmap_anon(code);
+        emit_mov_gpr_gpr(code, REG_R9, REG_RAX); // r9 = worker_r15_base
+        code.extend_from_slice(&[0x4C, 0x89, 0x4B, TASK_OFF_R15_BASE]); // mov [rbx + 40], r9
+        code.extend_from_slice(&[0xB8, 0x00, 0x20, 0x00, 0x00]); // mov eax, 8192
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_R15_LEN]); // mov [rbx + 48], rax
+
+        // Populate shared pointers and `TaskSelf` handle in `worker_r15`.
+        emit_load_reg_r15(code, REG_RAX, SC_SHARED_CONC_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_SHARED_CONC_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_VFD_BASE_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_VFD_BASE_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_INIT_RSP_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_INIT_RSP_OFF);
+        emit_store_r9_disp(code, REG_R13, SC_TASK_SELF_OFF);
+
+        // 5. Build 64-byte startup frame at `rsi = stack_mmap_base + stack_total_bytes - 64`.
+        emit_movabs_reg(code, REG_RSI, stack_total_bytes - 64);
+        emit_alu64_rr(code, 0x03, REG_RSI, REG_R12); // add rsi, r12
+        code.extend_from_slice(&[0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00]); // lea rax, [rip + disp32]
+        patches.call_patches.push((code.len() - 4, target_func_id));
+        code.extend_from_slice(&[0x48, 0x89, 0x06]); // mov [rsi + 0], rax (func_entry_addr)
+        code.extend_from_slice(&[0x48, 0x89, 0x5E, 0x08]); // mov [rsi + 8], rbx (task_slot_ptr)
+        code.extend_from_slice(&[0x4C, 0x89, 0x4E, 0x10]); // mov [rsi + 16], r9 (worker_r15_base)
+        if is_void_return {
+            code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+        } else {
+            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        }
+        code.extend_from_slice(&[0x48, 0x89, 0x46, 0x18]); // mov [rsi + 24], rax (is_void_flag)
+        for i in 0..4i32 {
+            emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG0_OFF + i * 8);
+            let frame_off = u8::try_from(32 + i * 8).unwrap_or(32);
+            code.extend_from_slice(&[0x48, 0x89, 0x46, frame_off]); // mov [rsi + 32 + i*8], rax
+        }
+
+        // 6. SYS_clone(0x00350F00, child_rsp, &slot.kernel_tid, &slot.kernel_tid, 0).
+        code.extend_from_slice(&[0xBF, 0x00, 0x0F, 0x35, 0x00]); // mov edi, 0x00350F00
+        code.extend_from_slice(&[0x48, 0x8D, 0x53, TASK_OFF_KERNEL_TID]); // lea rdx, [rbx + 8]
+        emit_mov_gpr_gpr(code, REG_R10, REG_RDX);
+        code.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d (tls = 0)
+        code.extend_from_slice(&[0xB8, 0x38, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 56 (SYS_clone); syscall
+
+        code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+        code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz worker_trampoline (child!)
+        patches.worker_trampoline_patches.push(code.len() - 4);
+        code.extend_from_slice(&[0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // js clone_failed
+        let clone_fail_patch = code.len() - 4;
+
+        // Parent success: atomically publish (Spawning | gen) -> (Running | gen) via 64-bit
+        // lock cmpxchg (no-op if child already published or slot was already joined/reused) and
+        // return handle in rax.
+        emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
+        code.extend_from_slice(&[0x48, 0xC1, 0xE8, 16]); // shr rax, 16 (gen)
+        code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32 (gen << 32)
+        emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
+        code.extend_from_slice(&[0x48, 0x83, 0xC8, TASK_STATE_SPAWNING]); // or rax, 3 (expected: Spawning | gen)
+        code.extend_from_slice(&[0x48, 0x83, 0xCA, TASK_STATE_RUNNING]); // or rdx, 1 (desired: Running | gen)
+        code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg qword ptr [rbx], rdx
+        emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+        done_patches.push(code.len() - 4);
+
+        // Clone failed: while still in Spawning (3), unmap worker_r15 & stack_mmap, then release slot to Free (0).
+        let clone_fail_pos = code.len();
+        patch_rel32(code, clone_fail_patch, clone_fail_pos)?;
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_R15_BASE]); // mov rdi, [rbx + 40]
+        code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_R15_LEN]); // mov rsi, [rbx + 48]
+        emit_sc_sys_munmap(code);
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_STACK_BASE]); // mov rdi, [rbx + 24]
+        code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_STACK_LEN]); // mov rsi, [rbx + 32]
+        emit_sc_sys_munmap(code);
+        code.extend_from_slice(&[
+            0xC7,
+            0x03,
+            TASK_STATE_FREE,
+            0x00,
+            0x00,
+            0x00,
+            0x0F,
+            0xAE,
+            0xF0,
+        ]); // mov dword [rbx], 0; mfence
     }
-    code.extend_from_slice(&[0x48, 0x89, 0x46, 0x18]); // mov [rsi + 24], rax (is_void_flag)
-    for i in 0..4i32 {
-        emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG0_OFF + i * 8);
-        let frame_off = u8::try_from(32 + i * 8).unwrap_or(32);
-        code.extend_from_slice(&[0x48, 0x89, 0x46, frame_off]); // mov [rsi + 32 + i*8], rax
-    }
-
-    // 6. SYS_clone(0x00350F00, child_rsp, &slot.kernel_tid, &slot.kernel_tid, 0).
-    code.extend_from_slice(&[0xBF, 0x00, 0x0F, 0x35, 0x00]); // mov edi, 0x00350F00
-    code.extend_from_slice(&[0x48, 0x8D, 0x53, TASK_OFF_KERNEL_TID]); // lea rdx, [rbx + 8]
-    emit_mov_gpr_gpr(code, REG_R10, REG_RDX);
-    code.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d (tls = 0)
-    code.extend_from_slice(&[0xB8, 0x38, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 56 (SYS_clone); syscall
-
-    code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
-    code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz worker_trampoline (child!)
-    patches.worker_trampoline_patches.push(code.len() - 4);
-    code.extend_from_slice(&[0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // js clone_failed
-    let clone_fail_patch = code.len() - 4;
-
-    // Parent success: atomically publish (Spawning | gen) -> (Running | gen) via 64-bit
-    // lock cmpxchg (no-op if child already published or slot was already joined/reused) and
-    // return handle in rax.
-    emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
-    code.extend_from_slice(&[0x48, 0xC1, 0xE8, 16]); // shr rax, 16 (gen)
-    code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32 (gen << 32)
-    emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
-    code.extend_from_slice(&[0x48, 0x83, 0xC8, TASK_STATE_SPAWNING]); // or rax, 3 (expected: Spawning | gen)
-    code.extend_from_slice(&[0x48, 0x83, 0xCA, TASK_STATE_RUNNING]); // or rdx, 1 (desired: Running | gen)
-    code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg qword ptr [rbx], rdx
-    emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
-    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
-    done_patches.push(code.len() - 4);
-
-    // Clone failed: while still in Spawning (3), unmap worker_r15 & stack_mmap, then release slot to Free (0).
-    let clone_fail_pos = code.len();
-    patch_rel32(code, clone_fail_patch, clone_fail_pos)?;
-    code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_R15_BASE]); // mov rdi, [rbx + 40]
-    code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_R15_LEN]); // mov rsi, [rbx + 48]
-    emit_sc_sys_munmap(code);
-    code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_STACK_BASE]); // mov rdi, [rbx + 24]
-    code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_STACK_LEN]); // mov rsi, [rbx + 32]
-    emit_sc_sys_munmap(code);
-    code.extend_from_slice(&[
-        0xC7,
-        0x03,
-        TASK_STATE_FREE,
-        0x00,
-        0x00,
-        0x00,
-        0x0F,
-        0xAE,
-        0xF0,
-    ]); // mov dword [rbx], 0; mfence
 
     let eagain_pos = code.len();
     for p in eagain_patches {
@@ -7045,14 +7424,21 @@ fn emit_sc_task_spawn(
 
 /// Emits `TaskJoin(handle)` validating `(gen << 16) | slot`, checking self-join (`-35` `-EDEADLK`),
 /// atomically transitioning `(Running, gen) -> (Joining, gen)` via 64-bit `lock cmpxchg` (`-3` `-ESRCH`
-/// on mismatch), waiting on `SYS_futex(FUTEX_WAIT = 0)` until kernel `CLONE_CHILD_CLEARTID` clears
-/// `slot.kernel_tid == 0`, unmapping child stack & `worker_r15`, incrementing `gen`, freeing slot,
-/// and returning `slot.ret_val` in `REG_RAX`.
+/// on mismatch), waiting via `SYS_futex` (static `SYS_clone` mode) or `pthread_join` via `.got`
+/// (`pthread` mode), unmapping child stack & `worker_r15`, incrementing `gen`, freeing slot,
+/// propagating worker traps in `ET_DYN` mode, and returning `slot.ret_val` in `REG_RAX`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles both static SYS_futex join and dynamic pthread_join with ET_DYN trap propagation"
+)]
 fn emit_sc_task_join(
     code: &mut Vec<u8>,
     handle_home: ScHome,
     task_table_offset: u64,
+    pthread_join_got_id: Option<u16>,
+    shared_lib: bool,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, handle_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -7103,51 +7489,109 @@ fn emit_sc_task_join(
     code.extend_from_slice(&[0x48, 0x01, 0xC3]); // add rbx, rax
 
     // Atomically verify (state == 1 && gen == expected_gen) and transition state 1 -> 2.
-    // Any in-progress Spawning (3), Joining (2), or Free (0) slot fails closed with -ESRCH (-3).
     emit_mov_gpr_gpr(code, REG_RAX, REG_R13);
     code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32
     emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
-    code.extend_from_slice(&[0x48, 0x83, 0xC8, TASK_STATE_RUNNING]); // or rax, 1 (expected: Running | gen)
-    code.extend_from_slice(&[0x48, 0x83, 0xCA, TASK_STATE_JOINING]); // or rdx, 2 (desired: Joining | gen)
+    code.extend_from_slice(&[0x48, 0x83, 0xC8, TASK_STATE_RUNNING]); // or rax, 1
+    code.extend_from_slice(&[0x48, 0x83, 0xCA, TASK_STATE_JOINING]); // or rdx, 2
     code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg qword ptr [rbx], rdx
     code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz esrch
     esrch_patches.push(code.len() - 4);
 
-    // Wait on SYS_futex(&slot.kernel_tid, FUTEX_WAIT = 0, observed_tid, NULL) until kernel clears tid == 0.
-    let wait_tid_pos = code.len();
-    code.extend_from_slice(&[0x8B, 0x53, TASK_OFF_KERNEL_TID]); // mov edx, dword ptr [rbx + 8]
-    code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x84, 0, 0, 0, 0]); // test edx, edx; jz tid_exited
-    let tid_exited_patch = code.len() - 4;
-    code.extend_from_slice(&[0x48, 0x8D, 0x7B, TASK_OFF_KERNEL_TID]); // lea rdi, [rbx + 8]
-    code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (FUTEX_WAIT = 0, shared bucket matching kernel clear_child_tid!)
-    code.extend_from_slice(&[0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]); // xor r10d/r8d/r9d
-    code.extend_from_slice(&[0xB8, 0xCA, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 202 (SYS_futex); syscall
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp wait_tid
-    let wait_back = code.len() - 4;
-    patch_rel32(code, wait_back, wait_tid_pos)?;
+    if let Some(pt_join_id) = pthread_join_got_id {
+        // Wait until parent's `pthread_create` has published non-zero `pthread_t` at `[rbx + 8]`.
+        let wait_pt_pos = code.len();
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_PTHREAD_ID]); // mov rdi, [rbx + 8]
+        code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x85, 0, 0, 0, 0]); // test rdi, rdi; jnz got_pt
+        let got_pt_patch = code.len() - 4;
+        code.extend_from_slice(&[0xF3, 0x90]); // pause
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp wait_pt
+        let wait_pt_back = code.len() - 4;
+        patch_rel32(code, wait_pt_back, wait_pt_pos)?;
+        let got_pt_pos = code.len();
+        patch_rel32(code, got_pt_patch, got_pt_pos)?;
 
-    let tid_exited_pos = code.len();
-    patch_rel32(code, tid_exited_patch, tid_exited_pos)?;
+        // Call `pthread_join(rdi = pthread_id, rsi = NULL)` via `.got` with 16-byte aligned `rsp`.
+        code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
+        code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+        emit_push_gpr(code, REG_R11);
+        code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_join]
+        patches.got_patches.push((code.len() - 4, pt_join_id));
+        code.push(0x5C); // pop rsp
 
-    // Child thread is fully terminated; read ret_val, unmap stack + worker_r15, advance gen, free slot.
-    code.extend_from_slice(&[0x4C, 0x8B, 0x63, TASK_OFF_RET_VAL]); // mov r12, [rbx + 16] (ret_val)
-    code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_STACK_BASE]); // mov rdi, [rbx + 24]
-    code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_STACK_LEN]); // mov rsi, [rbx + 32]
-    emit_sc_sys_munmap(code);
-    code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_R15_BASE]); // mov rdi, [rbx + 40]
-    code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_R15_LEN]); // mov rsi, [rbx + 48]
-    emit_sc_sys_munmap(code);
+        // Child pthread fully joined; read `ret_val` (`r12`) and `trap_code` (`r14`), unmap, advance gen, free slot.
+        code.extend_from_slice(&[0x4C, 0x8B, 0x63, TASK_OFF_RET_VAL]); // mov r12, [rbx + 16]
+        code.extend_from_slice(&[0x4C, 0x8B, 0x73, TASK_OFF_TRAP_CODE]); // mov r14, [rbx + 56]
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_STACK_BASE]);
+        code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_STACK_LEN]);
+        emit_sc_sys_munmap(code);
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_R15_BASE]);
+        code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_R15_LEN]);
+        emit_sc_sys_munmap(code);
 
-    // Advance generation (wrapping 0 -> 1) and atomically publish (Free | next_gen).
-    code.extend_from_slice(&[0x41, 0xFF, 0xC5]); // inc r13d
-    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
-    code.extend_from_slice(&[0x45, 0x85, 0xED, 0x44, 0x0F, 0x44, 0xE8]); // test r13d, r13d; cmovz r13d, eax
-    code.extend_from_slice(&[0x44, 0x89, 0xE8]); // mov eax, r13d (zero-extended)
-    code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32 (state = 0 in low 32, next_gen in high 32)
-    code.extend_from_slice(&[0x48, 0x89, 0x03, 0x0F, 0xAE, 0xF0]); // mov qword ptr [rbx], rax; mfence
-    emit_mov_gpr_gpr(code, REG_RAX, REG_R12); // return ret_val
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    done_patches.push(code.len() - 4);
+        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_PTHREAD_ID]);
+        code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_TRAP_CODE]);
+        code.extend_from_slice(&[0x41, 0xFF, 0xC5]); // inc r13d
+        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+        code.extend_from_slice(&[0x45, 0x85, 0xED, 0x44, 0x0F, 0x44, 0xE8]); // test r13d, r13d; cmovz r13d, eax
+        code.extend_from_slice(&[0x44, 0x89, 0xE8]); // mov eax, r13d
+        code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32
+        code.extend_from_slice(&[0x48, 0x89, 0x03, 0x0F, 0xAE, 0xF0]); // mov [rbx], rax; mfence
+
+        if shared_lib {
+            // Propagate any worker runtime trap (`70..=76`) immediately to this thread's landing pad.
+            code.extend_from_slice(&[0x4D, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test r14, r14; jz no_trap
+            let no_trap_patch = code.len() - 4;
+            code.extend_from_slice(&[0x44, 0x89, 0xF7]); // mov edi, r14d
+            code.extend_from_slice(&[0x41, 0xFF, 0xA7]); // jmp qword ptr [r15 + SC_LANDING_IP_OFF]
+            code.extend_from_slice(&SC_LANDING_IP_OFF.to_le_bytes());
+            let no_trap_pos = code.len();
+            patch_rel32(code, no_trap_patch, no_trap_pos)?;
+        }
+
+        emit_mov_gpr_gpr(code, REG_RAX, REG_R12);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        done_patches.push(code.len() - 4);
+    } else {
+        // Pure static zero-libc `SYS_futex` wait path (unchanged from v1.0).
+        let wait_tid_pos = code.len();
+        code.extend_from_slice(&[0x8B, 0x53, TASK_OFF_KERNEL_TID]); // mov edx, dword ptr [rbx + 8]
+        code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x84, 0, 0, 0, 0]); // test edx, edx; jz tid_exited
+        let tid_exited_patch = code.len() - 4;
+        code.extend_from_slice(&[0x48, 0x8D, 0x7B, TASK_OFF_KERNEL_TID]); // lea rdi, [rbx + 8]
+        code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (FUTEX_WAIT = 0)
+        code.extend_from_slice(&[0x45, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+        code.extend_from_slice(&[0xB8, 0xCA, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_futex
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp wait_tid
+        let wait_back = code.len() - 4;
+        patch_rel32(code, wait_back, wait_tid_pos)?;
+
+        let tid_exited_pos = code.len();
+        patch_rel32(code, tid_exited_patch, tid_exited_pos)?;
+
+        // Child thread is fully terminated; read ret_val, unmap stack + worker_r15, advance gen, free slot.
+        code.extend_from_slice(&[0x4C, 0x8B, 0x63, TASK_OFF_RET_VAL]); // mov r12, [rbx + 16]
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_STACK_BASE]);
+        code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_STACK_LEN]);
+        emit_sc_sys_munmap(code);
+        code.extend_from_slice(&[0x48, 0x8B, 0x7B, TASK_OFF_R15_BASE]);
+        code.extend_from_slice(&[0x48, 0x8B, 0x73, TASK_OFF_R15_LEN]);
+        emit_sc_sys_munmap(code);
+
+        code.extend_from_slice(&[0x41, 0xFF, 0xC5]); // inc r13d
+        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+        code.extend_from_slice(&[0x45, 0x85, 0xED, 0x44, 0x0F, 0x44, 0xE8]);
+        code.extend_from_slice(&[0x44, 0x89, 0xE8]);
+        code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]);
+        code.extend_from_slice(&[0x48, 0x89, 0x03, 0x0F, 0xAE, 0xF0]);
+        emit_mov_gpr_gpr(code, REG_RAX, REG_R12);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        done_patches.push(code.len() - 4);
+    }
 
     emit_sc_error_stubs(
         code,
@@ -10542,6 +10986,7 @@ fn sc_emit_sys_chan_task_op(
                 callee_sig.ret_elem.is_none(),
                 &arg_homes,
                 tables.task_table_offset,
+                tables.pthread_create_got_id,
                 spill_base_slot,
                 patches,
             )?;
@@ -10557,7 +11002,15 @@ fn sc_emit_sys_chan_task_op(
             Ok(())
         }
         Opcode::TaskJoin => {
-            emit_sc_task_join(out, home_a, tables.task_table_offset, spill_base_slot)?;
+            emit_sc_task_join(
+                out,
+                home_a,
+                tables.task_table_offset,
+                tables.pthread_join_got_id,
+                tables.shared_lib,
+                spill_base_slot,
+                patches,
+            )?;
             alloc.expire_at(idx, scratch);
             if uc > 0 {
                 let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
@@ -13232,16 +13685,27 @@ fn emit_x86_64_scalar_control_flow(
     let ffi_meta = program
         .decode_ffi_meta()
         .map_err(|_e| AotError::UnsupportedGraph("invalid Section 5c ffi_meta"))?;
+    let use_pthread_workers =
+        flags.has_task_spawn_or_join && (shared_lib || !program.ffi_meta.is_empty());
+    let (effective_ffi_meta, pthread_create_got_id, pthread_join_got_id) = if use_pthread_workers {
+        let (eff, pt_c, pt_j) = build_pthread_augmented_ffi_meta(&ffi_meta, false)?;
+        (eff, Some(pt_c), Some(pt_j))
+    } else {
+        (ffi_meta.clone(), None, None)
+    };
     let dyn_prep = if let Some(exports) = export_meta {
         Some(prepare_shared_lib_elf64_prefix(
-            &ffi_meta,
+            &effective_ffi_meta,
             exports,
             has_const_data,
         )?)
-    } else if program.ffi_meta.is_empty() {
+    } else if !use_pthread_workers && program.ffi_meta.is_empty() {
         None
     } else {
-        Some(prepare_dynamic_elf64_prefix(&ffi_meta, has_const_data)?)
+        Some(prepare_dynamic_elf64_prefix(
+            &effective_ffi_meta,
+            has_const_data,
+        )?)
     };
     let code_offset = if let Some(ref prep) = dyn_prep {
         prep.code_offset
@@ -13418,8 +13882,14 @@ fn emit_x86_64_scalar_control_flow(
     }
     let task_table_offset = chan_cursor;
     let has_task_table = flags.has_task_spawn_or_join;
+    let shared_trap_code_offset =
+        task_table_offset.saturating_add((MAX_LIVE_TASKS as u64).saturating_mul(TASK_SLOT_BYTES));
     let shared_conc_cursor = if has_task_table {
-        chan_cursor.saturating_add((MAX_LIVE_TASKS as u64).saturating_mul(TASK_SLOT_BYTES))
+        if shared_lib {
+            shared_trap_code_offset.saturating_add(8)
+        } else {
+            shared_trap_code_offset
+        }
     } else {
         chan_cursor
     };
@@ -13434,9 +13904,13 @@ fn emit_x86_64_scalar_control_flow(
         call_tables,
         chans,
         task_table_offset,
+        shared_trap_code_offset,
         has_task_table,
         total_chan_bytes,
         ffi_meta,
+        pthread_create_got_id,
+        pthread_join_got_id,
+        shared_lib,
     };
 
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
@@ -13495,9 +13969,9 @@ fn emit_x86_64_scalar_control_flow(
             let epilogue_off = emit_sc_shared_trap_and_epilogue(
                 &mut code,
                 flags.needs_vfd_table,
-                &tables.chans,
-                tables.total_chan_bytes,
+                &tables,
                 stack_total_bytes,
+                &mut patches,
             )?;
 
             // 2. Emit one position-independent C-ABI export stub per Section 5d ExportSymbol.
@@ -13610,10 +14084,19 @@ fn emit_x86_64_scalar_control_flow(
         let stack_overflow_stub = code.len();
         emit_sys_exit(&mut code, AOT_EXIT_STACK_OVERFLOW as u32);
 
-        // Shared child-thread entry trampoline for `TaskSpawn` (`SYS_clone` rax == 0).
+        // Shared child-thread entry trampoline for `TaskSpawn` (`SYS_clone` or `pthread_create`).
         let worker_trampoline_off = if flags.has_task_spawn_or_join {
             let off = code.len();
-            emit_sc_worker_trampoline(&mut code)?;
+            if use_pthread_workers {
+                emit_sc_pthread_worker_trampoline(
+                    &mut code,
+                    shared_lib,
+                    &tables.chans,
+                    tables.shared_trap_code_offset,
+                )?;
+            } else {
+                emit_sc_worker_trampoline(&mut code)?;
+            }
             Some(off)
         } else {
             None
@@ -18832,6 +19315,8 @@ fn emit_store_rsp_xmm(code: &mut Vec<u8>, disp: i32, xmm: u8) {
 
 /// Emits the shared trap landing pad (`edi = trap_code`, clears `rdx = 0`) followed immediately by
 /// the shared epilogue & cleanup routine (`edi = status`, `rdx = bits`, `r15 = meta_base`) that:
+/// 0. When `tables.has_task_table`, closes/wakes all channels, `pthread_join`s & unmaps every
+///    remaining live worker thread, and propagates any recorded worker `trap_code`,
 /// 1. Restores host `rsp` from `[r15 + SC_LANDING_SP_OFF]`,
 /// 2. Closes any open VFDs in `[r15 + 8192..16384)`,
 /// 3. Unmaps every unpinned `Plain` region (`cap > 0 && ((pinned_mask >> slot) & 1) == 0`),
@@ -18839,13 +19324,19 @@ fn emit_store_rsp_xmm(code: &mut Vec<u8>, disp: i32, xmm: u8) {
 /// 5. Restores host callee-saved GPRs and returns `rul_abi_result_t` in `(rax, rdx)`.
 ///
 /// Returns the `.text` offset of the normal-return `epilogue_off`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete ET_DYN trap/epilogue cleanup including unjoined pthread workers, VFDs, regions, and channels"
+)]
 fn emit_sc_shared_trap_and_epilogue(
     code: &mut Vec<u8>,
     needs_vfd_table: bool,
-    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
-    total_chan_bytes: u64,
+    tables: &AotDispatchTables,
     stack_total_bytes: u64,
+    patches: &mut AotPatchLists,
 ) -> Result<usize, AotError> {
+    let chans = &tables.chans;
+    let total_chan_bytes = tables.total_chan_bytes;
     // Trap landing pad entry: `edi = trap_code`, clear `rdx = 0` and fall through to epilogue.
     code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
 
@@ -18853,9 +19344,125 @@ fn emit_sc_shared_trap_and_epilogue(
     let epilogue_off = code.len();
     // Switch back to the host stack frame (`rsp = [r15 + SC_LANDING_SP_OFF]`).
     emit_load_reg_r15(code, REG_RSP, SC_LANDING_SP_OFF);
-    // Preserve status in `r12d` and bits in `r13` across cleanup syscalls.
+    // Preserve status in `r12d` and bits in `r13` across cleanup syscalls & pthread_join.
     code.extend_from_slice(&[0x41, 0x89, 0xFC]); // mov r12d, edi
     code.extend_from_slice(&[0x49, 0x89, 0xD5]); // mov r13, rdx
+
+    // 0. Join and reclaim all remaining live `pthread` workers BEFORE closing VFDs or unmapping `shared_conc`.
+    if tables.has_task_table {
+        if let Some(pt_join_id) = tables.pthread_join_got_id {
+            emit_load_reg_r15(code, REG_RAX, SC_SHARED_CONC_OFF);
+            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz skip_workers
+            let skip_workers_patch = code.len() - 4;
+
+            emit_sc_close_all_chans(code, chans)?;
+
+            let sweep_start = code.len();
+            code.extend_from_slice(&[0x31, 0xED]); // xor ebp, ebp (any_active = 0)
+            emit_load_reg_r15(code, REG_R14, SC_SHARED_CONC_OFF);
+            if tables.task_table_offset > 0 {
+                emit_movabs_reg(code, REG_RAX, tables.task_table_offset);
+                emit_alu64_rr(code, 0x03, REG_R14, REG_RAX);
+            }
+            code.extend_from_slice(&[0x31, 0xDB]); // xor ebx, ebx (slot_idx = 0)
+            let slot_loop = code.len();
+            code.extend_from_slice(&[0x49, 0x8B, 0x06]); // mov rax, qword ptr [r14] (state | gen<<32)
+            code.extend_from_slice(&[0x89, 0xC1]); // mov ecx, eax (state)
+            code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test ecx, ecx; jz slot_next
+            let free_next_patch = code.len() - 4;
+            code.extend_from_slice(&[0x83, 0xF9, TASK_STATE_RUNNING, 0x0F, 0x85, 0, 0, 0, 0]); // cmp ecx, 1; jne slot_busy
+            let busy_patch1 = code.len() - 4;
+
+            // Attempt 64-bit CAS `(Running | gen) -> (Joining | gen)` (`rdx = rax + 1`).
+            emit_mov_gpr_gpr(code, REG_RDX, REG_RAX);
+            code.extend_from_slice(&[0x48, 0xFF, 0xC2]); // inc rdx
+            code.extend_from_slice(&[0xF0, 0x49, 0x0F, 0xB1, 0x16]); // lock cmpxchg qword ptr [r14], rdx
+            code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz slot_busy
+            let busy_patch2 = code.len() - 4;
+
+            // Won slot: mark `any_active = 1` so we re-sweep in case worker spawned children.
+            code.extend_from_slice(&[0xBD, 0x01, 0x00, 0x00, 0x00]); // mov ebp, 1
+            let wait_pt = code.len();
+            code.extend_from_slice(&[0x49, 0x8B, 0x7E, TASK_OFF_PTHREAD_ID]); // mov rdi, [r14 + 8]
+            code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x85, 0, 0, 0, 0]);
+            let got_pt = code.len() - 4;
+            code.extend_from_slice(&[0xF3, 0x90]); // pause
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+            let wait_pt_back = code.len() - 4;
+            patch_rel32(code, wait_pt_back, wait_pt)?;
+            let got_pt_pos = code.len();
+            patch_rel32(code, got_pt, got_pt_pos)?;
+
+            // Call `pthread_join(rdi = pthread_id, rsi = NULL)` via `.got` (rsp % 16 == 0).
+            code.extend_from_slice(&[0x31, 0xF6, 0x31, 0xC0]); // xor esi, esi; xor eax, eax
+            emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
+            code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+            emit_push_gpr(code, REG_R11);
+            code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_join]
+            patches.got_patches.push((code.len() - 4, pt_join_id));
+            code.push(0x5C); // pop rsp
+
+            // Unmap worker stack + worker_r15.
+            code.extend_from_slice(&[0x49, 0x8B, 0x7E, TASK_OFF_STACK_BASE]);
+            code.extend_from_slice(&[0x49, 0x8B, 0x76, TASK_OFF_STACK_LEN]);
+            emit_sc_sys_munmap(code);
+            code.extend_from_slice(&[0x49, 0x8B, 0x7E, TASK_OFF_R15_BASE]);
+            code.extend_from_slice(&[0x49, 0x8B, 0x76, TASK_OFF_R15_LEN]);
+            emit_sc_sys_munmap(code);
+
+            // Clear slot fields, advance non-zero generation (`u32::MAX -> 1`), and publish `((new_gen << 32) | Free)`.
+            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+            code.extend_from_slice(&[0x49, 0x89, 0x46, TASK_OFF_PTHREAD_ID]);
+            code.extend_from_slice(&[0x49, 0x89, 0x46, TASK_OFF_TRAP_CODE]);
+            code.extend_from_slice(&[0x41, 0x8B, 0x46, TASK_OFF_GEN]); // mov eax, dword ptr [r14 + 4]
+            code.extend_from_slice(&[0xFF, 0xC0]); // inc eax
+            code.extend_from_slice(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+            code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x44, 0xC1]); // test eax, eax; cmovz eax, ecx
+            code.extend_from_slice(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32
+            code.extend_from_slice(&[0x49, 0x89, 0x06, 0x0F, 0xAE, 0xF0]); // mov qword ptr [r14], rax; mfence
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp slot_next
+            let joined_next_patch = code.len() - 4;
+
+            let busy_pos = code.len();
+            patch_rel32(code, busy_patch1, busy_pos)?;
+            patch_rel32(code, busy_patch2, busy_pos)?;
+            code.extend_from_slice(&[0xBD, 0x01, 0x00, 0x00, 0x00, 0xF3, 0x90]); // mov ebp, 1; pause
+
+            let slot_next_pos = code.len();
+            patch_rel32(code, free_next_patch, slot_next_pos)?;
+            patch_rel32(code, joined_next_patch, slot_next_pos)?;
+            code.extend_from_slice(&[0x49, 0x83, 0xC6, 64]); // add r14, 64
+            code.extend_from_slice(&[0xFF, 0xC3]); // inc ebx
+            code.extend_from_slice(&[0x83, 0xFB, MAX_LIVE_TASKS as u8, 0x0F, 0x82, 0, 0, 0, 0]);
+            let slot_back = code.len() - 4;
+            patch_rel32(code, slot_back, slot_loop)?;
+
+            code.extend_from_slice(&[0x85, 0xED, 0x0F, 0x85, 0, 0, 0, 0]); // test ebp, ebp; jnz sweep_start
+            let sweep_back = code.len() - 4;
+            patch_rel32(code, sweep_back, sweep_start)?;
+
+            // Propagate any recorded worker trap_code if parent status is currently 0.
+            emit_load_reg_r15(code, REG_RAX, SC_SHARED_CONC_OFF);
+            if tables.shared_trap_code_offset > 0 {
+                emit_movabs_reg(code, REG_RCX, tables.shared_trap_code_offset);
+                code.extend_from_slice(&[0x48, 0x01, 0xC8]); // add rax, rcx
+            }
+            code.extend_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+            code.extend_from_slice(&[0x45, 0x85, 0xE4, 0x0F, 0x85, 0, 0, 0, 0]); // test r12d, r12d; jnz keep_status
+            let keep_status1 = code.len() - 4;
+            code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test eax, eax; jz keep_status
+            let keep_status2 = code.len() - 4;
+            code.extend_from_slice(&[0x41, 0x89, 0xC4]); // mov r12d, eax
+            code.extend_from_slice(&[0x45, 0x31, 0xED]); // xor r13d, r13d (bits = 0 on trap)
+            let keep_status_pos = code.len();
+            patch_rel32(code, keep_status1, keep_status_pos)?;
+            patch_rel32(code, keep_status2, keep_status_pos)?;
+
+            let skip_workers_pos = code.len();
+            patch_rel32(code, skip_workers_patch, skip_workers_pos)?;
+        }
+    }
 
     // 1. Close any open guest VFDs (`fd = 3..1024`) when `needs_vfd_table`.
     // Each VFD slot has canonical layout `[os_fd: i32 (+0), tag_flags: u32 (+4)]`.
@@ -19774,21 +20381,146 @@ pub(crate) fn compile_ffi_bridge_worker_elf64_for_target(
     reason = "self-contained x86_64 ELF64 FFI bridge worker with framed pipe I/O and GOT dispatch"
 )]
 fn compile_x86_64_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<u8>, AotError> {
-    let prep = prepare_dynamic_elf64_prefix(ffi_meta, false)?;
-    let mut code = Vec::with_capacity(prep.code_offset + 1024 + ffi_meta.imports.len() * 64);
+    let (effective_ffi_meta, pt_create_id, pt_detach_id) =
+        build_pthread_augmented_ffi_meta(ffi_meta, true)?;
+    let prep = prepare_dynamic_elf64_prefix(&effective_ffi_meta, false)?;
+    let mut code = Vec::with_capacity(prep.code_offset + 1536 + ffi_meta.imports.len() * 64);
     code.extend_from_slice(&prep.prefix_bytes);
 
     let import_count = ffi_meta.imports.len();
     let mut read_exact_calls: Vec<usize> = Vec::new();
     let mut write_all_calls: Vec<usize> = Vec::new();
     let mut err_exit_patches: Vec<usize> = Vec::new();
+    let mut conn_cleanup_patches: Vec<usize> = Vec::new();
     let mut got_patches: Vec<(usize, u16)> = Vec::new();
 
-    // _start: align rsp to 16 bytes, map 4096-byte state page into r15.
+    // _start: save initial `argc/argv` stack pointer in `rbx`, align `rsp` to 16 bytes,
+    // map 4096-byte server state page into `r15`, bind/listen on AF_UNIX `argv[1]`,
+    // signal `'R'` on stdout, and spawn one detached `pthread` per accepted client connection.
+    code.extend_from_slice(&[0x48, 0x89, 0xE3]); // mov rbx, rsp
     code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
     code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
     emit_sc_sys_mmap_anon(&mut code);
     code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
+
+    // Require argc >= 2 (`argv[1]` = AF_UNIX socket path).
+    code.extend_from_slice(&[0x48, 0x83, 0x3B, 0x02, 0x0F, 0x82, 0, 0, 0, 0]); // cmp qword [rbx], 2; jb err_exit
+    err_exit_patches.push(code.len() - 4);
+
+    // Populate `struct sockaddr_un` at `[r15 + 0..110]` (`sun_family = AF_UNIX = 1`).
+    code.extend_from_slice(&[0x66, 0x41, 0xC7, 0x07, 0x01, 0x00]); // mov word ptr [r15], 1
+    code.extend_from_slice(&[0x48, 0x8B, 0x73, 0x10]); // mov rsi, [rbx + 16] (argv[1])
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    let copy_path_loop = code.len();
+    code.extend_from_slice(&[0x0F, 0xB6, 0x04, 0x0E]); // movzx eax, byte ptr [rsi + rcx]
+    code.extend_from_slice(&[0x41, 0x88, 0x44, 0x0F, 0x02]); // mov byte ptr [r15 + rcx + 2], al
+    code.extend_from_slice(&[0x84, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test al, al; jz copy_path_done
+    let copy_done_patch = code.len() - 4;
+    code.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx
+    code.extend_from_slice(&[0x48, 0x83, 0xF9, 107, 0x0F, 0x83, 0, 0, 0, 0]); // cmp rcx, 107; jae err_exit
+    err_exit_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    let copy_back_patch = code.len() - 4;
+    patch_rel32(&mut code, copy_back_patch, copy_path_loop)?;
+
+    let copy_done_pos = code.len();
+    patch_rel32(&mut code, copy_done_patch, copy_done_pos)?;
+    code.extend_from_slice(&[0x48, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test rcx, rcx; jz err_exit
+    err_exit_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x4C, 0x8D, 0x61, 0x03]); // lea r12, [rcx + 3] (addrlen = 2 + len + 1)
+
+    // SYS_socket(AF_UNIX=1, SOCK_STREAM=1, 0) -> r13 = listen_fd.
+    code.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
+    code.extend_from_slice(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+    code.extend_from_slice(&[0xB8, 0x29, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 41 (SYS_socket); syscall
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]); // test rax, rax; js err_exit
+    err_exit_patches.push(code.len() - 4);
+    emit_mov_gpr_gpr(&mut code, REG_R13, REG_RAX);
+
+    // SYS_bind(r13, r15, r12).
+    emit_mov_gpr_gpr(&mut code, REG_RDI, REG_R13);
+    emit_mov_gpr_gpr(&mut code, REG_RSI, REG_R15);
+    emit_mov_gpr_gpr(&mut code, REG_RDX, REG_R12);
+    code.extend_from_slice(&[0xB8, 0x31, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 49 (SYS_bind); syscall
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]);
+    err_exit_patches.push(code.len() - 4);
+
+    // SYS_listen(r13, 128).
+    emit_mov_gpr_gpr(&mut code, REG_RDI, REG_R13);
+    code.extend_from_slice(&[0xBE, 0x80, 0x00, 0x00, 0x00]); // mov esi, 128
+    code.extend_from_slice(&[0xB8, 0x32, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 50 (SYS_listen); syscall
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]);
+    err_exit_patches.push(code.len() - 4);
+
+    // Signal readiness to parent Rust host by writing `'R'` (`0x52`) to stdout (fd 1).
+    code.extend_from_slice(&[0x41, 0xC6, 0x87, 0x90, 0x00, 0x00, 0x00, 0x52]); // mov byte [r15 + 144], 'R'
+    let ready_loop = code.len();
+    code.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
+    emit_lea_r15_disp(&mut code, REG_RSI, 144);
+    code.extend_from_slice(&[0xBA, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_write
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0, 0, 0, 0]); // -EINTR
+    let ready_eintr = code.len() - 4;
+    patch_rel32(&mut code, ready_eintr, ready_loop)?;
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]);
+    err_exit_patches.push(code.len() - 4);
+
+    // Accept loop: spawn one persistent detached pthread per connected Tier 0 thread.
+    let accept_loop = code.len();
+    emit_mov_gpr_gpr(&mut code, REG_RDI, REG_R13);
+    code.extend_from_slice(&[0x31, 0xF6, 0x31, 0xD2, 0x45, 0x31, 0xD2]); // rsi=0, rdx=0, r10=0
+    code.extend_from_slice(&[0xB8, 0x20, 0x01, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 288 (SYS_accept4); syscall
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0, 0, 0, 0]); // cmp rax, -4; je accept_loop
+    let acc_eintr = code.len() - 4;
+    patch_rel32(&mut code, acc_eintr, accept_loop)?;
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]); // js err_exit
+    err_exit_patches.push(code.len() - 4);
+    emit_mov_gpr_gpr(&mut code, REG_R14, REG_RAX); // r14 = conn_fd
+
+    // pthread_create(&[r15 + 136], NULL, conn_thread_fn, (void*)conn_fd) (`rsp % 16 == 0`).
+    emit_lea_r15_disp(&mut code, REG_RDI, 136);
+    code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
+    code.extend_from_slice(&[0x48, 0x8D, 0x15, 0, 0, 0, 0]); // lea rdx, [rip + conn_thread_fn]
+    let conn_fn_lea_patch = code.len() - 4;
+    emit_mov_gpr_gpr(&mut code, REG_RCX, REG_R14);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_create]
+    got_patches.push((code.len() - 4, pt_create_id));
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz pt_spawn_fail
+    let pt_spawn_fail_patch = code.len() - 4;
+
+    // pthread_detach([r15 + 136]).
+    emit_load_reg_r15(&mut code, REG_RDI, 136);
+    code.extend_from_slice(&[0x31, 0xC0]);
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_detach]
+    got_patches.push((code.len() - 4, pt_detach_id));
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp accept_loop
+    let acc_back1 = code.len() - 4;
+    patch_rel32(&mut code, acc_back1, accept_loop)?;
+
+    let pt_spawn_fail_pos = code.len();
+    patch_rel32(&mut code, pt_spawn_fail_patch, pt_spawn_fail_pos)?;
+    emit_mov_gpr_gpr(&mut code, REG_RDI, REG_R14);
+    code.extend_from_slice(&[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_close(conn_fd)
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp accept_loop
+    let acc_back2 = code.len() - 4;
+    patch_rel32(&mut code, acc_back2, accept_loop)?;
+
+    // Per-connection worker thread: `void *conn_thread_fn(void *conn_fd_arg)`.
+    while (code.len() & 15) != 0 {
+        code.push(0x90);
+    }
+    let conn_fn_pos = code.len();
+    patch_rel32(&mut code, conn_fn_lea_patch, conn_fn_pos)?;
+    // Save SysV callee-saved GPRs and keep `rsp % 16 == 0`.
+    code.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    emit_mov_gpr_gpr(&mut code, REG_RBX, REG_RDI); // rbx = conn_fd
+    code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
+    emit_sc_sys_mmap_anon(&mut code);
+    code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
+    emit_store_r15_reg(&mut code, REG_RBX, 224); // [r15 + 224] = conn_fd
 
     // main_loop:
     let main_loop_pos = code.len();
@@ -19797,18 +20529,14 @@ fn compile_x86_64_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<
     code.extend_from_slice(&[0xBE, 64, 0x00, 0x00, 0x00]); // mov esi, 64
     code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call read_exact
     read_exact_calls.push(code.len() - 4);
-    // If rax == 0 (clean EOF at frame boundary) -> exit(0).
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz got_hdr
-    let got_hdr_patch = code.len() - 4;
-    emit_sys_exit(&mut code, 0);
-
-    let got_hdr_pos = code.len();
-    patch_rel32(&mut code, got_hdr_patch, got_hdr_pos)?;
+    // If rax != 1 (clean EOF or socket error) -> exit this thread cleanly.
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]); // cmp rax, 1; jne conn_cleanup
+    conn_cleanup_patches.push(code.len() - 4);
 
     // 2. Decode r12 = u16 [r15 + 0] (ffi_id).
     code.extend_from_slice(&[0x41, 0x0F, 0xB7, 0x07]); // movzx eax, word ptr [r15]
     emit_mov_gpr_gpr(&mut code, REG_R12, REG_RAX);
-    // If ffi_id == 0xFFFF -> clean shutdown exit(0).
+    // If ffi_id == 0xFFFF -> clean process-wide shutdown exit(0).
     code.extend_from_slice(&[0x49, 0x81, 0xFC, 0xFF, 0xFF, 0x00, 0x00]); // cmp r12, 0xFFFF
     code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne not_shutdown
     let not_shutdown_patch = code.len() - 4;
@@ -19823,83 +20551,79 @@ fn compile_x86_64_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<
     code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae err_exit
     err_exit_patches.push(code.len() - 4);
 
-    // 3. Prepare 6 arguments (`r13 = 0..6`): resolve scalars/NULL, empty ptr, or read payloads into cached mmap buffers.
+    // 3. Prepare 6 arguments (`r13 = 0..6`): resolve scalars/NULL, empty ptr, or read payloads into per-thread cached mmap buffers.
     code.extend_from_slice(&[0x45, 0x31, 0xED]); // xor r13d, r13d
     let arg_loop_pos = code.len();
     code.extend_from_slice(&[0x49, 0x83, 0xFD, 6, 0x0F, 0x83, 0, 0, 0, 0]); // cmp r13, 6; jae arg_loop_done
     let arg_loop_done_patch = code.len() - 4;
 
-    // eax = arg_kinds[r13] = byte [r15 + r13 + 2]; rbx = arg_vals[r13] = qword [r15 + r13*8 + 8].
     code.extend_from_slice(&[0x43, 0x0F, 0xB6, 0x44, 0x2F, 0x02]);
     code.extend_from_slice(&[0x4B, 0x8B, 0x5C, 0xEF, 0x08]);
 
     // Case 0: scalar or NULL -> resolved_args[r13] = rbx
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz not_kind0
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]);
     let not_kind0_patch = code.len() - 4;
-    code.extend_from_slice(&[0x4B, 0x89, 0x5C, 0xEF, 0x40]); // mov [r15 + r13*8 + 64], rbx
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp next_arg
+    code.extend_from_slice(&[0x4B, 0x89, 0x5C, 0xEF, 0x40]);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     let next_arg_patch0 = code.len() - 4;
 
     // Case 1: non-NULL empty slice -> resolved_args[r13] = r15 + 216 (&dummy_empty)
     let not_kind0_pos = code.len();
     patch_rel32(&mut code, not_kind0_patch, not_kind0_pos)?;
-    code.extend_from_slice(&[0x83, 0xF8, 1, 0x0F, 0x85, 0, 0, 0, 0]); // cmp eax, 1; jne kind_buf
+    code.extend_from_slice(&[0x83, 0xF8, 1, 0x0F, 0x85, 0, 0, 0, 0]);
     let kind_buf_patch = code.len() - 4;
     emit_lea_r15_disp(&mut code, REG_RAX, 216);
-    code.extend_from_slice(&[0x4B, 0x89, 0x44, 0xEF, 0x40]); // mov [r15 + r13*8 + 64], rax
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp next_arg
+    code.extend_from_slice(&[0x4B, 0x89, 0x44, 0xEF, 0x40]);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     let next_arg_patch1 = code.len() - 4;
 
-    // Case 2 or 3: buffer payload of `rbx` bytes -> ensure cached mmap slot `buf_slots[r13]` has cap >= rbx.
+    // Case 2 or 3: buffer payload of `rbx` bytes -> ensure per-thread cached mmap slot `buf_slots[r13]` has cap >= rbx.
     let kind_buf_pos = code.len();
     patch_rel32(&mut code, kind_buf_patch, kind_buf_pos)?;
-    // r14 = r15 + 112 + r13 * 16
     emit_mov_gpr_gpr(&mut code, REG_R14, REG_R13);
-    emit_shift64_ri(&mut code, 4, REG_R14, 4); // shl r14, 4
-    emit_alu64_rr(&mut code, 0x03, REG_R14, REG_R15); // add r14, r15
-    emit_alu64_ri(&mut code, 0, REG_R14, 112); // add r14, 112
-                                               // rdi = [r14 + 0] (base), rsi = [r14 + 8] (cap)
-    code.extend_from_slice(&[0x49, 0x8B, 0x3E]); // mov rdi, [r14]
-    code.extend_from_slice(&[0x49, 0x8B, 0x76, 0x08]); // mov rsi, [r14 + 8]
-                                                       // if rbx <= rsi -> reuse existing buffer
-    emit_alu64_rr(&mut code, 0x3B, REG_RBX, REG_RSI); // cmp rbx, rsi
-    code.extend_from_slice(&[0x0F, 0x86, 0, 0, 0, 0]); // jbe reuse_buf
+    emit_shift64_ri(&mut code, 4, REG_R14, 4);
+    emit_alu64_rr(&mut code, 0x03, REG_R14, REG_R15);
+    emit_alu64_ri(&mut code, 0, REG_R14, 112);
+    code.extend_from_slice(&[0x49, 0x8B, 0x3E]);
+    code.extend_from_slice(&[0x49, 0x8B, 0x76, 0x08]);
+    emit_alu64_rr(&mut code, 0x3B, REG_RBX, REG_RSI);
+    code.extend_from_slice(&[0x0F, 0x86, 0, 0, 0, 0]);
     let reuse_buf_patch = code.len() - 4;
 
-    // If old cap != 0 -> munmap(rdi, rsi)
-    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test rsi, rsi; jz skip_unmap
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]);
     let skip_unmap_patch = code.len() - 4;
     emit_sc_sys_munmap(&mut code);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0x49, 0x89, 0x06]); // mov qword ptr [r14], rax
+    code.extend_from_slice(&[0x49, 0x89, 0x46, 0x08]); // mov qword ptr [r14 + 8], rax
     let skip_unmap_pos = code.len();
     patch_rel32(&mut code, skip_unmap_patch, skip_unmap_pos)?;
 
-    // new_cap = (rbx + 4095) & !4095
     emit_mov_gpr_gpr(&mut code, REG_RSI, REG_RBX);
-    code.extend_from_slice(&[0x48, 0x81, 0xC6, 0xFF, 0x0F, 0x00, 0x00]); // add rsi, 4095
-    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jc err_exit
-    err_exit_patches.push(code.len() - 4);
-    code.extend_from_slice(&[0x48, 0x81, 0xE6, 0x00, 0xF0, 0xFF, 0xFF]); // and rsi, -4096
-    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test rsi, rsi; jz err_exit
-    err_exit_patches.push(code.len() - 4);
-    code.extend_from_slice(&[0x49, 0x89, 0x76, 0x08]); // mov [r14 + 8], rsi (persist new_cap)
-    emit_sc_sys_mmap_anon(&mut code); // rax = new_base
-    code.extend_from_slice(&[0x49, 0x89, 0x06]); // mov [r14], rax
+    code.extend_from_slice(&[0x48, 0x81, 0xC6, 0xFF, 0x0F, 0x00, 0x00]);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]);
+    conn_cleanup_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x81, 0xE6, 0x00, 0xF0, 0xFF, 0xFF]);
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]);
+    conn_cleanup_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x49, 0x89, 0x76, 0x08]);
+    emit_sc_sys_mmap_anon(&mut code);
+    code.extend_from_slice(&[0x49, 0x89, 0x06]);
     emit_mov_gpr_gpr(&mut code, REG_RDI, REG_RAX);
 
     let reuse_buf_pos = code.len();
     patch_rel32(&mut code, reuse_buf_patch, reuse_buf_pos)?;
-    // resolved_args[r13] = rdi (base), then read `rbx` bytes from stdin into `rdi`.
-    code.extend_from_slice(&[0x4B, 0x89, 0x7C, 0xEF, 0x40]); // mov [r15 + r13*8 + 64], rdi
+    code.extend_from_slice(&[0x4B, 0x89, 0x7C, 0xEF, 0x40]);
     emit_mov_gpr_gpr(&mut code, REG_RSI, REG_RBX);
-    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call read_exact
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
     read_exact_calls.push(code.len() - 4);
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz err_exit
-    err_exit_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]);
+    conn_cleanup_patches.push(code.len() - 4);
 
     let next_arg_pos = code.len();
     patch_rel32(&mut code, next_arg_patch0, next_arg_pos)?;
     patch_rel32(&mut code, next_arg_patch1, next_arg_pos)?;
-    code.extend_from_slice(&[0x49, 0xFF, 0xC5, 0xE9, 0, 0, 0, 0]); // inc r13; jmp arg_loop_pos
+    code.extend_from_slice(&[0x49, 0xFF, 0xC5, 0xE9, 0, 0, 0, 0]);
     let arg_back_patch = code.len() - 4;
     patch_rel32(&mut code, arg_back_patch, arg_loop_pos)?;
 
@@ -19907,51 +20631,90 @@ fn compile_x86_64_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<
     patch_rel32(&mut code, arg_loop_done_patch, arg_loop_done_pos)?;
 
     // 4. Dispatch C call via PC-relative stub table (`r12 = ffi_id`).
-    code.extend_from_slice(&[0x48, 0x8D, 0x0D, 0, 0, 0, 0]); // lea rcx, [rip + dispatch_table]
+    code.extend_from_slice(&[0x48, 0x8D, 0x0D, 0, 0, 0, 0]);
     let table_lea_patch = code.len() - 4;
-    code.extend_from_slice(&[0x4A, 0x63, 0x14, 0xA1]); // movsxd rdx, dword ptr [rcx + r12*4]
-    emit_alu64_rr(&mut code, 0x03, REG_RCX, REG_RDX); // add rcx, rdx
-    code.extend_from_slice(&[0xFF, 0xD1]); // call rcx (rsp % 16 == 0 before call)
+    code.extend_from_slice(&[0x4A, 0x63, 0x14, 0xA1]);
+    emit_alu64_rr(&mut code, 0x03, REG_RCX, REG_RDX);
+    code.extend_from_slice(&[0xFF, 0xD1]);
 
     // 5. Write 8-byte response return value at [r15 + 208].
     emit_store_r15_reg(&mut code, REG_RAX, 208);
     emit_lea_r15_disp(&mut code, REG_RDI, 208);
-    code.extend_from_slice(&[0xBE, 8, 0x00, 0x00, 0x00]); // mov esi, 8
-    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call write_all
+    code.extend_from_slice(&[0xBE, 8, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
     write_all_calls.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]);
+    conn_cleanup_patches.push(code.len() - 4);
 
     // 6. Write back updated bytes for every arg with `arg_kinds[r13] == 3` (non-empty PtrMut).
-    code.extend_from_slice(&[0x45, 0x31, 0xED]); // xor r13d, r13d
+    code.extend_from_slice(&[0x45, 0x31, 0xED]);
     let wb_loop_pos = code.len();
-    code.extend_from_slice(&[0x49, 0x83, 0xFD, 6, 0x0F, 0x83, 0, 0, 0, 0]); // cmp r13, 6; jae wb_done
+    code.extend_from_slice(&[0x49, 0x83, 0xFD, 6, 0x0F, 0x83, 0, 0, 0, 0]);
     let wb_done_patch = code.len() - 4;
-    code.extend_from_slice(&[0x43, 0x0F, 0xB6, 0x44, 0x2F, 0x02]); // movzx eax, byte [r15 + r13 + 2]
-    code.extend_from_slice(&[0x83, 0xF8, 3, 0x0F, 0x85, 0, 0, 0, 0]); // cmp eax, 3; jne wb_next
+    code.extend_from_slice(&[0x43, 0x0F, 0xB6, 0x44, 0x2F, 0x02]);
+    code.extend_from_slice(&[0x83, 0xF8, 3, 0x0F, 0x85, 0, 0, 0, 0]);
     let wb_next_patch = code.len() - 4;
-    code.extend_from_slice(&[0x4B, 0x8B, 0x7C, 0xEF, 0x40]); // mov rdi, [r15 + r13*8 + 64] (base)
-    code.extend_from_slice(&[0x4B, 0x8B, 0x74, 0xEF, 0x08]); // mov rsi, [r15 + r13*8 + 8] (byte_len)
-    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call write_all
+    code.extend_from_slice(&[0x4B, 0x8B, 0x7C, 0xEF, 0x40]);
+    code.extend_from_slice(&[0x4B, 0x8B, 0x74, 0xEF, 0x08]);
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
     write_all_calls.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]);
+    conn_cleanup_patches.push(code.len() - 4);
     let wb_next_pos = code.len();
     patch_rel32(&mut code, wb_next_patch, wb_next_pos)?;
-    code.extend_from_slice(&[0x49, 0xFF, 0xC5, 0xE9, 0, 0, 0, 0]); // inc r13; jmp wb_loop_pos
+    code.extend_from_slice(&[0x49, 0xFF, 0xC5, 0xE9, 0, 0, 0, 0]);
     let wb_back_patch = code.len() - 4;
     patch_rel32(&mut code, wb_back_patch, wb_loop_pos)?;
 
     let wb_done_pos = code.len();
     patch_rel32(&mut code, wb_done_patch, wb_done_pos)?;
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp main_loop_pos
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     let main_back_patch = code.len() - 4;
     patch_rel32(&mut code, main_back_patch, main_loop_pos)?;
 
-    // Shared error exit (79).
+    // Per-connection clean exit: unmap cached arg buffers, close conn_fd, unmap state page, return NULL.
+    let conn_cleanup_pos = code.len();
+    for p in conn_cleanup_patches {
+        patch_rel32(&mut code, p, conn_cleanup_pos)?;
+    }
+    code.extend_from_slice(&[0x45, 0x31, 0xED]); // xor r13d, r13d
+    let cl_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x83, 0xFD, 6, 0x0F, 0x83, 0, 0, 0, 0]);
+    let cl_done = code.len() - 4;
+    emit_mov_gpr_gpr(&mut code, REG_R14, REG_R13);
+    emit_shift64_ri(&mut code, 4, REG_R14, 4);
+    emit_alu64_rr(&mut code, 0x03, REG_R14, REG_R15);
+    emit_alu64_ri(&mut code, 0, REG_R14, 112);
+    code.extend_from_slice(&[0x49, 0x8B, 0x76, 0x08]); // mov rsi, [r14 + 8]
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]);
+    let cl_skip = code.len() - 4;
+    code.extend_from_slice(&[0x49, 0x8B, 0x3E]); // mov rdi, [r14]
+    emit_sc_sys_munmap(&mut code);
+    let cl_skip_pos = code.len();
+    patch_rel32(&mut code, cl_skip, cl_skip_pos)?;
+    code.extend_from_slice(&[0x49, 0xFF, 0xC5, 0xE9, 0, 0, 0, 0]);
+    let cl_back = code.len() - 4;
+    patch_rel32(&mut code, cl_back, cl_loop)?;
+
+    let cl_done_pos = code.len();
+    patch_rel32(&mut code, cl_done, cl_done_pos)?;
+    emit_load_reg_r15(&mut code, REG_RDI, 224);
+    code.extend_from_slice(&[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_close(conn_fd)
+    emit_mov_gpr_gpr(&mut code, REG_RDI, REG_R15);
+    code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
+    emit_sc_sys_munmap(&mut code);
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+    code.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B]);
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
+
+    // Shared fatal error exit (79).
     let err_exit_pos = code.len();
     for p in err_exit_patches {
         patch_rel32(&mut code, p, err_exit_pos)?;
     }
     emit_sys_exit(&mut code, 79);
 
-    // Helper: read_exact(rdi=buf, rsi=len) -> rax (0 = clean EOF at byte 0, 1 = full read).
+    // Helper: read_exact(rdi=buf, rsi=len) -> rax (0 = clean EOF at byte 0, 1 = full read, -1 = error).
     while (code.len() & 15) != 0 {
         code.push(0x90);
     }
@@ -19960,38 +20723,40 @@ fn compile_x86_64_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<
     emit_mov_gpr_gpr(&mut code, REG_R9, REG_RSI);
     code.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
     let re_loop = code.len();
-    code.extend_from_slice(&[0x4D, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test r9, r9; jz re_done
+    code.extend_from_slice(&[0x4D, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]);
     let re_done_patch = code.len() - 4;
-    code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi (stdin = 0)
+    emit_load_reg_r15(&mut code, REG_RDI, 224); // conn_fd
     emit_mov_gpr_gpr(&mut code, REG_RSI, REG_R8);
     emit_mov_gpr_gpr(&mut code, REG_RDX, REG_R9);
-    code.extend_from_slice(&[0x31, 0xC0, 0x0F, 0x05]); // xor eax, eax; syscall (SYS_read)
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0, 0, 0, 0]); // cmp rax, -4; je re_loop
+    code.extend_from_slice(&[0x31, 0xC0, 0x0F, 0x05]); // SYS_read
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0, 0, 0, 0]); // -EINTR
     let re_eintr_patch = code.len() - 4;
     patch_rel32(&mut code, re_eintr_patch, re_loop)?;
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x8F, 0, 0, 0, 0]); // test rax, rax; jg re_got
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x8F, 0, 0, 0, 0]); // jg re_got
     let re_got_patch = code.len() - 4;
-    code.extend_from_slice(&[0x0F, 0x88, 0, 0, 0, 0]); // js err_exit
+    code.extend_from_slice(&[0x0F, 0x88, 0, 0, 0, 0]); // js re_err
     let re_err1 = code.len() - 4;
-    patch_rel32(&mut code, re_err1, err_exit_pos)?;
-    // rax == 0 (EOF): allowed only if r10 == 0
-    code.extend_from_slice(&[0x4D, 0x85, 0xD2, 0x0F, 0x85, 0, 0, 0, 0]); // test r10, r10; jnz err_exit
+    code.extend_from_slice(&[0x4D, 0x85, 0xD2, 0x0F, 0x85, 0, 0, 0, 0]); // mid-frame EOF -> re_err
     let re_err2 = code.len() - 4;
-    patch_rel32(&mut code, re_err2, err_exit_pos)?;
-    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret (clean EOF)
+    let re_err_pos = code.len();
+    patch_rel32(&mut code, re_err1, re_err_pos)?;
+    patch_rel32(&mut code, re_err2, re_err_pos)?;
+    code.extend_from_slice(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3]); // mov rax, -1; ret
     let re_got_pos = code.len();
     patch_rel32(&mut code, re_got_patch, re_got_pos)?;
     emit_alu64_rr(&mut code, 0x03, REG_R8, REG_RAX);
     emit_alu64_rr(&mut code, 0x03, REG_R10, REG_RAX);
     emit_alu64_rr(&mut code, 0x2B, REG_R9, REG_RAX);
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp re_loop
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     let re_back_patch = code.len() - 4;
     patch_rel32(&mut code, re_back_patch, re_loop)?;
     let re_done_pos = code.len();
     patch_rel32(&mut code, re_done_patch, re_done_pos)?;
     code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
 
-    // Helper: write_all(rdi=buf, rsi=len).
+    // Helper: write_all(rdi=buf, rsi=len) -> rax (1 = ok, 0 = error/EPIPE).
+    // Uses `SYS_sendto(..., MSG_NOSIGNAL = 0x4000, NULL, 0)` so a closed peer never kills the bridge with SIGPIPE.
     while (code.len() & 15) != 0 {
         code.push(0x90);
     }
@@ -19999,26 +20764,33 @@ fn compile_x86_64_ffi_bridge_worker_elf64(ffi_meta: &FfiMetadata) -> Result<Vec<
     emit_mov_gpr_gpr(&mut code, REG_R8, REG_RDI);
     emit_mov_gpr_gpr(&mut code, REG_R9, REG_RSI);
     let wa_loop = code.len();
-    code.extend_from_slice(&[0x4D, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test r9, r9; jz wa_done
+    code.extend_from_slice(&[0x4D, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]);
     let wa_done_patch = code.len() - 4;
-    code.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1 (stdout = 1)
+    emit_load_reg_r15(&mut code, REG_RDI, 224); // conn_fd
     emit_mov_gpr_gpr(&mut code, REG_RSI, REG_R8);
     emit_mov_gpr_gpr(&mut code, REG_RDX, REG_R9);
-    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 1; syscall (SYS_write)
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0, 0, 0, 0]); // cmp rax, -4; je wa_loop
+    code.extend_from_slice(&[0x41, 0xBA, 0x00, 0x40, 0x00, 0x00]); // mov r10d, 0x4000 (MSG_NOSIGNAL)
+                                                                   // Save r8/r9 across SYS_sendto (r8=dest_addr=NULL, r9=addrlen=0).
+    code.extend_from_slice(&[0x41, 0x50, 0x41, 0x51]); // push r8; push r9
+    code.extend_from_slice(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]); // xor r8d, r8d; xor r9d, r9d
+    code.extend_from_slice(&[0xB8, 0x2C, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 44 (SYS_sendto); syscall
+    code.extend_from_slice(&[0x41, 0x59, 0x41, 0x58]); // pop r9; pop r8
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0, 0, 0, 0]); // -EINTR
     let wa_eintr_patch = code.len() - 4;
     patch_rel32(&mut code, wa_eintr_patch, wa_loop)?;
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // test rax, rax; jle err_exit
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // jle wa_err
     let wa_err = code.len() - 4;
-    patch_rel32(&mut code, wa_err, err_exit_pos)?;
     emit_alu64_rr(&mut code, 0x03, REG_R8, REG_RAX);
     emit_alu64_rr(&mut code, 0x2B, REG_R9, REG_RAX);
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp wa_loop
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     let wa_back_patch = code.len() - 4;
     patch_rel32(&mut code, wa_back_patch, wa_loop)?;
+    let wa_err_pos = code.len();
+    patch_rel32(&mut code, wa_err, wa_err_pos)?;
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
     let wa_done_pos = code.len();
     patch_rel32(&mut code, wa_done_patch, wa_done_pos)?;
-    code.push(0xC3); // ret
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
 
     for p in read_exact_calls {
         patch_rel32(&mut code, p, read_exact_pos)?;

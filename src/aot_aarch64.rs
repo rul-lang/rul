@@ -22,22 +22,22 @@
 use std::time::Instant;
 
 use crate::aot::{
-    align_up_4096, analyze_columnar_program, append_shared_lib_section_headers, build_sysv_dt_hash,
-    sc_analyze_unit, sc_region_off, AotBrTable, AotCallTable, AotChanDecl, AotColMeta,
-    AotCompileReport, AotConstSeg, AotDispatchTables, AotError, AotNodePhase, AotReduction,
-    AotRegionDecl, AotTarget, ColumnarAnalysis, ScHome, ScLocalHome, ScProgramFlags, ScUnitMeta,
-    ScUnitScratch, AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB,
-    AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW,
-    ELF_BASE_VADDR, ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT,
-    MATH_CONST_TABLE, MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3,
-    MATH_EXP_C4, MATH_EXP_C5, MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9,
-    MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO, MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1,
-    MATH_LG2, MATH_LG3, MATH_LG4, MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO,
-    MATH_LOG2_E, MATH_MANT_MASK, MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF,
-    MATH_TWO52_BITS, MATH_TWO52_PLUS_1022, MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO,
-    SC_CALLER_PINNED_MASK_OFF, SC_INIT_RSP_OFF, SC_LANDING_IP_OFF, SC_LANDING_SP_OFF,
-    SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_SCRATCH_IO_OFF, SC_SHARED_ZERO_ARGC_OFF,
-    SC_STACK_BASE_OFF,
+    align_up_4096, analyze_columnar_program, append_shared_lib_section_headers,
+    build_pthread_augmented_ffi_meta, build_sysv_dt_hash, sc_analyze_unit, sc_region_off,
+    AotBrTable, AotCallTable, AotChanDecl, AotColMeta, AotCompileReport, AotConstSeg,
+    AotDispatchTables, AotError, AotNodePhase, AotReduction, AotRegionDecl, AotTarget,
+    ColumnarAnalysis, ScHome, ScLocalHome, ScProgramFlags, ScUnitMeta, ScUnitScratch,
+    AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
+    AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW, ELF_BASE_VADDR,
+    ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT, MATH_CONST_TABLE,
+    MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3, MATH_EXP_C4, MATH_EXP_C5,
+    MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9, MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO,
+    MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1, MATH_LG2, MATH_LG3, MATH_LG4,
+    MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO, MATH_LOG2_E, MATH_MANT_MASK,
+    MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF, MATH_TWO52_BITS, MATH_TWO52_PLUS_1022,
+    MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO, SC_CALLER_PINNED_MASK_OFF, SC_INIT_RSP_OFF,
+    SC_LANDING_IP_OFF, SC_LANDING_SP_OFF, SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_SCRATCH_IO_OFF,
+    SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF, SC_WORKER_SLOT_PTR_OFF,
 };
 use crate::bytecode::{
     chan_block_bytes, columnar_func_frame_units, func_frame_units, ChanDeclInfo, ChanKind,
@@ -144,14 +144,17 @@ const A64_CHAN_OFF_ELEM_BYTES: u32 = 36;
 
 const A64_TASK_SLOT_BYTES: u64 = 64;
 const A64_TASK_STATE_FREE: u64 = 0;
+const A64_TASK_STATE_RUNNING: u64 = 1;
 const A64_TASK_STATE_SPAWNING: u64 = 3;
 const A64_TASK_OFF_GEN: u32 = 4;
 const A64_TASK_OFF_KERNEL_TID: u32 = 8;
+const A64_TASK_OFF_PTHREAD_ID: u32 = 8;
 const A64_TASK_OFF_RET_VAL: u32 = 16;
 const A64_TASK_OFF_STACK_BASE: u32 = 24;
 const A64_TASK_OFF_STACK_LEN: u32 = 32;
 const A64_TASK_OFF_X28_BASE: u32 = 40;
 const A64_TASK_OFF_X28_LEN: u32 = 48;
+const A64_TASK_OFF_TRAP_CODE: u32 = 56;
 
 /// `AArch64` AAPCS64 C ABI integer argument registers (`x0..=x5`).
 const A64_FFI_INT_ARG_GPRS: [u8; 6] = [X0, X1, X2, X3, X4, X5];
@@ -1225,6 +1228,27 @@ impl Arm64Asm {
         }
     }
 
+    /// `STRB Wt, [Xn, #off]`.
+    fn strb_uoff(&mut self, wt: u8, rn: u8, off: u32) {
+        if off <= 0xFFF {
+            self.emit(0x3900_0000 | (off << 10) | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0x3900_0000 | (u32::from(X14) << 5) | u32::from(wt & 31));
+        }
+    }
+
+    /// `STRH Wt, [Xn, #off]` (`off` must be 2-byte aligned).
+    fn strh_uoff(&mut self, wt: u8, rn: u8, off: u32) {
+        let imm12 = off >> 1;
+        if imm12 <= 0xFFF {
+            self.emit(0x7900_0000 | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(wt & 31));
+        } else {
+            self.addr_uoff(X14, rn, off);
+            self.emit(0x7900_0000 | (u32::from(X14) << 5) | u32::from(wt & 31));
+        }
+    }
+
     // ---- ARMv8-A Weak-Memory Atomics & Barriers ----
 
     /// `LDAR Wt, [Xn]` (32-bit load-acquire).
@@ -1755,6 +1779,20 @@ impl Arm64Asm {
         self.cmn_imm(X0, 4095);
         self.b_cond_insns(CC_LO, 4); // skip 3-insn exit(74)
         self.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+    }
+
+    /// Emits `SYS_mmap(NULL, x1=len, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS=0x22, -1, 0)`,
+    /// appending a conditional branch placeholder to `fail_patches` on error (`x0 >= -4095`).
+    fn sys_mmap_anon_x1_or_branch(&mut self, fail_patches: &mut Vec<(usize, bool)>) {
+        self.movz(X0, 0, 0);
+        self.movz(X2, 3, 0);
+        self.movz(X3, 0x22, 0);
+        self.movn(X4, 0, 0); // -1
+        self.movz(X5, 0, 0);
+        self.movz(X8, SYS_MMAP as u16, 0);
+        self.svc0();
+        self.cmn_imm(X0, 4095);
+        fail_patches.push((self.b_cond_placeholder(CC_HS), true));
     }
 
     /// Emits `SYS_mremap(x0=old_addr, x1=old_size, x2=new_size, MREMAP_MAYMOVE=1, 0)`
@@ -3397,9 +3435,11 @@ struct A64PatchLists {
     const_data_patches: Vec<(usize, u32)>,
     /// `(branch_pos, stub_kind, is_cond_branch)`
     stub_patches: Vec<(usize, A64StubKind, bool)>,
-    /// `cbz_pos` sites jumping to the shared `TaskSpawn` child-thread worker trampoline.
+    /// `cbz_pos` sites jumping to the shared `TaskSpawn` child-thread worker trampoline (`SYS_clone`).
     worker_trampoline_patches: Vec<usize>,
-    /// `(adrp_pos, ffi_id)` sites loading `.got[ffi_id]` for `FfiCall`.
+    /// `adrp_pos` sites materializing the `pthread_worker_trampoline` address for `pthread_create`.
+    pthread_trampoline_adrp_patches: Vec<usize>,
+    /// `(adrp_pos, ffi_id)` sites loading `.got[ffi_id]` for `FfiCall` / `pthread_*`.
     got_patches: Vec<(usize, u16)>,
     /// Collected `BrTable`s to serialize into `PF_R` rodata.
     br_tables: Vec<A64PendingBrTable>,
@@ -7312,6 +7352,210 @@ fn emit_a64_sys_cpu_count(asm: &mut Arm64Asm) -> Result<(), AotError> {
     Ok(())
 }
 
+/// Closes and wakes all declared MPMC channels in `shared_conc` on AArch64 (preserving `X19..=X22`).
+fn emit_a64_close_all_chans(
+    asm: &mut Arm64Asm,
+    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+) -> Result<(), AotError> {
+    if !chans.iter().any(Option::is_some) {
+        return Ok(());
+    }
+    asm.stp_pre(X19, X20, SP, -16);
+    asm.stp_pre(X21, X22, SP, -16);
+    for chan_opt in chans {
+        let Some(chan) = *chan_opt else {
+            continue;
+        };
+        asm.ldr_x_uoff(X19, X28_META, A64_SHARED_CONC_OFF);
+        if chan.byte_offset > 0 {
+            asm.mov_imm64(X9, chan.byte_offset);
+            asm.add_x(X19, X19, X9);
+        }
+        emit_a64_chan_lock(asm, X19)?;
+        asm.movz(X9, 1, 0);
+        asm.str_w_uoff(X9, X19, A64_CHAN_OFF_CLOSED);
+        asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+        asm.add_w_imm(X9, X9, 1);
+        asm.str_w_uoff(X9, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ);
+        asm.ldr_w_uoff(X9, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+        asm.add_w_imm(X9, X9, 1);
+        asm.str_w_uoff(X9, X19, A64_CHAN_OFF_NOT_FULL_SEQ);
+        asm.ldrsw_uoff(X21, X19, A64_CHAN_OFF_WAKEUP_FD);
+        emit_a64_chan_wakeup_eventfd(asm, X21)?;
+        emit_a64_chan_unlock(asm, X19);
+        emit_a64_chan_futex_wake(asm, X19, A64_CHAN_OFF_NOT_EMPTY_SEQ, i32::MAX as u32);
+        emit_a64_chan_futex_wake(asm, X19, A64_CHAN_OFF_NOT_FULL_SEQ, i32::MAX as u32);
+    }
+    asm.ldp_post(X21, X22, SP, 16);
+    asm.ldp_post(X19, X20, SP, 16);
+    Ok(())
+}
+
+/// Emits the shared POSIX `pthread_create` worker entry trampoline (`void *fn(void *startup_ptr)`)
+/// on `AArch64`. Preserves `tpidr_el0` (`libc` TLS) and AAPCS64 callee-saved registers on the
+/// `pthread` stack, switches to Rul's `PROT_NONE`-guarded `8 MiB + 4 KiB` stack, catches traps in
+/// `ET_DYN` shared-library mode, unmaps worker-local regions, restores `pthread` stack/registers,
+/// and returns `NULL` (`0`).
+///
+/// Returns `Ok(Some((adrp_pos, worker_trap_landing_off)))` when `shared_lib == true`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete AAPCS64 pthread worker trampoline with ET_DYN trap landing pad and region cleanup"
+)]
+fn emit_a64_pthread_worker_trampoline(
+    asm: &mut Arm64Asm,
+    shared_lib: bool,
+    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    shared_trap_code_offset: u64,
+) -> Result<Option<(usize, usize)>, AotError> {
+    // 1. Save AAPCS64 callee-saved registers (`x19..=x30`, `q8..=q15`) on pthread's stack.
+    asm.stp_pre(X19, X20, SP, -16);
+    asm.stp_pre(X21, X22, SP, -16);
+    asm.stp_pre(X23, X24, SP, -16);
+    asm.stp_pre(X25, X26, SP, -16);
+    asm.stp_pre(X27_BUDGET, X28_META, SP, -16);
+    asm.stp_pre(X29_FP, X30_LR, SP, -16);
+    asm.stp_q_pre(8, 9, SP, -32);
+    asm.stp_q_pre(10, 11, SP, -32);
+    asm.stp_q_pre(12, 13, SP, -32);
+    asm.stp_q_pre(14, 15, SP, -32);
+
+    // 2. Load worker metadata and slot pointer from `[X0]` (`startup_ptr`).
+    asm.ldr_x_uoff(X28_META, X0, 16);
+    asm.ldr_x_uoff(X19, X0, 8); // task_slot_ptr
+    asm.ldr_x_uoff(X20, X0, 24); // is_void_flag
+
+    // Save pthread's `sp` in `[X28_META + SC_LANDING_SP_OFF]`.
+    asm.mov_from_sp(X9);
+    asm.str_x_uoff(X9, X28_META, SC_LANDING_SP_OFF as u32);
+
+    let worker_trap_adrp = if shared_lib {
+        let p = asm.adrp_add_placeholder(X9);
+        asm.str_x_uoff(X9, X28_META, SC_LANDING_IP_OFF as u32);
+        Some(p)
+    } else {
+        None
+    };
+
+    // 3. Atomically publish `(Spawning | gen) -> (Running | gen)` via 64-bit `ldaxr`/`stlxr`.
+    asm.ldr_x_uoff(X9, X28_META, A64_TASK_SELF_OFF);
+    asm.lsr_imm(X9, X9, 16);
+    asm.lsl_imm(X9, X9, 32);
+    asm.orr_x_imm_bit(X10, X9, 0); // Running | gen
+    asm.movz(X11, A64_TASK_STATE_SPAWNING as u16, 0);
+    asm.orr_x(X9, X9, X11); // Spawning | gen
+
+    let cas_loop = asm.pos();
+    asm.ldaxr_x(X12, X19);
+    asm.cmp_x(X12, X9);
+    let cas_skip_p = asm.b_cond_placeholder(CC_NE);
+    asm.stlxr_x(X13, X10, X19);
+    let cas_retry_p = asm.cbnz_w_placeholder(X13);
+    asm.patch_b_cond(cas_retry_p, cas_loop)?;
+    let cas_done_p = asm.b_placeholder();
+
+    let cas_skip_pos = asm.pos();
+    asm.patch_b_cond(cas_skip_p, cas_skip_pos)?;
+    asm.clrex();
+
+    let cas_done_pos = asm.pos();
+    asm.patch_b(cas_done_p, cas_done_pos)?;
+
+    // 4. Switch `sp` to Rul's guarded stack (`X0 = startup_ptr`), load target + args, call.
+    asm.mov_to_sp(X0);
+    asm.ldr_x_uoff(X16, SP, 0);
+    asm.ldr_x_uoff(X0, SP, 32);
+    asm.ldr_x_uoff(X1, SP, 40);
+    asm.ldr_x_uoff(X2, SP, 48);
+    asm.ldr_x_uoff(X3, SP, 56);
+    asm.add_sp(64);
+    asm.movz(X29_FP, 0, 0);
+    let init_budget = (u64::from(MAX_CALL_DEPTH) << 22) | u64::from(MAX_STACK_UNITS);
+    asm.mov_imm64(X27_BUDGET, init_budget);
+    asm.blr(X16);
+
+    // 5. Normal return: normalize void return, store `ret_val`, restore pthread's `sp`.
+    asm.cmp_imm(X20, 0);
+    asm.csel_x(X0, XZR, X0, CC_NE);
+    asm.str_x_uoff(X0, X19, A64_TASK_OFF_RET_VAL);
+    asm.ldr_x_uoff(X9, X28_META, SC_LANDING_SP_OFF as u32);
+    asm.mov_to_sp(X9);
+
+    let (normal_to_cleanup, trap_patch_pair) = if let Some(adrp_pos) = worker_trap_adrp {
+        let j = asm.b_placeholder();
+        let trap_pos = asm.pos();
+        // ET_DYN worker trap landing pad (`X0 = trap_code`, `X28_META = worker_x28`).
+        asm.ldr_x_uoff(X9, X28_META, SC_LANDING_SP_OFF as u32);
+        asm.mov_to_sp(X9);
+        asm.mov_w(X19, X0); // zero-extended trap_code
+        asm.ldr_x_uoff(X20, X28_META, SC_WORKER_SLOT_PTR_OFF as u32);
+        asm.str_x_uoff(X19, X20, A64_TASK_OFF_TRAP_CODE);
+
+        // Atomically record first non-zero trap_code in `[shared_conc + shared_trap_code_offset]`.
+        asm.ldr_x_uoff(X20, X28_META, A64_SHARED_CONC_OFF);
+        if shared_trap_code_offset > 0 {
+            asm.mov_imm64(X9, shared_trap_code_offset);
+            asm.add_x(X20, X20, X9);
+        }
+        let tcas_loop = asm.pos();
+        asm.ldaxr_x(X10, X20);
+        let tcas_skip = asm.cbnz_placeholder(X10);
+        asm.stlxr_x(X11, X19, X20);
+        let tcas_retry = asm.cbnz_w_placeholder(X11);
+        asm.patch_b_cond(tcas_retry, tcas_loop)?;
+        let tcas_done = asm.b_placeholder();
+        let tcas_skip_pos = asm.pos();
+        asm.patch_b_cond(tcas_skip, tcas_skip_pos)?;
+        asm.clrex();
+        let tcas_done_pos = asm.pos();
+        asm.patch_b(tcas_done, tcas_done_pos)?;
+
+        emit_a64_close_all_chans(asm, chans)?;
+        (Some(j), Some((adrp_pos, trap_pos)))
+    } else {
+        (None, None)
+    };
+
+    // 6. Common worker cleanup: unmap un-dropped worker-local regions `[X28_META + 0..2048)` and return NULL.
+    let cleanup_pos = asm.pos();
+    if let Some(j) = normal_to_cleanup {
+        asm.patch_b(j, cleanup_pos)?;
+    }
+    asm.mov_x(X21, X28_META);
+    asm.addr_uoff(X22, X28_META, 2048);
+    let uloop = asm.pos();
+    asm.cmp_x(X21, X22);
+    let udone_p = asm.b_cond_placeholder(CC_HS);
+    asm.ldr_x_uoff(X1, X21, 16);
+    let skip1_p = asm.cbz_placeholder(X1);
+    asm.ldr_x_uoff(X0, X21, 0);
+    let skip2_p = asm.cbz_placeholder(X0);
+    asm.sys_munmap_x0_x1();
+    let unext_pos = asm.pos();
+    asm.patch_b_cond(skip1_p, unext_pos)?;
+    asm.patch_b_cond(skip2_p, unext_pos)?;
+    asm.add_imm(X21, X21, 32);
+    asm.b_to(uloop)?;
+
+    let udone_pos = asm.pos();
+    asm.patch_b_cond(udone_p, udone_pos)?;
+    asm.dmb_ish();
+
+    asm.ldp_q_post(14, 15, SP, 32);
+    asm.ldp_q_post(12, 13, SP, 32);
+    asm.ldp_q_post(10, 11, SP, 32);
+    asm.ldp_q_post(8, 9, SP, 32);
+    asm.ldp_post(X29_FP, X30_LR, SP, 16);
+    asm.ldp_post(X27_BUDGET, X28_META, SP, 16);
+    asm.ldp_post(X25, X26, SP, 16);
+    asm.ldp_post(X23, X24, SP, 16);
+    asm.ldp_post(X21, X22, SP, 16);
+    asm.ldp_post(X19, X20, SP, 16);
+    asm.movz(X0, 0, 0); // return NULL to libc
+    asm.ret();
+    Ok(trap_patch_pair)
+}
+
 /// Emits the shared child-thread entry trampoline jumped to by `SYS_clone (220)` when `X0 == 0`.
 /// Expects a 64-byte startup frame at `[sp..sp+64)`:
 /// `[0] func_entry_addr`, `[8] task_slot_ptr`, `[16] worker_x28_base`, `[24] is_void_flag`,
@@ -7387,14 +7631,21 @@ fn emit_a64_worker_trampoline(asm: &mut Arm64Asm) -> Result<(), AotError> {
     Ok(())
 }
 
-/// Emits `TaskSpawn(target_func_id, arg0..arg3)` using Linux `AArch64` `SYS_clone (220)`
-/// with `(flags, child_sp, ptid, tls = 0, ctid)` argument order and weak-memory-safe `TaskSlot` CAS.
+/// Emits `TaskSpawn(target_func_id, arg0..arg3)` using either Linux `AArch64` `SYS_clone (220)`
+/// (`pthread_create_got_id == None`) or POSIX `pthread_create` via `.got`
+/// (`pthread_create_got_id == Some(id)`), with weak-memory-safe `TaskSlot` CAS.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "handles both static zero-libc SYS_clone and dynamic pthread_create worker lifecycle on AArch64"
+)]
 fn emit_a64_task_spawn(
     asm: &mut Arm64Asm,
     target_func_id: usize,
     is_void_return: bool,
     arg_homes: &[Option<ScHome>; 4],
     task_table_offset: u64,
+    pthread_create_got_id: Option<u16>,
     spill_base: u32,
     patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
@@ -7446,124 +7697,245 @@ fn emit_a64_task_spawn(
     let claimed_pos = asm.pos();
     asm.patch_b(claimed_p, claimed_pos)?;
 
-    // Zero `slot.kernel_tid` while in Spawning (3) before `SYS_clone` sets it via `CLONE_PARENT_SETTID`.
-    asm.str_w_uoff(XZR, X19, A64_TASK_OFF_KERNEL_TID);
-
     // 2. Compute generation-tagged handle `(gen << 16) | (slot_idx + 1)` in `X21`.
     asm.ldr_w_uoff(X21, X19, A64_TASK_OFF_GEN);
     asm.lsl_imm(X21, X21, 16);
     asm.add_imm(X9, X20, 1);
     asm.orr_x(X21, X21, X9);
 
-    // 3. Map private guarded worker stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` page.
     let stack_total_bytes = u64::from(MAX_STACK_UNITS)
         .saturating_mul(8)
         .saturating_add(4096);
-    asm.mov_imm64(X1, stack_total_bytes);
-    asm.sys_mmap_anon_x1();
-    asm.mov_x(X22, X0); // stack_mmap_base
-    asm.str_x_uoff(X22, X19, A64_TASK_OFF_STACK_BASE);
-    asm.mov_imm64(X9, stack_total_bytes);
-    asm.str_x_uoff(X9, X19, A64_TASK_OFF_STACK_LEN);
-    asm.mov_x(X0, X22);
-    asm.movz(X1, 4096, 0);
-    asm.movz(X2, 0, 0); // PROT_NONE
-    asm.movz(X8, SYS_MPROTECT as u16, 0);
-    asm.svc0();
-    asm.cmn_imm(X0, 4095);
-    asm.b_cond_insns(CC_LO, 4);
-    asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
 
-    // 4. Map private 8192-byte `worker_x28` (zeroed `[0..2048)` regions + private scratch + path scratch).
-    asm.movz(X1, 8192, 0);
-    asm.sys_mmap_anon_x1();
-    asm.mov_x(X23, X0); // worker_x28_base
-    asm.str_x_uoff(X23, X19, A64_TASK_OFF_X28_BASE);
-    asm.movz(X9, 8192, 0);
-    asm.str_x_uoff(X9, X19, A64_TASK_OFF_X28_LEN);
+    if let Some(pt_create_id) = pthread_create_got_id {
+        // Zero 64-bit `pthread_id`, `stack_base`, `x28_base`, `trap_code` while in Spawning (3).
+        asm.str_x_uoff(XZR, X19, A64_TASK_OFF_PTHREAD_ID);
+        asm.str_x_uoff(XZR, X19, A64_TASK_OFF_STACK_BASE);
+        asm.str_x_uoff(XZR, X19, A64_TASK_OFF_X28_BASE);
+        asm.str_x_uoff(XZR, X19, A64_TASK_OFF_TRAP_CODE);
 
-    // Populate shared pointers and `TaskSelf` handle in `worker_x28`.
-    asm.ldr_x_uoff(X9, X28_META, A64_SHARED_CONC_OFF);
-    asm.str_x_uoff(X9, X23, A64_SHARED_CONC_OFF);
-    asm.ldr_x_uoff(X9, X28_META, A64_VFD_BASE_OFF);
-    asm.str_x_uoff(X9, X23, A64_VFD_BASE_OFF);
-    asm.ldr_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
-    asm.str_x_uoff(X9, X23, SC_INIT_RSP_OFF as u32);
-    asm.str_x_uoff(X21, X23, A64_TASK_SELF_OFF);
+        let mut oom_patches: Vec<(usize, bool)> = Vec::new();
 
-    // 5. Build 64-byte startup frame at `X1 = stack_mmap_base + stack_total_bytes - 64` (16-byte aligned).
-    asm.mov_imm64(X9, stack_total_bytes - 64);
-    asm.add_x(X24, X22, X9); // child_sp
-    let adrp_fn = asm.adrp_add_placeholder(X9);
-    patches.func_addr_patches.push((adrp_fn, target_func_id));
-    asm.str_x_uoff(X9, X24, 0); // func_entry_addr
-    asm.str_x_uoff(X19, X24, 8); // task_slot_ptr
-    asm.str_x_uoff(X23, X24, 16); // worker_x28_base
-    asm.movz(X9, u16::from(is_void_return), 0);
-    asm.str_x_uoff(X9, X24, 24); // is_void_flag
-    for i in 0..4u32 {
-        asm.ldr_x_uoff(X9, X28_META, A64_SYS_ARG0_OFF + i * 8);
-        asm.str_x_uoff(X9, X24, 32 + i * 8);
+        // 3. Map private guarded worker stack (`8 * MAX_STACK_UNITS + 4096`) + `PROT_NONE` page.
+        asm.mov_imm64(X1, stack_total_bytes);
+        asm.sys_mmap_anon_x1_or_branch(&mut oom_patches);
+        asm.mov_x(X22, X0);
+        asm.str_x_uoff(X22, X19, A64_TASK_OFF_STACK_BASE);
+        asm.mov_imm64(X9, stack_total_bytes);
+        asm.str_x_uoff(X9, X19, A64_TASK_OFF_STACK_LEN);
+        asm.mov_x(X0, X22);
+        asm.movz(X1, 4096, 0);
+        asm.movz(X2, 0, 0);
+        asm.movz(X8, SYS_MPROTECT as u16, 0);
+        asm.svc0();
+        asm.cmn_imm(X0, 4095);
+        oom_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+        // 4. Map private 8192-byte `worker_x28`.
+        asm.movz(X1, 8192, 0);
+        asm.sys_mmap_anon_x1_or_branch(&mut oom_patches);
+        asm.mov_x(X23, X0);
+        asm.str_x_uoff(X23, X19, A64_TASK_OFF_X28_BASE);
+        asm.movz(X9, 8192, 0);
+        asm.str_x_uoff(X9, X19, A64_TASK_OFF_X28_LEN);
+
+        // Populate shared pointers, `TaskSelf`, and `SC_WORKER_SLOT_PTR_OFF` in `worker_x28`.
+        asm.ldr_x_uoff(X9, X28_META, A64_SHARED_CONC_OFF);
+        asm.str_x_uoff(X9, X23, A64_SHARED_CONC_OFF);
+        asm.ldr_x_uoff(X9, X28_META, A64_VFD_BASE_OFF);
+        asm.str_x_uoff(X9, X23, A64_VFD_BASE_OFF);
+        asm.ldr_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
+        asm.str_x_uoff(X9, X23, SC_INIT_RSP_OFF as u32);
+        asm.str_x_uoff(X21, X23, A64_TASK_SELF_OFF);
+        asm.str_x_uoff(X19, X23, SC_WORKER_SLOT_PTR_OFF as u32);
+
+        // 5. Build 64-byte startup frame at `X24 = stack_mmap_base + stack_total_bytes - 64`.
+        asm.mov_imm64(X9, stack_total_bytes - 64);
+        asm.add_x(X24, X22, X9);
+        let adrp_fn = asm.adrp_add_placeholder(X9);
+        patches.func_addr_patches.push((adrp_fn, target_func_id));
+        asm.str_x_uoff(X9, X24, 0);
+        asm.str_x_uoff(X19, X24, 8);
+        asm.str_x_uoff(X23, X24, 16);
+        asm.movz(X9, u16::from(is_void_return), 0);
+        asm.str_x_uoff(X9, X24, 24);
+        for i in 0..4u32 {
+            asm.ldr_x_uoff(X9, X28_META, A64_SYS_ARG0_OFF + i * 8);
+            asm.str_x_uoff(X9, X24, 32 + i * 8);
+        }
+
+        // 6. Publish frame and call `pthread_create(&slot.pthread_id, NULL, trampoline, startup_ptr)` via `.got`.
+        asm.dmb_ish();
+        asm.add_imm(X0, X19, A64_TASK_OFF_PTHREAD_ID as u16);
+        asm.movz(X1, 0, 0);
+        let adrp_tramp = asm.adrp_add_placeholder(X2);
+        patches.pthread_trampoline_adrp_patches.push(adrp_tramp);
+        asm.mov_x(X3, X24);
+        let adrp_got = asm.adrp_add_placeholder(X16);
+        patches.got_patches.push((adrp_got, pt_create_id));
+        asm.ldr_x_uoff(X16, X16, 0);
+        asm.blr(X16);
+
+        let pt_fail_p = asm.cbnz_w_placeholder(X0);
+
+        // Parent success: publish `pthread_id` and CAS `(Spawning | gen) -> (Running | gen)`.
+        asm.dmb_ish();
+        asm.lsr_imm(X9, X21, 16);
+        asm.lsl_imm(X9, X9, 32);
+        asm.orr_x_imm_bit(X10, X9, 0); // Running | gen
+        asm.movz(X11, A64_TASK_STATE_SPAWNING as u16, 0);
+        asm.orr_x(X9, X9, X11); // Spawning | gen
+
+        let pcas_loop = asm.pos();
+        asm.ldaxr_x(X12, X19);
+        asm.cmp_x(X12, X9);
+        let pcas_skip_p = asm.b_cond_placeholder(CC_NE);
+        asm.stlxr_x(X13, X10, X19);
+        let pcas_retry_p = asm.cbnz_w_placeholder(X13);
+        asm.patch_b_cond(pcas_retry_p, pcas_loop)?;
+        let pcas_done_p = asm.b_placeholder();
+
+        let pcas_skip_pos = asm.pos();
+        asm.patch_b_cond(pcas_skip_p, pcas_skip_pos)?;
+        asm.clrex();
+
+        let pcas_done_pos = asm.pos();
+        asm.patch_b(pcas_done_p, pcas_done_pos)?;
+        asm.mov_x(X0, X21);
+        done_patches.push((asm.b_placeholder(), false));
+
+        // OOM cleanup: unmap partial stack, release slot to Free, trap 74.
+        let oom_pos = asm.pos();
+        a64_patch_branch_list(asm, &oom_patches, oom_pos)?;
+        asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_STACK_BASE);
+        let skip_oom_unmap = asm.cbz_placeholder(X0);
+        asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_STACK_LEN);
+        asm.sys_munmap_x0_x1();
+        let skip_oom_pos = asm.pos();
+        asm.patch_b_cond(skip_oom_unmap, skip_oom_pos)?;
+        asm.movz(X9, A64_TASK_STATE_FREE as u16, 0);
+        asm.stlr_w(X9, X19);
+        asm.dmb_ish();
+        asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+        // `pthread_create` failed: unmap worker_x28 + stack, release slot to Free, return -EAGAIN.
+        let pt_fail_pos = asm.pos();
+        asm.patch_b_cond(pt_fail_p, pt_fail_pos)?;
+        asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_X28_BASE);
+        asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_X28_LEN);
+        asm.sys_munmap_x0_x1();
+        asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_STACK_BASE);
+        asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_STACK_LEN);
+        asm.sys_munmap_x0_x1();
+        asm.movz(X9, A64_TASK_STATE_FREE as u16, 0);
+        asm.stlr_w(X9, X19);
+        asm.dmb_ish();
+    } else {
+        // Pure static zero-libc `SYS_clone` path (unchanged from v1.0).
+        asm.str_w_uoff(XZR, X19, A64_TASK_OFF_KERNEL_TID);
+
+        // 3. Map private guarded worker stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` page.
+        asm.mov_imm64(X1, stack_total_bytes);
+        asm.sys_mmap_anon_x1();
+        asm.mov_x(X22, X0); // stack_mmap_base
+        asm.str_x_uoff(X22, X19, A64_TASK_OFF_STACK_BASE);
+        asm.mov_imm64(X9, stack_total_bytes);
+        asm.str_x_uoff(X9, X19, A64_TASK_OFF_STACK_LEN);
+        asm.mov_x(X0, X22);
+        asm.movz(X1, 4096, 0);
+        asm.movz(X2, 0, 0); // PROT_NONE
+        asm.movz(X8, SYS_MPROTECT as u16, 0);
+        asm.svc0();
+        asm.cmn_imm(X0, 4095);
+        asm.b_cond_insns(CC_LO, 4);
+        asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+
+        // 4. Map private 8192-byte `worker_x28` (zeroed `[0..2048)` regions + private scratch + path scratch).
+        asm.movz(X1, 8192, 0);
+        asm.sys_mmap_anon_x1();
+        asm.mov_x(X23, X0); // worker_x28_base
+        asm.str_x_uoff(X23, X19, A64_TASK_OFF_X28_BASE);
+        asm.movz(X9, 8192, 0);
+        asm.str_x_uoff(X9, X19, A64_TASK_OFF_X28_LEN);
+
+        // Populate shared pointers and `TaskSelf` handle in `worker_x28`.
+        asm.ldr_x_uoff(X9, X28_META, A64_SHARED_CONC_OFF);
+        asm.str_x_uoff(X9, X23, A64_SHARED_CONC_OFF);
+        asm.ldr_x_uoff(X9, X28_META, A64_VFD_BASE_OFF);
+        asm.str_x_uoff(X9, X23, A64_VFD_BASE_OFF);
+        asm.ldr_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
+        asm.str_x_uoff(X9, X23, SC_INIT_RSP_OFF as u32);
+        asm.str_x_uoff(X21, X23, A64_TASK_SELF_OFF);
+
+        // 5. Build 64-byte startup frame at `X1 = stack_mmap_base + stack_total_bytes - 64` (16-byte aligned).
+        asm.mov_imm64(X9, stack_total_bytes - 64);
+        asm.add_x(X24, X22, X9); // child_sp
+        let adrp_fn = asm.adrp_add_placeholder(X9);
+        patches.func_addr_patches.push((adrp_fn, target_func_id));
+        asm.str_x_uoff(X9, X24, 0); // func_entry_addr
+        asm.str_x_uoff(X19, X24, 8); // task_slot_ptr
+        asm.str_x_uoff(X23, X24, 16); // worker_x28_base
+        asm.movz(X9, u16::from(is_void_return), 0);
+        asm.str_x_uoff(X9, X24, 24); // is_void_flag
+        for i in 0..4u32 {
+            asm.ldr_x_uoff(X9, X28_META, A64_SYS_ARG0_OFF + i * 8);
+            asm.str_x_uoff(X9, X24, 32 + i * 8);
+        }
+
+        // Ensure startup frame and worker_x28 are visible to the child before `SYS_clone`.
+        asm.dmb_ish();
+
+        // 6. Linux AArch64 `SYS_clone(flags, child_sp, ptid, tls = 0, ctid)` (`w8 = 220`).
+        asm.mov_imm64(X0, 0x0035_0F00);
+        asm.mov_x(X1, X24);
+        asm.add_imm(X2, X19, A64_TASK_OFF_KERNEL_TID as u16); // ptid
+        asm.movz(X3, 0, 0); // tls = 0
+        asm.mov_x(X4, X2); // ctid = &slot.kernel_tid
+        asm.movz(X8, SYS_CLONE as u16, 0);
+        asm.svc0();
+
+        let child_p = asm.cbz_placeholder(X0);
+        patches.worker_trampoline_patches.push(child_p);
+
+        asm.cmp_imm(X0, 0);
+        let clone_fail_p = asm.b_cond_placeholder(CC_LT);
+
+        asm.lsr_imm(X9, X21, 16);
+        asm.lsl_imm(X9, X9, 32);
+        asm.orr_x_imm_bit(X10, X9, 0); // desired: Running | gen
+        asm.movz(X11, A64_TASK_STATE_SPAWNING as u16, 0);
+        asm.orr_x(X9, X9, X11); // expected: Spawning | gen
+
+        let pcas_loop = asm.pos();
+        asm.ldaxr_x(X12, X19);
+        asm.cmp_x(X12, X9);
+        let pcas_skip_p = asm.b_cond_placeholder(CC_NE);
+        asm.stlxr_x(X13, X10, X19);
+        let pcas_retry_p = asm.cbnz_w_placeholder(X13);
+        asm.patch_b_cond(pcas_retry_p, pcas_loop)?;
+        let pcas_done_p = asm.b_placeholder();
+
+        let pcas_skip_pos = asm.pos();
+        asm.patch_b_cond(pcas_skip_p, pcas_skip_pos)?;
+        asm.clrex();
+
+        let pcas_done_pos = asm.pos();
+        asm.patch_b(pcas_done_p, pcas_done_pos)?;
+        asm.mov_x(X0, X21);
+        done_patches.push((asm.b_placeholder(), false));
+
+        let clone_fail_pos = asm.pos();
+        asm.patch_b_cond(clone_fail_p, clone_fail_pos)?;
+        asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_X28_BASE);
+        asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_X28_LEN);
+        asm.sys_munmap_x0_x1();
+        asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_STACK_BASE);
+        asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_STACK_LEN);
+        asm.sys_munmap_x0_x1();
+        asm.movz(X9, A64_TASK_STATE_FREE as u16, 0);
+        asm.stlr_w(X9, X19);
+        asm.dmb_ish();
     }
-
-    // Ensure startup frame and worker_x28 are visible to the child before `SYS_clone`.
-    asm.dmb_ish();
-
-    // 6. Linux AArch64 `SYS_clone(flags, child_sp, ptid, tls = 0, ctid)` (`w8 = 220`).
-    //    NOTE: On AArch64 (`CONFIG_CLONE_BACKWARDS`), `tls` is arg 4 (`X3`) and `ctid` is arg 5 (`X4`)!
-    asm.mov_imm64(X0, 0x0035_0F00);
-    asm.mov_x(X1, X24);
-    asm.add_imm(X2, X19, A64_TASK_OFF_KERNEL_TID as u16); // ptid
-    asm.movz(X3, 0, 0); // tls = 0
-    asm.mov_x(X4, X2); // ctid = &slot.kernel_tid
-    asm.movz(X8, SYS_CLONE as u16, 0);
-    asm.svc0();
-
-    // Child (`X0 == 0`) branches to shared worker trampoline.
-    let child_p = asm.cbz_placeholder(X0);
-    patches.worker_trampoline_patches.push(child_p);
-
-    // Clone error (`X0 < 0`) cleans up mappings and returns `-EAGAIN (-11)`.
-    asm.cmp_imm(X0, 0);
-    let clone_fail_p = asm.b_cond_placeholder(CC_LT);
-
-    // Parent success: atomically CAS `(Spawning | gen) -> (Running | gen)` via 64-bit `ldaxr`/`stlxr`.
-    asm.lsr_imm(X9, X21, 16);
-    asm.lsl_imm(X9, X9, 32);
-    asm.orr_x_imm_bit(X10, X9, 0); // desired: Running | gen
-    asm.movz(X11, A64_TASK_STATE_SPAWNING as u16, 0);
-    asm.orr_x(X9, X9, X11); // expected: Spawning | gen
-
-    let pcas_loop = asm.pos();
-    asm.ldaxr_x(X12, X19);
-    asm.cmp_x(X12, X9);
-    let pcas_skip_p = asm.b_cond_placeholder(CC_NE);
-    asm.stlxr_x(X13, X10, X19);
-    let pcas_retry_p = asm.cbnz_w_placeholder(X13);
-    asm.patch_b_cond(pcas_retry_p, pcas_loop)?;
-    let pcas_done_p = asm.b_placeholder();
-
-    let pcas_skip_pos = asm.pos();
-    asm.patch_b_cond(pcas_skip_p, pcas_skip_pos)?;
-    asm.clrex();
-
-    let pcas_done_pos = asm.pos();
-    asm.patch_b(pcas_done_p, pcas_done_pos)?;
-    asm.mov_x(X0, X21);
-    done_patches.push((asm.b_placeholder(), false));
-
-    // Clone failed: unmap worker_x28 + stack, release slot to Free (0).
-    let clone_fail_pos = asm.pos();
-    asm.patch_b_cond(clone_fail_p, clone_fail_pos)?;
-    asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_X28_BASE);
-    asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_X28_LEN);
-    asm.sys_munmap_x0_x1();
-    asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_STACK_BASE);
-    asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_STACK_LEN);
-    asm.sys_munmap_x0_x1();
-    asm.movz(X9, A64_TASK_STATE_FREE as u16, 0);
-    asm.stlr_w(X9, X19);
-    asm.dmb_ish();
 
     let eagain_pos = asm.pos();
     a64_patch_branch_list(asm, &eagain_patches, eagain_pos)?;
@@ -7577,13 +7949,21 @@ fn emit_a64_task_spawn(
 
 /// Emits `TaskJoin(handle)` validating `(gen << 16) | slot`, checking self-join (`-35`),
 /// atomically transitioning `(Running, gen) -> (Joining, gen)` via 64-bit `ldaxr`/`stlxr`,
-/// waiting on `SYS_futex(FUTEX_WAIT = 0)` until kernel `CLONE_CHILD_CLEARTID` clears `kernel_tid == 0`,
-/// unmapping stack + `worker_x28`, incrementing `gen`, freeing slot via `stlr`, and returning `ret_val`.
+/// waiting via `SYS_futex` (`pthread_join_got_id == None`) or `pthread_join` via `.got`
+/// (`pthread_join_got_id == Some(id)`), unmapping stack + `worker_x28`, incrementing `gen`,
+/// freeing slot via `stlr`, propagating worker traps in `ET_DYN` mode, and returning `ret_val`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles both static SYS_futex join and dynamic pthread_join with ET_DYN trap propagation on AArch64"
+)]
 fn emit_a64_task_join(
     asm: &mut Arm64Asm,
     handle_home: ScHome,
     task_table_offset: u64,
+    pthread_join_got_id: Option<u16>,
+    shared_lib: bool,
     spill_base: u32,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     a64_load_home_gpr(asm, X16, handle_home, spill_base);
     asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
@@ -7646,44 +8026,94 @@ fn emit_a64_task_join(
     let joined_pos = asm.pos();
     asm.patch_b(joined_p, joined_pos)?;
 
-    // Wait on `SYS_futex(&slot.kernel_tid, FUTEX_WAIT = 0, observed_tid, NULL)` until `kernel_tid == 0`.
-    asm.add_imm(X22, X19, A64_TASK_OFF_KERNEL_TID as u16);
-    let wait_tid_pos = asm.pos();
-    asm.ldar_w(X2, X22);
-    let tid_exited_p = asm.cbz_w_placeholder(X2);
-    asm.mov_x(X0, X22);
-    asm.movz(X1, 0, 0); // FUTEX_WAIT = 0 (shared bucket matching kernel clear_child_tid!)
-    asm.movz(X3, 0, 0);
-    asm.movz(X4, 0, 0);
-    asm.movz(X5, 0, 0);
-    asm.movz(X8, SYS_FUTEX as u16, 0);
-    asm.svc0();
-    asm.b_to(wait_tid_pos)?;
+    if let Some(pt_join_id) = pthread_join_got_id {
+        // Spin with acquire load until parent's `pthread_create` publishes non-zero `pthread_t`.
+        asm.add_imm(X22, X19, A64_TASK_OFF_PTHREAD_ID as u16);
+        let wait_pt_pos = asm.pos();
+        asm.ldar_x(X0, X22);
+        let got_pt_p = asm.cbnz_placeholder(X0);
+        asm.yield_insn();
+        asm.b_to(wait_pt_pos)?;
+        let got_pt_pos = asm.pos();
+        asm.patch_b_cond(got_pt_p, got_pt_pos)?;
 
-    let tid_exited_pos = asm.pos();
-    asm.patch_b_cond(tid_exited_p, tid_exited_pos)?;
-    asm.dmb_ish();
+        // Call `pthread_join(X0 = pthread_id, X1 = NULL)` via `.got`.
+        asm.movz(X1, 0, 0);
+        let adrp_got = asm.adrp_add_placeholder(X16);
+        patches.got_patches.push((adrp_got, pt_join_id));
+        asm.ldr_x_uoff(X16, X16, 0);
+        asm.blr(X16);
+        asm.dmb_ish();
 
-    // Child thread terminated; read `ret_val`, unmap stack + `worker_x28`, advance `gen`, free slot.
-    asm.ldr_x_uoff(X20, X19, A64_TASK_OFF_RET_VAL);
-    asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_STACK_BASE);
-    asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_STACK_LEN);
-    asm.sys_munmap_x0_x1();
-    asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_X28_BASE);
-    asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_X28_LEN);
-    asm.sys_munmap_x0_x1();
+        // Read `ret_val` (`X20`) and `trap_code` (`X22`), unmap stack + `worker_x28`, clear fields, advance gen, free slot.
+        asm.ldr_x_uoff(X20, X19, A64_TASK_OFF_RET_VAL);
+        asm.ldr_x_uoff(X22, X19, A64_TASK_OFF_TRAP_CODE);
+        asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_STACK_BASE);
+        asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_STACK_LEN);
+        asm.sys_munmap_x0_x1();
+        asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_X28_BASE);
+        asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_X28_LEN);
+        asm.sys_munmap_x0_x1();
 
-    // Advance 32-bit generation (wrapping 0 -> 1) and publish `(Free | next_gen)` with `stlr`.
-    asm.add_w_imm(X21, X21, 1);
-    asm.movz(X9, 1, 0);
-    asm.cmp_w_imm(X21, 0);
-    asm.csel_w(X21, X9, X21, CC_EQ);
-    asm.lsl_imm(X9, X21, 32); // state = 0 in low 32, next_gen in high 32
-    asm.stlr_x(X9, X19);
-    asm.dmb_ish();
+        asm.str_x_uoff(XZR, X19, A64_TASK_OFF_PTHREAD_ID);
+        asm.str_x_uoff(XZR, X19, A64_TASK_OFF_TRAP_CODE);
+        asm.add_w_imm(X21, X21, 1);
+        asm.movz(X9, 1, 0);
+        asm.cmp_w_imm(X21, 0);
+        asm.csel_w(X21, X9, X21, CC_EQ);
+        asm.lsl_imm(X9, X21, 32);
+        asm.stlr_x(X9, X19);
+        asm.dmb_ish();
 
-    asm.mov_x(X0, X20);
-    done_patches.push((asm.b_placeholder(), false));
+        if shared_lib {
+            let no_trap_p = asm.cbz_placeholder(X22);
+            asm.mov_w(X0, X22);
+            asm.ldr_x_uoff(X16, X28_META, SC_LANDING_IP_OFF as u32);
+            asm.br(X16);
+            let no_trap_pos = asm.pos();
+            asm.patch_b_cond(no_trap_p, no_trap_pos)?;
+        }
+
+        asm.mov_x(X0, X20);
+        done_patches.push((asm.b_placeholder(), false));
+    } else {
+        // Pure static zero-libc `SYS_futex` wait path (unchanged from v1.0).
+        asm.add_imm(X22, X19, A64_TASK_OFF_KERNEL_TID as u16);
+        let wait_tid_pos = asm.pos();
+        asm.ldar_w(X2, X22);
+        let tid_exited_p = asm.cbz_w_placeholder(X2);
+        asm.mov_x(X0, X22);
+        asm.movz(X1, 0, 0); // FUTEX_WAIT = 0
+        asm.movz(X3, 0, 0);
+        asm.movz(X4, 0, 0);
+        asm.movz(X5, 0, 0);
+        asm.movz(X8, SYS_FUTEX as u16, 0);
+        asm.svc0();
+        asm.b_to(wait_tid_pos)?;
+
+        let tid_exited_pos = asm.pos();
+        asm.patch_b_cond(tid_exited_p, tid_exited_pos)?;
+        asm.dmb_ish();
+
+        asm.ldr_x_uoff(X20, X19, A64_TASK_OFF_RET_VAL);
+        asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_STACK_BASE);
+        asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_STACK_LEN);
+        asm.sys_munmap_x0_x1();
+        asm.ldr_x_uoff(X0, X19, A64_TASK_OFF_X28_BASE);
+        asm.ldr_x_uoff(X1, X19, A64_TASK_OFF_X28_LEN);
+        asm.sys_munmap_x0_x1();
+
+        asm.add_w_imm(X21, X21, 1);
+        asm.movz(X9, 1, 0);
+        asm.cmp_w_imm(X21, 0);
+        asm.csel_w(X21, X9, X21, CC_EQ);
+        asm.lsl_imm(X9, X21, 32);
+        asm.stlr_x(X9, X19);
+        asm.dmb_ish();
+
+        asm.mov_x(X0, X20);
+        done_patches.push((asm.b_placeholder(), false));
+    }
 
     emit_a64_error_stubs(
         asm,
@@ -8232,13 +8662,19 @@ fn emit_a64_shared_host_epilogue_ret(asm: &mut Arm64Asm) {
 
 /// Emits the shared AArch64 trap landing pad (`x0 = trap_code`, clears `x1 = 0`) followed by the
 /// shared epilogue & cleanup routine (`x0 = status`, `x1 = bits`, `x28 = meta_base`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete AArch64 ET_DYN trap/epilogue cleanup including unjoined pthread workers, VFDs, regions, and channels"
+)]
 fn emit_a64_shared_trap_and_epilogue(
     asm: &mut Arm64Asm,
     needs_vfd_table: bool,
-    chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
-    total_chan_bytes: u64,
+    tables: &AotDispatchTables,
     stack_total_bytes: u64,
+    patches: &mut A64PatchLists,
 ) -> Result<usize, AotError> {
+    let chans = &tables.chans;
+    let total_chan_bytes = tables.total_chan_bytes;
     // Trap landing pad entry: `x0 = trap_code`, clear `x1 = 0`, fall through to epilogue.
     asm.movz(X1, 0, 0);
 
@@ -8248,6 +8684,125 @@ fn emit_a64_shared_trap_and_epilogue(
     asm.mov_to_sp(X9);
     asm.mov_x(X19, X0);
     asm.mov_x(X20, X1);
+
+    // 0. Join and reclaim all remaining live `pthread` workers BEFORE closing VFDs or unmapping `shared_conc`.
+    if tables.has_task_table {
+        if let Some(pt_join_id) = tables.pthread_join_got_id {
+            asm.ldr_x_uoff(X21, X28_META, A64_SHARED_CONC_OFF);
+            let skip_workers_p = asm.cbz_placeholder(X21);
+
+            emit_a64_close_all_chans(asm, chans)?;
+
+            let sweep_start = asm.pos();
+            asm.movz(X24, 0, 0); // any_active = 0
+            asm.ldr_x_uoff(X21, X28_META, A64_SHARED_CONC_OFF);
+            if tables.task_table_offset > 0 {
+                asm.mov_imm64(X9, tables.task_table_offset);
+                asm.add_x(X21, X21, X9);
+            }
+            asm.movz(X22, 0, 0); // slot_idx = 0
+
+            let slot_loop = asm.pos();
+            asm.ldar_x(X9, X21); // state (low 32) | gen (high 32)
+            asm.mov_w(X10, X9); // state
+            let free_next_p = asm.cbz_w_placeholder(X10);
+            asm.cmp_w_imm(X10, A64_TASK_STATE_RUNNING as u16);
+            let busy_p1 = asm.b_cond_placeholder(CC_NE);
+
+            // Attempt 64-bit CAS `(Running | gen) -> (Joining | gen)` (`X11 = X9 + 1`).
+            asm.add_imm(X11, X9, 1);
+            let scas_loop = asm.pos();
+            asm.ldaxr_x(X12, X21);
+            asm.cmp_x(X12, X9);
+            let busy_clrex_p = asm.b_cond_placeholder(CC_NE);
+            asm.stlxr_x(X13, X11, X21);
+            let scas_retry = asm.cbnz_w_placeholder(X13);
+            asm.patch_b_cond(scas_retry, scas_loop)?;
+            let won_p = asm.b_placeholder();
+
+            let busy_clrex_pos = asm.pos();
+            asm.patch_b_cond(busy_clrex_p, busy_clrex_pos)?;
+            asm.clrex();
+            let busy_p2 = asm.b_placeholder();
+
+            let won_pos = asm.pos();
+            asm.patch_b(won_p, won_pos)?;
+            asm.movz(X24, 1, 0); // any_active = 1
+            asm.add_imm(X23, X21, A64_TASK_OFF_PTHREAD_ID as u16);
+            let wait_pt = asm.pos();
+            asm.ldar_x(X0, X23);
+            let got_pt_p = asm.cbnz_placeholder(X0);
+            asm.yield_insn();
+            asm.b_to(wait_pt)?;
+            let got_pt_pos = asm.pos();
+            asm.patch_b_cond(got_pt_p, got_pt_pos)?;
+
+            // Call `pthread_join(X0 = pthread_id, X1 = NULL)` via `.got`.
+            asm.movz(X1, 0, 0);
+            let adrp_got = asm.adrp_add_placeholder(X16);
+            patches.got_patches.push((adrp_got, pt_join_id));
+            asm.ldr_x_uoff(X16, X16, 0);
+            asm.blr(X16);
+            asm.dmb_ish();
+
+            // Unmap worker stack + worker_x28.
+            asm.ldr_x_uoff(X0, X21, A64_TASK_OFF_STACK_BASE);
+            asm.ldr_x_uoff(X1, X21, A64_TASK_OFF_STACK_LEN);
+            asm.sys_munmap_x0_x1();
+            asm.ldr_x_uoff(X0, X21, A64_TASK_OFF_X28_BASE);
+            asm.ldr_x_uoff(X1, X21, A64_TASK_OFF_X28_LEN);
+            asm.sys_munmap_x0_x1();
+
+            // Clear fields, advance non-zero generation (`u32::MAX -> 1`), and publish `((new_gen << 32) | Free)`.
+            asm.str_x_uoff(XZR, X21, A64_TASK_OFF_PTHREAD_ID);
+            asm.str_x_uoff(XZR, X21, A64_TASK_OFF_TRAP_CODE);
+            asm.ldr_w_uoff(X10, X21, A64_TASK_OFF_GEN);
+            asm.add_w_imm(X10, X10, 1);
+            asm.movz(X9, 1, 0);
+            asm.cmp_w_imm(X10, 0);
+            asm.csel_w(X10, X9, X10, CC_EQ);
+            asm.lsl_imm(X9, X10, 32);
+            asm.stlr_x(X9, X21);
+            asm.dmb_ish();
+            let joined_next_p = asm.b_placeholder();
+
+            let busy_pos = asm.pos();
+            asm.patch_b_cond(busy_p1, busy_pos)?;
+            asm.patch_b(busy_p2, busy_pos)?;
+            asm.movz(X24, 1, 0);
+            asm.yield_insn();
+
+            let slot_next_pos = asm.pos();
+            asm.patch_b_cond(free_next_p, slot_next_pos)?;
+            asm.patch_b(joined_next_p, slot_next_pos)?;
+            asm.add_imm(X21, X21, A64_TASK_SLOT_BYTES as u16);
+            asm.add_imm(X22, X22, 1);
+            asm.cmp_imm(X22, MAX_LIVE_TASKS as u16);
+            let slot_back = asm.b_cond_placeholder(CC_LO);
+            asm.patch_b_cond(slot_back, slot_loop)?;
+
+            let sweep_back = asm.cbnz_placeholder(X24);
+            asm.patch_b_cond(sweep_back, sweep_start)?;
+
+            // Propagate recorded worker trap_code if parent status is currently 0.
+            asm.ldr_x_uoff(X21, X28_META, A64_SHARED_CONC_OFF);
+            if tables.shared_trap_code_offset > 0 {
+                asm.mov_imm64(X9, tables.shared_trap_code_offset);
+                asm.add_x(X21, X21, X9);
+            }
+            asm.ldr_x_uoff(X9, X21, 0);
+            let keep1 = asm.cbnz_w_placeholder(X19);
+            let keep2 = asm.cbz_w_placeholder(X9);
+            asm.mov_w(X19, X9);
+            asm.movz(X20, 0, 0);
+            let keep_pos = asm.pos();
+            asm.patch_b_cond(keep1, keep_pos)?;
+            asm.patch_b_cond(keep2, keep_pos)?;
+
+            let skip_workers_pos = asm.pos();
+            asm.patch_b_cond(skip_workers_p, skip_workers_pos)?;
+        }
+    }
 
     // 1. Close open guest VFDs (`fd = 3..1024`) when `needs_vfd_table`.
     // Each VFD slot has canonical layout `[os_fd: i32 (+0), tag_flags: u32 (+4)]`.
@@ -9052,23 +9607,151 @@ fn emit_a64_ffi_call(
 pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     ffi_meta: &FfiMetadata,
 ) -> Result<Vec<u8>, AotError> {
+    let (effective_ffi_meta, pt_create_id, pt_detach_id) =
+        build_pthread_augmented_ffi_meta(ffi_meta, true)?;
     let import_count = ffi_meta.imports.len();
     let has_rodata = import_count > 0;
-    let prep = prepare_aarch64_dynamic_elf64_prefix(ffi_meta, has_rodata)?;
+    let prep = prepare_aarch64_dynamic_elf64_prefix(&effective_ffi_meta, has_rodata)?;
 
-    let mut asm = Arm64Asm::with_capacity(1024 + import_count.saturating_mul(96));
+    let mut asm = Arm64Asm::with_capacity(1536 + import_count.saturating_mul(96));
     let mut read_exact_calls: Vec<usize> = Vec::new();
     let mut write_all_calls: Vec<usize> = Vec::new();
     let mut err_exit_patches: Vec<(usize, bool)> = Vec::new();
+    let mut conn_cleanup_patches: Vec<(usize, bool)> = Vec::new();
     let mut got_patches: Vec<(usize, u16)> = Vec::new();
 
-    // _start: align sp to 16 bytes, map 4096-byte state page into X28_META.
-    asm.mov_from_sp(X16);
-    asm.and_neg16(X16, X16);
+    // _start: save initial `sp` (`argc`/`argv`) in `X19`, align `sp` to 16 bytes,
+    // map 4096-byte server state page into `X28_META`, bind/listen on AF_UNIX `argv[1]`,
+    // signal `'R'` on stdout, and spawn one detached `pthread` per accepted client connection.
+    asm.mov_from_sp(X19);
+    asm.and_neg16(X16, X19);
     asm.mov_to_sp(X16);
     asm.movz(X1, 4096, 0);
     asm.sys_mmap_anon_x1();
     asm.mov_x(X28_META, X0);
+
+    // Require argc >= 2 (`argv[1]` = AF_UNIX socket path).
+    asm.ldr_x_uoff(X9, X19, 0);
+    asm.cmp_imm(X9, 2);
+    err_exit_patches.push((asm.b_cond_placeholder(CC_LO), true));
+
+    // Populate `struct sockaddr_un` at `[X28_META + 0..110]` (`sun_family = AF_UNIX = 1`).
+    asm.movz(X9, 1, 0);
+    asm.strh_uoff(X9, X28_META, 0);
+    asm.ldr_x_uoff(X20, X19, 16); // argv[1]
+    asm.add_imm(X21, X28_META, 2); // dst = sun_path
+    asm.movz(X22, 0, 0); // len = 0
+    let copy_path_loop = asm.pos();
+    asm.ldrb_reg(X9, X20, X22);
+    asm.strb_reg(X9, X21, X22);
+    let copy_done_p = asm.cbz_w_placeholder(X9);
+    asm.add_imm(X22, X22, 1);
+    asm.cmp_imm(X22, 107);
+    err_exit_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    asm.b_to(copy_path_loop)?;
+
+    let copy_done_pos = asm.pos();
+    asm.patch_b_cond(copy_done_p, copy_done_pos)?;
+    err_exit_patches.push((asm.cbz_placeholder(X22), true));
+    asm.add_imm(X22, X22, 3); // addrlen = 2 + len + 1
+
+    // SYS_socket(AF_UNIX=1, SOCK_STREAM=1, 0) -> X23 = listen_fd.
+    asm.movz(X0, 1, 0);
+    asm.movz(X1, 1, 0);
+    asm.movz(X2, 0, 0);
+    asm.movz(X8, SYS_SOCKET as u16, 0);
+    asm.svc0();
+    asm.cmp_imm(X0, 0);
+    err_exit_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    asm.mov_x(X23, X0);
+
+    // SYS_bind(X23, X28_META, X22).
+    asm.mov_x(X0, X23);
+    asm.mov_x(X1, X28_META);
+    asm.mov_x(X2, X22);
+    asm.movz(X8, SYS_BIND as u16, 0);
+    asm.svc0();
+    asm.cmp_imm(X0, 0);
+    err_exit_patches.push((asm.b_cond_placeholder(CC_LT), true));
+
+    // SYS_listen(X23, 128).
+    asm.mov_x(X0, X23);
+    asm.movz(X1, 128, 0);
+    asm.movz(X8, SYS_LISTEN as u16, 0);
+    asm.svc0();
+    asm.cmp_imm(X0, 0);
+    err_exit_patches.push((asm.b_cond_placeholder(CC_LT), true));
+
+    // Signal readiness to parent Rust host by writing `'R'` (`0x52`) to stdout (fd 1).
+    asm.movz(X9, u16::from(b'R'), 0);
+    asm.strb_uoff(X9, X28_META, 144);
+    let ready_loop = asm.pos();
+    asm.movz(X0, 1, 0);
+    asm.add_imm(X1, X28_META, 144);
+    asm.movz(X2, 1, 0);
+    asm.movz(X8, SYS_WRITE as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4);
+    asm.b_cond_to(CC_EQ, ready_loop)?;
+    asm.cmp_imm(X0, 1);
+    err_exit_patches.push((asm.b_cond_placeholder(CC_NE), true));
+
+    // Accept loop: spawn one persistent detached pthread per connected Tier 0 thread.
+    let accept_loop = asm.pos();
+    asm.mov_x(X0, X23);
+    asm.movz(X1, 0, 0);
+    asm.movz(X2, 0, 0);
+    asm.movz(X3, 0, 0);
+    asm.movz(X8, SYS_ACCEPT4 as u16, 0);
+    asm.svc0();
+    asm.cmn_imm(X0, 4); // -EINTR
+    asm.b_cond_to(CC_EQ, accept_loop)?;
+    asm.cmp_imm(X0, 0);
+    err_exit_patches.push((asm.b_cond_placeholder(CC_LT), true));
+    asm.mov_x(X24, X0); // conn_fd
+
+    // pthread_create(&[X28_META + 136], NULL, conn_thread_fn, (void*)conn_fd).
+    asm.add_imm(X0, X28_META, 136);
+    asm.movz(X1, 0, 0);
+    let conn_fn_adrp_pos = asm.adrp_add_placeholder(X2);
+    asm.mov_x(X3, X24);
+    let adrp_pt_c = asm.adrp_add_placeholder(X16);
+    got_patches.push((adrp_pt_c, pt_create_id));
+    asm.ldr_x_uoff(X16, X16, 0);
+    asm.blr(X16);
+    let pt_spawn_fail_p = asm.cbnz_w_placeholder(X0);
+
+    // pthread_detach([X28_META + 136]).
+    asm.ldr_x_uoff(X0, X28_META, 136);
+    let adrp_pt_d = asm.adrp_add_placeholder(X16);
+    got_patches.push((adrp_pt_d, pt_detach_id));
+    asm.ldr_x_uoff(X16, X16, 0);
+    asm.blr(X16);
+    asm.b_to(accept_loop)?;
+
+    let pt_spawn_fail_pos = asm.pos();
+    asm.patch_b_cond(pt_spawn_fail_p, pt_spawn_fail_pos)?;
+    asm.mov_x(X0, X24);
+    asm.movz(X8, SYS_CLOSE as u16, 0);
+    asm.svc0();
+    asm.b_to(accept_loop)?;
+
+    // Per-connection worker thread: `void *conn_thread_fn(void *conn_fd_arg)`.
+    while (asm.pos() & 15) != 0 {
+        asm.nop();
+    }
+    let conn_fn_pos = asm.pos();
+    asm.stp_pre(X19, X20, SP, -16);
+    asm.stp_pre(X21, X22, SP, -16);
+    asm.stp_pre(X23, X24, SP, -16);
+    asm.stp_pre(X25, X26, SP, -16);
+    asm.stp_pre(X27_BUDGET, X28_META, SP, -16);
+    asm.stp_pre(X29_FP, X30_LR, SP, -16);
+    asm.mov_x(X19, X0); // conn_fd
+    asm.movz(X1, 4096, 0);
+    asm.sys_mmap_anon_x1();
+    asm.mov_x(X28_META, X0);
+    asm.str_x_uoff(X19, X28_META, 224); // [X28_META + 224] = conn_fd
 
     // main_loop:
     let main_loop_pos = asm.pos();
@@ -9076,11 +9759,8 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.mov_x(X0, X28_META);
     asm.movz(X1, 64, 0);
     read_exact_calls.push(asm.bl_placeholder());
-    let got_hdr_p = asm.cbnz_placeholder(X0);
-    asm.sys_exit_group(0);
-
-    let got_hdr_pos = asm.pos();
-    asm.patch_b_cond(got_hdr_p, got_hdr_pos)?;
+    asm.cmp_imm(X0, 1);
+    conn_cleanup_patches.push((asm.b_cond_placeholder(CC_NE), true));
 
     // 2. Decode X19 = u16 [X28_META + 0] (ffi_id).
     asm.ldrh_uoff(X19, X28_META, 0);
@@ -9095,27 +9775,24 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.cmp_x(X19, X9);
     err_exit_patches.push((asm.b_cond_placeholder(CC_HS), true));
 
-    // 3. Prepare 6 arguments (`X20 = 0..6`):
-    //    header: [0..2]=ffi_id, [2..8]=arg_kinds, [8..56]=arg_vals, [64..112]=resolved_args,
-    //    [112..208]=buf_slots[(base,cap); 6], [208..216]=ret_val, [216..224]=dummy_empty.
+    // 3. Prepare 6 arguments (`X20 = 0..6`).
     asm.movz(X20, 0, 0);
     let arg_loop_pos = asm.pos();
     asm.cmp_imm(X20, 6);
     let arg_loop_done_p = asm.b_cond_placeholder(CC_HS);
 
-    // X9 = arg_kinds[X20] = byte [X28 + X20 + 2]; X21 = arg_vals[X20] = qword [X28 + 8 + X20*8]
     asm.add_imm(X10, X28_META, 2);
     asm.ldrb_reg(X9, X10, X20);
     asm.add_imm(X10, X28_META, 8);
     asm.ldr_x_reg_lsl3(X21, X10, X20);
 
-    // Case 0: scalar or NULL -> resolved_args[X20] = X21
+    // Case 0: scalar or NULL
     let not_kind0_p = asm.cbnz_w_placeholder(X9);
     asm.add_imm(X10, X28_META, 64);
     asm.str_x_reg_lsl3(X21, X10, X20);
     let next_arg_p0 = asm.b_placeholder();
 
-    // Case 1: non-NULL empty slice -> resolved_args[X20] = X28 + 216
+    // Case 1: non-NULL empty slice
     let not_kind0_pos = asm.pos();
     asm.patch_b_cond(not_kind0_p, not_kind0_pos)?;
     asm.cmp_w_imm(X9, 1);
@@ -9125,29 +9802,29 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.str_x_reg_lsl3(X11, X10, X20);
     let next_arg_p1 = asm.b_placeholder();
 
-    // Case 2 or 3: buffer payload of `X21` bytes -> cached mmap slot `X22 = X28 + 112 + X20*16`
+    // Case 2 or 3: buffer payload of `X21` bytes
     let kind_buf_pos = asm.pos();
     asm.patch_b_cond(kind_buf_p, kind_buf_pos)?;
     asm.add_imm(X22, X28_META, 112);
     asm.add_x_lsl(X22, X22, X20, 4);
-    asm.ldr_x_uoff(X23, X22, 0); // old base
-    asm.ldr_x_uoff(X1, X22, 8); // old cap
+    asm.ldr_x_uoff(X23, X22, 0);
+    asm.ldr_x_uoff(X1, X22, 8);
     asm.cmp_x(X21, X1);
     let reuse_buf_p = asm.b_cond_placeholder(CC_LS);
 
-    // If old cap != 0 -> munmap(X23, X1)
     let skip_unmap_p = asm.cbz_placeholder(X1);
     asm.mov_x(X0, X23);
     asm.sys_munmap_x0_x1();
+    asm.str_x_uoff(XZR, X22, 0);
+    asm.str_x_uoff(XZR, X22, 8);
     let skip_unmap_pos = asm.pos();
     asm.patch_b_cond(skip_unmap_p, skip_unmap_pos)?;
 
-    // new_cap = (X21 + 4095) & !4095 (check overflow & non-zero)
     asm.movz(X9, 4095, 0);
     asm.adds_x(X1, X21, X9);
-    err_exit_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    conn_cleanup_patches.push((asm.b_cond_placeholder(CC_HS), true));
     asm.and_neg4096(X1, X1);
-    err_exit_patches.push((asm.cbz_placeholder(X1), true));
+    conn_cleanup_patches.push((asm.cbz_placeholder(X1), true));
     asm.str_x_uoff(X1, X22, 8);
     asm.sys_mmap_anon_x1();
     asm.mov_x(X23, X0);
@@ -9160,7 +9837,8 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.mov_x(X0, X23);
     asm.mov_x(X1, X21);
     read_exact_calls.push(asm.bl_placeholder());
-    err_exit_patches.push((asm.cbz_placeholder(X0), true));
+    asm.cmp_imm(X0, 1);
+    conn_cleanup_patches.push((asm.b_cond_placeholder(CC_NE), true));
 
     let next_arg_pos = asm.pos();
     asm.patch_b(next_arg_p0, next_arg_pos)?;
@@ -9188,6 +9866,7 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.add_imm(X0, X28_META, 208);
     asm.movz(X1, 8, 0);
     write_all_calls.push(asm.bl_placeholder());
+    conn_cleanup_patches.push((asm.cbz_placeholder(X0), true));
 
     // 6. Write back updated bytes for every arg with `arg_kinds[X20] == 3` (non-empty PtrMut).
     asm.movz(X20, 0, 0);
@@ -9203,6 +9882,7 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.add_imm(X10, X28_META, 8);
     asm.ldr_x_reg_lsl3(X1, X10, X20);
     write_all_calls.push(asm.bl_placeholder());
+    conn_cleanup_patches.push((asm.cbz_placeholder(X0), true));
     let wb_next_pos = asm.pos();
     asm.patch_b_cond(wb_next_p, wb_next_pos)?;
     asm.add_imm(X20, X20, 1);
@@ -9212,22 +9892,57 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.patch_b_cond(wb_done_p, wb_done_pos)?;
     asm.b_to(main_loop_pos)?;
 
-    // Shared error exit (79).
+    // Per-connection clean exit: unmap cached arg buffers, close conn_fd, unmap state page, return NULL.
+    let conn_cleanup_pos = asm.pos();
+    a64_patch_branch_list(&mut asm, &conn_cleanup_patches, conn_cleanup_pos)?;
+    asm.movz(X20, 0, 0);
+    let cl_loop = asm.pos();
+    asm.cmp_imm(X20, 6);
+    let cl_done = asm.b_cond_placeholder(CC_HS);
+    asm.add_imm(X22, X28_META, 112);
+    asm.add_x_lsl(X22, X22, X20, 4);
+    asm.ldr_x_uoff(X1, X22, 8);
+    let cl_skip = asm.cbz_placeholder(X1);
+    asm.ldr_x_uoff(X0, X22, 0);
+    asm.sys_munmap_x0_x1();
+    let cl_skip_pos = asm.pos();
+    asm.patch_b_cond(cl_skip, cl_skip_pos)?;
+    asm.add_imm(X20, X20, 1);
+    asm.b_to(cl_loop)?;
+
+    let cl_done_pos = asm.pos();
+    asm.patch_b_cond(cl_done, cl_done_pos)?;
+    asm.ldr_x_uoff(X0, X28_META, 224);
+    asm.movz(X8, SYS_CLOSE as u16, 0);
+    asm.svc0();
+    asm.mov_x(X0, X28_META);
+    asm.movz(X1, 4096, 0);
+    asm.sys_munmap_x0_x1();
+    asm.ldp_post(X29_FP, X30_LR, SP, 16);
+    asm.ldp_post(X27_BUDGET, X28_META, SP, 16);
+    asm.ldp_post(X25, X26, SP, 16);
+    asm.ldp_post(X23, X24, SP, 16);
+    asm.ldp_post(X21, X22, SP, 16);
+    asm.ldp_post(X19, X20, SP, 16);
+    asm.movz(X0, 0, 0);
+    asm.ret();
+
+    // Shared fatal error exit (79).
     let err_exit_pos = asm.pos();
     a64_patch_branch_list(&mut asm, &err_exit_patches, err_exit_pos)?;
     asm.sys_exit_group(79);
 
-    // Helper: read_exact(x0=buf, x1=len) -> x0 (0 = clean EOF at byte 0, 1 = full read).
+    // Helper: read_exact(x0=buf, x1=len) -> x0 (0 = clean EOF at byte 0, 1 = full read, -1 = error).
     while (asm.pos() & 15) != 0 {
         asm.nop();
     }
     let read_exact_pos = asm.pos();
-    asm.mov_x(X9, X0); // ptr
-    asm.mov_x(X10, X1); // rem
-    asm.movz(X11, 0, 0); // total_read
+    asm.mov_x(X9, X0);
+    asm.mov_x(X10, X1);
+    asm.movz(X11, 0, 0);
     let re_loop = asm.pos();
     let re_done_p = asm.cbz_placeholder(X10);
-    asm.movz(X0, 0, 0); // stdin = 0
+    asm.ldr_x_uoff(X0, X28_META, 224); // conn_fd
     asm.mov_x(X1, X9);
     asm.mov_x(X2, X10);
     asm.movz(X8, SYS_READ as u16, 0);
@@ -9236,11 +9951,14 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.b_cond_to(CC_EQ, re_loop)?;
     asm.cmp_imm(X0, 0);
     let re_got_p = asm.b_cond_placeholder(CC_GT);
-    asm.b_cond_to(CC_LT, err_exit_pos)?;
-    // X0 == 0 (EOF): allowed only if X11 == 0
-    let re_mid_eof_p = asm.cbnz_placeholder(X11);
-    asm.patch_b_cond(re_mid_eof_p, err_exit_pos)?;
+    let re_err1 = asm.b_cond_placeholder(CC_LT);
+    let re_mid_eof = asm.cbnz_placeholder(X11);
     asm.movz(X0, 0, 0);
+    asm.ret();
+    let re_err_pos = asm.pos();
+    asm.patch_b_cond(re_err1, re_err_pos)?;
+    asm.patch_b_cond(re_mid_eof, re_err_pos)?;
+    asm.movn(X0, 0, 0); // -1
     asm.ret();
     let re_got_pos = asm.pos();
     asm.patch_b_cond(re_got_p, re_got_pos)?;
@@ -9253,7 +9971,8 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.movz(X0, 1, 0);
     asm.ret();
 
-    // Helper: write_all(x0=buf, x1=len).
+    // Helper: write_all(x0=buf, x1=len) -> x0 (1 = ok, 0 = error/EPIPE).
+    // Uses `SYS_sendto(..., MSG_NOSIGNAL = 0x4000, NULL, 0)` so a closed peer never triggers SIGPIPE.
     while (asm.pos() & 15) != 0 {
         asm.nop();
     }
@@ -9262,20 +9981,28 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     asm.mov_x(X10, X1);
     let wa_loop = asm.pos();
     let wa_done_p = asm.cbz_placeholder(X10);
-    asm.movz(X0, 1, 0); // stdout = 1
+    asm.ldr_x_uoff(X0, X28_META, 224); // conn_fd
     asm.mov_x(X1, X9);
     asm.mov_x(X2, X10);
-    asm.movz(X8, SYS_WRITE as u16, 0);
+    asm.movz(X3, 0x4000, 0); // MSG_NOSIGNAL
+    asm.movz(X4, 0, 0);
+    asm.movz(X5, 0, 0);
+    asm.movz(X8, SYS_SENDTO as u16, 0);
     asm.svc0();
     asm.cmn_imm(X0, 4);
     asm.b_cond_to(CC_EQ, wa_loop)?;
     asm.cmp_imm(X0, 0);
-    asm.b_cond_to(CC_LE, err_exit_pos)?;
+    let wa_err = asm.b_cond_placeholder(CC_LE);
     asm.add_x(X9, X9, X0);
     asm.sub_x(X10, X10, X0);
     asm.b_to(wa_loop)?;
+    let wa_err_pos = asm.pos();
+    asm.patch_b_cond(wa_err, wa_err_pos)?;
+    asm.movz(X0, 0, 0);
+    asm.ret();
     let wa_done_pos = asm.pos();
     asm.patch_b_cond(wa_done_p, wa_done_pos)?;
+    asm.movz(X0, 1, 0);
     asm.ret();
 
     for p in read_exact_calls {
@@ -9335,6 +10062,13 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
     let mut elf = Vec::with_capacity(prep.text_file_offset + text_len + 8192);
     elf.extend_from_slice(&prep.prefix_bytes);
     elf.extend_from_slice(&asm.code);
+
+    patch_adrp_add_vaddr(
+        &mut elf,
+        prep.text_file_offset.saturating_add(conn_fn_adrp_pos),
+        prep.text_vaddr.saturating_add(conn_fn_adrp_pos as u64),
+        prep.text_vaddr.saturating_add(conn_fn_pos as u64),
+    )?;
 
     let rodata_segment = if let Some(adrp_code_off) = table_adrp_pos {
         let ro_off = usize::try_from(align_up_4096(elf.len() as u64))
@@ -9561,6 +10295,7 @@ fn sc_emit_unit_aarch64(
     let body_const_data_start = patches.const_data_patches.len();
     let body_stub_start = patches.stub_patches.len();
     let body_worker_tramp_start = patches.worker_trampoline_patches.len();
+    let body_pthread_tramp_start = patches.pthread_trampoline_adrp_patches.len();
     let body_got_start = patches.got_patches.len();
     let body_br_table_start = patches.br_tables.len();
 
@@ -11564,6 +12299,7 @@ fn sc_emit_unit_aarch64(
                     callee_sig.ret_elem.is_none(),
                     &arg_homes,
                     tables.task_table_offset,
+                    tables.pthread_create_got_id,
                     spill_base_slot,
                     patches,
                 )?;
@@ -11576,7 +12312,15 @@ fn sc_emit_unit_aarch64(
                 continue;
             }
             Opcode::TaskJoin => {
-                emit_a64_task_join(&mut body, home_a, tables.task_table_offset, spill_base_slot)?;
+                emit_a64_task_join(
+                    &mut body,
+                    home_a,
+                    tables.task_table_offset,
+                    tables.pthread_join_got_id,
+                    tables.shared_lib,
+                    spill_base_slot,
+                    patches,
+                )?;
                 alloc.expire_at(idx, scratch);
                 if uc > 0 {
                     let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
@@ -11845,6 +12589,14 @@ fn sc_emit_unit_aarch64(
     if let Some(slice) = patches
         .worker_trampoline_patches
         .get_mut(body_worker_tramp_start..)
+    {
+        for p in slice {
+            *p = p.saturating_add(body_base);
+        }
+    }
+    if let Some(slice) = patches
+        .pthread_trampoline_adrp_patches
+        .get_mut(body_pthread_tramp_start..)
     {
         for p in slice {
             *p = p.saturating_add(body_base);
@@ -13769,8 +14521,14 @@ fn compile_aarch64_structured(
     }
     let task_table_offset = chan_cursor;
     let has_task_table = flags.has_task_spawn_or_join;
+    let shared_trap_code_offset = task_table_offset
+        .saturating_add((MAX_LIVE_TASKS as u64).saturating_mul(A64_TASK_SLOT_BYTES));
     let shared_conc_cursor = if has_task_table {
-        chan_cursor.saturating_add((MAX_LIVE_TASKS as u64).saturating_mul(A64_TASK_SLOT_BYTES))
+        if shared_lib {
+            shared_trap_code_offset.saturating_add(8)
+        } else {
+            shared_trap_code_offset
+        }
     } else {
         chan_cursor
     };
@@ -13779,6 +14537,14 @@ fn compile_aarch64_structured(
     } else {
         align_up_4096(shared_conc_cursor)
     };
+    let use_pthread_workers =
+        flags.has_task_spawn_or_join && (shared_lib || !program.ffi_meta.is_empty());
+    let (effective_ffi_meta, pthread_create_got_id, pthread_join_got_id) = if use_pthread_workers {
+        let (eff, pt_c, pt_j) = build_pthread_augmented_ffi_meta(&ffi_meta, false)?;
+        (eff, Some(pt_c), Some(pt_j))
+    } else {
+        (ffi_meta.clone(), None, None)
+    };
 
     let tables = AotDispatchTables {
         const_segs,
@@ -13786,9 +14552,13 @@ fn compile_aarch64_structured(
         call_tables,
         chans,
         task_table_offset,
+        shared_trap_code_offset,
         has_task_table,
         total_chan_bytes,
         ffi_meta,
+        pthread_create_got_id,
+        pthread_join_got_id,
+        shared_lib,
     };
 
     let has_any_ln_or_exp = program
@@ -13802,15 +14572,15 @@ fn compile_aarch64_structured(
 
     let dyn_prep = if let Some(exports) = export_meta {
         Some(prepare_aarch64_shared_lib_elf64_prefix(
-            &tables.ffi_meta,
+            &effective_ffi_meta,
             exports,
             has_rodata,
         )?)
-    } else if program.ffi_meta.is_empty() {
+    } else if !use_pthread_workers && program.ffi_meta.is_empty() {
         None
     } else {
         Some(prepare_aarch64_dynamic_elf64_prefix(
-            &tables.ffi_meta,
+            &effective_ffi_meta,
             has_rodata,
         )?)
     };
@@ -13836,6 +14606,7 @@ fn compile_aarch64_structured(
         const_data_patches: Vec::new(),
         stub_patches: Vec::new(),
         worker_trampoline_patches: Vec::new(),
+        pthread_trampoline_adrp_patches: Vec::new(),
         got_patches: Vec::new(),
         br_tables: Vec::new(),
     };
@@ -13888,9 +14659,9 @@ fn compile_aarch64_structured(
             let epilogue_off = emit_a64_shared_trap_and_epilogue(
                 &mut asm,
                 flags.needs_vfd_table,
-                &tables.chans,
-                tables.total_chan_bytes,
+                &tables,
                 stack_total_bytes,
+                &mut patches,
             )?;
             for exp in &exports.exports {
                 while (asm.pos() & 15) != 0 {
@@ -14051,14 +14822,29 @@ fn compile_aarch64_structured(
     }
 
     // 6. Emit shared child-thread trampoline and only the referenced out-of-line runtime stubs.
-    if flags.has_task_spawn_or_join && !patches.worker_trampoline_patches.is_empty() {
+    let mut pthread_trampoline_off: Option<usize> = None;
+    let mut worker_trap_patch_pair: Option<(usize, usize)> = None;
+    if flags.has_task_spawn_or_join
+        && (!patches.worker_trampoline_patches.is_empty()
+            || !patches.pthread_trampoline_adrp_patches.is_empty())
+    {
         while (asm.pos() & 15) != 0 {
             asm.nop();
         }
         let tramp_off = asm.pos();
-        emit_a64_worker_trampoline(&mut asm)?;
-        for patch_pos in patches.worker_trampoline_patches {
-            asm.patch_b_cond(patch_pos, tramp_off)?;
+        if use_pthread_workers {
+            worker_trap_patch_pair = emit_a64_pthread_worker_trampoline(
+                &mut asm,
+                shared_lib,
+                &tables.chans,
+                tables.shared_trap_code_offset,
+            )?;
+            pthread_trampoline_off = Some(tramp_off);
+        } else {
+            emit_a64_worker_trampoline(&mut asm)?;
+            for patch_pos in patches.worker_trampoline_patches {
+                asm.patch_b_cond(patch_pos, tramp_off)?;
+            }
         }
     }
 
@@ -14202,7 +14988,7 @@ fn compile_aarch64_structured(
     }
     elf.extend_from_slice(&asm.code);
 
-    // Patch `ADRP+ADD` trap landing-pad addresses for shared-library export stubs.
+    // Patch `ADRP+ADD` trap landing-pad addresses for shared-library export stubs & pthread workers.
     let trap_landing_vaddr = text_vaddr.saturating_add(trap_landing_off as u64);
     for adrp_pos in landing_adrp_patches {
         patch_adrp_add_vaddr(
@@ -14211,6 +14997,25 @@ fn compile_aarch64_structured(
             text_vaddr.saturating_add(adrp_pos as u64),
             trap_landing_vaddr,
         )?;
+    }
+    if let Some((adrp_pos, worker_trap_off)) = worker_trap_patch_pair {
+        patch_adrp_add_vaddr(
+            &mut elf,
+            code_offset.saturating_add(adrp_pos),
+            text_vaddr.saturating_add(adrp_pos as u64),
+            text_vaddr.saturating_add(worker_trap_off as u64),
+        )?;
+    }
+    if let Some(tramp_off) = pthread_trampoline_off {
+        let tramp_vaddr = text_vaddr.saturating_add(tramp_off as u64);
+        for adrp_pos in patches.pthread_trampoline_adrp_patches {
+            patch_adrp_add_vaddr(
+                &mut elf,
+                code_offset.saturating_add(adrp_pos),
+                text_vaddr.saturating_add(adrp_pos as u64),
+                tramp_vaddr,
+            )?;
+        }
     }
 
     // Patch `TaskSpawn` `ADRP+ADD` function address materializations against true `text_vaddr`.
