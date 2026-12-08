@@ -2,7 +2,9 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and `ELF64` AOT compiler are documented in this file.
 
-## [Unreleased — 1.1.0]
+## [1.1.0] — 2026-12-08
+
+Milestone 7 (**Bidirectional C-ABI Shared Libraries (`.so`), Thread-Safe Worker FFI (`pthread` TLS), Per-Function Proof Windows & Record/Slab Scaling**: `v1-1-rlfx-shared-lib-1` through `v1-1-proof-window-record-slab-3`) — extending the frozen `.rl` `v1.0` (`minor = 0`) container with an opt-in canonical `minor = 1` profile shipping Section 5d `RLFX` v1 C-ABI `ET_DYN` `.so` shared libraries (`rul build --shared --header` with trap-isolated `rul_abi_result_t` landing pads and C header generation), Section 5c `RLFF` v2 `worker_safe=true` FFI with POSIX `pthread`-backed `TaskSpawn`/`TaskJoin` TLS lifecycle and multi-threaded `AF_UNIX` `Tier 0` FFI bridging, `ProofRuleKind::FuncProofBase = 14` (`RUL-E093`, auto-windowed `> 1,000`-proof multi-module linking), deterministic single-pass `.rls` `const`/`record` byte-offset schema lowering, the zero-new-opcode `stdlib/slab.rls` (`GenHandle` 64-bit generational slab allocator, `rul://stdlib/slab`), and 9 symbolic Kani bounded model-checking proofs while preserving 100% bit-for-bit `.rl` `v1.0` compatibility, `#![forbid(unsafe_code)]`, and zero external crates in root `Cargo.toml`.
 
 ### Added (`v1-1-proof-window-record-slab-3` — Per-Function Proof Window `FuncProofBase`, Single-Pass `.rls` `const` & `record` Schema Lowerer, and `stdlib/slab.rls`)
 - **Per-Function Proof Window (`ProofRuleKind::FuncProofBase = 14`), `RUL-E093`, Auto-Windowed Linker & Multi-Tier Parity ([`src/bytecode.rs`](src/bytecode.rs), [`src/verifier.rs`](src/verifier.rs), [`src/diagnostics.rs`](src/diagnostics.rs), [`src/engine.rs`](src/engine.rs), [`src/aot.rs`](src/aot.rs), [`src/aot_aarch64.rs`](src/aot_aarch64.rs), [`src/linker.rs`](src/linker.rs))**:
@@ -30,6 +32,8 @@ All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Ti
   - Validated `ExportMetadata` in `verify_program_core` (`FuncSig` scalar/return match, pairwise-distinct `Plain` `U8`/`I64`/`F64` caller buffers, `pre=leased post=leased` on `CallerBufRo`, `pre=owned post=owned` on `CallerBufMut`, zero unbound leases, zero `Input`/`Output` footprint), added `verify_shared_library` (computing worst-case `StaticCostSummary` across all exported `func_id`s in `CAP_NONE`), and added `link_shared_modules` with `func_id` / `bound_slots` relocation and `LinkError::DuplicateCExport`.
 - **Trap-Isolated `ET_DYN` `.so` Backend (`x86_64` & `AArch64`), `Tier 0` Oracle, C Header Generator, CLI, MCP & Kani Proofs ([`src/aot.rs`](src/aot.rs), [`src/aot_aarch64.rs`](src/aot_aarch64.rs), [`src/engine.rs`](src/engine.rs), [`src/bin/rul.rs`](src/bin/rul.rs), [`src/mcp.rs`](src/mcp.rs), [`src/kani_proofs.rs`](src/kani_proofs.rs))**:
   - Implemented position-independent `ET_DYN` `ELF64` emission with populated SysV `DT_HASH`, `.dynsym` (`STB_GLOBAL | STT_FUNC`), section headers for `dlopen`/`dlsym` and `-L/-l` linking, 12-byte trap jumps to per-invocation landing pads (`70..=76` returned cleanly in `rul_abi_result_t` with zero leaked `mmap` pages or VFDs), caller-pinned buffer guards (`RegionNew`/`RegionGrow`/`RegionFree` -> trap `74`), `generate_c_header`, `execute_tier0_export_call`, CLI `rul check/link/build --shared [--header] [-o]`, MCP `shared`/`header_path`, and Kani Theorem 1 + Theorem 6 (`kani_verify_rlfx_codec_and_abi_slice_bounds`).
+
+---
 
 ## [1.0.0] — 2026-12-06
 

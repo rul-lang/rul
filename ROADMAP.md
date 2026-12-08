@@ -127,6 +127,16 @@ Every milestone is defined by **concrete runnable programs passing `Tier 0 == EL
     - Verified all **64 conformance programs** (`50` `Rul-50` benchmark tasks + `14` Milestone 1–5 exit programs) cross-compiling cleanly to BOTH `X86_64Linux` and `AArch64Linux` (`http_kv_server` and `sqlite_service` `<= 64 KiB` on both architectures) and executing natively matching `Tier 0`, verified $O(N)$ scaling (`<= 15.0x` `60k/6k`, `<= 50.0 ns/node`) on both architectures (`src/v10_conformance_tests.rs`), added SHA-pinned multi-arch `.github/workflows/release.yml` (`rul-linux-x86_64.tar.gz` + `rul-linux-aarch64.tar.gz` + `.sha256`), and upgraded `install.sh` for Linux `x86_64` and `aarch64`/`arm64`.
 - **Exit Deliverable**: 64-program cross-architecture (`x86_64` + `AArch64`) conformance suite (`50` `Rul-50` + `14` Milestone 1–5 exit programs), Kani formal verifier proofs, continuous differential fuzzing, frozen [`docs/rul_spec_v1.md`](./docs/rul_spec_v1.md), and dual-architecture Linux release pipeline.
 
+### Milestone 7 (v1.1 — Shipped): Bidirectional C-ABI Shared Libraries (.so), Thread-Safe Worker FFI (pthread TLS), Per-Function Proof Windows & Record/Slab Scaling — implemented
+- **Scope**:
+  - **`v1-1-rlfx-shared-lib-1` (Section 5d `RLFX` v1 C-ABI Shared Libraries, Trap-Isolated `rul_abi_result_t` Landing Pads & Dual-Arch `ET_DYN` `.so` Backend) — implemented**:
+    - Added canonical opt-in `.rl` `minor = 1` (`RL_MAGIC_V1_1`), `RulHeader[52..56]` `export_meta_bytes` (`<= 2 MiB`), `0xD8` domain-separated FNV-1a `graph_hash` folding, `ExportMetadata` (`RLFX` v1), lossless `.rls` `c_export` / `export_meta hex` directives, structured diagnostics `RUL-E089..=RUL-E092`, `verify_shared_library`, `link_shared_modules`, dual-arch `x86_64` + `AArch64` position-independent `ET_DYN` `.so` emission (`DT_HASH`, `.dynsym`, trap-isolated `rul_abi_result_t` landing pads for traps `70..=76`, caller-pinned buffer guards), `generate_c_header`, `execute_tier0_export_call`, CLI `rul check/link/build --shared [--header] [-o]`, MCP `shared`/`header_path`, and Kani `kani_verify_rlfx_codec_and_abi_slice_bounds`.
+  - **`v1-1-worker-ffi-pthread-2` (Section 5c `RLFF` v2 `worker_safe=true` Worker FFI, `pthread`-Backed `TaskSpawn`/`TaskJoin` TLS & Multi-Threaded `Tier 0` FFI Bridge) — implemented**:
+    - Extended `FfiImport` with `import_flags: u16` (`FFI_IMPORT_WORKER_SAFE = 0x0001`) and canonical minimal-version `RLFF` v2 encoding (`minor = 1` only when required), split single-pass verifier FFI reachability into `has_main_only_ffi` / `has_worker_safe_ffi` (rejecting main-only worker FFI with `RUL-E064` while allowing `worker_safe=true` worker calls), lowered `TaskSpawn`/`TaskJoin` to POSIX `pthread_create`/`pthread_join` with hybrid `pthread` TLS + Rul guarded stacks whenever `export_meta` or `ffi_meta` is active (preserving zero-`libc` `SYS_clone` for pure non-FFI `ET_EXEC`), upgraded `Tier0FfiBridge` to an `AF_UNIX` multi-threaded per-worker `pthread` server, and added Kani `kani_verify_rlff_v2_codec_and_worker_safe_split`.
+  - **`v1-1-proof-window-record-slab-3` (Per-Function Proof Window `FuncProofBase`, Single-Pass `.rls` `const`/`record` Schema Lowerer & `stdlib/slab.rls`) — implemented**:
+    - Added `ProofRuleKind::FuncProofBase = 14`, `RUL-E093` (`DIAGNOSTIC_CODE_COUNT = 93`), per-function `(proof_base, window_len)` lookup resolution across the verifier, `Tier 0`, `x86_64` AOT, and `AArch64` AOT, auto-windowed linking scaling cleanly beyond `> 1,000` proofs (`<= 1,000,000`) while keeping `<= 255`-proof outputs bit-for-bit `v1.0`, forward-only single-pass `.rls` `const` and `record` byte-offset schema lowering with zero `.rl` format changes, loop-free `CAP_NONE` `stdlib/slab.rls` (`GenHandle` 64-bit generational slab allocator, embedded as `rul://stdlib/slab` across 10 MCP resources), and Kani `kani_verify_func_proof_base_resolution` (9 symbolic `#[kani::proof]` harnesses total).
+- **Exit Deliverable**: Bidirectional `x86_64` + `AArch64` `ET_DYN` `.so` shared libraries (`dlopen`/`dlsym` + generated C headers), concurrent `pthread`-TLS `SQLite3` WAL + OpenSSL `SHA-256` worker FFI parity (`Tier 0 == ET_EXEC == ET_DYN .so`), `> 1,000`-proof auto-windowed multi-module linking, deterministic `.rls` `const`/`record` lowering, `stdlib/slab.rls`, and 9 Kani bounded model-checking proofs.
+
 ### Binary Format Change Schedule
 
 All changes to the `.rl` container land by `v0.9`; `v1.0` only freezes it.
@@ -139,6 +149,7 @@ All changes to the `.rl` container land by `v0.9`; `v1.0` only freezes it.
 | `v0.8` | Task and channel opcodes; no layout change. |
 | `v0.9` | Foreign-function import table. |
 | `v1.0` | Format freeze. |
+| `v1.1` | Opt-in canonical `.rl` `minor = 1` extension (`RulHeader[52..56]` Section 5d `RLFX` v1 `export_meta`, Section 5c `RLFF` v2 `worker_safe` flags, and `ProofRuleKind::FuncProofBase = 14`); `v1.0` (`minor = 0`) remains 100% frozen and bit-for-bit compatible. |
 
 ---
 

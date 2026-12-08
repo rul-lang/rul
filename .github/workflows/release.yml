@@ -49,6 +49,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/x86_64-unknown-linux-musl/release:$PATH"
+          rul --version | grep -Fq "1.1.0"
+          rul-bench --version | grep -Fq "1.1.0"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
@@ -57,6 +59,22 @@ jobs:
           rul check
           rul build
           rul run
+          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rls"
+          cap NONE
+          c_export 0 func=0 sym="rul_smoke_add" params=i64,i64 ret=i64
+          proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+          proof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned
+          node $f0 = Func i64x1 a=0 b=0
+          node $a = LocalGet i64x1 a=0 b=0
+          node $b = LocalGet i64x1 a=1 b=0
+          node $s = Add i64x1 a=$a b=$b
+          node $e0 = End i64x1 a=$s b=1
+          output $f0
+          EOF
+          rul check --shared "$SMOKE_DIR/smoke_shared.rls"
+          rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.so" "$SMOKE_DIR/smoke_shared.rls"
+          test -f "$SMOKE_DIR/libsmoke_shared.so" && test -f "$SMOKE_DIR/smoke_shared.h"
+          grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
 
       - name: Smoke-test static release rul-mcp cold-start & .rl handoff (x86_64)
         run: |
@@ -85,9 +103,11 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
+          grep -Fq '"version":"1.1.0"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
@@ -156,6 +176,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/aarch64-unknown-linux-musl/release:$PATH"
+          rul --version | grep -Fq "1.1.0"
+          rul-bench --version | grep -Fq "1.1.0"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
@@ -164,6 +186,22 @@ jobs:
           rul check
           rul build
           rul run
+          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rls"
+          cap NONE
+          c_export 0 func=0 sym="rul_smoke_add" params=i64,i64 ret=i64
+          proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+          proof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned
+          node $f0 = Func i64x1 a=0 b=0
+          node $a = LocalGet i64x1 a=0 b=0
+          node $b = LocalGet i64x1 a=1 b=0
+          node $s = Add i64x1 a=$a b=$b
+          node $e0 = End i64x1 a=$s b=1
+          output $f0
+          EOF
+          rul check --shared "$SMOKE_DIR/smoke_shared.rls"
+          rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.so" "$SMOKE_DIR/smoke_shared.rls"
+          test -f "$SMOKE_DIR/libsmoke_shared.so" && test -f "$SMOKE_DIR/smoke_shared.h"
+          grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
 
       - name: Smoke-test static release rul-mcp cold-start & .rl handoff (AArch64)
         run: |
@@ -192,9 +230,11 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
+          grep -Fq '"version":"1.1.0"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"

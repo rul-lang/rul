@@ -2187,6 +2187,11 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(release_yml.contains("rul-linux-aarch64.tar.gz"));
     assert!(release_yml.contains(".sha256"));
     assert!(release_yml.contains("gh release"));
+    assert!(release_yml.contains(r#"rul --version | grep -Fq "1.1.0""#));
+    assert!(release_yml.contains(r#"rul-bench --version | grep -Fq "1.1.0""#));
+    assert!(release_yml.contains("rul build --shared --header"));
+    assert!(release_yml.contains("rul://stdlib/slab"));
+    assert!(release_yml.contains(r#""version":"1.1.0""#));
     for line in release_yml.lines() {
         let trimmed = line.trim();
         if let Some(after_uses) = trimmed.strip_prefix("uses:") {
@@ -2208,34 +2213,54 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(install_sh.contains("rul-linux-x86_64.tar.gz"));
     assert!(install_sh.contains("rul-linux-aarch64.tar.gz"));
     assert!(install_sh.contains("aarch64") && install_sh.contains("arm64"));
-    assert!(install_sh.contains("RUL_VERSION"));
+    assert!(install_sh.contains("RUL_VERSION=v1.1.0"));
     assert!(install_sh.contains("sha256sum"));
 
     // 5. Repo metadata (`ROADMAP.md`, `CHANGELOG.md`, `CITATION.cff`, `README.md`, `Cargo.toml`)
     let roadmap = fs::read_to_string(repo_root().join("ROADMAP.md"))
         .map_err(|e| format!("read ROADMAP.md: {e}"))?;
     assert!(roadmap.contains("Milestone 6") && roadmap.contains("v1-0-conformance-freeze-rc1-4"));
+    assert!(
+        roadmap.contains("Milestone 7")
+            && roadmap.contains("v1-1-rlfx-shared-lib-1")
+            && roadmap.contains("v1-1-worker-ffi-pthread-2")
+            && roadmap.contains("v1-1-proof-window-record-slab-3")
+    );
 
     let changelog = fs::read_to_string(repo_root().join("CHANGELOG.md"))
         .map_err(|e| format!("read CHANGELOG.md: {e}"))?;
-    assert!(changelog.contains("## [1.0.0] — 2026-12-06"));
+    assert!(
+        changelog.contains("## [1.0.0] — 2026-12-06")
+            && changelog.contains("## [1.1.0] — 2026-12-08")
+            && !changelog.contains("## [Unreleased — 1.1.0]")
+    );
 
     let citation = fs::read_to_string(repo_root().join("CITATION.cff"))
         .map_err(|e| format!("read CITATION.cff: {e}"))?;
-    assert!(citation.contains("version: \"1.0.0\""));
-    assert!(citation.contains("date-released: \"2026-12-06\""));
+    assert!(citation.contains("version: \"1.1.0\""));
+    assert!(citation.contains("date-released: \"2026-12-08\""));
     assert!(citation.contains("AArch64"));
 
     let readme = fs::read_to_string(repo_root().join("README.md"))
         .map_err(|e| format!("read README.md: {e}"))?;
     assert!(readme.contains("docs/rul_spec_v1.md"));
     assert!(readme.contains("AArch64"));
+    assert!(readme.contains("Milestone 7"));
+    assert!(readme.contains("v1.1 Complete"));
 
     let cargo_toml = fs::read_to_string(repo_root().join("Cargo.toml"))
         .map_err(|e| format!("read Cargo.toml: {e}"))?;
     assert!(
-        cargo_toml.contains("version = \"0.9.0\"") || cargo_toml.contains("version = \"1.0.0"),
-        "Cargo.toml must have expected release track version"
+        cargo_toml.contains("version = \"1.1.0\""),
+        "Cargo.toml must report release version 1.1.0"
+    );
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
+
+    let cargo_lock = fs::read_to_string(repo_root().join("Cargo.lock"))
+        .map_err(|e| format!("read Cargo.lock: {e}"))?;
+    assert!(
+        cargo_lock.contains("version = \"1.1.0\""),
+        "Cargo.lock must report release version 1.1.0"
     );
 
     Ok(())
