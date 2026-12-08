@@ -15,14 +15,15 @@
 //!   concrete loop bounds so all 5 proofs complete in well under 3 minutes on CI.
 
 use crate::bytecode::{
-    validate_c_abi_slice_bounds_and_non_overlap, ArenaDescriptor, CAbiSliceCheck, ElemType,
-    FfiBufMode, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RulFormatError,
-    RulProgram, TokenMode, TokenOp, TypeLane, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
-    CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, MAX_CONST_DATA_BYTES,
-    MAX_C_EXPORT_ARITY, MAX_EXPORT_META_BYTES, MAX_FFI_META_BYTES, MAX_LINK_META_BYTES,
-    MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS, RL_HEADER_SIZE, RL_MAGIC, RL_MAGIC_V1_1,
-    RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS, RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP,
-    RUL_ABI_OK,
+    decode_rlfx_header, decode_rlfx_record, encode_rlfx_single_record_stack,
+    is_valid_c_export_sym_bytes, validate_c_abi_slice_bounds_and_non_overlap, ArenaDescriptor,
+    CAbiSliceCheck, ElemType, ExportParamKind, FfiBufMode, NodeFrame, Opcode, ProofEntry,
+    ProofRuleKind, RegionRole, RulFormatError, RulProgram, TokenMode, TokenOp, TypeLane, CAP_CLOCK,
+    CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK,
+    MAX_CONST_DATA_BYTES, MAX_C_EXPORTS, MAX_C_EXPORT_ARITY, MAX_EXPORT_META_BYTES,
+    MAX_FFI_META_BYTES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
+    RL_HEADER_SIZE, RL_MAGIC, RL_MAGIC_V1_1, RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS,
+    RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP, RUL_ABI_OK,
 };
 use crate::engine::{check_region_slice_bounds, validate_ffi_buf_slice_bounds};
 use crate::verifier::{
@@ -1304,8 +1305,10 @@ fn proof_slice_and_ffi_buf_bounds_arithmetic_soundness() {
     );
 }
 
-/// Theorem 6 (`v1.1`): Section 5d (`RLFX` v1) zero-allocation wire header/record decoder
-/// panic/overflow freedom and canonical roundtrip, plus `validate_c_abi_slice_bounds_and_non_overlap` soundness.
+/// Theorem 6 (`v1.1`): Section 5d (`RLFX` v1) zero-allocation header/record decoding and
+/// canonical single-record stack roundtrip, plus `validate_c_abi_slice_bounds_and_non_overlap`
+/// soundness (cross-checked against `ExportMetadata::from_bytes` <-> `to_bytes` under
+/// `#[cfg(not(kani))]`).
 pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
     rlfx_buf: &[u8],
     rlfx_len: usize,
@@ -1319,63 +1322,73 @@ pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
         return Err("rlfx slice extraction failed");
     };
 
-    if let Ok(export_count) = crate::bytecode::decode_rlfx_header(slice) {
+    // Zero-allocation stack verification of the production RLFX v1 header and record validators
+    // (`decode_rlfx_header`, `decode_rlfx_record`, `encode_rlfx_single_record_stack`).
+    if let Ok(export_count) = decode_rlfx_header(slice) {
         if rlfx_len == 0 {
             if export_count != 0 {
                 return Err("empty slice decoded non-zero export_count");
             }
         } else {
-            if export_count == 0 || export_count > crate::bytecode::MAX_C_EXPORTS {
-                return Err("non-empty RLFX header decoded out-of-range export_count");
+            if export_count == 0 || export_count > MAX_C_EXPORTS {
+                return Err("non-empty RLFX slice decoded out-of-range export_count");
             }
-            if export_count == 1 {
-                if let Ok(rec) = crate::bytecode::decode_rlfx_record(slice, 12) {
-                    if rec.next_offset == slice.len() {
-                        if usize::from(rec.c_arity) > MAX_C_EXPORT_ARITY {
-                            return Err("decoded export c_arity exceeds 6");
-                        }
-                        if !crate::bytecode::is_valid_c_export_sym_bytes(rec.sym_bytes) {
-                            return Err("decoded export accepted invalid C identifier");
-                        }
-                        let mut seen_slots = 0u64;
-                        for (idx, (&p, &slot)) in
-                            rec.params.iter().zip(rec.bound_slots.iter()).enumerate()
-                        {
-                            if idx < usize::from(rec.c_arity) && p.is_buffer() {
-                                if usize::from(slot) >= MAX_REGION_SLOTS {
-                                    return Err("decoded buffer slot >= 64");
-                                }
-                                let bit = 1u64 << slot;
-                                if (seen_slots & bit) != 0 {
-                                    return Err("decoded export contains duplicate buffer slot");
-                                }
-                                seen_slots |= bit;
-                            } else if slot != 0 {
-                                return Err("decoded non-zero bound_slot on scalar/unused slot");
+            if rlfx_len < 12usize.saturating_add(export_count.saturating_mul(19)) {
+                return Err("decode_rlfx_header admitted slice shorter than 12 + count * 19");
+            }
+            if let Ok(rec) = decode_rlfx_record(slice, 12) {
+                if usize::from(rec.c_arity) > MAX_C_EXPORT_ARITY {
+                    return Err("decoded export c_arity exceeds 6");
+                }
+                if !is_valid_c_export_sym_bytes(rec.sym_bytes) {
+                    return Err("decoded export symbol failed ASCII identifier check");
+                }
+                let mut seen_slots = 0u64;
+                for (idx, (&p, &slot)) in rec.params.iter().zip(rec.bound_slots.iter()).enumerate()
+                {
+                    if idx < usize::from(rec.c_arity) {
+                        if p.is_buffer() {
+                            if usize::from(slot) >= MAX_REGION_SLOTS {
+                                return Err("decoded buffer slot >= 64");
                             }
-                        }
-                        let mut stack_out = [0u8; 158];
-                        let Some(enc_len) =
-                            crate::bytecode::encode_rlfx_single_record_stack(&rec, &mut stack_out)
-                        else {
-                            return Err("canonical single-export RLFX record failed stack encode");
-                        };
-                        if enc_len != slice.len() {
-                            return Err("RLFX single-record stack roundtrip length mismatch");
-                        }
-                        let mut k = 0usize;
-                        while k < enc_len {
-                            if stack_out.get(k) != slice.get(k) {
-                                return Err("RLFX single-record stack roundtrip byte mismatch");
+                            let bit = 1u64 << slot;
+                            if (seen_slots & bit) != 0 {
+                                return Err("decoded export contains duplicate buffer slot");
                             }
-                            k += 1;
+                            seen_slots |= bit;
+                        } else if slot != 0 {
+                            return Err("decoded non-zero bound_slot on scalar slot");
                         }
+                    } else if p != ExportParamKind::I64 || slot != 0 {
+                        return Err("decoded non-canonical unused param or bound_slot");
+                    }
+                }
+                if rec.next_offset != 30usize.saturating_add(rec.sym_bytes.len())
+                    || rec.next_offset > rlfx_len
+                {
+                    return Err("decoded RLFX record next_offset out of bounds");
+                }
+                if export_count == 1 && rec.next_offset == rlfx_len {
+                    let mut stack_out = [0u8; 158];
+                    let Some(written) = encode_rlfx_single_record_stack(&rec, &mut stack_out)
+                    else {
+                        return Err("canonical single-record stack encode failed");
+                    };
+                    if written != rlfx_len {
+                        return Err("single-record stack encode length mismatch");
+                    }
+                    let Some(encoded_slice) = stack_out.get(0..written) else {
+                        return Err("single-record stack slice extraction failed");
+                    };
+                    if encoded_slice != slice {
+                        return Err("single-record stack roundtrip byte mismatch");
                     }
                 }
             }
         }
     }
 
+    // Cross-check heap-allocating `ExportMetadata::from_bytes` <-> `to_bytes` under `cargo test`.
     #[cfg(not(kani))]
     if let Ok(meta) = ExportMetadata::from_bytes(slice) {
         if rlfx_len == 0 {
@@ -1385,6 +1398,30 @@ pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
         } else {
             if meta.exports.is_empty() {
                 return Err("non-empty RLFX slice decoded zero exports");
+            }
+            if decode_rlfx_header(slice) != Ok(meta.exports.len()) {
+                return Err("decode_rlfx_header disagreed with ExportMetadata::from_bytes");
+            }
+            for exp in &meta.exports {
+                if usize::from(exp.c_arity) > MAX_C_EXPORT_ARITY {
+                    return Err("decoded export c_arity exceeds 6");
+                }
+                let mut seen_slots = 0u64;
+                for (idx, (&p, &slot)) in exp.params.iter().zip(exp.bound_slots.iter()).enumerate()
+                {
+                    if idx < usize::from(exp.c_arity) && p.is_buffer() {
+                        if usize::from(slot) >= MAX_REGION_SLOTS {
+                            return Err("decoded buffer slot >= 64");
+                        }
+                        let bit = 1u64 << slot;
+                        if (seen_slots & bit) != 0 {
+                            return Err("decoded export contains duplicate buffer slot");
+                        }
+                        seen_slots |= bit;
+                    } else if slot != 0 {
+                        return Err("decoded non-zero bound_slot on scalar/unused slot");
+                    }
+                }
             }
             let Ok(reencoded) = meta.to_bytes() else {
                 return Err("canonical ExportMetadata failed to re-encode");
@@ -1414,10 +1451,14 @@ pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
                         return Err("ABI validator accepted overflowing [ptr, ptr + byte_len)");
                     }
                 }
-                if (s.byte_len % s.elem_bytes) != 0 {
+                let (aligned, elem_len) = if s.elem_bytes == 8 {
+                    ((s.byte_len & 7) == 0, s.byte_len >> 3)
+                } else {
+                    (true, s.byte_len)
+                };
+                if !aligned {
                     return Err("ABI validator accepted unaligned byte_len");
                 }
-                let elem_len = s.byte_len / s.elem_bytes;
                 if elem_len < s.min_len || elem_len > s.max_len {
                     return Err("ABI validator accepted out-of-range elem_len");
                 }
@@ -1460,9 +1501,10 @@ fn proof_capability_mask_sandboxing_fail_closed() {
 #[kani::solver(cadical)]
 #[kani::unwind(36)]
 fn kani_verify_rlfx_codec_and_abi_slice_bounds() {
-    // 32 bytes covers empty, truncated headers/records, and full 1-export `RLFX` v1 payloads
-    // (`12`-byte header + `18`-byte record + `1..=2`-byte symbol name) with zero dynamic heap
-    // allocations (`Vec`/`String`/`BTreeSet`) inside CBMC and `unwind(36) > 32 + 1`.
+    // 32 bytes covers empty, truncated headers/records, trailing-byte payloads, and full
+    // 1-export `RLFX` v1 payloads (`12`-byte header + `18`-byte record + `1..=2`-byte symbol
+    // name), with `unwind(36)` strictly above the maximum byte-slice comparison trip count
+    // (`32 + 1 = 33`).
     let rlfx_buf: [u8; 32] = kani::any();
     let rlfx_len: usize = kani::any();
     kani::assume(rlfx_len <= 32);
@@ -1856,6 +1898,142 @@ mod tests {
             let s1 = mk_slice(&mut rng);
             prop_rlfx_codec_and_abi_slice_bounds(&buf, rlen, s0, s1)?;
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_v11_rlfx_zero_alloc_helpers_and_dup_scan_threshold() -> Result<(), &'static str> {
+        use crate::bytecode::{
+            is_valid_c_export_sym_name, ExportRetKind, ExportSymbol, MAX_C_EXPORT_SYM_LEN,
+        };
+
+        // 1. Raw-byte ASCII C identifier validation without UTF-8 decoding.
+        assert!(!is_valid_c_export_sym_bytes(b""));
+        assert!(!is_valid_c_export_sym_bytes(b"0abc"));
+        assert!(!is_valid_c_export_sym_bytes(&[0xFF, b'a']));
+        assert!(!is_valid_c_export_sym_bytes(b"foo-bar"));
+        assert!(!is_valid_c_export_sym_bytes(
+            &[b'a'; MAX_C_EXPORT_SYM_LEN + 1]
+        ));
+        assert!(is_valid_c_export_sym_bytes(b"a"));
+        assert!(is_valid_c_export_sym_bytes(b"_0"));
+        assert!(is_valid_c_export_sym_bytes(&[b'Z'; MAX_C_EXPORT_SYM_LEN]));
+        assert!(is_valid_c_export_sym_name("rul_fn_42"));
+        assert!(!is_valid_c_export_sym_name("9bad"));
+
+        // 2. Exact 31-byte (1-byte sym) and 32-byte (2-byte sym) stack roundtrip matching
+        // `kani_verify_rlfx_codec_and_abi_slice_bounds`'s `[u8; 32]` symbolic domain.
+        for sym in ["f", "_9"] {
+            let meta = ExportMetadata {
+                exports: vec![ExportSymbol {
+                    func_id: 3,
+                    sym: sym.to_owned(),
+                    c_arity: 2,
+                    ret: ExportRetKind::F64,
+                    params: [
+                        ExportParamKind::CallerBufRo,
+                        ExportParamKind::I64,
+                        ExportParamKind::I64,
+                        ExportParamKind::I64,
+                        ExportParamKind::I64,
+                        ExportParamKind::I64,
+                    ],
+                    bound_slots: [7, 0, 0, 0, 0, 0],
+                }],
+            };
+            let wire = meta.to_bytes().map_err(|_e| "encode short RLFX failed")?;
+            assert_eq!(wire.len(), 30 + sym.len());
+            assert_eq!(decode_rlfx_header(&wire), Ok(1));
+            let rec = decode_rlfx_record(&wire, 12).map_err(|_e| "decode_rlfx_record failed")?;
+            assert_eq!(rec.sym_bytes, sym.as_bytes());
+            assert_eq!(rec.next_offset, wire.len());
+            let mut stack_buf = [0u8; 158];
+            let written = encode_rlfx_single_record_stack(&rec, &mut stack_buf)
+                .ok_or("encode_rlfx_single_record_stack returned None")?;
+            assert_eq!(written, wire.len());
+            assert_eq!(stack_buf.get(0..written), Some(wire.as_slice()));
+            let dummy = CAbiSliceCheck {
+                desc_is_null: false,
+                ptr: 0x1000,
+                byte_len: 8,
+                elem_bytes: 8,
+                min_len: 1,
+                max_len: 4,
+            };
+            prop_rlfx_codec_and_abi_slice_bounds(&wire, wire.len(), dummy, dummy)?;
+        }
+
+        // 3. Linear duplicate scan (`<= 8` exports) vs `BTreeSet` duplicate check (`> 8` exports)
+        // in both `ExportMetadata::to_bytes` and `ExportMetadata::from_bytes`.
+        let make_exports = |count: usize, dup_last_to_first: bool| -> ExportMetadata {
+            let mut exports = Vec::with_capacity(count);
+            for i in 0..count {
+                let sym = if dup_last_to_first && i + 1 == count {
+                    "sym_0".to_owned()
+                } else {
+                    format!("sym_{i}")
+                };
+                exports.push(ExportSymbol {
+                    func_id: u16::try_from(i).unwrap_or(0),
+                    sym,
+                    c_arity: 0,
+                    ret: ExportRetKind::Void,
+                    params: [ExportParamKind::I64; MAX_C_EXPORT_ARITY],
+                    bound_slots: [0; MAX_C_EXPORT_ARITY],
+                });
+            }
+            ExportMetadata { exports }
+        };
+
+        for count in [2usize, 8, 9, 12] {
+            let unique_meta = make_exports(count, false);
+            let encoded = unique_meta
+                .to_bytes()
+                .map_err(|_e| "unique ExportMetadata to_bytes failed")?;
+            assert_eq!(decode_rlfx_header(&encoded), Ok(count));
+            let decoded = ExportMetadata::from_bytes(&encoded)
+                .map_err(|_e| "unique ExportMetadata from_bytes failed")?;
+            assert_eq!(decoded, unique_meta);
+
+            // Duplicate symbol must be rejected by `to_bytes`.
+            let dup_meta = make_exports(count, true);
+            assert!(matches!(
+                dup_meta.to_bytes(),
+                Err(RulFormatError::InvalidExportMetadata(_))
+            ));
+
+            // Craft raw wire buffer with last record's symbol mutated to match `sym_0`
+            // (preserving exact length when `count <= 10`, or building directly for any count).
+            if count <= 10 {
+                let mut mutated = encoded.clone();
+                // Last entry's symbol is "sym_<count-1>" (5 bytes, same length as "sym_0").
+                let tail_start = mutated.len().saturating_sub(5);
+                if let Some(tail) = mutated.get_mut(tail_start..) {
+                    tail.copy_from_slice(b"sym_0");
+                }
+                assert!(matches!(
+                    ExportMetadata::from_bytes(&mutated),
+                    Err(RulFormatError::InvalidExportMetadata(_))
+                ));
+            }
+        }
+
+        // Non-UTF8 raw byte inside symbol name must be rejected by `decode_rlfx_record` & `from_bytes`.
+        let mut bad_sym = make_exports(1, false)
+            .to_bytes()
+            .map_err(|_e| "encode 1-export RLFX failed")?;
+        if let Some(last) = bad_sym.last_mut() {
+            *last = 0xFF;
+        }
+        assert!(matches!(
+            decode_rlfx_record(&bad_sym, 12),
+            Err(RulFormatError::InvalidExportMetadata(_))
+        ));
+        assert!(matches!(
+            ExportMetadata::from_bytes(&bad_sym),
+            Err(RulFormatError::InvalidExportMetadata(_))
+        ));
 
         Ok(())
     }
