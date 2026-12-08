@@ -87,7 +87,7 @@ COMMANDS:
                           Run the single-pass O(N) static verifier (defaults to src/main.rls)
     link [--json] <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
                           Verify and link modular .rl/.rls files into a single verified .rl executable
-    build [--target x86_64|aarch64] [file]
+    build [--target x86_64|aarch64|aarch64-macos] [file]
                         Pack .rls -> build/*.rl and compile standalone Linux ELF64 binary (defaults to host CPU)
     run [--tier0 | --diff-ro] [file] [-- <args...>]
                         Verify and execute (.rl/.rls); defaults to dual Tier 0 == AOT for pure compute or single native AOT for OS I/O
@@ -769,7 +769,8 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
         };
         if arg == "--target" {
             let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
-                "missing value after `--target` (expected `x86_64` or `aarch64`)".to_owned()
+                "missing value after `--target` (expected `x86_64`, `aarch64`, or `aarch64-macos`)"
+                    .to_owned()
             })?;
             target = AotTarget::parse(val)?;
             i += 2;
@@ -804,14 +805,14 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
             i += 1;
         } else if arg.starts_with('-') {
             return Err(format!(
-                "unknown flag `{arg}` for `rul build` (supported: `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64`)"
+                "unknown flag `{arg}` for `rul build` (supported: `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64|aarch64-macos`)"
             ));
         } else if file_arg.is_none() {
             file_arg = Some(arg);
             i += 1;
         } else {
             return Err(format!(
-                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--shared] [--header <path.h>] [-o <out>] [--target x86_64|aarch64] [file]`)"
+                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--shared] [--header <path.h>] [-o <out>] [--target x86_64|aarch64|aarch64-macos] [file]`)"
             ));
         }
     }
@@ -875,7 +876,8 @@ fn build_shared_library_for_target(
             .to_str()
             .ok_or_else(|| "invalid UTF-8 output path".to_owned())?;
         let _ = save_rl_file(rl_str, &prog).map_err(|e| e.to_string())?;
-        (rl_path, build_dir.join(format!("lib{stem}.so")))
+        let ext = target.shared_lib_extension();
+        (rl_path, build_dir.join(format!("lib{stem}.{ext}")))
     };
 
     let aot_rep =
@@ -898,8 +900,13 @@ fn build_shared_library_for_target(
 
     let total_us = t0.elapsed().as_secs_f64() * 1e6;
     let export_count = prog.decode_export_meta().map_or(0, |m| m.exports.len());
+    let fmt_label = if aot_rep.target.is_macho() {
+        "Mach-O 64 MH_DYLIB"
+    } else {
+        "ELF64 ET_DYN"
+    };
     println!(
-        "[RUL BUILD SHARED OK] {} -> {} ({} B ELF64 ET_DYN {}, Exports={export_count}, SIMD={}, AVX2={}){header_note} | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+        "[RUL BUILD SHARED OK] {} -> {} ({} B {fmt_label} {}, Exports={export_count}, SIMD={}, AVX2={}){header_note} | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
         entry.display(),
         so_out.display(),
         aot_rep.elf_bytes,
@@ -957,10 +964,15 @@ fn build_program_for_target_with_out(
     let aot_rep =
         compile_rl_to_executable_for_target(&prog, &exe_out, target).map_err(|e| e.to_string())?;
     let total_us = t0.elapsed().as_secs_f64() * 1e6;
+    let fmt_label = if aot_rep.target.is_macho() {
+        "Mach-O 64"
+    } else {
+        "ELF64"
+    };
 
     if status_to_stderr {
         eprintln!(
-            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B ELF64 {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B {fmt_label} {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
             entry.display(),
             rl_out.display(),
             exe_out.display(),
@@ -974,7 +986,7 @@ fn build_program_for_target_with_out(
         );
     } else {
         println!(
-            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B ELF64 {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B {fmt_label} {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
             entry.display(),
             rl_out.display(),
             exe_out.display(),

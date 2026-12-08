@@ -858,13 +858,18 @@ fn test_v09_sqlite_http_service_tier0_vs_aot_vs_rust() -> Result<(), String> {
     let tmp = TempDirGuard::new("ac1_triple")?;
     let prog = link_sqlite_service()?;
 
-    // 1. Compile Rul ELF64 AOT binary and check <= 64 KiB
+    // 1. Compile Rul native AOT binary and check size ceiling (64 KiB Linux ELF64, 128 KiB macOS 16 KiB-aligned Mach-O 64)
     let aot_exe = tmp.path().join("sqlite_service_aot");
     let rep = compile_rl_to_executable(&prog, &aot_exe)
-        .map_err(|e| format!("compile sqlite_service ELF64: {e}"))?;
+        .map_err(|e| format!("compile sqlite_service AOT: {e}"))?;
+    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+        131_072
+    } else {
+        65_536
+    };
     assert!(
-        rep.elf_bytes <= 65_536,
-        "sqlite_service ELF64 size {} B exceeds 65,536 B (64 KiB)",
+        rep.elf_bytes <= max_bin_bytes,
+        "sqlite_service binary size {} B exceeds {max_bin_bytes} B",
         rep.elf_bytes
     );
 
@@ -1256,6 +1261,7 @@ sys.stdout.buffer.write(term_resp)
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
     let raw = fs::read_to_string(format!("/proc/{pid}/stat"))
         .map_err(|e| format!("read /proc/{pid}/stat: {e}"))?;
@@ -1278,6 +1284,57 @@ fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
         .parse()
         .map_err(|e| format!("parse stime: {e}"))?;
     Ok(utime.saturating_add(stime))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
+    let out = Command::new("ps")
+        .args(["-o", "cputime=", "-p", &pid.to_string()])
+        .output()
+        .map_err(|e| format!("invoke ps cputime for pid {pid}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ps cputime failed for pid {pid}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    // Parse BSD/macOS `[HH:]MM:SS[.cc]` into centiseconds (100 ticks/s, matching Linux USER_HZ=100).
+    let parts: Vec<&str> = text.split(':').collect();
+    let (hours, mins, sec_frac): (u64, u64, &str) = match parts.as_slice() {
+        [m, s] => (
+            0,
+            m.parse::<u64>()
+                .map_err(|e| format!("parse ps minutes ({text}): {e}"))?,
+            s,
+        ),
+        [h, m, s] => (
+            h.parse::<u64>()
+                .map_err(|e| format!("parse ps hours ({text}): {e}"))?,
+            m.parse::<u64>()
+                .map_err(|e| format!("parse ps minutes ({text}): {e}"))?,
+            s,
+        ),
+        _ => return Err(format!("malformed ps cputime output: {text:?}")),
+    };
+    let (secs_str, frac_str) = sec_frac.split_once('.').unwrap_or((sec_frac, "0"));
+    let secs = secs_str
+        .parse::<u64>()
+        .map_err(|e| format!("parse ps seconds ({text}): {e}"))?;
+    let mut cs: u64 = 0;
+    let mut weight: u64 = 10;
+    for ch in frac_str.bytes().take(2) {
+        if ch.is_ascii_digit() {
+            cs = cs.saturating_add(u64::from(ch - b'0').saturating_mul(weight));
+            weight /= 10;
+        }
+    }
+    Ok(hours
+        .saturating_mul(3600)
+        .saturating_add(mins.saturating_mul(60))
+        .saturating_add(secs)
+        .saturating_mul(100)
+        .saturating_add(cs))
 }
 
 /// Regression test proving zero epoll busy-spin when a client stops reading:
@@ -2220,10 +2277,15 @@ fn test_v09_linear_verify_link_codegen() -> Result<(), String> {
     println!("  link_modules  : {rl:.2}x ({l_60k} ns / {l_6k} ns)");
     println!("  AOT codegen   : {rc:.2}x ({c_60k} ns / {c_6k} ns)");
 
+    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+        131_072
+    } else {
+        65_536
+    };
     let mut failures = Vec::new();
-    if svc_elf_bytes > 65_536 {
+    if svc_elf_bytes > max_bin_bytes {
         failures.push(format!(
-            "sqlite_service dynamic ELF64 {svc_elf_bytes} B > 65,536 B (64 KiB)"
+            "sqlite_service dynamic binary {svc_elf_bytes} B > {max_bin_bytes} B"
         ));
     }
     if svc_best_cg >= 1_000_000 {

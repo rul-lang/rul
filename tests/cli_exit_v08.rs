@@ -136,9 +136,14 @@ fn test_v08_cli_link_build_and_run_http_kv_server() -> Result<(), String> {
     let elf_size = fs::metadata(&built_elf)
         .map_err(|e| format!("stat {}: {e}", built_elf.display()))?
         .len();
+    let max_bin_bytes: u64 = if cfg!(target_os = "macos") {
+        131_072
+    } else {
+        65_536
+    };
     assert!(
-        elf_size <= 65_536,
-        "rul build ELF64 size {elf_size} B exceeds 65,536 B (64 KiB)"
+        elf_size <= max_bin_bytes,
+        "rul build binary size {elf_size} B exceeds {max_bin_bytes} B"
     );
 
     // 3. `rul run http_kv.rl -- 0 4` -> wait for `READY <P>\n`, run HTTP KV flow + `POST /shutdown`

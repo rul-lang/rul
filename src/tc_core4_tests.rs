@@ -1717,17 +1717,19 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
         "Tier 0 != AOT at deepest valid spilled recursion"
     );
 
+    let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
+    let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
     let lim_ok = Command::new("bash")
         .arg("-c")
-        .arg("ulimit -s 64 && exec \"$1\"")
+        .arg(&ulimit_cmd)
         .arg("_")
         .arg(&exe_ok)
         .output()
-        .map_err(|e| format!("ulimit -s 64 ok exec: {e}"))?;
+        .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
     let _ = fs::remove_file(&exe_ok);
     assert!(
         lim_ok.status.success(),
-        "expected success under ulimit -s 64, got status={:?}",
+        "expected success under ulimit -s {ulimit_s_kb}, got status={:?}",
         lim_ok.status
     );
     let lim_ok_val = i64::from_le_bytes(
@@ -1735,7 +1737,7 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
             .stdout
             .as_slice()
             .try_into()
-            .map_err(|_e| "expected 8 bytes under ulimit -s 64".to_owned())?,
+            .map_err(|_e| format!("expected 8 bytes under ulimit -s {ulimit_s_kb}"))?,
     );
     assert_eq!(lim_ok_val, expected_val);
 
@@ -1759,16 +1761,16 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
 
     let lim_over = Command::new("bash")
         .arg("-c")
-        .arg("ulimit -s 64 && exec \"$1\"")
+        .arg(&ulimit_cmd)
         .arg("_")
         .arg(&exe_over)
         .output()
-        .map_err(|e| format!("ulimit -s 64 over exec: {e}"))?;
+        .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
     let _ = fs::remove_file(&exe_over);
     assert_eq!(
         lim_over.status.code(),
         Some(AOT_EXIT_STACK_OVERFLOW),
-        "expected exit code 75 (never a signal) under ulimit -s 64, got {:?}",
+        "expected exit code 75 (never a signal) under ulimit -s {ulimit_s_kb}, got {:?}",
         lim_over.status
     );
     assert!(

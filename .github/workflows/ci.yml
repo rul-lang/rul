@@ -91,3 +91,38 @@ jobs:
 
       - name: Build release binaries on AArch64
         run: cargo build --release --bins
+
+  verify-macos-arm64:
+    name: Native Apple Silicon macOS Format, Clippy, Mach-O 64 & kqueue Test Suite
+    runs-on: macos-14
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy with warnings denied
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Ensure OpenSSL 3 (libcrypto.3.dylib) is installed for FFI tests
+        run: |
+          if [ ! -f /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib ]; then
+            brew install openssl@3
+          fi
+
+      - name: Run full native macOS ARM64 test suite (Mach-O 64, codesign, kqueue, dylib & SQLite3 FFI)
+        run: cargo test --all-targets -- --test-threads=2
+
+      - name: Build release binaries on macOS ARM64
+        run: cargo build --release --bins
+
+      - name: Run 50,000-iteration 3-target adversarial & differential fuzzing suite
+        run: ./target/release/rul-bench --fuzz --iterations 50000 --seed 1381321777

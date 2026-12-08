@@ -41,20 +41,28 @@ pub(crate) const ELF_PHDR_SIZE: usize = 56;
 /// Offset where machine code entry `_start` begins for a 1-PHDR static binary (`64 + 56 = 120`).
 pub(crate) const ELF_CODE_OFFSET: usize = ELF_EHDR_SIZE + ELF_PHDR_SIZE;
 
-/// Target architecture/OS ABI for standalone native `ELF64` AOT compilation.
+/// Target architecture/OS ABI for standalone native AOT compilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AotTarget {
-    /// Linux `x86_64` (`EM_X86_64 = 62`) with AVX2 `YMM` + SSE2 `XMM` codegen.
+    /// Linux `x86_64` (`EM_X86_64 = 62`) `ELF64` with AVX2 `YMM` + SSE2 `XMM` codegen.
     X86_64Linux,
-    /// Linux `AArch64` (`EM_AARCH64 = 183`) with 128-bit `NEON` `v*.2d` + scalar `d` codegen.
+    /// Linux `AArch64` (`EM_AARCH64 = 183`) `ELF64` with 128-bit `NEON` `v*.2d` + scalar `d` codegen.
     AArch64Linux,
+    /// Apple Silicon macOS `AArch64` (`CPU_TYPE_ARM64 = 0x0100_000C`) `Mach-O 64` (`MH_EXECUTE` /
+    /// `MH_DYLIB`) with 128-bit `NEON` codegen, `libSystem.B.dylib`, `kqueue`/`kevent64`, and
+    /// embedded ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
+    AArch64Macos,
 }
 
 impl AotTarget {
-    /// Returns the native AOT target matching the host compilation architecture.
+    /// Returns the native AOT target matching the host compilation OS and CPU architecture.
     #[must_use]
     pub const fn host() -> Self {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            Self::AArch64Macos
+        }
+        #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
         {
             Self::AArch64Linux
         }
@@ -64,37 +72,66 @@ impl AotTarget {
         }
     }
 
-    /// Parses a CLI/MCP target name (`x86_64`, `amd64`, `aarch64`, `arm64`, case-insensitive).
+    /// Parses a CLI/MCP target name (`x86_64`/`amd64`/`x86_64-linux`, `aarch64`/`arm64`/`aarch64-linux`,
+    /// or `aarch64-macos`/`arm64-macos`/`aarch64-apple-darwin`/`macos-arm64`, case-insensitive).
     ///
     /// # Errors
     /// Returns a human-readable diagnostic when `raw` does not name a supported target.
     pub fn parse(raw: &str) -> Result<Self, String> {
-        if raw.eq_ignore_ascii_case("x86_64") || raw.eq_ignore_ascii_case("amd64") {
+        if raw.eq_ignore_ascii_case("x86_64")
+            || raw.eq_ignore_ascii_case("amd64")
+            || raw.eq_ignore_ascii_case("x86_64-linux")
+        {
             Ok(Self::X86_64Linux)
-        } else if raw.eq_ignore_ascii_case("aarch64") || raw.eq_ignore_ascii_case("arm64") {
+        } else if raw.eq_ignore_ascii_case("aarch64")
+            || raw.eq_ignore_ascii_case("arm64")
+            || raw.eq_ignore_ascii_case("aarch64-linux")
+        {
             Ok(Self::AArch64Linux)
+        } else if raw.eq_ignore_ascii_case("aarch64-macos")
+            || raw.eq_ignore_ascii_case("arm64-macos")
+            || raw.eq_ignore_ascii_case("aarch64-apple-darwin")
+            || raw.eq_ignore_ascii_case("macos-arm64")
+        {
+            Ok(Self::AArch64Macos)
         } else {
             Err(format!(
-                "unknown target `{raw}` (expected `x86_64`/`amd64` or `aarch64`/`arm64`)"
+                "unknown target `{raw}` (expected `x86_64`/`amd64`, `aarch64`/`arm64`, or `aarch64-macos`/`arm64-macos`/`aarch64-apple-darwin`/`macos-arm64`)"
             ))
         }
     }
 
-    /// Returns the canonical lowercase target identifier (`"x86_64"` or `"aarch64"`).
+    /// Returns the canonical lowercase target identifier (`"x86_64"`, `"aarch64"`, or `"aarch64-macos"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::X86_64Linux => "x86_64",
             Self::AArch64Linux => "aarch64",
+            Self::AArch64Macos => "aarch64-macos",
         }
     }
 
-    /// Returns the ELF64 `e_machine` constant (`EM_X86_64 = 62`, `EM_AARCH64 = 183`).
+    /// Returns the default shared-library file extension for this target (`"dylib"` on macOS, `"so"` on Linux).
+    #[must_use]
+    pub const fn shared_lib_extension(self) -> &'static str {
+        match self {
+            Self::AArch64Macos => "dylib",
+            Self::X86_64Linux | Self::AArch64Linux => "so",
+        }
+    }
+
+    /// Returns `true` when this target emits Apple `Mach-O 64` images instead of Linux `ELF64`.
+    #[must_use]
+    pub const fn is_macho(self) -> bool {
+        matches!(self, Self::AArch64Macos)
+    }
+
+    /// Returns the ELF64 `e_machine` constant (`EM_X86_64 = 62`, `EM_AARCH64 = 183`; returns `183` for `AArch64Macos`).
     #[must_use]
     pub const fn elf_machine(self) -> u16 {
         match self {
             Self::X86_64Linux => 0x3E,
-            Self::AArch64Linux => 0xB7,
+            Self::AArch64Linux | Self::AArch64Macos => 0xB7,
         }
     }
 }
@@ -346,8 +383,10 @@ pub fn compile_to_elf64_bytes_for_target(
 
             Ok((elf, report))
         }
-        AotTarget::AArch64Linux => {
-            crate::aot_aarch64::compile_aarch64_to_elf64_bytes(program, &summary, verify_ns, t_cg)
+        AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
+            crate::aot_aarch64::compile_aarch64_to_elf64_bytes(
+                program, &summary, verify_ns, t_cg, target,
+            )
         }
     }
 }
@@ -548,6 +587,14 @@ pub fn compile_shared_lib_elf64_bytes_for_target(
     program: &RulProgram,
     target: AotTarget,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    compile_shared_lib_elf64_bytes_for_target_with_id(program, target, None)
+}
+
+fn compile_shared_lib_elf64_bytes_for_target_with_id(
+    program: &RulProgram,
+    target: AotTarget,
+    dylib_id: Option<&str>,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     let t_ver = Instant::now();
     let summary = verify_shared_library(program).map_err(AotError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -565,14 +612,16 @@ pub fn compile_shared_lib_elf64_bytes_for_target(
         AotTarget::X86_64Linux => {
             compile_shared_lib_x86_64_bytes(program, &summary, verify_ns, t_cg)
         }
-        AotTarget::AArch64Linux => crate::aot_aarch64::compile_shared_lib_aarch64_elf64_bytes(
-            program, &summary, verify_ns, t_cg,
-        ),
+        AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
+            crate::aot_aarch64::compile_shared_lib_aarch64_elf64_bytes(
+                program, &summary, verify_ns, t_cg, target, dylib_id,
+            )
+        }
     }
 }
 
 /// Compiles a verified shared-library [`RulProgram`] to a position-independent Linux `ELF64`
-/// `ET_DYN` (`.so`) file on disk for `target`.
+/// `ET_DYN` (`.so`) or Apple Silicon `Mach-O 64` `MH_DYLIB` (`.dylib`) file on disk for `target`.
 ///
 /// # Errors
 /// Returns [`AotError`] if verification, compilation, or writing `output_path` fails.
@@ -581,7 +630,17 @@ pub fn compile_shared_lib_elf64_for_target(
     output_path: &Path,
     target: AotTarget,
 ) -> Result<AotCompileReport, AotError> {
-    let (elf_bytes, report) = compile_shared_lib_elf64_bytes_for_target(program, target)?;
+    let dylib_id = if target.is_macho() {
+        output_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|name| format!("@rpath/{name}"))
+    } else {
+        None
+    };
+    let (elf_bytes, report) =
+        compile_shared_lib_elf64_bytes_for_target_with_id(program, target, dylib_id.as_deref())?;
     let mut file = File::create(output_path).map_err(AotError::Io)?;
     file.write_all(&elf_bytes).map_err(AotError::Io)?;
     file.sync_all().map_err(AotError::Io)?;
@@ -20387,8 +20446,8 @@ pub(crate) fn compile_ffi_bridge_worker_elf64_for_target(
 ) -> Result<Vec<u8>, AotError> {
     match target {
         AotTarget::X86_64Linux => compile_x86_64_ffi_bridge_worker_elf64(ffi_meta),
-        AotTarget::AArch64Linux => {
-            crate::aot_aarch64::compile_aarch64_ffi_bridge_worker_elf64(ffi_meta)
+        AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
+            crate::aot_aarch64::compile_aarch64_ffi_bridge_worker_elf64(ffi_meta, target)
         }
     }
 }

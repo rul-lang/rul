@@ -2227,8 +2227,13 @@ output $out
         compile_to_elf64_bytes(&prog_4k).map_err(|e| format!("compile 4k net: {e}"))?;
     let (elf_16k, rep_16k) =
         compile_to_elf64_bytes(&prog_16k).map_err(|e| format!("compile 16k net: {e}"))?;
-    assert!(elf_4k.starts_with(b"\x7fELF"));
-    assert!(elf_16k.starts_with(b"\x7fELF"));
+    let expected_magic: &[u8] = if crate::aot::AotTarget::host().is_macho() {
+        &0xFEED_FACF_u32.to_le_bytes()
+    } else {
+        b"\x7fELF"
+    };
+    assert!(elf_4k.starts_with(expected_magic));
+    assert!(elf_16k.starts_with(expected_magic));
     assert!(
         rep_16k.machine_code_bytes.saturating_mul(10)
             <= rep_4k.machine_code_bytes.saturating_mul(42),

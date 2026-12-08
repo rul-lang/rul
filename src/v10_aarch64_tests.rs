@@ -10,7 +10,7 @@
 //! `R_AARCH64_GLOB_DAT = 1025`, `AotCompileReport` metadata, MCP `"target"` dispatch, and
 //! full `llvm-objdump --arch=aarch64 -d` disassembly with zero `<unknown>` or `udf`
 //! instructions (including `svc #0` and `ldar`/`stlr`/`ldaxr`/`stlxr` verification).
-//! On native `aarch64` Linux hosts (`#[cfg(target_arch = "aarch64")]`, e.g. GitHub Actions
+//! On native `aarch64` Linux hosts (`#[cfg(all(target_os = "linux", target_arch = "aarch64"))]`, e.g. GitHub Actions
 //! `ubuntu-24.04-arm`), every emitted binary is executed natively and verified against
 //! `Tier 0` across all 10 `suite10` pipelines, `BM-HORNER-50`, bridged kernels,
 //! exit programs, trap exit codes `70..=76`, and `v0.7`/`v0.8`/`v0.9` native execution.
@@ -844,7 +844,10 @@ fn build_horner50_pipeline(elem_count: u32, use_fma: bool) -> Result<RulProgram,
     b.finish("$sum").map_err(|e| format!("{e}"))
 }
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 fn run_exe_with_stdin_status(
     exe_path: &Path,
     stdin_bytes: &[u8],
@@ -877,7 +880,10 @@ fn run_exe_with_stdin_status(
     ))
 }
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 fn run_columnar_exe_status(exe_path: &Path, data_path: &Path) -> Result<(i32, Vec<u8>), String> {
     for attempt in 0..5u32 {
         match Command::new(exe_path)
@@ -900,7 +906,10 @@ fn run_columnar_exe_status(exe_path: &Path, data_path: &Path) -> Result<(i32, Ve
     ))
 }
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 fn check_columnar_scalar_parity(
     tag: &str,
     expected: f64,
@@ -929,7 +938,10 @@ fn check_columnar_scalar_parity(
     Ok(())
 }
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 fn assert_aarch64_columnar_parity(
     tag: &str,
     prog: &RulProgram,
@@ -955,7 +967,10 @@ fn assert_aarch64_columnar_parity(
     check_columnar_scalar_parity(tag, expected, observed, rel_tol)
 }
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 fn assert_aarch64_structured_parity(
     tag: &str,
     prog: &RulProgram,
@@ -992,7 +1007,10 @@ fn assert_aarch64_structured_parity(
     Ok(stdout)
 }
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 fn assert_aarch64_trap_exit(
     tag: &str,
     prog: &RulProgram,
@@ -1050,12 +1068,12 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
                     "{name}: expected NEON reduction mnemonic in disassembly"
                 );
             }
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 let slices: Vec<&[f64]> = inputs.iter().map(Vec::as_slice).collect();
                 assert_aarch64_columnar_parity(name, prog, &slices, 0.0)?;
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let _ = inputs;
         }
     }
@@ -1076,7 +1094,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
                 "{tag}: expected NEON fmla mnemonic in disassembly"
             );
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let xs: Vec<f64> = (0..259u32)
                 .map(|i| 0.05 + f64::from(i % 17) * 0.03)
@@ -1174,7 +1192,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
             }
         }
         let xs: Vec<f64> = (0..137u32).map(|i| f64::from(i) * 0.7 - 30.0).collect();
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         assert_aarch64_columnar_parity("col_math_ln_exp", &prog, &[&xs], 1e-12)?;
 
         // Derive expected outcome for corrupted inputs from Tier 0:
@@ -1195,7 +1213,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
             match execute_tier0_interpreter(&prog, &[&bad_xs]) {
                 Err(ExecError::ContractAssertionFailed { .. }) => {
                     saw_contract_trap = true;
-                    #[cfg(target_arch = "aarch64")]
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         let exe_path = tmp_path(case_tag, "_exe");
                         let data_path = tmp_path(case_tag, ".bin");
@@ -1215,7 +1233,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
                             "{case_tag}: expected exit 70"
                         );
                     }
-                    #[cfg(not(target_arch = "aarch64"))]
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let _ = case_tag;
                 }
                 Ok(rep0) => {
@@ -1223,7 +1241,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
                     let RuntimeValue::Scalar(expected) = rep0.output else {
                         return Err(format!("{case_tag}: tier0 did not return Scalar"));
                     };
-                    #[cfg(target_arch = "aarch64")]
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         let exe_path = tmp_path(case_tag, "_exe");
                         let data_path = tmp_path(case_tag, ".bin");
@@ -1248,7 +1266,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
                         let observed = f64::from_le_bytes(bytes);
                         check_columnar_scalar_parity(case_tag, expected, observed, 1e-12)?;
                     }
-                    #[cfg(not(target_arch = "aarch64"))]
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let _ = (case_tag, expected);
                 }
                 Err(other) => {
@@ -1261,7 +1279,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
             "col_math_ln_exp corrupted-input sweep must exercise both masked-NaN success and +Inf contract trap"
         );
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             // Short arena file -> exit(66) matching x86_64.
             let exe_path = tmp_path("short_arena", "_exe");
@@ -1306,7 +1324,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
             execute_tier0_interpreter(&prog, &[&base_xs]).is_ok(),
             "assert_contract_direct finite baseline must succeed on Tier 0"
         );
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         assert_aarch64_columnar_parity("assert_contract_direct", &prog, &[&base_xs], 0.0)?;
 
         for (trap_tag, bad_val) in [
@@ -1323,7 +1341,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
                 matches!(tier0_res, Err(ExecError::ContractAssertionFailed { .. })),
                 "{trap_tag}: expected Tier 0 ContractAssertionFailed, got {tier0_res:?}"
             );
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 let exe_path = tmp_path(trap_tag, "_exe");
                 let data_path = tmp_path(trap_tag, ".bin");
@@ -1340,7 +1358,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
                     "{trap_tag}: expected exit 70"
                 );
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let _ = trap_tag;
         }
     }
@@ -1372,7 +1390,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
             .map_err(|e| format!("gather_oob compile: {e}"))?;
         assert_eq!(report.target, AotTarget::AArch64Linux);
         let _ = verify_aarch64_elf_and_objdump(&elf, false, "gather_oob")?;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let exe_path = tmp_path("gather_oob", "_exe");
             let data_path = tmp_path("gather_oob", ".bin");
@@ -1477,7 +1495,7 @@ output $f1
                 "bridge: expected faddp in objdump"
             );
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let _ = assert_aarch64_structured_parity("v07_bridge_neon", &prog, b"")?;
         }
@@ -1655,7 +1673,7 @@ output $f2
                 );
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let _ = assert_aarch64_structured_parity("structured_comprehensive", &prog, b"abc")?;
         }
@@ -1671,7 +1689,7 @@ output $f2
             .map_err(|e| format!("v0.5 {name} aarch64 compile: {e}"))?;
         assert_eq!(report.target, AotTarget::AArch64Linux);
         let _ = verify_aarch64_elf_and_objdump(&elf, !prog.const_data.is_empty(), name)?;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let input: Vec<u8> = match name {
                 "fib" => 25i64.to_le_bytes().to_vec(),
@@ -1742,12 +1760,12 @@ output $f2
             .map_err(|e| format!("v0.6 {name} aarch64 compile: {e}"))?;
         assert_eq!(report.target, AotTarget::AArch64Linux);
         let _ = verify_aarch64_elf_and_objdump(&elf, true, name)?;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let stdout = assert_aarch64_structured_parity(name, prog, sample_in)?;
             assert_eq!(stdout, expected_out, "v0.6 {name}: golden output mismatch");
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = (sample_in, expected_out);
     }
 
@@ -2044,11 +2062,11 @@ output $f1
                 .map_err(|e| format!("{tag} compile: {e}"))?;
             assert_eq!(report.target, AotTarget::AArch64Linux);
             let _ = verify_aarch64_elf_and_objdump(&elf, !prog.const_data.is_empty(), tag)?;
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 assert_aarch64_trap_exit(tag, &prog, stdin_bytes, expected_exit)?;
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let _ = (stdin_bytes, expected_exit);
         }
     }
@@ -2261,7 +2279,7 @@ output $m_fn
                 );
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let _ = assert_aarch64_structured_parity("v08_conc_all_native", &prog, b"")?;
         }
@@ -2375,7 +2393,7 @@ output $f0
             );
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let _ = assert_aarch64_structured_parity("v09_ffi_all_native", &prog, b"")?;
         }
@@ -2569,7 +2587,7 @@ output $f1
                 "TaskSelf must not clobber live x0:\n{disasm_x0}"
             );
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let out = assert_aarch64_structured_parity("live_x0_rls", &prog_x0, b"")?;
             assert_eq!(out, 42i64.to_le_bytes().to_vec());

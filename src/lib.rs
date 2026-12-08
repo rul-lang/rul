@@ -16,6 +16,7 @@
 
 pub mod aot;
 mod aot_aarch64;
+mod aot_macos;
 pub mod bytecode;
 pub mod cas;
 pub mod diagnostics;
@@ -85,6 +86,8 @@ mod v11_proof_window_record_slab_tests;
 mod v11_rlfx_shared_lib_tests;
 #[cfg(test)]
 mod v11_worker_ffi_pthread_tests;
+#[cfg(test)]
+mod v12_macos_macho_kqueue_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1010,11 +1013,16 @@ mod tests {
         assert_eq!(tune_res.status, RUL_OK);
         assert!((tune_res.scalar_output - exec_res.scalar_output).abs() < 1e-6);
 
-        let mut elf_buf = vec![0u8; 4096];
+        let mut elf_buf = vec![0u8; 65536];
         let aot_res = rul_embed_compile_elf64_to_buffer(&rl_bytes, &mut elf_buf);
         assert_eq!(aot_res.status, RUL_OK);
         assert!(aot_res.elf_bytes > 120);
-        assert_eq!(elf_buf.get(0..4), Some(&[0x7F, b'E', b'L', b'F'][..]));
+        let expected_magic: &[u8] = if crate::aot::AotTarget::host().is_macho() {
+            &0xFEED_FACF_u32.to_le_bytes()
+        } else {
+            &[0x7F, b'E', b'L', b'F']
+        };
+        assert_eq!(elf_buf.get(0..4), Some(expected_magic));
     }
 
     #[test]

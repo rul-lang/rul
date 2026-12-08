@@ -213,10 +213,11 @@ Worker `Func`s MUST have `func_region_effect` touching NO `Input`/`Output` regio
 - `FfiCall` (`0x92`): `FfiCall <i64x1|f64x1> a=<ffi_id> b=<$a0|none> c=<$a1|none> d=<$a2|none>` (use `i64x1` for `void` return, yielding `0`).
   - For 4–6 arguments, place `CallArg i64x1 proof=1 a=$a3 b=<$a4|none> c=<$a5|none>` IMMEDIATELY before `FfiCall` (`proof=1` is MANDATORY!).
 
-### 6.4 Native Compilation Targets (`x86_64` & `aarch64`)
-- `x86_64` (`amd64`): `EM_X86_64 = 62`, AVX2 `YMM` + SSE2 `XMM`, `/lib64/ld-linux-x86-64.so.2`, `R_X86_64_GLOB_DAT`.
-- `aarch64` (`arm64`): `EM_AARCH64 = 183`, 128-bit `NEON` `v*.2d`, 64 KiB `PT_LOAD` congruence, `ldar`/`stlr` MPMC ordering, `/lib/ld-linux-aarch64.so.1`, `R_AARCH64_GLOB_DAT`.
-- Both targets emit 100% static `ET_EXEC` when `ffi_meta` is empty and dynamic `ELF64` when `ffi` imports are declared, with 105/105 opcode parity and zero LLVM dependencies.
+### 6.4 Native Compilation Targets (`x86_64`, `aarch64`, & `aarch64-macos`)
+- `x86_64` (`amd64`, `x86_64-linux`): `EM_X86_64 = 62`, AVX2 `YMM` + SSE2 `XMM`, `/lib64/ld-linux-x86-64.so.2`, `R_X86_64_GLOB_DAT`.
+- `aarch64` (`arm64`, `aarch64-linux`): `EM_AARCH64 = 183`, 128-bit `NEON` `v*.2d`, 64 KiB `PT_LOAD` congruence, `ldar`/`stlr` MPMC ordering, `/lib/ld-linux-aarch64.so.1`, `R_AARCH64_GLOB_DAT`.
+- `aarch64-macos` (`arm64-macos`, `aarch64-apple-darwin`, `macos-arm64`): `Mach-O 64` `CPU_TYPE_ARM64 = 0x0100000C` (`MH_EXECUTE` + `MH_DYLIB` `.dylib`), 16 KiB (`0x4000`) alignment, `/usr/lib/libSystem.B.dylib` (zero raw XNU `svc` syscalls, zero `x18` writes), `kqueue`/`kevent64` readiness lowering, and embedded pure-Rust ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
+- Linux targets emit 100% static `ET_EXEC` when `ffi_meta` is empty and dynamic `ELF64` when `ffi` imports are declared; all 3 targets achieve 105/105 opcode parity with zero LLVM dependencies.
 
 ---
 

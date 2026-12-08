@@ -147,7 +147,7 @@ fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
     Ok(prog)
 }
 
-fn load_and_verify_program(rel_path: &str) -> Result<RulProgram, String> {
+pub(crate) fn load_and_verify_program(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
     let prog = assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
@@ -258,6 +258,9 @@ fn verify_elf64_structural(
                     }
                     0xFFFFu64
                 }
+                AotTarget::AArch64Macos => {
+                    return Err(format!("{tag}/{target}: Mach-O target is not ELF64"));
+                }
             };
             if (p1_offset & congruence_mask) != (p1_vaddr & congruence_mask) {
                 return Err(format!(
@@ -276,6 +279,9 @@ fn verify_elf64_structural(
     let (min_phnum, max_phnum, min_loads) = match target {
         AotTarget::X86_64Linux => (6usize, 7usize, 2usize),
         AotTarget::AArch64Linux => (7usize, 8usize, 3usize),
+        AotTarget::AArch64Macos => {
+            return Err(format!("{tag}/{target}: Mach-O target is not ELF64"));
+        }
     };
     if e_phnum < min_phnum || e_phnum > max_phnum {
         return Err(format!(
@@ -374,6 +380,9 @@ fn verify_elf64_structural(
     let expected_interp: &[u8] = match target {
         AotTarget::X86_64Linux => b"/lib64/ld-linux-x86-64.so.2\0",
         AotTarget::AArch64Linux => b"/lib/ld-linux-aarch64.so.1\0",
+        AotTarget::AArch64Macos => {
+            return Err(format!("{tag}/{target}: Mach-O target is not ELF64"));
+        }
     };
     let (ioff, ilen) = interp_slice.ok_or_else(|| format!("{tag}/{target}: missing PT_INTERP"))?;
     if elf.get(ioff..ioff.saturating_add(ilen)) != Some(expected_interp) {
@@ -451,6 +460,9 @@ fn verify_elf64_structural(
     let expected_reloc_type: u64 = match target {
         AotTarget::X86_64Linux => 6,     // R_X86_64_GLOB_DAT
         AotTarget::AArch64Linux => 1025, // R_AARCH64_GLOB_DAT
+        AotTarget::AArch64Macos => {
+            return Err(format!("{tag}/{target}: Mach-O target is not ELF64"));
+        }
     };
     let mut rcur = rela_off;
     while rcur < rela_off.saturating_add(relasz) {
@@ -977,7 +989,7 @@ output $f0
 // Helper: Link Milestone 2-5 Exit Programs & Fast Loopback HTTP Smoke
 // =========================================================================
 
-fn link_exit_json_parser() -> Result<RulProgram, String> {
+pub(crate) fn link_exit_json_parser() -> Result<RulProgram, String> {
     let m_str = load_and_verify_module("stdlib/string.rls")?;
     let m_vec = load_and_verify_module("stdlib/vec.rls")?;
     let m_app = load_and_verify_module("perf/v0_6_exit/json_parser.rls")?;
@@ -987,7 +999,7 @@ fn link_exit_json_parser() -> Result<RulProgram, String> {
     Ok(rep.program)
 }
 
-fn link_exit_kv_store() -> Result<RulProgram, String> {
+pub(crate) fn link_exit_kv_store() -> Result<RulProgram, String> {
     let m_map = load_and_verify_module("stdlib/hashmap.rls")?;
     let m_str = load_and_verify_module("stdlib/string.rls")?;
     let m_app = load_and_verify_module("perf/v0_6_exit/kv_store.rls")?;
@@ -997,7 +1009,7 @@ fn link_exit_kv_store() -> Result<RulProgram, String> {
     Ok(rep.program)
 }
 
-fn link_exit_wc_grep() -> Result<RulProgram, String> {
+pub(crate) fn link_exit_wc_grep() -> Result<RulProgram, String> {
     let m_str = load_and_verify_module("stdlib/string.rls")?;
     let m_app = load_and_verify_module("perf/v0_6_exit/wc_grep.rls")?;
     let rep = link_modules(&[m_str, m_app], &LinkOptions::default())
@@ -1006,7 +1018,7 @@ fn link_exit_wc_grep() -> Result<RulProgram, String> {
     Ok(rep.program)
 }
 
-fn link_v07_exit(mod_paths: &[&str], entry: &str) -> Result<RulProgram, String> {
+pub(crate) fn link_v07_exit(mod_paths: &[&str], entry: &str) -> Result<RulProgram, String> {
     let mut mods = Vec::with_capacity(mod_paths.len());
     for &p in mod_paths {
         mods.push(load_and_verify_module(p)?);
@@ -1023,7 +1035,7 @@ fn link_v07_exit(mod_paths: &[&str], entry: &str) -> Result<RulProgram, String> 
     Ok(rep.program)
 }
 
-fn link_http_kv_server() -> Result<RulProgram, String> {
+pub(crate) fn link_http_kv_server() -> Result<RulProgram, String> {
     let m_io = load_and_verify_module("stdlib/io.rls")?;
     let m_http = load_and_verify_module("stdlib/http.rls")?;
     let m_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rls")?;
@@ -1039,7 +1051,7 @@ fn link_http_kv_server() -> Result<RulProgram, String> {
     Ok(rep.program)
 }
 
-fn link_sqlite_service() -> Result<RulProgram, String> {
+pub(crate) fn link_sqlite_service() -> Result<RulProgram, String> {
     let m_io = load_and_verify_module("stdlib/io.rls")?;
     let m_http = load_and_verify_module("stdlib/http.rls")?;
     let m_sqlite = load_and_verify_module("stdlib/sqlite.rls")?;

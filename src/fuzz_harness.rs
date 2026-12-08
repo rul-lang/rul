@@ -6,12 +6,12 @@
 //!    `.rls` symbolic text, Section 5b (`RLMK`) linker metadata, and Section 5c (`RLFF`) FFI tables
 //!    and drives `RulProgram::from_rl_bytes`, `assemble_rls`, `verify_module`, `verify_program`,
 //!    `link_modules`, structured diagnostics (`diagnose_*` + `.to_json()`), and cross-target
-//!    `compile_to_elf64_bytes_for_target` (`X86_64Linux` & `AArch64Linux`).
+//!    `compile_to_elf64_bytes_for_target` (`X86_64Linux`, `AArch64Linux`, & `AArch64Macos`).
 //! 2. **Grammar-Guided Differential Fuzzing** ([`run_differential_fuzz`]): synthesizes valid
-//!    Columnar SIMD DAGs (`Tier 0 == Tier 1 == Tier 2 == host ELF64 AOT`) and Structured /
-//!    Region / Function / Branch / Loop / Channel programs (`Tier 0 == host ELF64 AOT`), compiling
-//!    both `X86_64Linux` and `AArch64Linux` `ELF64` outputs and sampling `llvm-objdump --arch=aarch64 -d`
-//!    disassembly when available on the host.
+//!    Columnar SIMD DAGs (`Tier 0 == Tier 1 == Tier 2 == host AOT`) and Structured /
+//!    Region / Function / Branch / Loop / Channel programs (`Tier 0 == host AOT`), compiling
+//!    `X86_64Linux` ELF64, `AArch64Linux` ELF64, and `AArch64Macos` Mach-O 64 outputs and sampling
+//!    `llvm-objdump --arch=aarch64 -d` disassembly when available on the host.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -1006,7 +1006,7 @@ fn exercise_program_pipeline(
         Ok(_) => {
             report.verified_ok += 1;
             mix_digest(&mut report.digest, 0x21);
-            // Whenever verify_program succeeds, compile to BOTH X86_64Linux & AArch64Linux ELF64!
+            // Whenever verify_program succeeds, compile to ALL 3 targets (`X86_64Linux`, `AArch64Linux`, `AArch64Macos`)!
             if let Ok((elf_x64, _)) =
                 compile_to_elf64_bytes_for_target(prog, AotTarget::X86_64Linux)
             {
@@ -1018,6 +1018,11 @@ fn exercise_program_pipeline(
             {
                 report.aot_aarch64_ok += 1;
                 mix_digest(&mut report.digest, elf_a64.len() as u64);
+            }
+            if let Ok((macho_arm64, _)) =
+                compile_to_elf64_bytes_for_target(prog, AotTarget::AArch64Macos)
+            {
+                mix_digest(&mut report.digest, macho_arm64.len() as u64);
             }
         }
         Err(diag) => {
@@ -2112,7 +2117,7 @@ pub fn run_differential_fuzz(
             }
         }
 
-        // Cross-target ELF64 compilation on BOTH X86_64Linux & AArch64Linux
+        // Cross-target compilation on ALL 3 targets (X86_64Linux, AArch64Linux, AArch64Macos)
         let (elf_x64, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Linux)
             .map_err(|e| format!("columnar case {case_idx} x86_64 AOT compile failed: {e}"))?;
         validate_elf64_image(
@@ -2127,6 +2132,16 @@ pub fn run_differential_fuzz(
             &elf_a64,
             AotTarget::AArch64Linux,
             &format!("col_{case_idx}_a64"),
+        )?;
+
+        let (macho_arm64, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Macos)
+            .map_err(|e| {
+                format!("columnar case {case_idx} aarch64-macos AOT compile failed: {e}")
+            })?;
+        crate::aot_macos::validate_macho64_image(
+            &macho_arm64,
+            false,
+            &format!("col_{case_idx}_macos"),
         )?;
 
         if config.check_aarch64_objdump && (case_idx % 25 == 0) && has_llvm_objdump() {
@@ -2193,7 +2208,7 @@ pub fn run_differential_fuzz(
             return Err(format!("structured case {case_idx} .rl roundtrip mismatch"));
         }
 
-        // Cross-target ELF64 compilation on BOTH X86_64Linux & AArch64Linux
+        // Cross-target compilation on ALL 3 targets (X86_64Linux, AArch64Linux, AArch64Macos)
         let (elf_x64, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Linux)
             .map_err(|e| format!("structured case {case_idx} x86_64 AOT compile failed: {e}"))?;
         validate_elf64_image(
@@ -2208,6 +2223,16 @@ pub fn run_differential_fuzz(
             &elf_a64,
             AotTarget::AArch64Linux,
             &format!("struct_{case_idx}_a64"),
+        )?;
+
+        let (macho_arm64, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Macos)
+            .map_err(|e| {
+                format!("structured case {case_idx} aarch64-macos AOT compile failed: {e}")
+            })?;
+        crate::aot_macos::validate_macho64_image(
+            &macho_arm64,
+            false,
+            &format!("struct_{case_idx}_macos"),
         )?;
 
         if config.check_aarch64_objdump && (case_idx % 25 == 0) && has_llvm_objdump() {

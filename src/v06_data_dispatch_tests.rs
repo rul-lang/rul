@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::aot::{
-    compile_rl_to_executable, compile_to_elf64_bytes, run_compiled_structured_executable, AotError,
-    AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_STACK_OVERFLOW,
+    compile_rl_to_executable, compile_to_elf64_bytes_for_target,
+    run_compiled_structured_executable, AotError, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
+    AOT_EXIT_STACK_OVERFLOW,
 };
 use crate::bytecode::{
     ArenaDescriptor, ElemType, NodeFrame, Opcode, ProofEntry, RulFormatError, RulProgram,
@@ -399,7 +400,8 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
 
     // 2. Verify ELF64 W^X layout: 2 PT_LOAD headers, Phdr #0 = PF_R|PF_X (5), Phdr #1 = PF_R (4, non-exec), page-aligned.
     let (elf_bytes, _) =
-        compile_to_elf64_bytes(&prog_proven).map_err(|e| format!("compile_to_elf64: {e}"))?;
+        compile_to_elf64_bytes_for_target(&prog_proven, crate::aot::AotTarget::X86_64Linux)
+            .map_err(|e| format!("compile_to_elf64: {e}"))?;
     let phnum = u16::from_le_bytes([
         elf_bytes.get(56).copied().unwrap_or(0),
         elf_bytes.get(57).copied().unwrap_or(0),

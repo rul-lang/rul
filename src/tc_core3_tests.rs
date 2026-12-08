@@ -2778,22 +2778,24 @@ fn test_tc_core3_stack_budget_is_host_independent() -> Result<(), String> {
     );
     assert_eq!(default_val, ok_n);
 
+    let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
+    let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
     let limited_ok = Command::new("bash")
         .arg("-c")
-        .arg("ulimit -s 64 && exec \"$1\"")
+        .arg(&ulimit_cmd)
         .arg("_")
         .arg(&exe_ok)
         .output()
-        .map_err(|e| format!("ulimit -s 64 ok exec: {e}"))?;
+        .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
     let _ = std::fs::remove_file(&exe_ok);
     assert!(
         limited_ok.status.success(),
-        "under ulimit -s 64, within-budget binary must exit 0, got {:?}",
+        "under ulimit -s {ulimit_s_kb}, within-budget binary must exit 0, got {:?}",
         limited_ok.status
     );
     assert_eq!(
         limited_ok.stdout, default_out,
-        "output under ulimit -s 64 must match default"
+        "output under ulimit -s {ulimit_s_kb} must match default"
     );
 
     // 2. Exceeding budget by 1 frame: Tier 0 CallDepthExceeded == AOT exit 75 (both default and `ulimit -s 64`)
@@ -2817,16 +2819,16 @@ fn test_tc_core3_stack_budget_is_host_independent() -> Result<(), String> {
 
     let limited_over = Command::new("bash")
         .arg("-c")
-        .arg("ulimit -s 64 && exec \"$1\"")
+        .arg(&ulimit_cmd)
         .arg("_")
         .arg(&exe_over)
         .output()
-        .map_err(|e| format!("ulimit -s 64 over exec: {e}"))?;
+        .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
     let _ = std::fs::remove_file(&exe_over);
     assert_eq!(
         limited_over.status.code(),
         Some(AOT_EXIT_STACK_OVERFLOW),
-        "under ulimit -s 64, over-budget binary must fail closed with exit 75 (not SIGSEGV), got {:?}",
+        "under ulimit -s {ulimit_s_kb}, over-budget binary must fail closed with exit 75 (not SIGSEGV), got {:?}",
         limited_over.status
     );
     assert!(

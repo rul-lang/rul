@@ -97,6 +97,7 @@ fn assert_tier0_eq_aot_scalar(prog: &RulProgram, tag: &str) -> Result<i64, Strin
     Ok(t0_val)
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_self_vmsize_kb() -> Result<u64, String> {
     let status = std::fs::read_to_string("/proc/self/status")
         .map_err(|e| format!("read /proc/self/status: {e}"))?;
@@ -114,6 +115,7 @@ fn read_proc_self_vmsize_kb() -> Result<u64, String> {
     Err("VmSize line missing from /proc/self/status".to_owned())
 }
 
+#[cfg(target_os = "linux")]
 fn run_aot_scalar_under_ulimit_v(
     prog: &RulProgram,
     ulimit_v_kb: u64,
@@ -1547,24 +1549,25 @@ output $f1
     let life_val = assert_tier0_eq_aot_scalar(&life_prog, "ac2_260_cycles")?;
     assert_eq!(life_val, 260 * 259 / 2);
 
-    // Explicit `/proc/self/status` VmSize growth bound across 260 Tier 0 cycles (after warmup run above):
-    // Leaking 260 x 1 MiB regions or 260 x 8 MiB thread stacks would grow VmSize by >= 260 MiB.
-    let vm_before_kb = read_proc_self_vmsize_kb()?;
-    let life_t0_check = execute_tier0_interpreter(&life_prog, &[])
-        .map_err(|e| format!("ac2_260_cycles VmSize tier0: {e}"))?;
-    assert_eq!(scalar_i64_of(&life_t0_check.output)?, 260 * 259 / 2);
-    let vm_after_kb = read_proc_self_vmsize_kb()?;
-    let vm_growth_kb = vm_after_kb.saturating_sub(vm_before_kb);
-    assert!(
-        vm_growth_kb < 65_536,
-        "Tier 0 260-cycle TaskSpawn+TaskJoin VmSize grew by {vm_growth_kb} kB (before={vm_before_kb} kB, after={vm_after_kb} kB); expected < 65536 kB"
-    );
+    // Explicit `/proc/self/status` VmSize & `ulimit -v 131072` (128 MiB RLIMIT_AS) bounds on Linux
+    // (macOS has no `/proc` and its 4 GiB `__PAGEZERO` + dyld shared cache preclude `ulimit -v 131072`).
+    #[cfg(target_os = "linux")]
+    {
+        let vm_before_kb = read_proc_self_vmsize_kb()?;
+        let life_t0_check = execute_tier0_interpreter(&life_prog, &[])
+            .map_err(|e| format!("ac2_260_cycles VmSize tier0: {e}"))?;
+        assert_eq!(scalar_i64_of(&life_t0_check.output)?, 260 * 259 / 2);
+        let vm_after_kb = read_proc_self_vmsize_kb()?;
+        let vm_growth_kb = vm_after_kb.saturating_sub(vm_before_kb);
+        assert!(
+            vm_growth_kb < 65_536,
+            "Tier 0 260-cycle TaskSpawn+TaskJoin VmSize grew by {vm_growth_kb} kB (before={vm_before_kb} kB, after={vm_after_kb} kB); expected < 65536 kB"
+        );
 
-    // Explicit hard `ulimit -v 131072` (128 MiB RLIMIT_AS) bound on standalone ELF64 AOT binary:
-    // Leaking 260 x 8 MiB worker stacks (2.08 GiB) OR 260 x 1 MiB un-dropped regions (260 MiB)
-    // immediately fails SYS_mmap with -ENOMEM under this 128 MiB ceiling.
-    let aot_capped_val = run_aot_scalar_under_ulimit_v(&life_prog, 131_072, "ac2_260_ulimit_v")?;
-    assert_eq!(aot_capped_val, 260 * 259 / 2);
+        let aot_capped_val =
+            run_aot_scalar_under_ulimit_v(&life_prog, 131_072, "ac2_260_ulimit_v")?;
+        assert_eq!(aot_capped_val, 260 * 259 / 2);
+    }
 
     // 5. Cross-thread SysExit & trap propagation without deadlocking peer workers blocked in ChanRecv / SysEpollWait(-1):
     // 5a. Main calls SysExit(17) while worker 0 is blocked in ChanRecv and worker 1 is blocked in SysEpollWait(-1).
