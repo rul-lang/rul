@@ -672,7 +672,19 @@ fn test_v09_structured_diagnostics_exhaustive_codes_and_hints() -> Result<(), St
     assert_eq!(d92.stage, "link");
     all_diags.push(d92);
 
-    // Verify exact count (92), uniqueness, dense numbering RUL-E001..=RUL-E092, and strict JSON validity.
+    // 6. v1.1 Slice 3 FuncProofBase verifier diagnostic code (RUL-E093)
+    let d93 = diagnose_verify_error_detached(&VerifyDiagnostic {
+        node_idx: 0,
+        kind: VerifyErrorKind::InvalidFuncProofBase {
+            func_id: 2,
+            reason: "FuncProofBase window exceeds proof table length",
+        },
+    });
+    assert_eq!(d93.stage, "verify");
+    assert_eq!(d93.func_id, Some(2));
+    all_diags.push(d93);
+
+    // Verify exact count (93), uniqueness, dense numbering RUL-E001..=RUL-E093, and strict JSON validity.
     assert_eq!(all_diags.len(), DIAGNOSTIC_CODE_COUNT);
     let mut seen_codes: HashSet<&'static str> = HashSet::with_capacity(DIAGNOSTIC_CODE_COUNT);
     for (i, d) in all_diags.iter().enumerate() {

@@ -1,0 +1,622 @@
+# Rul v1.1 Standard Library: Generational Slab Allocator (CAP_NONE, Zero Loops)
+#
+# Manages fixed-stride records inside two Plain lo=0 regions (`TaskSpawn` & `ET_DYN` safe):
+#   - `slab.meta` (slot 0, i64:plain, lo=0 hi=4194304):
+#       Header [0..8):
+#         [0] = stride_bytes (>= 1 when initialized)
+#         [1] = high_water   (monotonic bumped slot count, 0..=MAX_SLOTS)
+#         [2] = free_head    (intrusive O(1) free-list head slot, or -1 if empty)
+#         [3] = live_count   (active live allocated slots)
+#         [4] = meta_cap     (allocated slot capacity in slab.meta)
+#         [5] = data_cap     (allocated byte capacity in slab.data)
+#         [6..8) = reserved (0)
+#       Per-slot metadata at word_base = 8 + (slot << 1):
+#         [word_base + 0] = (generation << 1) | live_bit   (generation in 1..=0x7FFFFFFF)
+#         [word_base + 1] = next_free slot index (or -1)
+#   - `slab.data` (slot 1, u8:plain, lo=0 hi=268435456):
+#       Packed fixed-stride record bytes; slot `s` occupies [s * stride_bytes .. (s + 1) * stride_bytes).
+#
+# 64-bit GenHandle layout:
+#   handle = (generation << 32) | slot_index   (generation in 1..=0x7FFFFFFF, 0 = NULL_HANDLE)
+#   Retires a slot permanently if generation saturates 0x7FFFFFFF (zero wraparound / zero ABA).
+cap 0x0
+
+const META_MAX_WORDS = 4194304
+const DATA_MAX_BYTES = 268435456
+const HDR_WORDS = 8
+const MAX_SLOTS = 2097148
+const HDR_STRIDE = 0
+const HDR_HIGH_WATER = 1
+const HDR_FREE_HEAD = 2
+const HDR_LIVE_COUNT = 3
+const HDR_META_CAP = 4
+const HDR_DATA_CAP = 5
+const SLOT_MASK = 0xffffffff
+const MAX_GEN = 0x7fffffff
+const MIN_META_SLOTS = 64
+const MIN_DATA_BYTES = 4096
+
+export region slab.meta 0
+export region slab.data 1
+export func slab::offset 0
+export func slab::init 1
+export func slab::alloc 2
+export func slab::free 3
+export func slab::live_count 4
+export func slab::get_u8 5
+export func slab::set_u8 6
+export func slab::get_i64 7
+export func slab::set_i64 8
+
+proof 1 rule=region_decl target=0 lo=0 hi=META_MAX_WORDS witness=i64:plain
+proof 2 rule=region_decl target=1 lo=0 hi=DATA_MAX_BYTES witness=u8:plain
+proof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64
+proof 5 rule=func_sig target=2 lo=0 hi=0 witness=i64
+proof 6 rule=func_sig target=3 lo=1 hi=i64 witness=i64
+proof 7 rule=func_sig target=4 lo=0 hi=0 witness=i64
+proof 8 rule=func_sig target=5 lo=2 hi=i64,i64 witness=u8
+proof 9 rule=func_sig target=6 lo=3 hi=i64,i64,u8 witness=i64
+proof 10 rule=func_sig target=7 lo=2 hi=i64,i64 witness=i64
+proof 11 rule=func_sig target=8 lo=3 hi=i64,i64,i64 witness=i64
+
+proof 12 rule=func_region_effect func=0 slot=0 pre=owned post=owned
+proof 13 rule=func_region_effect func=1 slot=0 pre=owned post=owned
+proof 14 rule=func_region_effect func=1 slot=1 pre=owned post=owned
+proof 15 rule=func_region_effect func=2 slot=0 pre=owned post=owned
+proof 16 rule=func_region_effect func=2 slot=1 pre=owned post=owned
+proof 17 rule=func_region_effect func=3 slot=0 pre=owned post=owned
+proof 18 rule=func_region_effect func=4 slot=0 pre=owned post=owned
+proof 19 rule=func_region_effect func=5 slot=0 pre=owned post=owned
+proof 20 rule=func_region_effect func=5 slot=1 pre=owned post=owned
+proof 21 rule=func_region_effect func=6 slot=0 pre=owned post=owned
+proof 22 rule=func_region_effect func=6 slot=1 pre=owned post=owned
+proof 23 rule=func_region_effect func=7 slot=0 pre=owned post=owned
+proof 24 rule=func_region_effect func=7 slot=1 pre=owned post=owned
+proof 25 rule=func_region_effect func=8 slot=0 pre=owned post=owned
+proof 26 rule=func_region_effect func=8 slot=1 pre=owned post=owned
+
+# func 0: slab::offset(handle: i64) -> byte_off (or -1 on null/stale/freed/uninit)
+node $fn_0 = Func i64x1 a=0 b=0
+node $o_h = LocalGet i64x1 a=0 b=0
+node $o_neg1 = ConstI64 i64x1 const_i64=-1
+node $o_zero = ConstI64 i64x1 const_i64=0
+node $o_one = ConstI64 i64x1 const_i64=1
+node $o_hdr = ConstI64 i64x1 const_i64=HDR_WORDS
+node $o_mlen = RegionLen i64x1 a=0 b=0
+node $o_uninit = CmpLt maskx1 a=$o_mlen b=$o_hdr
+node $o_if0 = If i64x1 a=$o_uninit b=0
+node $o_ret0 = Return i64x1 a=$o_neg1 b=0
+node $o_end0 = End i64x1 a=0 b=0
+node $o_h_ok = CmpGt maskx1 a=$o_h b=$o_zero
+node $o_h_bad = MaskNot maskx1 a=$o_h_ok b=0
+node $o_if1 = If i64x1 a=$o_h_bad b=0
+node $o_ret1 = Return i64x1 a=$o_neg1 b=0
+node $o_end1 = End i64x1 a=0 b=0
+node $o_idx_stride = ConstI64 i64x1 const_i64=HDR_STRIDE
+node $o_stride = RegionLoad i64x1 a=0 b=$o_idx_stride
+node $o_s_ok = CmpGt maskx1 a=$o_stride b=$o_zero
+node $o_s_bad = MaskNot maskx1 a=$o_s_ok b=0
+node $o_if2 = If i64x1 a=$o_s_bad b=0
+node $o_ret2 = Return i64x1 a=$o_neg1 b=0
+node $o_end2 = End i64x1 a=0 b=0
+node $o_mask = ConstI64 i64x1 const_i64=SLOT_MASK
+node $o_c32 = ConstI64 i64x1 const_i64=32
+node $o_slot = BitAnd i64x1 a=$o_h b=$o_mask
+node $o_gen = ShrU i64x1 a=$o_h b=$o_c32
+node $o_g_ok = CmpGt maskx1 a=$o_gen b=$o_zero
+node $o_g_bad = MaskNot maskx1 a=$o_g_ok b=0
+node $o_if3 = If i64x1 a=$o_g_bad b=0
+node $o_ret3 = Return i64x1 a=$o_neg1 b=0
+node $o_end3 = End i64x1 a=0 b=0
+node $o_idx_hw = ConstI64 i64x1 const_i64=HDR_HIGH_WATER
+node $o_hw = RegionLoad i64x1 a=0 b=$o_idx_hw
+node $o_slot_ok = CmpLt maskx1 a=$o_slot b=$o_hw
+node $o_slot_bad = MaskNot maskx1 a=$o_slot_ok b=0
+node $o_if4 = If i64x1 a=$o_slot_bad b=0
+node $o_ret4 = Return i64x1 a=$o_neg1 b=0
+node $o_end4 = End i64x1 a=0 b=0
+node $o_slot2 = Shl i64x1 a=$o_slot b=$o_one
+node $o_wbase = Add i64x1 a=$o_hdr b=$o_slot2
+node $o_tagged = RegionLoad i64x1 a=0 b=$o_wbase
+node $o_gsh = Shl i64x1 a=$o_gen b=$o_one
+node $o_expect = BitOr i64x1 a=$o_gsh b=$o_one
+node $o_eq = CmpEq maskx1 a=$o_tagged b=$o_expect
+node $o_neq = MaskNot maskx1 a=$o_eq b=0
+node $o_if5 = If i64x1 a=$o_neq b=0
+node $o_ret5 = Return i64x1 a=$o_neg1 b=0
+node $o_end5 = End i64x1 a=0 b=0
+node $o_off = Mul i64x1 a=$o_slot b=$o_stride
+node $o_end_fn = End i64x1 a=$o_off b=1
+
+# func 1: slab::init(stride_bytes: i64, init_slots: i64) -> i64 (0=ok, -1=invalid)
+node $fn_1 = Func i64x1 a=1 b=0
+node $i_stride = LocalGet i64x1 a=0 b=0
+node $i_slots = LocalGet i64x1 a=1 b=0
+node $i_zero = ConstI64 i64x1 const_i64=0
+node $i_one = ConstI64 i64x1 const_i64=1
+node $i_neg1 = ConstI64 i64x1 const_i64=-1
+node $i_max_slots = ConstI64 i64x1 const_i64=MAX_SLOTS
+node $i_max_data = ConstI64 i64x1 const_i64=DATA_MAX_BYTES
+node $i_hdr = ConstI64 i64x1 const_i64=HDR_WORDS
+node $i_min_cap = ConstI64 i64x1 const_i64=MIN_META_SLOTS
+node $i_s_lt1 = CmpLt maskx1 a=$i_stride b=$i_one
+node $i_if0 = If i64x1 a=$i_s_lt1 b=0
+node $i_ret0 = Return i64x1 a=$i_neg1 b=0
+node $i_end0 = End i64x1 a=0 b=0
+node $i_s_gt = CmpGt maskx1 a=$i_stride b=$i_max_data
+node $i_if1 = If i64x1 a=$i_s_gt b=0
+node $i_ret1 = Return i64x1 a=$i_neg1 b=0
+node $i_end1 = End i64x1 a=0 b=0
+node $i_n_lt0 = CmpLt maskx1 a=$i_slots b=$i_zero
+node $i_if2 = If i64x1 a=$i_n_lt0 b=0
+node $i_ret2 = Return i64x1 a=$i_neg1 b=0
+node $i_end2 = End i64x1 a=0 b=0
+node $i_n_gt = CmpGt maskx1 a=$i_slots b=$i_max_slots
+node $i_if3 = If i64x1 a=$i_n_gt b=0
+node $i_ret3 = Return i64x1 a=$i_neg1 b=0
+node $i_end3 = End i64x1 a=0 b=0
+node $i_max_dslots = Div i64x1 a=$i_max_data b=$i_stride
+node $i_n_gt_d = CmpGt maskx1 a=$i_slots b=$i_max_dslots
+node $i_if4 = If i64x1 a=$i_n_gt_d b=0
+node $i_ret4 = Return i64x1 a=$i_neg1 b=0
+node $i_end4 = End i64x1 a=0 b=0
+node $i_set_mcap = LocalSet i64x1 a=2 b=$i_slots
+node $i_lt_min = CmpLt maskx1 a=$i_slots b=$i_min_cap
+node $i_if5 = If i64x1 a=$i_lt_min b=0
+node $i_set_mcap2 = LocalSet i64x1 a=2 b=$i_min_cap
+node $i_end5 = End i64x1 a=0 b=0
+node $i_mcap = LocalGet i64x1 a=2 b=0
+node $i_mcap2 = Shl i64x1 a=$i_mcap b=$i_one
+node $i_mwords = Add i64x1 a=$i_hdr b=$i_mcap2
+node $i_rn0 = RegionNew i64x1 a=0 b=$i_mwords
+node $i_dbytes = Mul i64x1 a=$i_slots b=$i_stride
+node $i_rn1 = RegionNew u8x1 a=1 b=$i_dbytes
+node $i_k0 = ConstI64 i64x1 const_i64=HDR_STRIDE
+node $i_st0 = RegionStore i64x1 a=0 b=$i_k0 c=$i_stride
+node $i_k1 = ConstI64 i64x1 const_i64=HDR_HIGH_WATER
+node $i_st1 = RegionStore i64x1 a=0 b=$i_k1 c=$i_zero
+node $i_k2 = ConstI64 i64x1 const_i64=HDR_FREE_HEAD
+node $i_st2 = RegionStore i64x1 a=0 b=$i_k2 c=$i_neg1
+node $i_k3 = ConstI64 i64x1 const_i64=HDR_LIVE_COUNT
+node $i_st3 = RegionStore i64x1 a=0 b=$i_k3 c=$i_zero
+node $i_k4 = ConstI64 i64x1 const_i64=HDR_META_CAP
+node $i_st4 = RegionStore i64x1 a=0 b=$i_k4 c=$i_mcap
+node $i_k5 = ConstI64 i64x1 const_i64=HDR_DATA_CAP
+node $i_st5 = RegionStore i64x1 a=0 b=$i_k5 c=$i_dbytes
+node $i_end_fn = End i64x1 a=$i_zero b=1
+
+# func 2: slab::alloc() -> GenHandle (or 0 = NULL_HANDLE on uninit/capacity exhausted)
+node $fn_2 = Func i64x1 a=2 b=0
+node $a_zero = ConstI64 i64x1 const_i64=0
+node $a_one = ConstI64 i64x1 const_i64=1
+node $a_neg1 = ConstI64 i64x1 const_i64=-1
+node $a_hdr = ConstI64 i64x1 const_i64=HDR_WORDS
+node $a_c32 = ConstI64 i64x1 const_i64=32
+node $a_mlen = RegionLen i64x1 a=0 b=0
+node $a_uninit = CmpLt maskx1 a=$a_mlen b=$a_hdr
+node $a_if0 = If i64x1 a=$a_uninit b=0
+node $a_ret0 = Return i64x1 a=$a_zero b=0
+node $a_end0 = End i64x1 a=0 b=0
+node $a_k_stride = ConstI64 i64x1 const_i64=HDR_STRIDE
+node $a_stride = RegionLoad i64x1 a=0 b=$a_k_stride
+node $a_s_ok = CmpGt maskx1 a=$a_stride b=$a_zero
+node $a_s_bad = MaskNot maskx1 a=$a_s_ok b=0
+node $a_if1 = If i64x1 a=$a_s_bad b=0
+node $a_ret1 = Return i64x1 a=$a_zero b=0
+node $a_end1 = End i64x1 a=0 b=0
+node $a_k_fh = ConstI64 i64x1 const_i64=HDR_FREE_HEAD
+node $a_fh = RegionLoad i64x1 a=0 b=$a_k_fh
+node $a_k_live = ConstI64 i64x1 const_i64=HDR_LIVE_COUNT
+node $a_live = RegionLoad i64x1 a=0 b=$a_k_live
+node $a_live1 = Add i64x1 a=$a_live b=$a_one
+node $a_has_free = CmpLt maskx1 a=$a_fh b=$a_zero
+node $a_pop_ok = MaskNot maskx1 a=$a_has_free b=0
+node $a_if_pop = If i64x1 a=$a_pop_ok b=0
+node $p_slot2 = Shl i64x1 a=$a_fh b=$a_one
+node $p_wbase = Add i64x1 a=$a_hdr b=$p_slot2
+node $p_w1 = Add i64x1 a=$p_wbase b=$a_one
+node $p_next = RegionLoad i64x1 a=0 b=$p_w1
+node $p_st_fh = RegionStore i64x1 a=0 b=$a_k_fh c=$p_next
+node $p_old_tag = RegionLoad i64x1 a=0 b=$p_wbase
+node $p_gen = ShrU i64x1 a=$p_old_tag b=$a_one
+node $p_new_tag = BitOr i64x1 a=$p_old_tag b=$a_one
+node $p_st_tag = RegionStore i64x1 a=0 b=$p_wbase c=$p_new_tag
+node $p_st_live = RegionStore i64x1 a=0 b=$a_k_live c=$a_live1
+node $p_g32 = Shl i64x1 a=$p_gen b=$a_c32
+node $p_handle = BitOr i64x1 a=$p_g32 b=$a_fh
+node $p_ret = Return i64x1 a=$p_handle b=0
+node $a_end_pop = End i64x1 a=0 b=0
+# Bump path: allocate at high_water
+node $a_k_hw = ConstI64 i64x1 const_i64=HDR_HIGH_WATER
+node $a_slot = RegionLoad i64x1 a=0 b=$a_k_hw
+node $a_max_slots = ConstI64 i64x1 const_i64=MAX_SLOTS
+node $a_slot_ok = CmpLt maskx1 a=$a_slot b=$a_max_slots
+node $a_slot_oom = MaskNot maskx1 a=$a_slot_ok b=0
+node $a_if_oom1 = If i64x1 a=$a_slot_oom b=0
+node $a_ret_oom1 = Return i64x1 a=$a_zero b=0
+node $a_end_oom1 = End i64x1 a=0 b=0
+node $a_max_data = ConstI64 i64x1 const_i64=DATA_MAX_BYTES
+node $a_max_dslots = Div i64x1 a=$a_max_data b=$a_stride
+node $a_dslot_ok = CmpLt maskx1 a=$a_slot b=$a_max_dslots
+node $a_dslot_oom = MaskNot maskx1 a=$a_dslot_ok b=0
+node $a_if_oom2 = If i64x1 a=$a_dslot_oom b=0
+node $a_ret_oom2 = Return i64x1 a=$a_zero b=0
+node $a_end_oom2 = End i64x1 a=0 b=0
+node $a_slot_p1 = Add i64x1 a=$a_slot b=$a_one
+# Grow slab.meta if slot >= meta_cap
+node $a_k_mcap = ConstI64 i64x1 const_i64=HDR_META_CAP
+node $a_mcap = RegionLoad i64x1 a=0 b=$a_k_mcap
+node $a_need_mgrow = CmpLt maskx1 a=$a_mcap b=$a_slot_p1
+node $a_if_mgrow = If i64x1 a=$a_need_mgrow b=0
+node $mg_dbl = Shl i64x1 a=$a_mcap b=$a_one
+node $mg_set = LocalSet i64x1 a=0 b=$mg_dbl
+node $mg_lt_need = CmpLt maskx1 a=$mg_dbl b=$a_slot_p1
+node $mg_if1 = If i64x1 a=$mg_lt_need b=0
+node $mg_set1 = LocalSet i64x1 a=0 b=$a_slot_p1
+node $mg_end1 = End i64x1 a=0 b=0
+node $mg_min = ConstI64 i64x1 const_i64=MIN_META_SLOTS
+node $mg_cur1 = LocalGet i64x1 a=0 b=0
+node $mg_lt_min = CmpLt maskx1 a=$mg_cur1 b=$mg_min
+node $mg_if2 = If i64x1 a=$mg_lt_min b=0
+node $mg_set2 = LocalSet i64x1 a=0 b=$mg_min
+node $mg_end2 = End i64x1 a=0 b=0
+node $mg_cur2 = LocalGet i64x1 a=0 b=0
+node $mg_gt_max = CmpGt maskx1 a=$mg_cur2 b=$a_max_slots
+node $mg_if3 = If i64x1 a=$mg_gt_max b=0
+node $mg_set3 = LocalSet i64x1 a=0 b=$a_max_slots
+node $mg_end3 = End i64x1 a=0 b=0
+node $mg_ncap = LocalGet i64x1 a=0 b=0
+node $mg_nwords2 = Shl i64x1 a=$mg_ncap b=$a_one
+node $mg_target = Add i64x1 a=$a_hdr b=$mg_nwords2
+node $mg_rlen = RegionLen i64x1 a=0 b=0
+node $mg_gt_len = CmpGt maskx1 a=$mg_target b=$mg_rlen
+node $mg_if4 = If i64x1 a=$mg_gt_len b=0
+node $mg_delta = Sub i64x1 a=$mg_target b=$mg_rlen
+node $mg_grow = RegionGrow i64x1 a=0 b=$mg_delta
+node $mg_end4 = End i64x1 a=0 b=0
+node $mg_st = RegionStore i64x1 a=0 b=$a_k_mcap c=$mg_ncap
+node $a_end_mgrow = End i64x1 a=0 b=0
+# Grow slab.data if (slot + 1) * stride > data_cap
+node $a_need_bytes = Mul i64x1 a=$a_slot_p1 b=$a_stride
+node $a_k_dcap = ConstI64 i64x1 const_i64=HDR_DATA_CAP
+node $a_dcap = RegionLoad i64x1 a=0 b=$a_k_dcap
+node $a_need_dgrow = CmpGt maskx1 a=$a_need_bytes b=$a_dcap
+node $a_if_dgrow = If i64x1 a=$a_need_dgrow b=0
+node $dg_dbl = Shl i64x1 a=$a_dcap b=$a_one
+node $dg_set = LocalSet i64x1 a=1 b=$dg_dbl
+node $dg_lt_need = CmpLt maskx1 a=$dg_dbl b=$a_need_bytes
+node $dg_if1 = If i64x1 a=$dg_lt_need b=0
+node $dg_set1 = LocalSet i64x1 a=1 b=$a_need_bytes
+node $dg_end1 = End i64x1 a=0 b=0
+node $dg_min = ConstI64 i64x1 const_i64=MIN_DATA_BYTES
+node $dg_cur1 = LocalGet i64x1 a=1 b=0
+node $dg_lt_min = CmpLt maskx1 a=$dg_cur1 b=$dg_min
+node $dg_if2 = If i64x1 a=$dg_lt_min b=0
+node $dg_set2 = LocalSet i64x1 a=1 b=$dg_min
+node $dg_end2 = End i64x1 a=0 b=0
+node $dg_cur2 = LocalGet i64x1 a=1 b=0
+node $dg_gt_max = CmpGt maskx1 a=$dg_cur2 b=$a_max_data
+node $dg_if3 = If i64x1 a=$dg_gt_max b=0
+node $dg_set3 = LocalSet i64x1 a=1 b=$a_max_data
+node $dg_end3 = End i64x1 a=0 b=0
+node $dg_ncap = LocalGet i64x1 a=1 b=0
+node $dg_rlen = RegionLen i64x1 a=1 b=0
+node $dg_gt_len = CmpGt maskx1 a=$dg_ncap b=$dg_rlen
+node $dg_if4 = If i64x1 a=$dg_gt_len b=0
+node $dg_delta = Sub i64x1 a=$dg_ncap b=$dg_rlen
+node $dg_grow = RegionGrow i64x1 a=1 b=$dg_delta
+node $dg_end4 = End i64x1 a=0 b=0
+node $dg_st = RegionStore i64x1 a=0 b=$a_k_dcap c=$dg_ncap
+node $a_end_dgrow = End i64x1 a=0 b=0
+# Initialize slot metadata: gen = 1, live = 1 -> tagged = 3
+node $b_slot2 = Shl i64x1 a=$a_slot b=$a_one
+node $b_wbase = Add i64x1 a=$a_hdr b=$b_slot2
+node $b_w1 = Add i64x1 a=$b_wbase b=$a_one
+node $b_tag1 = ConstI64 i64x1 const_i64=3
+node $b_st0 = RegionStore i64x1 a=0 b=$b_wbase c=$b_tag1
+node $b_st1 = RegionStore i64x1 a=0 b=$b_w1 c=$a_neg1
+node $b_st_hw = RegionStore i64x1 a=0 b=$a_k_hw c=$a_slot_p1
+node $b_st_live = RegionStore i64x1 a=0 b=$a_k_live c=$a_live1
+node $b_g1_32 = Shl i64x1 a=$a_one b=$a_c32
+node $b_handle = BitOr i64x1 a=$b_g1_32 b=$a_slot
+node $a_end_fn = End i64x1 a=$b_handle b=1
+
+# func 3: slab::free(handle: i64) -> i64 (0=ok, -1=null/oob/stale/double-free)
+node $fn_3 = Func i64x1 a=3 b=0
+node $f_h = LocalGet i64x1 a=0 b=0
+node $f_zero = ConstI64 i64x1 const_i64=0
+node $f_one = ConstI64 i64x1 const_i64=1
+node $f_neg1 = ConstI64 i64x1 const_i64=-1
+node $f_hdr = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f_mlen = RegionLen i64x1 a=0 b=0
+node $f_uninit = CmpLt maskx1 a=$f_mlen b=$f_hdr
+node $f_if0 = If i64x1 a=$f_uninit b=0
+node $f_ret0 = Return i64x1 a=$f_neg1 b=0
+node $f_end0 = End i64x1 a=0 b=0
+node $f_h_ok = CmpGt maskx1 a=$f_h b=$f_zero
+node $f_h_bad = MaskNot maskx1 a=$f_h_ok b=0
+node $f_if1 = If i64x1 a=$f_h_bad b=0
+node $f_ret1 = Return i64x1 a=$f_neg1 b=0
+node $f_end1 = End i64x1 a=0 b=0
+node $f_k_stride = ConstI64 i64x1 const_i64=HDR_STRIDE
+node $f_stride = RegionLoad i64x1 a=0 b=$f_k_stride
+node $f_s_ok = CmpGt maskx1 a=$f_stride b=$f_zero
+node $f_s_bad = MaskNot maskx1 a=$f_s_ok b=0
+node $f_if2 = If i64x1 a=$f_s_bad b=0
+node $f_ret2 = Return i64x1 a=$f_neg1 b=0
+node $f_end2 = End i64x1 a=0 b=0
+node $f_mask = ConstI64 i64x1 const_i64=SLOT_MASK
+node $f_c32 = ConstI64 i64x1 const_i64=32
+node $f_slot = BitAnd i64x1 a=$f_h b=$f_mask
+node $f_gen = ShrU i64x1 a=$f_h b=$f_c32
+node $f_g_ok = CmpGt maskx1 a=$f_gen b=$f_zero
+node $f_g_bad = MaskNot maskx1 a=$f_g_ok b=0
+node $f_if3 = If i64x1 a=$f_g_bad b=0
+node $f_ret3 = Return i64x1 a=$f_neg1 b=0
+node $f_end3 = End i64x1 a=0 b=0
+node $f_k_hw = ConstI64 i64x1 const_i64=HDR_HIGH_WATER
+node $f_hw = RegionLoad i64x1 a=0 b=$f_k_hw
+node $f_slot_ok = CmpLt maskx1 a=$f_slot b=$f_hw
+node $f_slot_bad = MaskNot maskx1 a=$f_slot_ok b=0
+node $f_if4 = If i64x1 a=$f_slot_bad b=0
+node $f_ret4 = Return i64x1 a=$f_neg1 b=0
+node $f_end4 = End i64x1 a=0 b=0
+node $f_slot2 = Shl i64x1 a=$f_slot b=$f_one
+node $f_wbase = Add i64x1 a=$f_hdr b=$f_slot2
+node $f_w1 = Add i64x1 a=$f_wbase b=$f_one
+node $f_tagged = RegionLoad i64x1 a=0 b=$f_wbase
+node $f_gsh = Shl i64x1 a=$f_gen b=$f_one
+node $f_expect = BitOr i64x1 a=$f_gsh b=$f_one
+node $f_eq = CmpEq maskx1 a=$f_tagged b=$f_expect
+node $f_neq = MaskNot maskx1 a=$f_eq b=0
+node $f_if5 = If i64x1 a=$f_neq b=0
+node $f_ret5 = Return i64x1 a=$f_neg1 b=0
+node $f_end5 = End i64x1 a=0 b=0
+# Decrement live_count
+node $f_k_live = ConstI64 i64x1 const_i64=HDR_LIVE_COUNT
+node $f_live = RegionLoad i64x1 a=0 b=$f_k_live
+node $f_live_dec = Sub i64x1 a=$f_live b=$f_one
+node $f_st_live = RegionStore i64x1 a=0 b=$f_k_live c=$f_live_dec
+# Retire slot permanently if generation saturates MAX_GEN (0x7FFFFFFF)
+node $f_max_gen = ConstI64 i64x1 const_i64=MAX_GEN
+node $f_sat = CmpEq maskx1 a=$f_gen b=$f_max_gen
+node $f_if_sat = If i64x1 a=$f_sat b=0
+node $f_ret_tag = Shl i64x1 a=$f_gen b=$f_one
+node $f_st_ret = RegionStore i64x1 a=0 b=$f_wbase c=$f_ret_tag
+node $f_st_ret_next = RegionStore i64x1 a=0 b=$f_w1 c=$f_neg1
+node $f_ret_sat = Return i64x1 a=$f_zero b=0
+node $f_end_sat = End i64x1 a=0 b=0
+# Advance generation and push onto intrusive O(1) free-list
+node $f_next_gen = Add i64x1 a=$f_gen b=$f_one
+node $f_free_tag = Shl i64x1 a=$f_next_gen b=$f_one
+node $f_st_tag = RegionStore i64x1 a=0 b=$f_wbase c=$f_free_tag
+node $f_k_fh = ConstI64 i64x1 const_i64=HDR_FREE_HEAD
+node $f_old_fh = RegionLoad i64x1 a=0 b=$f_k_fh
+node $f_st_next = RegionStore i64x1 a=0 b=$f_w1 c=$f_old_fh
+node $f_st_fh = RegionStore i64x1 a=0 b=$f_k_fh c=$f_slot
+node $f_end_fn = End i64x1 a=$f_zero b=1
+
+# func 4: slab::live_count() -> i64
+node $fn_4 = Func i64x1 a=4 b=0
+node $l_zero = ConstI64 i64x1 const_i64=0
+node $l_hdr = ConstI64 i64x1 const_i64=HDR_WORDS
+node $l_mlen = RegionLen i64x1 a=0 b=0
+node $l_uninit = CmpLt maskx1 a=$l_mlen b=$l_hdr
+node $l_if0 = If i64x1 a=$l_uninit b=0
+node $l_ret0 = Return i64x1 a=$l_zero b=0
+node $l_end0 = End i64x1 a=0 b=0
+node $l_k = ConstI64 i64x1 const_i64=HDR_LIVE_COUNT
+node $l_val = RegionLoad i64x1 a=0 b=$l_k
+node $l_end_fn = End i64x1 a=$l_val b=1
+
+# func 5: slab::get_u8(handle: i64, field_off: i64) -> u8 (traps 71 on stale/OOB)
+node $fn_5 = Func u8x1 a=5 b=0
+node $gu_h = LocalGet i64x1 a=0 b=0
+node $gu_foff = LocalGet i64x1 a=1 b=0
+node $gu_zero = ConstI64 i64x1 const_i64=0
+node $gu_neg1 = ConstI64 i64x1 const_i64=-1
+node $gu_off = Call i64x1 a=0 b=$gu_h c=none
+node $gu_off_bad = CmpLt maskx1 a=$gu_off b=$gu_zero
+node $gu_if0 = If i64x1 a=$gu_off_bad b=0
+node $gu_trap0 = RegionLoad u8x1 a=1 b=$gu_neg1
+node $gu_ret0 = Return u8x1 a=$gu_trap0 b=0
+node $gu_end0 = End i64x1 a=0 b=0
+node $gu_k_stride = ConstI64 i64x1 const_i64=HDR_STRIDE
+node $gu_stride = RegionLoad i64x1 a=0 b=$gu_k_stride
+node $gu_f_neg = CmpLt maskx1 a=$gu_foff b=$gu_zero
+node $gu_f_in = CmpLt maskx1 a=$gu_foff b=$gu_stride
+node $gu_f_oob = MaskNot maskx1 a=$gu_f_in b=0
+node $gu_f_bad = MaskOr maskx1 a=$gu_f_neg b=$gu_f_oob
+node $gu_if1 = If i64x1 a=$gu_f_bad b=0
+node $gu_trap1 = RegionLoad u8x1 a=1 b=$gu_neg1
+node $gu_ret1 = Return u8x1 a=$gu_trap1 b=0
+node $gu_end1 = End i64x1 a=0 b=0
+node $gu_addr = Add i64x1 a=$gu_off b=$gu_foff
+node $gu_val = RegionLoad u8x1 a=1 b=$gu_addr
+node $gu_end_fn = End u8x1 a=$gu_val b=1
+
+# func 6: slab::set_u8(handle: i64, field_off: i64, val: u8) -> i64 (traps 71 on stale/OOB)
+node $fn_6 = Func i64x1 a=6 b=0
+node $su_h = LocalGet i64x1 a=0 b=0
+node $su_foff = LocalGet i64x1 a=1 b=0
+node $su_val = LocalGet u8x1 a=2 b=0
+node $su_zero = ConstI64 i64x1 const_i64=0
+node $su_neg1 = ConstI64 i64x1 const_i64=-1
+node $su_off = Call i64x1 a=0 b=$su_h c=none
+node $su_off_bad = CmpLt maskx1 a=$su_off b=$su_zero
+node $su_if0 = If i64x1 a=$su_off_bad b=0
+node $su_trap0 = RegionLoad u8x1 a=1 b=$su_neg1
+node $su_ret0 = Return i64x1 a=$su_neg1 b=0
+node $su_end0 = End i64x1 a=0 b=0
+node $su_k_stride = ConstI64 i64x1 const_i64=HDR_STRIDE
+node $su_stride = RegionLoad i64x1 a=0 b=$su_k_stride
+node $su_f_neg = CmpLt maskx1 a=$su_foff b=$su_zero
+node $su_f_in = CmpLt maskx1 a=$su_foff b=$su_stride
+node $su_f_oob = MaskNot maskx1 a=$su_f_in b=0
+node $su_f_bad = MaskOr maskx1 a=$su_f_neg b=$su_f_oob
+node $su_if1 = If i64x1 a=$su_f_bad b=0
+node $su_trap1 = RegionLoad u8x1 a=1 b=$su_neg1
+node $su_ret1 = Return i64x1 a=$su_neg1 b=0
+node $su_end1 = End i64x1 a=0 b=0
+node $su_addr = Add i64x1 a=$su_off b=$su_foff
+node $su_st = RegionStore u8x1 a=1 b=$su_addr c=$su_val
+node $su_end_fn = End i64x1 a=$su_zero b=1
+
+# func 7: slab::get_i64(handle: i64, field_off: i64) -> i64 (little-endian 8B, traps 71 on stale/OOB)
+node $fn_7 = Func i64x1 a=7 b=0
+node $gi_h = LocalGet i64x1 a=0 b=0
+node $gi_foff = LocalGet i64x1 a=1 b=0
+node $gi_zero = ConstI64 i64x1 const_i64=0
+node $gi_neg1 = ConstI64 i64x1 const_i64=-1
+node $gi_c8 = ConstI64 i64x1 const_i64=8
+node $gi_off = Call i64x1 a=0 b=$gi_h c=none
+node $gi_off_bad = CmpLt maskx1 a=$gi_off b=$gi_zero
+node $gi_if0 = If i64x1 a=$gi_off_bad b=0
+node $gi_trap0 = RegionLoad u8x1 a=1 b=$gi_neg1
+node $gi_ret0 = Return i64x1 a=$gi_neg1 b=0
+node $gi_end0 = End i64x1 a=0 b=0
+node $gi_k_stride = ConstI64 i64x1 const_i64=HDR_STRIDE
+node $gi_stride = RegionLoad i64x1 a=0 b=$gi_k_stride
+node $gi_s_small = CmpLt maskx1 a=$gi_stride b=$gi_c8
+node $gi_if1 = If i64x1 a=$gi_s_small b=0
+node $gi_trap1 = RegionLoad u8x1 a=1 b=$gi_neg1
+node $gi_ret1 = Return i64x1 a=$gi_neg1 b=0
+node $gi_end1 = End i64x1 a=0 b=0
+node $gi_max_off = Sub i64x1 a=$gi_stride b=$gi_c8
+node $gi_f_neg = CmpLt maskx1 a=$gi_foff b=$gi_zero
+node $gi_f_hi = CmpGt maskx1 a=$gi_foff b=$gi_max_off
+node $gi_f_bad = MaskOr maskx1 a=$gi_f_neg b=$gi_f_hi
+node $gi_if2 = If i64x1 a=$gi_f_bad b=0
+node $gi_trap2 = RegionLoad u8x1 a=1 b=$gi_neg1
+node $gi_ret2 = Return i64x1 a=$gi_neg1 b=0
+node $gi_end2 = End i64x1 a=0 b=0
+node $gi_base = Add i64x1 a=$gi_off b=$gi_foff
+node $gi_c1 = ConstI64 i64x1 const_i64=1
+node $gi_c2 = ConstI64 i64x1 const_i64=2
+node $gi_c3 = ConstI64 i64x1 const_i64=3
+node $gi_c4 = ConstI64 i64x1 const_i64=4
+node $gi_c5 = ConstI64 i64x1 const_i64=5
+node $gi_c6 = ConstI64 i64x1 const_i64=6
+node $gi_c7 = ConstI64 i64x1 const_i64=7
+node $gi_s16 = ConstI64 i64x1 const_i64=16
+node $gi_s24 = ConstI64 i64x1 const_i64=24
+node $gi_s32 = ConstI64 i64x1 const_i64=32
+node $gi_s40 = ConstI64 i64x1 const_i64=40
+node $gi_s48 = ConstI64 i64x1 const_i64=48
+node $gi_s56 = ConstI64 i64x1 const_i64=56
+node $gi_b0 = RegionLoad u8x1 a=1 b=$gi_base
+node $gi_v0 = Cast i64x1 a=$gi_b0 b=0
+node $gi_a1 = Add i64x1 a=$gi_base b=$gi_c1
+node $gi_b1 = RegionLoad u8x1 a=1 b=$gi_a1
+node $gi_w1 = Cast i64x1 a=$gi_b1 b=0
+node $gi_v1 = Shl i64x1 a=$gi_w1 b=$gi_c8
+node $gi_acc1 = BitOr i64x1 a=$gi_v0 b=$gi_v1
+node $gi_a2 = Add i64x1 a=$gi_base b=$gi_c2
+node $gi_b2 = RegionLoad u8x1 a=1 b=$gi_a2
+node $gi_w2 = Cast i64x1 a=$gi_b2 b=0
+node $gi_v2 = Shl i64x1 a=$gi_w2 b=$gi_s16
+node $gi_acc2 = BitOr i64x1 a=$gi_acc1 b=$gi_v2
+node $gi_a3 = Add i64x1 a=$gi_base b=$gi_c3
+node $gi_b3 = RegionLoad u8x1 a=1 b=$gi_a3
+node $gi_w3 = Cast i64x1 a=$gi_b3 b=0
+node $gi_v3 = Shl i64x1 a=$gi_w3 b=$gi_s24
+node $gi_acc3 = BitOr i64x1 a=$gi_acc2 b=$gi_v3
+node $gi_a4 = Add i64x1 a=$gi_base b=$gi_c4
+node $gi_b4 = RegionLoad u8x1 a=1 b=$gi_a4
+node $gi_w4 = Cast i64x1 a=$gi_b4 b=0
+node $gi_v4 = Shl i64x1 a=$gi_w4 b=$gi_s32
+node $gi_acc4 = BitOr i64x1 a=$gi_acc3 b=$gi_v4
+node $gi_a5 = Add i64x1 a=$gi_base b=$gi_c5
+node $gi_b5 = RegionLoad u8x1 a=1 b=$gi_a5
+node $gi_w5 = Cast i64x1 a=$gi_b5 b=0
+node $gi_v5 = Shl i64x1 a=$gi_w5 b=$gi_s40
+node $gi_acc5 = BitOr i64x1 a=$gi_acc4 b=$gi_v5
+node $gi_a6 = Add i64x1 a=$gi_base b=$gi_c6
+node $gi_b6 = RegionLoad u8x1 a=1 b=$gi_a6
+node $gi_w6 = Cast i64x1 a=$gi_b6 b=0
+node $gi_v6 = Shl i64x1 a=$gi_w6 b=$gi_s48
+node $gi_acc6 = BitOr i64x1 a=$gi_acc5 b=$gi_v6
+node $gi_a7 = Add i64x1 a=$gi_base b=$gi_c7
+node $gi_b7 = RegionLoad u8x1 a=1 b=$gi_a7
+node $gi_w7 = Cast i64x1 a=$gi_b7 b=0
+node $gi_v7 = Shl i64x1 a=$gi_w7 b=$gi_s56
+node $gi_acc7 = BitOr i64x1 a=$gi_acc6 b=$gi_v7
+node $gi_end_fn = End i64x1 a=$gi_acc7 b=1
+
+# func 8: slab::set_i64(handle: i64, field_off: i64, val: i64) -> i64 (little-endian 8B, traps 71 on stale/OOB)
+node $fn_8 = Func i64x1 a=8 b=0
+node $si_h = LocalGet i64x1 a=0 b=0
+node $si_foff = LocalGet i64x1 a=1 b=0
+node $si_val = LocalGet i64x1 a=2 b=0
+node $si_zero = ConstI64 i64x1 const_i64=0
+node $si_neg1 = ConstI64 i64x1 const_i64=-1
+node $si_c8 = ConstI64 i64x1 const_i64=8
+node $si_off = Call i64x1 a=0 b=$si_h c=none
+node $si_off_bad = CmpLt maskx1 a=$si_off b=$si_zero
+node $si_if0 = If i64x1 a=$si_off_bad b=0
+node $si_trap0 = RegionLoad u8x1 a=1 b=$si_neg1
+node $si_ret0 = Return i64x1 a=$si_neg1 b=0
+node $si_end0 = End i64x1 a=0 b=0
+node $si_k_stride = ConstI64 i64x1 const_i64=HDR_STRIDE
+node $si_stride = RegionLoad i64x1 a=0 b=$si_k_stride
+node $si_s_small = CmpLt maskx1 a=$si_stride b=$si_c8
+node $si_if1 = If i64x1 a=$si_s_small b=0
+node $si_trap1 = RegionLoad u8x1 a=1 b=$si_neg1
+node $si_ret1 = Return i64x1 a=$si_neg1 b=0
+node $si_end1 = End i64x1 a=0 b=0
+node $si_max_off = Sub i64x1 a=$si_stride b=$si_c8
+node $si_f_neg = CmpLt maskx1 a=$si_foff b=$si_zero
+node $si_f_hi = CmpGt maskx1 a=$si_foff b=$si_max_off
+node $si_f_bad = MaskOr maskx1 a=$si_f_neg b=$si_f_hi
+node $si_if2 = If i64x1 a=$si_f_bad b=0
+node $si_trap2 = RegionLoad u8x1 a=1 b=$si_neg1
+node $si_ret2 = Return i64x1 a=$si_neg1 b=0
+node $si_end2 = End i64x1 a=0 b=0
+node $si_base = Add i64x1 a=$si_off b=$si_foff
+node $si_c1 = ConstI64 i64x1 const_i64=1
+node $si_c2 = ConstI64 i64x1 const_i64=2
+node $si_c3 = ConstI64 i64x1 const_i64=3
+node $si_c4 = ConstI64 i64x1 const_i64=4
+node $si_c5 = ConstI64 i64x1 const_i64=5
+node $si_c6 = ConstI64 i64x1 const_i64=6
+node $si_c7 = ConstI64 i64x1 const_i64=7
+node $si_s16 = ConstI64 i64x1 const_i64=16
+node $si_s24 = ConstI64 i64x1 const_i64=24
+node $si_s32 = ConstI64 i64x1 const_i64=32
+node $si_s40 = ConstI64 i64x1 const_i64=40
+node $si_s48 = ConstI64 i64x1 const_i64=48
+node $si_s56 = ConstI64 i64x1 const_i64=56
+node $si_b0 = Cast u8x1 a=$si_val b=0
+node $si_st0 = RegionStore u8x1 a=1 b=$si_base c=$si_b0
+node $si_sh1 = ShrU i64x1 a=$si_val b=$si_c8
+node $si_b1 = Cast u8x1 a=$si_sh1 b=0
+node $si_a1 = Add i64x1 a=$si_base b=$si_c1
+node $si_st1 = RegionStore u8x1 a=1 b=$si_a1 c=$si_b1
+node $si_sh2 = ShrU i64x1 a=$si_val b=$si_s16
+node $si_b2 = Cast u8x1 a=$si_sh2 b=0
+node $si_a2 = Add i64x1 a=$si_base b=$si_c2
+node $si_st2 = RegionStore u8x1 a=1 b=$si_a2 c=$si_b2
+node $si_sh3 = ShrU i64x1 a=$si_val b=$si_s24
+node $si_b3 = Cast u8x1 a=$si_sh3 b=0
+node $si_a3 = Add i64x1 a=$si_base b=$si_c3
+node $si_st3 = RegionStore u8x1 a=1 b=$si_a3 c=$si_b3
+node $si_sh4 = ShrU i64x1 a=$si_val b=$si_s32
+node $si_b4 = Cast u8x1 a=$si_sh4 b=0
+node $si_a4 = Add i64x1 a=$si_base b=$si_c4
+node $si_st4 = RegionStore u8x1 a=1 b=$si_a4 c=$si_b4
+node $si_sh5 = ShrU i64x1 a=$si_val b=$si_s40
+node $si_b5 = Cast u8x1 a=$si_sh5 b=0
+node $si_a5 = Add i64x1 a=$si_base b=$si_c5
+node $si_st5 = RegionStore u8x1 a=1 b=$si_a5 c=$si_b5
+node $si_sh6 = ShrU i64x1 a=$si_val b=$si_s48
+node $si_b6 = Cast u8x1 a=$si_sh6 b=0
+node $si_a6 = Add i64x1 a=$si_base b=$si_c6
+node $si_st6 = RegionStore u8x1 a=1 b=$si_a6 c=$si_b6
+node $si_sh7 = ShrU i64x1 a=$si_val b=$si_s56
+node $si_b7 = Cast u8x1 a=$si_sh7 b=0
+node $si_a7 = Add i64x1 a=$si_base b=$si_c7
+node $si_st7 = RegionStore u8x1 a=1 b=$si_a7 c=$si_b7
+node $si_end_fn = End i64x1 a=$si_zero b=1
+
+output $fn_0

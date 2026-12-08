@@ -1,6 +1,6 @@
 //! Embedded Cold-Start Onboarding Catalog, Resources, Prompts, and ISA Lookup for `rul-mcp`.
 //!
-//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all six zero-new-opcode
+//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all seven zero-new-opcode
 //! Rul standard library modules (`stdlib/*.rls`) at compile time via `include_str!` so a standalone
 //! `rul-mcp` binary installed via `install.sh` in an empty directory can onboard any AI model or
 //! agent with zero repository checkout on disk.
@@ -24,20 +24,22 @@ pub const STDLIB_IO_RLS: &str = include_str!("../stdlib/io.rls");
 pub const STDLIB_HTTP_RLS: &str = include_str!("../stdlib/http.rls");
 /// Verbatim embedded `stdlib/sqlite.rls` module source.
 pub const STDLIB_SQLITE_RLS: &str = include_str!("../stdlib/sqlite.rls");
+/// Verbatim embedded `stdlib/slab.rls` module source.
+pub const STDLIB_SLAB_RLS: &str = include_str!("../stdlib/slab.rls");
 
 /// Concise MCP `2024-11-05` `initialize` instructions teaching cold-start AI agents
 /// how to discover the Rul `.rls` ISA, repair diagnostics, link stdlib modules,
 /// differentially test, and AOT-compile standalone Linux `ELF64` binaries.
 pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "rul-mcp is the in-memory compiler, O(N) verifier, linker, differential tester, and ",
-    "x86_64/aarch64 ELF64 AOT server for Rul (.rls/.rl v1.0, 105 frozen opcodes, 13 ProofRuleKinds). ",
+    "x86_64/aarch64 ELF64 AOT server for Rul (.rls/.rl v1.0/v1.1, 105 frozen opcodes, 14 ProofRuleKinds including FuncProofBase). ",
     "Recommended cold-start workflow: ",
     "(1) Read the embedded ISA reference via `rul_isa_reference` (accepts `topic` aliases `overview`/`quickstart`/`intro`/`summary`/`all` -> `isa_card`, ",
     "`stdlib_module` with ready-to-paste caller import templates, or MCP resources `rul://spec/isa-card`, `rul://stdlib/catalog`, `rul://spec/diagnostics`, ",
     "or prompt `write_verified_rul_program`) before authoring .rls; ",
     "(2) Validate and iteratively repair .rls using `rul_diagnose_and_repair_hint` (`mode`: \"executable\" or \"module\") ",
-    "which returns structured `RUL-E001..RUL-E088` diagnostics with `repair_hint` and `example_fix`; ",
-    "(3) Link multi-module programs and built-in stdlib (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`) in memory ",
+    "which returns structured `RUL-E001..RUL-E093` diagnostics with `repair_hint` and `example_fix`; ",
+    "(3) Link multi-module programs and built-in stdlib (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `slab`) in memory ",
     "via `rul_link_modules` using zero-token-copy `.rl` binary handoff (`include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
     "(4) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path` (or `rl_hex` / `rls_source`) to `rul_test_differential` ",
     "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`; ",
@@ -45,7 +47,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
 );
 
 /// Structured diagnostics & repair loop guide served by `rul://spec/diagnostics` and `rul_isa_reference`.
-pub const DIAGNOSTICS_GUIDE_MD: &str = r#"# Rul (`RUL-E001`..=`RUL-E092`) Structured Diagnostics & Repair Loop
+pub const DIAGNOSTICS_GUIDE_MD: &str = r#"# Rul (`RUL-E001`..=`RUL-E093`) Structured Diagnostics & Repair Loop
 
 Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$ verification, and multi-module linking emits a deterministic `StructuredDiagnostic` JSON object:
 
@@ -72,6 +74,7 @@ Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$
 - **`RUL-E019`..=`RUL-E064` (`stage: "verify"`)**: Single-pass $O(N)$ verifier errors covering SSA order, types/shapes, linear `AffineToken` versions, `CapabilityMask` sandboxing (`RUL-E033`), `LoopBound` (`RUL-E038`), `FuncSig` (`RUL-E041..E042`), region typestate/leases (`RUL-E046..E050`), `ConstData`/`BrTable`/`CallIndirect` (`RUL-E051..E054`), syscalls/channels/tasks (`RUL-E055..E061`), and `CAP_FFI` `FfiBuf`/`FfiCall` aliasing & lease checks (`RUL-E062..E064`).
 - **`RUL-E065`..=`RUL-E088` (`stage: "link"`)**: Verified module linker errors (`EmptyInput`, `ModuleVerifyFailed` `RUL-E066` wrapping inner `RUL-E019..E064`, `ConflictingFfiImport` `RUL-E069`, `CapabilityEscalation` `RUL-E072`, `DuplicateExport` `RUL-E073`, `UnresolvedSymbol` `RUL-E074`, `UnknownEntryExport` `RUL-E075`, `InvalidEntryFunction` `RUL-E076`, `FuncSigMismatch` `RUL-E077`, `FuncRegionEffectMismatch` `RUL-E078`, `RegionDeclMismatch` `RUL-E079`, `ChanDeclMismatch` `RUL-E080`, `ConflictingIoRegion` `RUL-E083`, `ProofIndexOverflow` `RUL-E085`, `CycleWithoutDiverge` `RUL-E086`, `LinkedVerifyFailed` `RUL-E088`).
 - **`RUL-E089`..=`RUL-E092` (`v1.1` Section 5d `RLFX` v1 C-ABI Exports)**: Binary `export_meta` format error (`RUL-E089`, `stage: "format"`), verifier C-ABI export contract mismatch (`RUL-E090`, `stage: "verify"`), linker malformed `export_meta` (`RUL-E091`, `stage: "link"`), and duplicate C-ABI export symbol across linked modules (`RUL-E092`, `stage: "link"`).
+- **`RUL-E093` (`v1.1` Per-Function Proof Window `FuncProofBase`)**: Verifier error (`VerifyErrorKind::InvalidFuncProofBase`, `stage: "verify"`) on malformed `ProofRuleKind::FuncProofBase` (`14`) entries (non-`Func` program, unknown/imported `func_id`, duplicate entry per `func_id`, `witness_node != 0`, `window_len` outside `1..=255`, or `proof_base + window_len > proof_count`).
 
 ## Single-Turn AI Repair Loop
 
@@ -82,9 +85,9 @@ Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$
 "#;
 
 /// Built-in zero-new-opcode standard library catalog served by `rul://stdlib/catalog` and `rul_isa_reference`.
-pub const STDLIB_CATALOG_MD: &str = r#"# Rul v1.0 Embedded Standard Library Catalog
+pub const STDLIB_CATALOG_MD: &str = r#"# Rul v1.1 Embedded Standard Library Catalog
 
-All six standard library modules are written in pure Rul (`.rls`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]` or `"stdlib": ["io", "http"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
+All seven standard library modules are written in pure Rul (`.rls`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["slab"]`, or `"stdlib": ["io", "http"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
 
 | Module | Cap | Regions (Export / Import) | Key Exported Functions |
 | :--- | :--- | :--- | :--- |
@@ -94,6 +97,7 @@ All six standard library modules are written in pure Rul (`.rls`) with zero new 
 | `io` | `STDIO\|DIVERGE` (`0x108`) | exports `io.buf`, `io.out`, `io.path` (each `u8:plain` 65536..65536) | `io::write_all_buf(fd,off,len)->i64` (leased `io.buf`), `io::write_all_out(fd,off,len)->i64`, `io::fmt_u64_out(val,off)->i64`, `io::fmt_cents_out(cents,off)->i64`, `io::finish_errno_stderr(po,pl,err,code)->i64` |
 | `http` | `NONE` (`0x0`) | exports 16 `Plain` `min_len==0` worker-safe regions: `http.rx`, `http.tx`, `http.req`, `http.env`, `http.env_meta`, `http.kv_*` | `http::parse_req`, `http::fmt_resp_fixed`, `http::fmt_resp_rx_body`, `http::key_shard`, `http::pack_shard_req`, `http::unpack_shard_req`, `http::unpack_shard_resp`, `http::fmt_resp_env`, `http::kv_init`, `http::kv_put`, `http::kv_get`, `http::kv_del`, `http::pack_shard_resp`, `http::kv_put_rx`, `http::kv_get_rx`, `http::kv_del_rx`, `http::fmt_resp_kv`, `http::kv_count`, `http::kv_cap` |
 | `sqlite` | `FFI\|DIVERGE` (`0x408`) | exports `sqlite.handles` (`i64:plain` 0..16), `sqlite.sql` (`u8:plain` 0..512), `sqlite.key` (`u8:plain` 0..512), `sqlite.val` (`u8:plain` 0..65536), `sqlite.hex` (`u8:plain` 0..128), `sqlite.null` (`u8:plain` 0..16) | `sqlite::init()->i64`, `sqlite::open(path_len)->i64`, `sqlite::ledger_init()->i64`, `sqlite::ledger_put(klen,vlen)->i64`, `sqlite::ledger_get(klen)->i64`, `sqlite::ledger_del(klen)->i64`, `sqlite::ledger_stats()->i64`, `sqlite::close()->i64` |
+| `slab` | `NONE` (`0x0`) | exports `slab.meta` (`i64:plain` 0..4194304), `slab.data` (`u8:plain` 0..268435456) (`TaskSpawn` & `ET_DYN` safe, zero loops) | `slab::init(stride,init_slots)->i64`, `slab::alloc()->GenHandle`, `slab::free(h)->i64`, `slab::offset(h)->i64`, `slab::live_count()->i64`, `slab::get_u8(h,off)->u8`, `slab::set_u8(h,off,v)->i64`, `slab::get_i64(h,off)->i64`, `slab::set_i64(h,off,v)->i64` |
 
 ## Linking Notes
 
@@ -105,7 +109,7 @@ All six standard library modules are written in pure Rul (`.rls`) with zero new 
 /// Metadata describing an embedded stdlib module.
 #[derive(Debug, Clone, Copy)]
 pub struct StdlibModuleInfo {
-    /// Short module name (`"vec"`, `"string"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`).
+    /// Short module name (`"vec"`, `"string"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`, `"slab"`).
     pub name: &'static str,
     /// MCP resource URI (`"rul://stdlib/<name>"`).
     pub uri: &'static str,
@@ -117,7 +121,7 @@ pub struct StdlibModuleInfo {
     pub source: &'static str,
 }
 
-/// All 6 embedded zero-new-opcode Rul standard library modules.
+/// All 7 embedded zero-new-opcode Rul standard library modules.
 pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
     StdlibModuleInfo {
         name: "vec",
@@ -422,9 +426,76 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
         ),
         source: STDLIB_SQLITE_RLS,
     },
+    StdlibModuleInfo {
+        name: "slab",
+        uri: "rul://stdlib/slab",
+        cap: "NONE (0x0)",
+        summary: concat!(
+            "# stdlib/slab (`cap NONE` / `0x0`, zero loops, `TaskSpawn` & `ET_DYN` safe)\n",
+            "Generational fixed-stride record slab allocator (`GenHandle = (gen << 32) | slot`, `gen in 1..=0x7FFFFFFF`, `0 = NULL_HANDLE`, non-wrapping generation retirement at `0x7FFFFFFF`).\n",
+            "Exported `lo=0` `Plain` regions:\n",
+            "- `export region slab.meta 0` (`lo=0 hi=4194304 witness=i64:plain`)\n",
+            "- `export region slab.data 1` (`lo=0 hi=268435456 witness=u8:plain`)\n",
+            "Exported functions (all `owned->owned` on touched slots; compose directly with `.rls` `record` byte offsets such as `Lead.SIZE` and `Lead.amount_cents`):\n",
+            "- `slab::init(stride_bytes: i64, init_slots: i64) -> i64` (`0` = ok, `-1` = invalid; touches `slab.meta`, `slab.data`)\n",
+            "- `slab::alloc() -> i64` (`GenHandle` or `0` = `NULL_HANDLE`; touches `slab.meta`, `slab.data`)\n",
+            "- `slab::free(handle: i64) -> i64` (`0` = ok, `-1` = null/stale/double-free; touches `slab.meta`)\n",
+            "- `slab::offset(handle: i64) -> i64` (`slot * stride_bytes` or `-1` on stale/null; touches `slab.meta`)\n",
+            "- `slab::live_count() -> i64` (touches `slab.meta`)\n",
+            "- `slab::get_u8(handle: i64, field_off: i64) -> u8`, `slab::set_u8(handle: i64, field_off: i64, val: u8) -> i64`, ",
+            "`slab::get_i64(handle: i64, field_off: i64) -> i64`, `slab::set_i64(handle: i64, field_off: i64, val: i64) -> i64` ",
+            "(validate live `GenHandle` + stride bounds, trap `71` on stale/OOB; touch `slab.meta`, `slab.data`)\n\n",
+            "## Caller Import Header Template (`.rls`)\n",
+            "```rls\n",
+            "cap NONE\n",
+            "import region slab.meta 0\n",
+            "import region slab.data 1\n",
+            "import func slab::init 0\n",
+            "import func slab::alloc 1\n",
+            "import func slab::free 2\n",
+            "import func slab::offset 3\n",
+            "import func slab::live_count 4\n",
+            "import func slab::get_u8 5\n",
+            "import func slab::set_u8 6\n",
+            "import func slab::get_i64 7\n",
+            "import func slab::set_i64 8\n",
+            "export func app::entry 9\n",
+            "proof 1 rule=region_decl target=0 lo=0 hi=4194304 witness=i64:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=268435456 witness=u8:plain\n",
+            "proof 3 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 4 rule=func_sig target=1 lo=0 hi=0 witness=i64\n",
+            "proof 5 rule=func_sig target=2 lo=1 hi=i64 witness=i64\n",
+            "proof 6 rule=func_sig target=3 lo=1 hi=i64 witness=i64\n",
+            "proof 7 rule=func_sig target=4 lo=0 hi=0 witness=i64\n",
+            "proof 8 rule=func_sig target=5 lo=2 hi=i64,i64 witness=u8\n",
+            "proof 9 rule=func_sig target=6 lo=3 hi=i64,i64,u8 witness=i64\n",
+            "proof 10 rule=func_sig target=7 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 11 rule=func_sig target=8 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 12 rule=func_sig target=9 lo=0 hi=0 witness=i64\n",
+            "proof 13 rule=func_region_effect func=0 slot=0 pre=owned post=owned\n",
+            "proof 14 rule=func_region_effect func=0 slot=1 pre=owned post=owned\n",
+            "proof 15 rule=func_region_effect func=1 slot=0 pre=owned post=owned\n",
+            "proof 16 rule=func_region_effect func=1 slot=1 pre=owned post=owned\n",
+            "proof 17 rule=func_region_effect func=2 slot=0 pre=owned post=owned\n",
+            "proof 18 rule=func_region_effect func=3 slot=0 pre=owned post=owned\n",
+            "proof 19 rule=func_region_effect func=4 slot=0 pre=owned post=owned\n",
+            "proof 20 rule=func_region_effect func=5 slot=0 pre=owned post=owned\n",
+            "proof 21 rule=func_region_effect func=5 slot=1 pre=owned post=owned\n",
+            "proof 22 rule=func_region_effect func=6 slot=0 pre=owned post=owned\n",
+            "proof 23 rule=func_region_effect func=6 slot=1 pre=owned post=owned\n",
+            "proof 24 rule=func_region_effect func=7 slot=0 pre=owned post=owned\n",
+            "proof 25 rule=func_region_effect func=7 slot=1 pre=owned post=owned\n",
+            "proof 26 rule=func_region_effect func=8 slot=0 pre=owned post=owned\n",
+            "proof 27 rule=func_region_effect func=8 slot=1 pre=owned post=owned\n",
+            "proof 28 rule=func_region_effect func=9 slot=0 pre=owned post=owned\n",
+            "proof 29 rule=func_region_effect func=9 slot=1 pre=owned post=owned\n",
+            "```\n"
+        ),
+        source: STDLIB_SLAB_RLS,
+    },
 ];
 
-/// Looks up an embedded standard library module by short name (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`).
+/// Looks up an embedded standard library module by short name (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `slab`).
 #[must_use]
 pub fn lookup_stdlib_module(name: &str) -> Option<&'static StdlibModuleInfo> {
     STDLIB_MODULES.iter().find(|m| m.name == name)
@@ -442,13 +513,13 @@ pub fn resources_list_json() -> String {
     let mut out = String::with_capacity(2048);
     out.push_str(r#"{"resources":["#);
     out.push_str(
-        r#"{"uri":"rul://spec/isa-card","name":"Rul v1.0 ISA Reference Card","description":"Complete 105-opcode frozen v1.0 .rls grammar, all 13 ProofRuleKinds, CapabilityMask flags, modular linking, x86_64/aarch64 targets, and worked examples.","mimeType":"text/markdown"},"#,
+        r#"{"uri":"rul://spec/isa-card","name":"Rul v1.0/v1.1 ISA Reference Card","description":"Complete 105-opcode frozen v1.0 .rls grammar, all 14 ProofRuleKinds (including v1.1 FuncProofBase), const/record lowering, CapabilityMask flags, modular linking, x86_64/aarch64 targets, and worked examples.","mimeType":"text/markdown"},"#,
     );
     out.push_str(
-        r#"{"uri":"rul://spec/diagnostics","name":"Rul RUL-E001..RUL-E088 Diagnostics Guide","description":"Structured JSON diagnostic code table and single-turn AI repair loop across format, assemble, verify, and link stages.","mimeType":"text/markdown"},"#,
+        r#"{"uri":"rul://spec/diagnostics","name":"Rul RUL-E001..RUL-E093 Diagnostics Guide","description":"Structured JSON diagnostic code table and single-turn AI repair loop across format, assemble, verify, and link stages.","mimeType":"text/markdown"},"#,
     );
     out.push_str(
-        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 6 embedded zero-new-opcode Rul stdlib modules (vec, string, hashmap, io, http, sqlite), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
+        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 7 embedded zero-new-opcode Rul stdlib modules (vec, string, hashmap, io, http, sqlite, slab), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
     );
     for m in STDLIB_MODULES {
         let _ = write!(
@@ -469,7 +540,7 @@ pub fn resources_list_json() -> String {
 pub const fn resource_templates_list_json() -> &'static str {
     concat!(
         r#"{"resourceTemplates":["#,
-        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rls source for a built-in stdlib module: vec, string, hashmap, io, http, or sqlite.","mimeType":"text/plain"}"#,
+        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rls source for a built-in stdlib module: vec, string, hashmap, io, http, sqlite, or slab.","mimeType":"text/plain"}"#,
         r#"]}"#
     )
 }
@@ -520,7 +591,7 @@ pub fn get_prompt_json(name: &str, goal: Option<&str>) -> Result<String, String>
         "## Required Agent Workflow\n\
 1. Follow the frozen Rul `v1.0` `.rls` ISA Reference Card below strictly (forward SSA order, explicit `cap`, correct `proof` numbering).\n\
 2. Verify your `.rls` with `rul_diagnose_and_repair_hint` (`mode: \"executable\"` for single-file programs or `mode: \"module\"` for linkable libraries). If an error occurs, apply the returned `RUL-E*` `repair_hint` and `example_fix`.\n\
-3. If using built-in `stdlib` (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`) or multiple modules, copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link in memory with `rul_link_modules` using zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
+3. If using built-in `stdlib` (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `slab`) or multiple modules, copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link in memory with `rul_link_modules` using zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
 4. Prove semantic equivalence (`Tier 0 == native ELF64 AOT`) by passing `rl_path: \"/tmp/app.rl\"` (or `rl_hex` / `rls_source`) to `rul_test_differential` with realistic `stdin_utf8`/`stdin_hex`/`args` (or `sample_size` for columnar pipelines).\n\
 5. Emit a standalone Linux `ELF64` binary (`x86_64` or `aarch64`) directly from `rl_path` (or `rl_hex` / `rls_source`) using `rul_compile_standalone`, and optionally inspect/trace/autotune `.rl` output with `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`.\n\n",
     );
@@ -724,7 +795,7 @@ pub fn query_isa_reference(
         let trimmed = mod_name.trim();
         let Some(info) = lookup_stdlib_module(trimmed) else {
             return Err(format!(
-                "Unknown stdlib_module '{mod_name}' (valid modules: 'vec', 'string', 'hashmap', 'io', 'http', 'sqlite')"
+                "Unknown stdlib_module '{mod_name}' (valid modules: 'vec', 'string', 'hashmap', 'io', 'http', 'sqlite', 'slab')"
             ));
         };
         let mut buf = String::with_capacity(

@@ -16,11 +16,11 @@ use std::fmt;
 use std::ops::Range;
 
 use crate::bytecode::{
-    ChanDeclInfo, ChanKind, ExportMetadata, ExportSymbol, FfiImport, FfiMetadata, FuncSigInfo,
-    LinkDirection, LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole,
-    RegionState, RulFormatError, RulProgram, CALL_ARG_SENTINEL, CAP_DIVERGE, MAX_CHAN_SLOTS,
-    MAX_CONST_DATA_BYTES, MAX_C_EXPORTS, MAX_FFI_IMPORTS, MAX_FFI_LIBS, MAX_REGION_SLOTS,
-    MAX_SECTION_ITEMS,
+    resolve_func_proof_table_index, ChanDeclInfo, ChanKind, ExportMetadata, ExportSymbol,
+    FfiImport, FfiMetadata, FuncSigInfo, LinkDirection, LinkSymbolKind, NodeFrame, Opcode,
+    ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError, RulProgram,
+    CALL_ARG_SENTINEL, CAP_DIVERGE, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES, MAX_C_EXPORTS,
+    MAX_FFI_IMPORTS, MAX_FFI_LIBS, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
 };
 use crate::verifier::{
     declared_region_mask, func_sig_matches, scan_chan_decls, scan_func_region_contracts,
@@ -397,6 +397,7 @@ struct ParsedModule {
     chans: [Option<ChanDeclInfo>; MAX_CHAN_SLOTS],
     func_sigs: Vec<FuncSigInfo>,
     func_contracts: Vec<FuncRegionContract>,
+    func_proof_windows: Vec<(u32, u32)>,
     imported_funcs: Vec<Option<String>>,
     exported_funcs: Vec<(String, u16)>,
     imported_regions: [Option<String>; MAX_REGION_SLOTS],
@@ -540,7 +541,10 @@ fn parse_and_verify_module(
         }
     }
 
-    // Count const_data tables and index CallTables by dense table_id in O(proofs).
+    // Count const_data tables, index CallTables by dense table_id, and capture any FuncProofBase windows in O(proofs).
+    let proof_count_u32 = u32::try_from(prog.proofs.len()).unwrap_or(u32::MAX);
+    let default_window_len = proof_count_u32.min(255);
+    let mut func_proof_windows: Vec<(u32, u32)> = vec![(0, default_window_len); func_sigs.len()];
     let mut seg_count: usize = 0;
     let mut br_table_count: usize = 0;
     let mut raw_call_tables: Vec<(u16, RawCallTable)> = Vec::new();
@@ -556,6 +560,11 @@ fn parse_and_verify_module(
                         entry_count: proof.bound_hi,
                     },
                 ));
+            }
+            ProofRuleKind::FuncProofBase => {
+                if let Some(slot) = func_proof_windows.get_mut(usize::from(proof.target_arena)) {
+                    *slot = (proof.bound_lo, proof.bound_hi);
+                }
             }
             _ => {}
         }
@@ -578,6 +587,7 @@ fn parse_and_verify_module(
         chans,
         func_sigs,
         func_contracts,
+        func_proof_windows,
         imported_funcs,
         exported_funcs,
         imported_regions,
@@ -793,7 +803,8 @@ fn relocate_node_proof(
         | ProofRuleKind::ConstDataSeg
         | ProofRuleKind::BrTableSpec
         | ProofRuleKind::CallTable
-        | ProofRuleKind::ChanDecl => {
+        | ProofRuleKind::ChanDecl
+        | ProofRuleKind::FuncProofBase => {
             return Err(LinkError::ResourceLimitExceeded {
                 reason: "node proof_idx referenced a non-node proof rule kind",
             });
@@ -1606,12 +1617,18 @@ fn link_modules_core(
     }
 
     // Stage 8: Relocate function bodies in deterministic order, deduplicating node-referenced proofs.
+    // Track both global deduplication (for v1.0 minor=0 when <= 255 unique proofs) and per-function
+    // deduplication (for v1.1 FuncProofBase auto-windowing when combined proofs > 255).
     let mut node_proofs: Vec<ProofEntry> = Vec::new();
     let mut node_proof_dedup: HashMap<[u8; 16], usize> = HashMap::new();
+    let mut per_func_node_proofs: Vec<Vec<ProofEntry>> = Vec::with_capacity(ordered.len());
+    let mut per_func_node_patches: Vec<(usize, u8)> = Vec::new();
     let mut linked_nodes: Vec<NodeFrame> = Vec::new();
     let mut entry_start_node: u32 = 0;
 
     for (final_idx, &def_id) in ordered.iter().enumerate() {
+        let mut local_proofs: Vec<ProofEntry> = Vec::new();
+        let mut local_proof_dedup: HashMap<[u8; 16], u8> = HashMap::new();
         let df = defined_funcs
             .get(def_id)
             .ok_or(LinkError::ResourceLimitExceeded {
@@ -1624,6 +1641,12 @@ fn link_modules_core(
         let pm = parsed.get(m).ok_or(LinkError::ResourceLimitExceeded {
             reason: "parsed module missing",
         })?;
+        let prog_proof_count = u32::try_from(prog.proofs.len()).unwrap_or(u32::MAX);
+        let (orig_proof_base, orig_window_len) = pm
+            .func_proof_windows
+            .get(usize::from(df.orig_func_id))
+            .copied()
+            .unwrap_or((0, prog_proof_count.min(255)));
         let rmap = region_maps.get(m).ok_or(LinkError::ResourceLimitExceeded {
             reason: "region map missing",
         })?;
@@ -1914,13 +1937,20 @@ fn link_modules_core(
             }
 
             if frame.proof_idx != 0 && frame.opcode != Opcode::CallArg {
-                let orig_proof = prog
-                    .proofs
-                    .get(usize::from(frame.proof_idx - 1))
-                    .copied()
-                    .ok_or(LinkError::ResourceLimitExceeded {
+                let orig_abs_idx = resolve_func_proof_table_index(
+                    orig_proof_base,
+                    orig_window_len,
+                    prog_proof_count,
+                    frame.proof_idx,
+                )
+                .ok_or(LinkError::ResourceLimitExceeded {
+                    reason: "node proof_idx out of bounds in source module",
+                })?;
+                let orig_proof = prog.proofs.get(orig_abs_idx).copied().ok_or(
+                    LinkError::ResourceLimitExceeded {
                         reason: "node proof_idx out of bounds in source module",
-                    })?;
+                    },
+                )?;
                 let relocated_proof = relocate_node_proof(orig_proof, rmap, smap)?;
                 let key = relocated_proof.to_bytes();
                 let assigned_idx = if let Some(&existing) = node_proof_dedup.get(&key) {
@@ -1934,6 +1964,20 @@ fn link_modules_core(
                 if let Ok(idx_u8) = u8::try_from(assigned_idx) {
                     frame.proof_idx = idx_u8;
                 }
+                let local_idx = if let Some(&existing) = local_proof_dedup.get(&key) {
+                    existing
+                } else {
+                    let next_len = local_proofs.len() + 1;
+                    let idx_u8 =
+                        u8::try_from(next_len).map_err(|_e| LinkError::ProofIndexOverflow {
+                            needed: next_len,
+                            max: MAX_NODE_PROOF_INDEX,
+                        })?;
+                    local_proofs.push(relocated_proof);
+                    local_proof_dedup.insert(key, idx_u8);
+                    idx_u8
+                };
+                per_func_node_patches.push((linked_nodes.len(), local_idx));
             }
 
             linked_nodes.push(frame);
@@ -1943,27 +1987,73 @@ fn link_modules_core(
                 });
             }
         }
+        per_func_node_proofs.push(local_proofs);
     }
 
-    // Fail closed if deduplicated node-referenced proofs exceed the 1-based u8 ceiling (255).
-    if node_proofs.len() > MAX_NODE_PROOF_INDEX {
-        return Err(LinkError::ProofIndexOverflow {
-            needed: node_proofs.len(),
-            max: MAX_NODE_PROOF_INDEX,
-        });
-    }
+    // Decide between pure v1.0 global node-proof table (<= 255 unique proofs, zero FuncProofBase)
+    // and v1.1 auto-windowed per-function FuncProofBase layout (> 255 combined unique proofs).
+    let (final_node_proofs, func_proof_base_entries): (Vec<ProofEntry>, Vec<ProofEntry>) =
+        if node_proofs.len() <= MAX_NODE_PROOF_INDEX {
+            (node_proofs, Vec::new())
+        } else {
+            for (node_pos, local_idx) in per_func_node_patches {
+                if let Some(node) = linked_nodes.get_mut(node_pos) {
+                    node.proof_idx = local_idx;
+                }
+            }
+            let mut windowed_proofs: Vec<ProofEntry> = Vec::new();
+            let mut base_entries: Vec<ProofEntry> = Vec::new();
+            for (final_idx, func_proofs) in per_func_node_proofs.iter().enumerate() {
+                if func_proofs.is_empty() {
+                    continue;
+                }
+                let proof_base = u32::try_from(windowed_proofs.len()).map_err(|_e| {
+                    LinkError::ResourceLimitExceeded {
+                        reason: "FuncProofBase proof_base exceeds u32::MAX",
+                    }
+                })?;
+                let window_len = u32::try_from(func_proofs.len()).map_err(|_e| {
+                    LinkError::ProofIndexOverflow {
+                        needed: func_proofs.len(),
+                        max: MAX_NODE_PROOF_INDEX,
+                    }
+                })?;
+                if func_proofs.len() > MAX_NODE_PROOF_INDEX {
+                    return Err(LinkError::ProofIndexOverflow {
+                        needed: func_proofs.len(),
+                        max: MAX_NODE_PROOF_INDEX,
+                    });
+                }
+                let final_u16 =
+                    u16::try_from(final_idx).map_err(|_e| LinkError::TooManyFunctions {
+                        needed: ordered.len(),
+                        max: usize::from(u16::MAX) + 1,
+                    })?;
+                windowed_proofs.extend_from_slice(func_proofs);
+                if windowed_proofs.len() > (MAX_SECTION_ITEMS as usize) {
+                    return Err(LinkError::ResourceLimitExceeded {
+                        reason: "combined proof count exceeds MAX_SECTION_ITEMS",
+                    });
+                }
+                base_entries.push(ProofEntry::func_proof_base(
+                    final_u16, proof_base, window_len,
+                ));
+            }
+            (windowed_proofs, base_entries)
+        };
 
     // Stage 9: Assemble final proof table:
-    //   [0..M): deduplicated node-referenced proofs (M <= 255)
-    //   [M..):  RegionDecl, FuncSig, materialized FuncRegionEffect, ConstDataSeg/BrTableSpec/CallTable
+    //   [0..M): node-referenced proofs (global <= 255 in v1.0, or per-function slices in v1.1)
+    //   [M..):  RegionDecl, ChanDecl, FuncSig, materialized FuncRegionEffect, ConstDataSeg/BrTableSpec/CallTable, FuncProofBase
     let mut linked_proofs: Vec<ProofEntry> = Vec::with_capacity(
-        node_proofs.len()
+        final_node_proofs.len()
             + global_regions.len()
             + global_chans.len()
             + ordered.len() * 2
-            + linked_const_table_proofs.len(),
+            + linked_const_table_proofs.len()
+            + func_proof_base_entries.len(),
     );
-    linked_proofs.extend_from_slice(&node_proofs);
+    linked_proofs.extend_from_slice(&final_node_proofs);
 
     for decl in &global_regions {
         linked_proofs.push(ProofEntry::region_decl(
@@ -2057,6 +2147,7 @@ fn link_modules_core(
     }
 
     linked_proofs.extend_from_slice(&linked_const_table_proofs);
+    linked_proofs.extend_from_slice(&func_proof_base_entries);
 
     if linked_proofs.len() > (MAX_SECTION_ITEMS as usize) {
         return Err(LinkError::ResourceLimitExceeded {

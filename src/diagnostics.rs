@@ -26,8 +26,8 @@ use crate::linker::LinkError;
 use crate::transpiler::{RlsError, TranspileError};
 use crate::verifier::{ValueShape, VerifyDiagnostic, VerifyErrorKind};
 
-/// Total number of dense `RUL-E001`..=`RUL-E092` diagnostic codes across all four static stages.
-pub const DIAGNOSTIC_CODE_COUNT: usize = 92;
+/// Total number of dense `RUL-E001`..=`RUL-E093` diagnostic codes across all four static stages.
+pub const DIAGNOSTIC_CODE_COUNT: usize = 93;
 
 /// Machine-actionable structured diagnostic emitted on any static format, assembly, verification,
 /// or linking failure.
@@ -35,7 +35,7 @@ pub const DIAGNOSTIC_CODE_COUNT: usize = 92;
 pub struct StructuredDiagnostic {
     /// Static compiler stage: `"format"`, `"assemble"`, `"verify"`, or `"link"`.
     pub stage: &'static str,
-    /// Stable dense error code (`"RUL-E001"`..=`"RUL-E092"`).
+    /// Stable dense error code (`"RUL-E001"`..=`"RUL-E093"`).
     pub code: &'static str,
     /// Optional 1-based `.rls` source line (populated during `"assemble"` stage).
     pub line: Option<usize>,
@@ -1883,6 +1883,25 @@ fn diagnose_verify_with_ctx(
             ),
             "c_export 0 func=0 sym=\"rul_compute\" params=buf_ro(0),buf_mut(1),i64 ret=i64".to_owned(),
         ),
+        VerifyErrorKind::InvalidFuncProofBase {
+            func_id: fid,
+            reason,
+        } => {
+            if func_id.is_none() {
+                func_id = Some(*fid);
+            }
+            (
+                "RUL-E093",
+                Some(format!(
+                    "unique valid func_proof_base for local func #{fid} with 1 <= window_len <= 255, witness=0, and proof_base + window_len <= proof_count"
+                )),
+                Some(format!("func #{fid}: {reason}")),
+                format!(
+                    "Invalid `func_proof_base` entry for func #{fid} ({reason}). Ensure the program uses `FuncSig`, targets a locally defined `func_id` at most once, sets `witness=0`, sets `hi` (`window_len`) in `1..=255`, and keeps `lo + hi <= total_proofs`."
+                ),
+                format!("proof {next_proof} rule=func_proof_base func={fid} lo=0 hi=1 witness=0"),
+            )
+        }
     };
 
     StructuredDiagnostic {

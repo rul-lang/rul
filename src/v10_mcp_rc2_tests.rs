@@ -415,14 +415,55 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         );
     }
 
+    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 7 stdlib modules including `"slab"`.
+    let expected_stdlib_enum = ["vec", "string", "hashmap", "io", "http", "sqlite", "slab"];
+    let isa_tool = tools
+        .iter()
+        .find(|t| t.field("name").and_then(JsonVal::as_str).ok() == Some("rul_isa_reference"))
+        .ok_or_else(|| "missing rul_isa_reference in tools/list".to_owned())?;
+    let isa_stdlib_enum: Vec<&str> = isa_tool
+        .field("inputSchema")?
+        .field("properties")?
+        .field("stdlib_module")?
+        .field("enum")?
+        .as_arr()?
+        .iter()
+        .map(JsonVal::as_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        isa_stdlib_enum.as_slice(),
+        &expected_stdlib_enum,
+        "rul_isa_reference stdlib_module.enum must include all 7 stdlib modules including slab"
+    );
+
+    let link_tool = tools
+        .iter()
+        .find(|t| t.field("name").and_then(JsonVal::as_str).ok() == Some("rul_link_modules"))
+        .ok_or_else(|| "missing rul_link_modules in tools/list".to_owned())?;
+    let link_stdlib_enum: Vec<&str> = link_tool
+        .field("inputSchema")?
+        .field("properties")?
+        .field("stdlib")?
+        .field("items")?
+        .field("enum")?
+        .as_arr()?
+        .iter()
+        .map(JsonVal::as_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        link_stdlib_enum.as_slice(),
+        &expected_stdlib_enum,
+        "rul_link_modules stdlib.items.enum must include all 7 stdlib modules including slab"
+    );
+
     // 3. `resources/list` & `resources/templates/list`.
     let rlist_raw = server.handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#);
     let rlist = parse_json(&rlist_raw)?;
     let resources = rlist.field("result")?.field("resources")?.as_arr()?;
     assert_eq!(
         resources.len(),
-        9,
-        "expected 3 spec/catalog + 6 stdlib resources"
+        10,
+        "expected 3 spec/catalog + 7 stdlib resources"
     );
 
     let rtpl_raw =
@@ -487,8 +528,9 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         ProofRuleKind::BrTableSpec,
         ProofRuleKind::CallTable,
         ProofRuleKind::ChanDecl,
+        ProofRuleKind::FuncProofBase,
     ];
-    assert_eq!(proof_rule_kinds.len(), 13);
+    assert_eq!(proof_rule_kinds.len(), 14);
     for rule in proof_rule_kinds {
         let rule_name = format!("{rule:?}");
         assert!(
@@ -518,8 +560,8 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
 
     // 5. `resources/read` `rul://spec/diagnostics` and `rul://stdlib/catalog`.
     for (uri, needle) in [
-        ("rul://spec/diagnostics", "RUL-E088"),
-        ("rul://stdlib/catalog", "sqlite::ledger_put"),
+        ("rul://spec/diagnostics", "RUL-E093"),
+        ("rul://stdlib/catalog", "slab::alloc"),
     ] {
         let req = format!(
             r#"{{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
@@ -536,8 +578,8 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         assert!(text.contains(needle), "resource {uri} missing '{needle}'");
     }
 
-    // 6. All 6 embedded `rul://stdlib/{vec,string,hashmap,io,http,sqlite}` sources assemble & verify_module!
-    for name in ["vec", "string", "hashmap", "io", "http", "sqlite"] {
+    // 6. All 7 embedded `rul://stdlib/{vec,string,hashmap,io,http,sqlite,slab}` sources assemble & verify_module!
+    for name in ["vec", "string", "hashmap", "io", "http", "sqlite", "slab"] {
         let uri = format!("rul://stdlib/{name}");
         let req = format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
@@ -1457,13 +1499,14 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
     }
 
     // 2. Stdlib caller import header templates in default (`include_source: false`) summaries
-    //    for `vec`, `string`, `hashmap`, `io`, and `sqlite` assemble, verify_module, and link cleanly!
-    let template_cases: [(&str, u32, &str); 5] = [
+    //    for `vec`, `string`, `hashmap`, `io`, `sqlite`, and `slab` assemble, verify_module, and link cleanly!
+    let template_cases: [(&str, u32, &str); 6] = [
         ("vec", 4, "NONE"),
         ("string", 3, "NONE"),
         ("hashmap", 3, "NONE"),
         ("io", 3, "STDIO|DIVERGE"),
         ("sqlite", 6, "FFI|DIVERGE"),
+        ("slab", 9, "NONE"),
     ];
     for (mod_name, entry_fid, cap_str) in template_cases {
         let (is_err, txt) = mcp_call_text(

@@ -13,15 +13,15 @@ use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::bytecode::{
-    columnar_func_frame_units, func_frame_units, shared_chan_arena_bytes, ArenaDescriptor,
-    ChanDeclInfo, ChanKind, ElemType, ExportMetadata, ExportParamKind, ExportRetKind, FfiBufMode,
-    FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, LinkDirection, LinkMetadata,
-    LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RegionState,
-    RulFormatError, RulProgram, SimdWidth, TokenMode, TokenOp, TypeLane, CALL_ARG_SENTINEL,
-    CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO,
-    CAP_TASK, FFI_IMPORT_WORKER_SAFE, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES,
-    MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS,
-    MAX_TABLE_ENTRIES,
+    columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
+    shared_chan_arena_bytes, validate_func_proof_base_fields, ArenaDescriptor, ChanDeclInfo,
+    ChanKind, ElemType, ExportMetadata, ExportParamKind, ExportRetKind, FfiBufMode, FfiMetadata,
+    FfiParamKind, FfiRetKind, FuncSigInfo, LinkDirection, LinkMetadata, LinkSymbolKind, NodeFrame,
+    Opcode, ProofEntry, ProofRuleKind, RegionRole, RegionState, RulFormatError, RulProgram,
+    SimdWidth, TokenMode, TokenOp, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FFI,
+    CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, FFI_IMPORT_WORKER_SAFE,
+    MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES, MAX_FUNC_NODES, MAX_LINK_META_BYTES,
+    MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
 };
 
 /// Shape and static length inferred in $O(1)$ per node during the single-pass scan.
@@ -341,6 +341,13 @@ pub enum VerifyErrorKind {
     /// Invalid or malformed Section 5d (`export_meta`) C-ABI shared-library export table or contract mismatch.
     InvalidExportMetadata {
         /// Reason the C-ABI export metadata was rejected.
+        reason: &'static str,
+    },
+    /// Invalid [`ProofRuleKind::FuncProofBase`] sidecar entry (`v1.1` per-function proof window).
+    InvalidFuncProofBase {
+        /// Target function identifier (`target_arena`).
+        func_id: u16,
+        /// Reason the proof-window declaration was rejected.
         reason: &'static str,
     },
 }
@@ -1020,6 +1027,7 @@ struct VerifierState {
     call_tables: Vec<CallTableSummary>,
     func_sigs: Vec<FuncSigInfo>,
     func_contracts: Vec<FuncRegionContract>,
+    func_proof_windows: Vec<(u32, u32)>,
     imported_funcs: Vec<bool>,
     has_imports: bool,
     current_func: Option<ActiveFunc>,
@@ -1097,6 +1105,56 @@ pub(crate) fn scan_func_sigs(program: &RulProgram) -> Result<Vec<FuncSigInfo>, V
         dense.push(sig);
     }
     Ok(dense)
+}
+
+pub(crate) fn scan_func_proof_bases(
+    program: &RulProgram,
+    func_sigs: &[FuncSigInfo],
+    imported_funcs: &[bool],
+) -> Result<Vec<(u32, u32)>, VerifyDiagnostic> {
+    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+    let default_window_len = proof_count.min(255);
+    let mut windows: Vec<(u32, u32)> = vec![(0, default_window_len); func_sigs.len()];
+    let mut seen: Vec<bool> = vec![false; func_sigs.len()];
+
+    for proof in &program.proofs {
+        if proof.rule_kind != ProofRuleKind::FuncProofBase {
+            continue;
+        }
+        let fid_u16 = proof.target_arena;
+        let fid = usize::from(fid_u16);
+        let is_imported = imported_funcs.get(fid).copied().unwrap_or(false);
+        let already_seen = seen.get(fid).copied().unwrap_or(false);
+        let (check_fid, check_count) = if func_sigs.len() > usize::from(u16::MAX) {
+            (0u16, 1u16)
+        } else {
+            (fid_u16, u16::try_from(func_sigs.len()).unwrap_or(u16::MAX))
+        };
+        let window = validate_func_proof_base_fields(
+            check_fid,
+            check_count,
+            is_imported,
+            already_seen,
+            proof.bound_lo,
+            proof.bound_hi,
+            proof.witness_node,
+            proof_count,
+        )
+        .map_err(|reason| VerifyDiagnostic {
+            node_idx: 0,
+            kind: VerifyErrorKind::InvalidFuncProofBase {
+                func_id: fid_u16,
+                reason,
+            },
+        })?;
+        if let Some(slot) = windows.get_mut(fid) {
+            *slot = window;
+        }
+        if let Some(flag) = seen.get_mut(fid) {
+            *flag = true;
+        }
+    }
+    Ok(windows)
 }
 
 pub(crate) fn scan_region_decls(
@@ -2460,6 +2518,7 @@ fn verify_program_core(
             },
         });
     }
+    let func_proof_windows = scan_func_proof_bases(program, &func_sigs, &imported_funcs)?;
     let has_func_mode = !func_sigs.is_empty();
     validate_export_meta(
         &export_meta,
@@ -2506,6 +2565,7 @@ fn verify_program_core(
         call_tables,
         func_sigs,
         func_contracts,
+        func_proof_windows,
         imported_funcs,
         has_imports,
         current_func: None,
@@ -3354,23 +3414,46 @@ fn require_pure_token(node_idx: u32, frame: &NodeFrame) -> Result<(), VerifyDiag
     Ok(())
 }
 
+fn active_proof_window(program: &RulProgram, state: &VerifierState) -> (u32, u32) {
+    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+    let default_window = (0, proof_count.min(255));
+    state
+        .current_func
+        .and_then(|active| {
+            state
+                .func_proof_windows
+                .get(usize::from(active.sig.func_id))
+                .copied()
+        })
+        .unwrap_or(default_window)
+}
+
+fn resolve_node_proof<'a>(
+    program: &'a RulProgram,
+    state: &VerifierState,
+    proof_idx: u8,
+) -> Option<&'a ProofEntry> {
+    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+    let (proof_base, window_len) = active_proof_window(program, state);
+    let abs_idx = resolve_func_proof_table_index(proof_base, window_len, proof_count, proof_idx)?;
+    program.proofs.get(abs_idx)
+}
+
 fn parse_block_sig(
     program: &RulProgram,
     frame: &NodeFrame,
     node_idx: u32,
-    arena_state: &ArenaVersionTrie,
-    reachable: bool,
+    state: &VerifierState,
 ) -> Result<Option<ParsedBlockSig>, VerifyDiagnostic> {
     if frame.proof_idx == 0 {
         return Ok(None);
     }
-    let proof = program
-        .proofs
-        .get(usize::from(frame.proof_idx - 1))
-        .ok_or(VerifyDiagnostic {
-            node_idx,
-            kind: VerifyErrorKind::MissingRefinementProof,
-        })?;
+    let arena_state = &state.arena_state;
+    let reachable = state.reachable;
+    let proof = resolve_node_proof(program, state, frame.proof_idx).ok_or(VerifyDiagnostic {
+        node_idx,
+        kind: VerifyErrorKind::MissingRefinementProof,
+    })?;
     if proof.rule_kind != ProofRuleKind::BlockSig {
         return Err(VerifyDiagnostic {
             node_idx,
@@ -4024,13 +4107,30 @@ pub(crate) fn verify_region_index_proof_on_slice(
 
 fn verify_region_index_proof(
     program: &RulProgram,
+    state: &VerifierState,
     node_idx: u32,
     proof_idx: u8,
     decl: RegionDeclInfo,
     idx_meta: NodeMeta,
 ) -> Result<(), VerifyDiagnostic> {
+    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+    let (proof_base, window_len) = active_proof_window(program, state);
+    if resolve_func_proof_table_index(proof_base, window_len, proof_count, proof_idx).is_none() {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidRefinementProof {
+                proof_idx,
+                bound_hi: 0,
+                arena_len: decl.min_len,
+            },
+        });
+    }
+    let proof_slice = program
+        .proofs
+        .get(proof_base as usize..(proof_base.saturating_add(window_len)) as usize)
+        .unwrap_or(&[]);
     verify_region_index_proof_on_slice(
-        &program.proofs,
+        proof_slice,
         node_idx,
         proof_idx,
         decl,
@@ -4040,6 +4140,7 @@ fn verify_region_index_proof(
 
 fn verify_const_data_index_proof(
     program: &RulProgram,
+    state: &VerifierState,
     node_idx: u32,
     proof_idx: u8,
     seg: ConstDataSegInfo,
@@ -4054,10 +4155,7 @@ fn verify_const_data_index_proof(
             arena_len: seg.len,
         },
     };
-    let proof = program
-        .proofs
-        .get(usize::from(proof_idx.saturating_sub(1)))
-        .ok_or_else(|| err(0))?;
+    let proof = resolve_node_proof(program, state, proof_idx).ok_or_else(|| err(0))?;
     if proof.rule_kind != ProofRuleKind::ConstDataInBounds
         || proof.target_arena != seg.seg_id
         || proof.bound_lo != 0
@@ -4867,9 +4965,14 @@ fn verify_node_semantics(
         }
         Opcode::ArenaSlice => {
             let src_meta = get_prior_meta(node_idx, frame.in_a, metas, state)?;
+            let (proof_base, window_len) = active_proof_window(program, state);
+            let proof_slice = program
+                .proofs
+                .get(proof_base as usize..(proof_base.saturating_add(window_len)) as usize)
+                .unwrap_or(&[]);
             let slice_len = verify_slice_bounds_proof(
                 &program.arenas,
-                &program.proofs,
+                proof_slice,
                 node_idx,
                 frame.proof_idx,
                 src_meta.shape,
@@ -5477,13 +5580,10 @@ fn verify_node_semantics(
                 });
             }
             let proof =
-                program
-                    .proofs
-                    .get(usize::from(frame.proof_idx - 1))
-                    .ok_or(VerifyDiagnostic {
-                        node_idx,
-                        kind: VerifyErrorKind::MissingRefinementProof,
-                    })?;
+                resolve_node_proof(program, state, frame.proof_idx).ok_or(VerifyDiagnostic {
+                    node_idx,
+                    kind: VerifyErrorKind::MissingRefinementProof,
+                })?;
             if proof.rule_kind != ProofRuleKind::GatherIndexInBounds || proof.bound_hi == 0 {
                 return Err(VerifyDiagnostic {
                     node_idx,
@@ -5569,13 +5669,7 @@ fn verify_node_semantics(
                     ),
                 });
             }
-            let sig = parse_block_sig(
-                program,
-                frame,
-                node_idx,
-                &state.arena_state,
-                state.reachable,
-            )?;
+            let sig = parse_block_sig(program, frame, node_idx, state)?;
             let entry_arena_root = state.arena_state.commit_root(program);
             if state.reachable {
                 state.cur_steps = state.cur_steps.saturating_add(1);
@@ -5624,7 +5718,7 @@ fn verify_node_semantics(
                 )?;
                 0
             } else {
-                let proof = program.proofs.get(usize::from(frame.proof_idx - 1)).ok_or(
+                let proof = resolve_node_proof(program, state, frame.proof_idx).ok_or(
                     VerifyDiagnostic {
                         node_idx,
                         kind: VerifyErrorKind::InvalidRefinementProof {
@@ -5709,13 +5803,7 @@ fn verify_node_semantics(
                     },
                 });
             }
-            let sig = parse_block_sig(
-                program,
-                frame,
-                node_idx,
-                &state.arena_state,
-                state.reachable,
-            )?;
+            let sig = parse_block_sig(program, frame, node_idx, state)?;
             let entry_arena_root = state.arena_state.commit_root(program);
             if state.reachable {
                 state.cur_steps = state.cur_steps.saturating_add(1);
@@ -6562,7 +6650,14 @@ fn verify_node_semantics(
             if frame.proof_idx == 0 {
                 state.has_unproven_region_access = true;
             } else {
-                verify_region_index_proof(program, node_idx, frame.proof_idx, decl, idx_meta)?;
+                verify_region_index_proof(
+                    program,
+                    state,
+                    node_idx,
+                    frame.proof_idx,
+                    decl,
+                    idx_meta,
+                )?;
             }
             Ok(NodeMeta::value(ValueShape::Scalar, decl.elem, None))
         }
@@ -6631,7 +6726,14 @@ fn verify_node_semantics(
             if frame.proof_idx == 0 {
                 state.has_unproven_region_access = true;
             } else {
-                verify_region_index_proof(program, node_idx, frame.proof_idx, decl, idx_meta)?;
+                verify_region_index_proof(
+                    program,
+                    state,
+                    node_idx,
+                    frame.proof_idx,
+                    decl,
+                    idx_meta,
+                )?;
             }
             Ok(NodeMeta::VOID)
         }
@@ -7794,6 +7896,7 @@ fn verify_node_semantics(
             } else {
                 verify_const_data_index_proof(
                     program,
+                    state,
                     node_idx,
                     frame.proof_idx,
                     seg,

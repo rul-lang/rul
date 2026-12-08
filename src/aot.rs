@@ -1896,6 +1896,7 @@ pub(crate) struct AotDispatchTables {
     pub(crate) pthread_create_got_id: Option<u16>,
     pub(crate) pthread_join_got_id: Option<u16>,
     pub(crate) shared_lib: bool,
+    pub(crate) func_proof_bases: Vec<u32>,
 }
 
 /// Builds an augmented internal [`FfiMetadata`] for dynamic ELF64 emission that preserves all user
@@ -12138,9 +12139,16 @@ fn sc_emit_unit(
                 Opcode::Loop => {
                     let end_idx = scratch.nodes.get(idx).map_or(0, |n| n.aux as usize);
                     let bounded = if frame.proof_idx > 0 {
+                        let func_proof_base = cur_sig
+                            .and_then(|s| {
+                                tables.func_proof_bases.get(usize::from(s.func_id)).copied()
+                            })
+                            .unwrap_or(0);
+                        let proof_table_idx = (func_proof_base as usize)
+                            .saturating_add(usize::from(frame.proof_idx - 1));
                         let proof = program
                             .proofs
-                            .get(usize::from(frame.proof_idx - 1))
+                            .get(proof_table_idx)
                             .ok_or(AotError::UnsupportedGraph("missing LoopBound proof"))?;
                         let fuel_spans = scratch.spans_barrier(idx, end_idx);
                         let fuel_home =
@@ -13727,6 +13735,7 @@ fn emit_x86_64_scalar_control_flow(
     let mut has_any_region = false;
     let mut output_region_slot: Option<usize> = None;
     let mut func_sigs_raw: Vec<FuncSigInfo> = Vec::new();
+    let mut raw_func_proof_bases: Vec<(u16, u32)> = Vec::new();
     let mut raw_const_segs: Vec<(usize, AotConstSeg)> = Vec::new();
     let mut raw_br_tables: Vec<(usize, AotBrTable)> = Vec::new();
     let mut raw_call_tables: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -13757,6 +13766,9 @@ fn emit_x86_64_scalar_control_flow(
                     .decode_func_sig()
                     .ok_or(AotError::UnsupportedGraph("invalid FuncSig proof"))?;
                 func_sigs_raw.push(sig);
+            }
+            ProofRuleKind::FuncProofBase => {
+                raw_func_proof_bases.push((proof.target_arena, proof.bound_lo));
             }
             ProofRuleKind::ConstDataSeg => {
                 raw_const_segs.push((
@@ -13898,6 +13910,12 @@ fn emit_x86_64_scalar_control_flow(
     } else {
         align_up_4096(shared_conc_cursor)
     };
+    let mut func_proof_bases: Vec<u32> = vec![0; func_count];
+    for (fid, base) in raw_func_proof_bases {
+        if let Some(slot) = func_proof_bases.get_mut(usize::from(fid)) {
+            *slot = base;
+        }
+    }
     let tables = AotDispatchTables {
         const_segs,
         br_tables,
@@ -13911,6 +13929,7 @@ fn emit_x86_64_scalar_control_flow(
         pthread_create_got_id,
         pthread_join_got_id,
         shared_lib,
+        func_proof_bases,
     };
 
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];

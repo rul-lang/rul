@@ -5309,6 +5309,7 @@ struct Tier0FuncMeta {
     frame_units: u32,
     sig: FuncSigInfo,
     columnar_len_key: u16,
+    proof_base: u32,
 }
 
 struct Tier0Activation<'a> {
@@ -5316,6 +5317,7 @@ struct Tier0Activation<'a> {
     func_start: usize,
     func_end: usize,
     frame_units: u32,
+    proof_base: u32,
     pc: usize,
     return_dest_rel: Option<usize>,
     values: Vec<EvalValue<'a>>,
@@ -5783,12 +5785,19 @@ fn compile_tier0_funcs(
     let n = program.nodes.len();
 
     let mut sigs_raw: Vec<FuncSigInfo> = Vec::new();
+    let mut raw_proof_bases: Vec<(u16, u32)> = Vec::new();
     for proof in &program.proofs {
-        if proof.rule_kind == ProofRuleKind::FuncSig {
-            let sig = proof
-                .decode_func_sig()
-                .ok_or(ExecError::InvalidOperandState(0))?;
-            sigs_raw.push(sig);
+        match proof.rule_kind {
+            ProofRuleKind::FuncSig => {
+                let sig = proof
+                    .decode_func_sig()
+                    .ok_or(ExecError::InvalidOperandState(0))?;
+                sigs_raw.push(sig);
+            }
+            ProofRuleKind::FuncProofBase => {
+                raw_proof_bases.push((proof.target_arena, proof.bound_lo));
+            }
+            _ => {}
         }
     }
     let func_count = sigs_raw.len();
@@ -5796,6 +5805,12 @@ fn compile_tier0_funcs(
     for sig in sigs_raw {
         if let Some(slot) = sig_table.get_mut(usize::from(sig.func_id)) {
             *slot = Some(sig);
+        }
+    }
+    let mut func_proof_bases: Vec<u32> = vec![0; func_count];
+    for (fid, base) in raw_proof_bases {
+        if let Some(slot) = func_proof_bases.get_mut(usize::from(fid)) {
+            *slot = base;
         }
     }
 
@@ -5986,6 +6001,7 @@ fn compile_tier0_funcs(
             frame_units,
             sig,
             columnar_len_key,
+            proof_base: func_proof_bases.get(fid).copied().unwrap_or(0),
         });
         func_columnar_slots.push(col_slots);
     }
@@ -6166,6 +6182,7 @@ fn run_tier0_func_thread(
             func_start: meta.start,
             func_end: meta.end,
             frame_units: meta.frame_units,
+            proof_base: meta.proof_base,
             pc: meta.start + 1,
             return_dest_rel: ret_dest_rel,
             values,
@@ -6298,9 +6315,11 @@ fn run_tier0_func_thread(
                 }
                 Opcode::Loop => {
                     if frame.proof_idx > 0 {
+                        let proof_table_idx = (act.proof_base as usize)
+                            .saturating_add(usize::from(frame.proof_idx - 1));
                         let proof = program
                             .proofs
-                            .get(usize::from(frame.proof_idx - 1))
+                            .get(proof_table_idx)
                             .ok_or(ExecError::InvalidOperandState(node_idx))?;
                         let fuel_slot = act
                             .loop_fuel
@@ -6396,6 +6415,7 @@ fn run_tier0_func_thread(
                         program,
                         hdr,
                         act.func_start,
+                        act.proof_base,
                         node_idx,
                         header_to_end,
                         &mut act.loop_fuel,
@@ -6419,6 +6439,7 @@ fn run_tier0_func_thread(
                             program,
                             hdr,
                             act.func_start,
+                            act.proof_base,
                             node_idx,
                             header_to_end,
                             &mut act.loop_fuel,
@@ -6442,6 +6463,7 @@ fn run_tier0_func_thread(
                         program,
                         hdr,
                         act.func_start,
+                        act.proof_base,
                         node_idx,
                         header_to_end,
                         &mut act.loop_fuel,
@@ -7300,6 +7322,7 @@ fn step_func_branch_target(
     program: &RulProgram,
     hdr: usize,
     func_start: usize,
+    func_proof_base: u32,
     branch_node: u32,
     header_to_end: &[usize],
     loop_fuel: &mut [u32],
@@ -7310,9 +7333,11 @@ fn step_func_branch_target(
         .ok_or(ExecError::InvalidOperandState(branch_node))?;
     if hdr_frame.opcode == Opcode::Loop {
         if hdr_frame.proof_idx > 0 {
+            let proof_table_idx =
+                (func_proof_base as usize).saturating_add(usize::from(hdr_frame.proof_idx - 1));
             let proof = program
                 .proofs
-                .get(usize::from(hdr_frame.proof_idx - 1))
+                .get(proof_table_idx)
                 .ok_or(ExecError::InvalidOperandState(branch_node))?;
             let rel_hdr = hdr
                 .checked_sub(func_start)

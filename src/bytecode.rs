@@ -1328,6 +1328,8 @@ pub enum ProofRuleKind {
     CallTable = 12,
     /// Declares a statically typed bounded MPMC channel (`target_arena = slot`, `bound_lo = capacity`, `bound_hi = region_max_len`, `witness_node = kind | (elem << 8)`).
     ChanDecl = 13,
+    /// Declares a per-function proof window (`target_arena = func_id`, `bound_lo = proof_base`, `bound_hi = window_len` in `1..=255`, `witness_node = 0`), requiring `.rl` `v1.1` (`minor = 1`).
+    FuncProofBase = 14,
 }
 
 impl ProofRuleKind {
@@ -1346,6 +1348,7 @@ impl ProofRuleKind {
             11 => Ok(Self::BrTableSpec),
             12 => Ok(Self::CallTable),
             13 => Ok(Self::ChanDecl),
+            14 => Ok(Self::FuncProofBase),
             other => Err(RulFormatError::InvalidProofRule(other)),
         }
     }
@@ -1722,6 +1725,19 @@ impl ProofEntry {
         })
     }
 
+    /// Constructs a [`ProofRuleKind::FuncProofBase`] entry binding `func_id` to the proof window
+    /// `[proof_base..proof_base + window_len)` (`1 <= window_len <= 255`, `witness_node = 0`).
+    #[must_use]
+    pub const fn func_proof_base(func_id: u16, proof_base: u32, window_len: u32) -> Self {
+        Self {
+            rule_kind: ProofRuleKind::FuncProofBase,
+            target_arena: func_id,
+            bound_lo: proof_base,
+            bound_hi: window_len,
+            witness_node: 0,
+        }
+    }
+
     /// Encodes the proof entry into 16 bytes.
     #[must_use]
     pub fn to_bytes(self) -> [u8; RL_FRAME_SIZE] {
@@ -1756,6 +1772,84 @@ impl ProofEntry {
             witness_node,
         })
     }
+}
+
+/// Pure stack-only validation kernel for a [`ProofRuleKind::FuncProofBase`] sidecar entry.
+///
+/// Enforces:
+/// - `func_count > 0` (`FuncSig` mode active),
+/// - `func_id < func_count` and `!is_imported_func`,
+/// - at most one `FuncProofBase` per `func_id` (`!already_seen`),
+/// - `witness_node == 0`,
+/// - `1 <= window_len <= 255`,
+/// - `proof_base.checked_add(window_len) <= Some(proof_count)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure stack-only const validation kernel shared by verifier and Kani formal proof"
+)]
+pub(crate) const fn validate_func_proof_base_fields(
+    func_id: u16,
+    func_count: u16,
+    is_imported_func: bool,
+    already_seen: bool,
+    proof_base: u32,
+    window_len: u32,
+    witness_node: u32,
+    proof_count: u32,
+) -> Result<(u32, u32), &'static str> {
+    if func_count == 0 {
+        return Err("FuncProofBase requires a function program with FuncSig entries");
+    }
+    if func_id >= func_count {
+        return Err("FuncProofBase targets unknown func_id");
+    }
+    if is_imported_func {
+        return Err("FuncProofBase cannot target an imported function");
+    }
+    if already_seen {
+        return Err("duplicate FuncProofBase entry for func_id");
+    }
+    if witness_node != 0 {
+        return Err("FuncProofBase witness_node must be 0");
+    }
+    if window_len == 0 || window_len > 255 {
+        return Err("FuncProofBase window_len must be in 1..=255");
+    }
+    let Some(window_end) = proof_base.checked_add(window_len) else {
+        return Err("FuncProofBase proof_base + window_len overflows u32");
+    };
+    if window_end > proof_count {
+        return Err("FuncProofBase window exceeds proof table length");
+    }
+    Ok((proof_base, window_len))
+}
+
+/// Pure stack-only $O(1)$ per-function proof-window index resolver.
+///
+/// Maps 1-based `proof_idx` (`1 <= proof_idx <= window_len`) to 0-based table index
+/// `(proof_base + proof_idx - 1) as usize`, failing closed with `None` on `proof_idx == 0`,
+/// `proof_idx > window_len`, `u32` overflow, or index `>= proof_count`.
+#[must_use]
+pub(crate) const fn resolve_func_proof_table_index(
+    proof_base: u32,
+    window_len: u32,
+    proof_count: u32,
+    proof_idx: u8,
+) -> Option<usize> {
+    let k = proof_idx as u32;
+    if k == 0 || k > window_len {
+        return None;
+    }
+    let Some(idx_u32) = proof_base.checked_add(k - 1) else {
+        return None;
+    };
+    if idx_u32 >= proof_count {
+        return None;
+    }
+    if (idx_u32 as u64) > (usize::MAX as u64) {
+        return None;
+    }
+    Some(idx_u32 as usize)
 }
 
 /// Fixed-size 128-bit (16-byte) Rul instruction frame: `Algorithm + Schedule + Proof`.
@@ -3489,10 +3583,18 @@ impl RulProgram {
         self.ffi_meta.get(0..5) == Some(b"RLFF\x02")
     }
 
+    /// Returns `true` if any proof entry uses `ProofRuleKind::FuncProofBase` (`14`).
+    #[must_use]
+    pub fn uses_func_proof_base(&self) -> bool {
+        self.proofs
+            .iter()
+            .any(|proof| proof.rule_kind == ProofRuleKind::FuncProofBase)
+    }
+
     /// Returns `true` if this program requires the `.rl` `v1.1` container (`minor = 1`).
     #[must_use]
     pub fn requires_v1_1_container(&self) -> bool {
-        !self.export_meta.is_empty() || self.uses_rlff_v2()
+        !self.export_meta.is_empty() || self.uses_rlff_v2() || self.uses_func_proof_base()
     }
 
     /// Returns `true` if any node, proof, or constant-data/FFI/export section uses structured control flow, functions, typed scalar ops, locals, declared regions, constant data, FFI, or C-ABI exports.
@@ -3516,6 +3618,7 @@ impl RulProgram {
                         | ProofRuleKind::BrTableSpec
                         | ProofRuleKind::CallTable
                         | ProofRuleKind::ChanDecl
+                        | ProofRuleKind::FuncProofBase
                 )
             })
     }

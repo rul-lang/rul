@@ -774,21 +774,30 @@ output $f1
         assemble_rls(&s)
     };
 
-    // 130 distinct bounds in modA (1..=130) + 130 distinct bounds in modB (1001..=1130) => 260 > 255 -> ProofIndexOverflow!
+    // 130 distinct bounds in modA (1..=130) + 130 distinct bounds in modB (1001..=1130) => 260 > 255:
+    // In v1.1, the linker automatically assigns per-function FuncProofBase windows (`minor = 1`)!
     let p_mod_a = build_loop_bound_mod("lib.loops", 1, 130, false).map_err(|e| e.to_string())?;
     let p_mod_b = build_loop_bound_mod("", 1001, 130, true).map_err(|e| e.to_string())?;
+    let windowed_rep = link_modules(&[p_mod_a.clone(), p_mod_b], &LinkOptions::default())
+        .map_err(|e| format!("auto-windowed 260-proof link failed: {e}"))?;
+    assert!(
+        windowed_rep.program.uses_func_proof_base()
+            && windowed_rep.program.requires_v1_1_container(),
+        "260 combined unique proofs must auto-emit FuncProofBase + v1.1 container"
+    );
     assert_eq!(
-        link_modules(&[p_mod_a.clone(), p_mod_b], &LinkOptions::default()),
-        Err(LinkError::ProofIndexOverflow {
-            needed: 260,
-            max: 255,
-        })
+        run_tier0_eq_aot_i64(&windowed_rep.program, "proof_window_260")?,
+        99
     );
 
-    // 130 IDENTICAL bounds in modA (1..=130) + 130 IDENTICAL bounds in modB (1..=130) => deduplicates to 130 <= 255 -> OK!
+    // 130 IDENTICAL bounds in modA (1..=130) + 130 IDENTICAL bounds in modB (1..=130) => deduplicates to 130 <= 255 -> pure v1.0 (zero FuncProofBase)!
     let p_mod_b_dedup = build_loop_bound_mod("", 1, 130, true).map_err(|e| e.to_string())?;
     let dedup_rep = link_modules(&[p_mod_a, p_mod_b_dedup], &LinkOptions::default())
         .map_err(|e| format!("dedup proof link failed: {e}"))?;
+    assert!(
+        !dedup_rep.program.uses_func_proof_base() && !dedup_rep.program.requires_v1_1_container(),
+        "<= 255 deduplicated proofs must stay pure v1.0 (minor = 0) with zero FuncProofBase"
+    );
     assert_eq!(run_tier0_eq_aot_i64(&dedup_rep.program, "proof_dedup")?, 99);
 
     // =========================================================================
