@@ -14,25 +14,33 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use std::time::Instant;
+
 use crate::aot::{
     compile_rl_to_executable, compile_shared_lib_elf64_bytes_for_target,
-    compile_to_elf64_bytes_for_target, run_compiled_structured_executable, AotError, AotTarget,
+    compile_structured_to_elf64_bytes, compile_to_elf64_bytes_for_target,
+    run_compiled_structured_executable, AotError, AotTarget,
 };
 #[cfg(target_arch = "x86_64")]
 use crate::aot::{compile_shared_lib_elf64_for_target, generate_c_header};
+use crate::aot_aarch64::compile_aarch64_to_elf64_bytes;
 use crate::bytecode::{
-    Opcode, ProofEntry, ProofRuleKind, RulFormatError, RulProgram, CAP_NONE, RL_MAGIC,
+    ElemType, Opcode, ProofEntry, ProofRuleKind, RulFormatError, RulProgram, CAP_NONE, RL_MAGIC,
     RL_MAGIC_V1_1, RUL_ABI_OK,
 };
 use crate::diagnostics::{diagnose_verify_error, DIAGNOSTIC_CODE_COUNT};
 use crate::engine::{
-    execute_tier0_export_call, execute_tier0_interpreter, ExecError, RuntimeValue,
+    eval_structured_tier0_unverified_for_test, execute_tier0_export_call,
+    execute_tier0_interpreter, ExecError, RuntimeValue,
 };
 use crate::linker::{link_modules, link_shared_modules, LinkOptions};
 use crate::mcp::RulMcpServer;
 use crate::mcp_catalog::{stdlib_module_source, STDLIB_SLAB_RLS};
 use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls, RlsError};
-use crate::verifier::{verify_module, verify_program, verify_shared_library, VerifyErrorKind};
+use crate::verifier::{
+    verify_module, verify_program, verify_shared_library, ValueShape, VerifiedSummary,
+    VerifyErrorKind,
+};
 
 static V11_SLICE3_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1422,6 +1430,295 @@ output $fn
         diff_resp.contains("99950"),
         "MCP rul_test_differential on slab_deal.rl failed: {diff_resp}"
     );
+
+    Ok(())
+}
+
+#[test]
+fn v11_func_proof_base_arena_slice_gather_and_aot_window() -> Result<(), String> {
+    let data = [10.0_f64, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+    let idx_hi = [0.0_f64, 2.0, 3.0];
+    let idx_lo = [0.0_f64, 1.0, 1.0];
+    let idx_oob = [0.0_f64, 4.0, 0.0];
+
+    // =========================================================================
+    // 1. Single-module `Func`-mode program with explicit non-zero `FuncProofBase`
+    //    where global `proof 1..=2` have decoy bounds (`[0..2)`, `hi=2`) while
+    //    the function's window `[2..+2)` certifies `[4..8)` and `hi=4`.
+    //    Note: `verify_program` independently blocks `ArenaInput` in `Func` mode
+    //    (pure token rejected by `MissingArenaToken`; non-pure token forbidden in
+    //    `Func` mode), so we verify both that verifier fail-closed invariant AND
+    //    the defense-in-depth `run_tier0_func_thread` -> `eval_node_tier0` path.
+    // =========================================================================
+    let single_src = "\
+cap NONE
+arena 0 len=8 lane=f64x8 mut=false align=64 ver=0
+arena 1 len=3 lane=f64x8 mut=false align=64 ver=0
+proof 1 rule=slice_bounds target=0 lo=0 hi=2 witness=0
+proof 2 rule=gather_bounds target=0 lo=0 hi=2 witness=2
+proof 3 rule=slice_bounds target=0 lo=4 hi=8 witness=0
+proof 4 rule=gather_bounds target=0 lo=0 hi=4 witness=2
+proof 5 rule=func_sig target=0 lo=0 hi=0 witness=f64
+proof 6 rule=func_proof_base func=0 base=2 len=2
+node $fn = Func f64x1 a=0 b=0
+node $data = ArenaInput f64x8 tok=pure a=0 b=0
+node $idx = ArenaInput f64x8 tok=pure a=1 b=0
+node $sl = ArenaSlice f64x8 proof=1 a=$data b=0
+node $g = Gather f64x8 proof=2 a=$sl b=$idx
+node $sum = ReduceSum f64x1 a=$g b=0
+node $end = End f64x1 a=$sum b=1
+output $fn
+";
+    let single_prog =
+        assemble_rls(single_src).map_err(|e| format!("assemble single_src failed: {e}"))?;
+    assert!(matches!(
+        verify_program(&single_prog),
+        Err(d) if matches!(d.kind, VerifyErrorKind::MissingArenaToken(0))
+    ));
+
+    // Indices `[0, 2, 3]` into `[50, 60, 70, 80]` => `50 + 70 + 80 = 200.0`
+    // (decoy `proof 2` with `bound_hi = 2` would falsely trap on index `2.0`).
+    let out_hi = eval_structured_tier0_unverified_for_test(&single_prog, &[&data, &idx_hi])
+        .map_err(|e| format!("tier0 single_prog idx_hi failed: {e}"))?;
+    assert_eq!(out_hi, RuntimeValue::Scalar(200.0));
+
+    // Indices `[0, 1, 1]` into `[50, 60, 70, 80]` => `50 + 60 + 60 = 170.0`
+    // (decoy `proof 1` with `[0..2)` would silently return `10 + 20 + 20 = 50.0`).
+    let out_lo = eval_structured_tier0_unverified_for_test(&single_prog, &[&data, &idx_lo])
+        .map_err(|e| format!("tier0 single_prog idx_lo failed: {e}"))?;
+    assert_eq!(out_lo, RuntimeValue::Scalar(170.0));
+
+    // Index `4.0` violates the windowed `bound_hi = 4` (not decoy `bound_hi = 2`).
+    let err_oob = eval_structured_tier0_unverified_for_test(&single_prog, &[&data, &idx_oob]);
+    assert!(
+        matches!(
+            err_oob,
+            Err(ExecError::GatherIndexOutOfBounds { bound_hi: 4, .. })
+        ),
+        "expected GatherIndexOutOfBounds with windowed bound_hi=4, got {err_oob:?}"
+    );
+
+    // Out-of-window `proof_idx = 3` (> `window_len = 2`) on `ArenaSlice` and `Gather`
+    // must fail closed with `InvalidOperandState`.
+    let mut oow_slice = single_prog.clone();
+    if let Some(frame) = oow_slice.nodes.get_mut(3) {
+        assert_eq!(frame.opcode, Opcode::ArenaSlice);
+        frame.proof_idx = 3;
+    }
+    assert!(matches!(
+        eval_structured_tier0_unverified_for_test(&oow_slice, &[&data, &idx_hi]),
+        Err(ExecError::InvalidOperandState(3))
+    ));
+
+    let mut oow_gather = single_prog.clone();
+    if let Some(frame) = oow_gather.nodes.get_mut(4) {
+        assert_eq!(frame.opcode, Opcode::Gather);
+        frame.proof_idx = 3;
+    }
+    assert!(matches!(
+        eval_structured_tier0_unverified_for_test(&oow_gather, &[&data, &idx_hi]),
+        Err(ExecError::InvalidOperandState(4))
+    ));
+
+    // `proof_idx = 0` on `ArenaSlice` / `Gather` must also fail closed in `eval_node_tier0`.
+    let mut zero_slice = single_prog.clone();
+    if let Some(frame) = zero_slice.nodes.get_mut(3) {
+        frame.proof_idx = 0;
+    }
+    assert!(matches!(
+        eval_structured_tier0_unverified_for_test(&zero_slice, &[&data, &idx_hi]),
+        Err(ExecError::InvalidOperandState(3))
+    ));
+    let mut zero_gather = single_prog;
+    if let Some(frame) = zero_gather.nodes.get_mut(4) {
+        frame.proof_idx = 0;
+    }
+    assert!(matches!(
+        eval_structured_tier0_unverified_for_test(&zero_gather, &[&data, &idx_hi]),
+        Err(ExecError::InvalidOperandState(4))
+    ));
+
+    // Top-level non-`Func` verified `ArenaSlice` + `Gather` + `ReduceSum` via `default_proof_window`.
+    let top_col_src = "\
+cap NONE
+arena 0 len=8 lane=f64x8 mut=false align=64 ver=0
+arena 1 len=3 lane=f64x8 mut=false align=64 ver=0
+proof 1 rule=slice_bounds target=0 lo=4 hi=8 witness=0
+proof 2 rule=gather_bounds target=0 lo=0 hi=4 witness=1
+node $data = ArenaInput f64x8 tok=read(0,0) a=0 b=0
+node $idx = ArenaInput f64x8 tok=read(1,0) a=1 b=0
+node $sl = ArenaSlice f64x8 proof=1 a=$data b=0
+node $g = Gather f64x8 proof=2 a=$sl b=$idx
+node $sum = ReduceSum f64x1 a=$g b=0
+output $sum
+";
+    let top_col_prog =
+        assemble_rls(top_col_src).map_err(|e| format!("assemble top_col_src failed: {e}"))?;
+    let _ =
+        verify_program(&top_col_prog).map_err(|d| format!("verify top_col_prog failed: {d}"))?;
+    let rep_top = execute_tier0_interpreter(&top_col_prog, &[&data, &idx_hi])
+        .map_err(|e| format!("tier0 top_col_prog failed: {e}"))?;
+    assert_eq!(rep_top.output, RuntimeValue::Scalar(200.0));
+
+    // =========================================================================
+    // 2. `> 255`-proof `Func`-mode program (`proof_base = 300 > 255`, `window_len = 2`)
+    //    executing `ArenaInput(tok=pure)` + `ArenaSlice` + `Gather` + `ReduceSum`.
+    // =========================================================================
+    let mut wide_src = String::with_capacity(16 * 1024);
+    wide_src.push_str("cap NONE\n");
+    wide_src.push_str("arena 0 len=8 lane=f64x8 mut=false align=64 ver=0\n");
+    wide_src.push_str("arena 1 len=3 lane=f64x8 mut=false align=64 ver=0\n");
+    wide_src.push_str("proof 1 rule=slice_bounds target=0 lo=0 hi=2 witness=0\n");
+    wide_src.push_str("proof 2 rule=gather_bounds target=0 lo=0 hi=2 witness=2\n");
+    for p in 3..=300u32 {
+        let _ = writeln!(
+            wide_src,
+            "proof {p} rule=loop_bound target=0 lo=0 hi={p} witness=0"
+        );
+    }
+    wide_src.push_str("proof 301 rule=slice_bounds target=0 lo=4 hi=8 witness=0\n");
+    wide_src.push_str("proof 302 rule=gather_bounds target=0 lo=0 hi=4 witness=2\n");
+    wide_src.push_str("proof 303 rule=func_sig target=0 lo=0 hi=0 witness=f64\n");
+    wide_src.push_str("proof 304 rule=func_proof_base func=0 base=300 len=2\n");
+    wide_src.push_str("node $fn = Func f64x1 a=0 b=0\n");
+    wide_src.push_str("node $data = ArenaInput f64x8 tok=pure a=0 b=0\n");
+    wide_src.push_str("node $idx = ArenaInput f64x8 tok=pure a=1 b=0\n");
+    wide_src.push_str("node $sl = ArenaSlice f64x8 proof=1 a=$data b=0\n");
+    wide_src.push_str("node $g = Gather f64x8 proof=2 a=$sl b=$idx\n");
+    wide_src.push_str("node $sum = ReduceSum f64x1 a=$g b=0\n");
+    wide_src.push_str("node $end = End f64x1 a=$sum b=1\n");
+    wide_src.push_str("output $fn\n");
+    let wide_prog =
+        assemble_rls(&wide_src).map_err(|e| format!("assemble wide_src failed: {e}"))?;
+    assert!(wide_prog.proofs.len() > 255);
+    let out_wide = eval_structured_tier0_unverified_for_test(&wide_prog, &[&data, &idx_hi])
+        .map_err(|e| format!("tier0 wide_prog failed: {e}"))?;
+    assert_eq!(out_wide, RuntimeValue::Scalar(200.0));
+
+    let mut oow_wide = wide_prog;
+    if let Some(frame) = oow_wide.nodes.get_mut(3) {
+        frame.proof_idx = 3;
+    }
+    assert!(matches!(
+        eval_structured_tier0_unverified_for_test(&oow_wide, &[&data, &idx_hi]),
+        Err(ExecError::InvalidOperandState(3))
+    ));
+
+    // =========================================================================
+    // 3. `> 255`-proof multi-module `link_modules` binary with non-zero
+    //    `FuncProofBase` `Loop` windows (decoy small bound in module 0, larger
+    //    bound in module 1 at `proof_base > 0`) + direct `Tier 0` / `x86_64` AOT
+    //    / `AArch64` AOT fail-closed checks on out-of-window `Loop` `proof_idx`.
+    // =========================================================================
+    let mod_a = build_worker_proof_module("wa::run", "wa.buf", 1, 90, 1, 90)?;
+    let mod_b = build_worker_proof_module("wb::run", "wb.buf", 25, 90, 200, 90)?;
+    let entry_src = "\
+cap 0x0
+import region wa.buf 0
+import region wb.buf 1
+import func wa::run 0
+import func wb::run 1
+export func app::main 2
+proof 1 rule=region_decl target=0 lo=91 hi=91 witness=i64:plain
+proof 2 rule=region_decl target=1 lo=290 hi=290 witness=i64:plain
+proof 3 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 4 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 5 rule=func_sig target=2 lo=0 hi=0 witness=i64
+proof 6 rule=func_region_effect func=0 slot=0 pre=owned post=owned
+proof 7 rule=func_region_effect func=1 slot=1 pre=owned post=owned
+proof 8 rule=func_region_effect func=2 slot=0 pre=owned post=owned
+proof 9 rule=func_region_effect func=2 slot=1 pre=owned post=owned
+node $fn = Func i64x1 a=2 b=0
+node $a = Call i64x1 a=0 b=none c=none
+node $b = Call i64x1 a=1 b=none c=none
+node $sum = Add i64x1 a=$a b=$b
+node $end = End i64x1 a=$sum b=1
+output $fn
+";
+    let entry_mod = assemble_rls(entry_src).map_err(|e| format!("assemble entry_src: {e}"))?;
+    let linked = link_modules(
+        &[mod_a, mod_b, entry_mod],
+        &LinkOptions {
+            entry_export: Some("app::main".to_owned()),
+            ..LinkOptions::default()
+        },
+    )
+    .map_err(|e| format!("link >255-proof binary failed: {e}"))?;
+    assert!(linked.program.proofs.len() > 255);
+    assert!(linked.program.uses_func_proof_base());
+    let expected_linked = (1_i64 + 90) + (25 + 90);
+    let actual_linked = run_tier0_eq_aot_i64(&linked.program, "func_proof_base_window_2mod")?;
+    assert_eq!(actual_linked, expected_linked);
+    let (a64_bytes, _) =
+        compile_to_elf64_bytes_for_target(&linked.program, AotTarget::AArch64Linux)
+            .map_err(|e| format!("AArch64 emission for 2-mod linked binary failed: {e}"))?;
+    assert_eq!(a64_bytes.get(0..4), Some(b"\x7fELF".as_slice()));
+
+    // Windowed `Loop` back-edge in `step_func_branch_target` enforces windowed `bound_hi = 3`
+    // (not decoy global `proof 1` `bound_hi = 100`).
+    let windowed_loop_exceed = assemble_rls(
+        "\
+cap NONE
+proof 1 rule=loop_bound target=0 lo=0 hi=100 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=3 witness=0
+proof 3 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 4 rule=func_proof_base func=0 base=1 len=1
+node $f = Func i64x1 a=0 b=0
+node $lp = Loop i64x1 proof=1 a=0 b=0
+node $br = Br i64x1 a=0 b=0
+node $le = End i64x1 a=0 b=0
+node $c = ConstI64 i64x1 const_i64=1
+node $e = End i64x1 a=$c b=1
+output $f
+",
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = verify_program(&windowed_loop_exceed).map_err(|d| d.to_string())?;
+    assert!(matches!(
+        execute_tier0_interpreter(&windowed_loop_exceed, &[]),
+        Err(ExecError::LoopBoundExceeded { limit: 3, .. })
+    ));
+
+    // Direct defense-in-depth fail-closed check (without calling `verify_program`):
+    // `Loop` has `proof=2` while `FuncProofBase` restricts func 0 to `window_len = 1`
+    // even though `program.proofs[1]` exists as a valid `LoopBound`.
+    let oow_loop = assemble_rls(
+        "\
+cap NONE
+proof 1 rule=loop_bound target=0 lo=0 hi=4 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=8 witness=0
+proof 3 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 4 rule=func_proof_base func=0 base=0 len=1
+node $f = Func i64x1 a=0 b=0
+node $lp = Loop i64x1 proof=2 a=0 b=0
+node $le = End i64x1 a=0 b=0
+node $c = ConstI64 i64x1 const_i64=1
+node $e = End i64x1 a=$c b=1
+output $f
+",
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(verify_program(&oow_loop).is_err());
+    assert!(matches!(
+        eval_structured_tier0_unverified_for_test(&oow_loop, &[]),
+        Err(ExecError::InvalidOperandState(1))
+    ));
+    let dummy_summary = VerifiedSummary {
+        node_count: oow_loop.nodes.len(),
+        fusion_groups: 0,
+        output_shape: ValueShape::Scalar,
+        output_elem: ElemType::I64,
+        zero_runtime_bounds_checks: true,
+        static_cost: None,
+    };
+    assert!(matches!(
+        compile_structured_to_elf64_bytes(&oow_loop, &dummy_summary, 0, Instant::now()),
+        Err(AotError::UnsupportedGraph("missing LoopBound proof"))
+    ));
+    assert!(matches!(
+        compile_aarch64_to_elf64_bytes(&oow_loop, &dummy_summary, 0, Instant::now()),
+        Err(AotError::UnsupportedGraph("missing LoopBound proof"))
+    ));
 
     Ok(())
 }

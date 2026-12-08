@@ -40,16 +40,16 @@ use crate::aot::{
     SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF, SC_WORKER_SLOT_PTR_OFF,
 };
 use crate::bytecode::{
-    chan_block_bytes, columnar_func_frame_units, func_frame_units, ChanDeclInfo, ChanKind,
-    ElemType, ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode, FfiImport,
-    FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, NodeFrame, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
-    ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
-    CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, MAX_CALL_DEPTH,
-    MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
-    RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS, RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP,
-    SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC,
-    SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
+    chan_block_bytes, columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
+    ChanDeclInfo, ChanKind, ElemType, ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol,
+    FfiBufMode, FfiImport, FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, NodeFrame, Opcode,
+    ProofEntry, ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS,
+    ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
+    ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
+    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_LIVE_TASKS, MAX_REGION_SLOTS,
+    MAX_STACK_UNITS, RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS, RUL_ABI_ERR_NULL_DESC,
+    RUL_ABI_ERR_OVERLAP, SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND,
+    SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_DIRECTORY, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
 };
 use crate::verifier::{ValueShape, VerifiedSummary};
 
@@ -10854,11 +10854,22 @@ fn sc_emit_unit_aarch64(
             Opcode::Loop => {
                 let end_idx = scratch.nodes.get(idx).map_or(0, |n| n.aux as usize);
                 let bounded = if frame.proof_idx > 0 {
-                    let func_proof_base = cur_sig
-                        .and_then(|s| tables.func_proof_bases.get(usize::from(s.func_id)).copied())
-                        .unwrap_or(0);
-                    let proof_table_idx =
-                        (func_proof_base as usize).saturating_add(usize::from(frame.proof_idx - 1));
+                    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+                    let (proof_base, window_len) = cur_sig
+                        .and_then(|s| {
+                            tables
+                                .func_proof_windows
+                                .get(usize::from(s.func_id))
+                                .copied()
+                        })
+                        .unwrap_or((0, proof_count.min(255)));
+                    let proof_table_idx = resolve_func_proof_table_index(
+                        proof_base,
+                        window_len,
+                        proof_count,
+                        frame.proof_idx,
+                    )
+                    .ok_or(AotError::UnsupportedGraph("missing LoopBound proof"))?;
                     let proof = program
                         .proofs
                         .get(proof_table_idx)
@@ -14373,7 +14384,7 @@ fn compile_aarch64_structured(
     let mut has_any_region = false;
     let mut output_region_slot: Option<usize> = None;
     let mut func_sigs_raw: Vec<FuncSigInfo> = Vec::new();
-    let mut raw_func_proof_bases: Vec<(u16, u32)> = Vec::new();
+    let mut raw_func_proof_windows: Vec<(u16, (u32, u32))> = Vec::new();
     let mut raw_const_segs: Vec<(usize, AotConstSeg)> = Vec::new();
     let mut raw_br_tables: Vec<(usize, AotBrTable)> = Vec::new();
     let mut raw_call_tables: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -14406,7 +14417,7 @@ fn compile_aarch64_structured(
                 func_sigs_raw.push(sig);
             }
             ProofRuleKind::FuncProofBase => {
-                raw_func_proof_bases.push((proof.target_arena, proof.bound_lo));
+                raw_func_proof_windows.push((proof.target_arena, (proof.bound_lo, proof.bound_hi)));
             }
             ProofRuleKind::ConstDataSeg => {
                 raw_const_segs.push((
@@ -14555,10 +14566,12 @@ fn compile_aarch64_structured(
         (ffi_meta.clone(), None, None)
     };
 
-    let mut func_proof_bases: Vec<u32> = vec![0; func_count];
-    for (fid, base) in raw_func_proof_bases {
-        if let Some(slot) = func_proof_bases.get_mut(usize::from(fid)) {
-            *slot = base;
+    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+    let default_proof_window = (0, proof_count.min(255));
+    let mut func_proof_windows: Vec<(u32, u32)> = vec![default_proof_window; func_count];
+    for (fid, window) in raw_func_proof_windows {
+        if let Some(slot) = func_proof_windows.get_mut(usize::from(fid)) {
+            *slot = window;
         }
     }
     let tables = AotDispatchTables {
@@ -14574,7 +14587,7 @@ fn compile_aarch64_structured(
         pthread_create_got_id,
         pthread_join_got_id,
         shared_lib,
-        func_proof_bases,
+        func_proof_windows,
     };
 
     let has_any_ln_or_exp = program

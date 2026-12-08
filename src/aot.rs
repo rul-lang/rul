@@ -17,10 +17,10 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::bytecode::{
-    chan_block_bytes, columnar_func_frame_units, func_frame_units, ChanKind, ElemType,
-    ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode, FfiImport,
-    FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, Opcode, ProofEntry, ProofRuleKind,
-    RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
+    chan_block_bytes, columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
+    ChanKind, ElemType, ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode,
+    FfiImport, FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, Opcode, ProofEntry,
+    ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
     ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
     CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, COLUMNAR_MATH_TOTAL_SLOTS,
     FFI_IMPORT_WORKER_SAFE, MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_FFI_ARITY,
@@ -1896,7 +1896,7 @@ pub(crate) struct AotDispatchTables {
     pub(crate) pthread_create_got_id: Option<u16>,
     pub(crate) pthread_join_got_id: Option<u16>,
     pub(crate) shared_lib: bool,
-    pub(crate) func_proof_bases: Vec<u32>,
+    pub(crate) func_proof_windows: Vec<(u32, u32)>,
 }
 
 /// Builds an augmented internal [`FfiMetadata`] for dynamic ELF64 emission that preserves all user
@@ -2323,7 +2323,7 @@ struct ScalarElfLayout {
     avx2_vectorized: bool,
 }
 
-fn compile_structured_to_elf64_bytes(
+pub(crate) fn compile_structured_to_elf64_bytes(
     program: &RulProgram,
     summary: &VerifiedSummary,
     verify_ns: u64,
@@ -12139,13 +12139,22 @@ fn sc_emit_unit(
                 Opcode::Loop => {
                     let end_idx = scratch.nodes.get(idx).map_or(0, |n| n.aux as usize);
                     let bounded = if frame.proof_idx > 0 {
-                        let func_proof_base = cur_sig
+                        let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+                        let (proof_base, window_len) = cur_sig
                             .and_then(|s| {
-                                tables.func_proof_bases.get(usize::from(s.func_id)).copied()
+                                tables
+                                    .func_proof_windows
+                                    .get(usize::from(s.func_id))
+                                    .copied()
                             })
-                            .unwrap_or(0);
-                        let proof_table_idx = (func_proof_base as usize)
-                            .saturating_add(usize::from(frame.proof_idx - 1));
+                            .unwrap_or((0, proof_count.min(255)));
+                        let proof_table_idx = resolve_func_proof_table_index(
+                            proof_base,
+                            window_len,
+                            proof_count,
+                            frame.proof_idx,
+                        )
+                        .ok_or(AotError::UnsupportedGraph("missing LoopBound proof"))?;
                         let proof = program
                             .proofs
                             .get(proof_table_idx)
@@ -13735,7 +13744,7 @@ fn emit_x86_64_scalar_control_flow(
     let mut has_any_region = false;
     let mut output_region_slot: Option<usize> = None;
     let mut func_sigs_raw: Vec<FuncSigInfo> = Vec::new();
-    let mut raw_func_proof_bases: Vec<(u16, u32)> = Vec::new();
+    let mut raw_func_proof_windows: Vec<(u16, (u32, u32))> = Vec::new();
     let mut raw_const_segs: Vec<(usize, AotConstSeg)> = Vec::new();
     let mut raw_br_tables: Vec<(usize, AotBrTable)> = Vec::new();
     let mut raw_call_tables: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -13768,7 +13777,7 @@ fn emit_x86_64_scalar_control_flow(
                 func_sigs_raw.push(sig);
             }
             ProofRuleKind::FuncProofBase => {
-                raw_func_proof_bases.push((proof.target_arena, proof.bound_lo));
+                raw_func_proof_windows.push((proof.target_arena, (proof.bound_lo, proof.bound_hi)));
             }
             ProofRuleKind::ConstDataSeg => {
                 raw_const_segs.push((
@@ -13910,10 +13919,12 @@ fn emit_x86_64_scalar_control_flow(
     } else {
         align_up_4096(shared_conc_cursor)
     };
-    let mut func_proof_bases: Vec<u32> = vec![0; func_count];
-    for (fid, base) in raw_func_proof_bases {
-        if let Some(slot) = func_proof_bases.get_mut(usize::from(fid)) {
-            *slot = base;
+    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+    let default_proof_window = (0, proof_count.min(255));
+    let mut func_proof_windows: Vec<(u32, u32)> = vec![default_proof_window; func_count];
+    for (fid, window) in raw_func_proof_windows {
+        if let Some(slot) = func_proof_windows.get_mut(usize::from(fid)) {
+            *slot = window;
         }
     }
     let tables = AotDispatchTables {
@@ -13929,7 +13940,7 @@ fn emit_x86_64_scalar_control_flow(
         pthread_create_got_id,
         pthread_join_got_id,
         shared_lib,
-        func_proof_bases,
+        func_proof_windows,
     };
 
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
