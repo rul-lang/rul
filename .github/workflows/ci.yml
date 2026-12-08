@@ -94,7 +94,7 @@ jobs:
 
   verify-macos-arm64:
     name: Native Apple Silicon macOS Format, Clippy, Mach-O 64 & kqueue Test Suite
-    runs-on: macos-14
+    runs-on: macos-latest
     permissions:
       contents: read
     steps:

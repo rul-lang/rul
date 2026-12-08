@@ -1314,7 +1314,8 @@ fn v12_macos_cli_mcp_and_fuzz() -> Result<(), String> {
     let ci_yml = fs::read_to_string(repo_root().join(".github/workflows/ci.yml"))
         .map_err(|e| format!("read ci.yml: {e}"))?;
     assert!(ci_yml.contains("verify-macos-arm64:"));
-    assert!(ci_yml.contains("runs-on: macos-14"));
+    assert!(ci_yml.contains("runs-on: macos-latest"));
+    assert!(!ci_yml.contains("runs-on: macos-14"));
     assert!(ci_yml.contains("actions/checkout@11d5960a326750d5838078e36cf38b85af677262"));
     assert!(ci_yml.contains("dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca"));
     assert!(ci_yml.contains("--iterations 50000 --seed 1381321777"));
@@ -1347,7 +1348,7 @@ fn v12_macos_cli_mcp_and_fuzz() -> Result<(), String> {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "native macos-14 ARM64 end-to-end verification of codesign, otool, NEON, traps 70..=76, FS/stat/clock/args/cpu, kqueue, http_kv_server, sqlite_service, and clang dlopen+link dylib"
+    reason = "native macos-latest ARM64 end-to-end verification of codesign, otool, NEON, traps 70..=76, FS/stat/clock/args/cpu, kqueue, http_kv_server, sqlite_service, and clang dlopen+link dylib"
 )]
 fn v12_macos_native_codesign_otool_neon_traps_fs_kqueue_sqlite_and_dylib() -> Result<(), String> {
     use std::io::{BufRead, BufReader, Read, Write};
