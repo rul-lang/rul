@@ -643,7 +643,36 @@ fn test_v09_structured_diagnostics_exhaustive_codes_and_hints() -> Result<(), St
         all_diags.push(sd);
     }
 
-    // Verify exact count (88), uniqueness, dense numbering RUL-E001..=RUL-E088, and strict JSON validity.
+    // 5. v1.1 Section 5d RLFX diagnostic codes (RUL-E089..=RUL-E092)
+    let d89 = diagnose_format_error(&RulFormatError::InvalidExportMetadata("bad RLFX magic"));
+    assert_eq!(d89.stage, "format");
+    all_diags.push(d89);
+
+    let d90 = diagnose_verify_error_detached(&VerifyDiagnostic {
+        node_idx: 0,
+        kind: VerifyErrorKind::InvalidExportMetadata {
+            reason: "c_export func_id out of range",
+        },
+    });
+    assert_eq!(d90.stage, "verify");
+    all_diags.push(d90);
+
+    let d91 = diagnose_link_error(&LinkError::InvalidExportMetadata {
+        module_index: 0,
+        error: RulFormatError::InvalidExportMetadata("bad header"),
+    });
+    assert_eq!(d91.stage, "link");
+    all_diags.push(d91);
+
+    let d92 = diagnose_link_error(&LinkError::DuplicateCExport {
+        sym: "rul_add".to_owned(),
+        first_module: 0,
+        second_module: 1,
+    });
+    assert_eq!(d92.stage, "link");
+    all_diags.push(d92);
+
+    // Verify exact count (92), uniqueness, dense numbering RUL-E001..=RUL-E092, and strict JSON validity.
     assert_eq!(all_diags.len(), DIAGNOSTIC_CODE_COUNT);
     let mut seen_codes: HashSet<&'static str> = HashSet::with_capacity(DIAGNOSTIC_CODE_COUNT);
     for (i, d) in all_diags.iter().enumerate() {

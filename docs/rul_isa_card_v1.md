@@ -372,3 +372,16 @@ node $e1 = End i64x1 a=$r b=1
 output $f1
 ```
 Link with `rul_link_modules` (`modules: [lib, entry], entry: "app::main"`) to produce a verified executable returning `42`.
+
+### Example G (`v1.1` Section 5d `RLFX` v1 — C-ABI Shared Library `.so` + `.h`)
+```rls
+cap NONE
+c_export 0 func=0 sym="rul_scale_sum" params=buf_ro(0),buf_mut(1),i64 ret=i64
+proof 1 rule=region_decl target=0 lo=0 hi=4096 witness=i64:plain
+proof 2 rule=region_decl target=1 lo=0 hi=4096 witness=i64:plain
+proof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 4 rule=func_region_effect func=0 slot=0 pre=leased post=leased
+proof 5 rule=func_region_effect func=0 slot=1 pre=owned post=owned
+```
+Build with `rul check --shared lib.rls`, `rul link --shared stdlib/vec.rls lib.rls -o build/lib.rl`, and `rul build --shared --header build/lib.h -o build/libdemo.so build/lib.rl` (or MCP `rul_link_modules(shared: true)` + `rul_compile_standalone(shared: true, header_path: "...")`). Every exported function returns `rul_abi_result_t { int32_t status; uint32_t reserved; uint64_t bits; }` where `0` = OK, `-1..-4` = fail-closed C-ABI slice validation error, and `70..76` = fail-closed Rul ISA trap isolated at the landing pad (zero host-process termination).
+

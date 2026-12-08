@@ -9,13 +9,15 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
 use crate::bytecode::{
-    is_valid_ffi_lib_name, is_valid_ffi_sym_name, is_valid_link_symbol_name, ArenaDescriptor,
-    ChanKind, ElemType, ExecPolicy, FfiBufMode, FfiImport, FfiMetadata, FfiParamKind, FfiRetKind,
-    LinkDirection, LinkMetadata, LinkSymbol, LinkSymbolKind, NodeFrame, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RegionState, RulProgram, ScheduleHint, SimdWidth, TokenMode,
-    TokenOp, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
+    is_valid_c_export_sym_name, is_valid_ffi_lib_name, is_valid_ffi_sym_name,
+    is_valid_link_symbol_name, ArenaDescriptor, ChanKind, ElemType, ExecPolicy, ExportMetadata,
+    ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode, FfiImport, FfiMetadata, FfiParamKind,
+    FfiRetKind, LinkDirection, LinkMetadata, LinkSymbol, LinkSymbolKind, NodeFrame, Opcode,
+    ProofEntry, ProofRuleKind, RegionRole, RegionState, RulProgram, ScheduleHint, SimdWidth,
+    TokenMode, TokenOp, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
     CAP_FS_WRITE, CAP_GPU_DISPATCH, CAP_NET, CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_STORAGE_DMA,
-    CAP_TASK, MAX_CHAN_SLOTS, MAX_FFI_ARITY, REGION_FOOTPRINT_NONE,
+    CAP_TASK, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_FFI_ARITY, MAX_REGION_SLOTS,
+    REGION_FOOTPRINT_NONE,
 };
 
 /// Error returned when resolving symbolic labels in [`SymbolicGraphBuilder`].
@@ -333,6 +335,7 @@ impl SymbolicGraphBuilder {
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         })
     }
 }
@@ -343,6 +346,11 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
     let mut out = String::new();
     let total_bytes = program.to_rl_bytes().len();
     let hash = program.compute_graph_hash();
+    let magic_label = if program.requires_v1_1_container() {
+        "RUL\\x00\\x01\\x01\\x00\\x00"
+    } else {
+        "RUL\\x00\\x01\\x00\\x00\\x00"
+    };
 
     let _ = writeln!(
         out,
@@ -350,12 +358,13 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
     );
     let _ = writeln!(
         out,
-        "HEADER : Magic=\"RUL\\x00\\x01\\x00\\x00\\x00\" | Hash={hash:#018x} | CapMask={:#06x} | Output=Node({}) | ConstData={}B | LinkMeta={}B | FfiMeta={}B",
+        "HEADER : Magic=\"{magic_label}\" | Hash={hash:#018x} | CapMask={:#06x} | Output=Node({}) | ConstData={}B | LinkMeta={}B | FfiMeta={}B | ExportMeta={}B",
         program.capability_mask,
         program.output_node,
         program.const_data.len(),
         program.link_meta.len(),
-        program.ffi_meta.len()
+        program.ffi_meta.len(),
+        program.export_meta.len()
     );
 
     if let Ok(ffi_meta) = program.decode_ffi_meta() {
@@ -370,6 +379,18 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
                 out,
                 "FFI[{idx}]: Lib=\"{lib}\" | Sym=\"{}\" | Params={params_s} | Ret={ret_s}",
                 imp.sym
+            );
+        }
+    }
+
+    if let Ok(export_meta) = program.decode_export_meta() {
+        for (idx, exp) in export_meta.exports.iter().enumerate() {
+            let params_s = format_c_export_params(exp.c_arity, &exp.params, &exp.bound_slots);
+            let ret_s = format_c_export_ret(exp.ret);
+            let _ = writeln!(
+                out,
+                "C_EXPORT[{idx}]: Func={} | Sym=\"{}\" | Params={params_s} | Ret={ret_s}",
+                exp.func_id, exp.sym
             );
         }
     }
@@ -738,6 +759,34 @@ pub fn program_to_rls(program: &RulProgram) -> String {
             .is_some();
         if !emitted_structured {
             let _ = writeln!(out, "ffi_meta hex \"{}\"", encode_hex(&program.ffi_meta));
+        }
+    }
+    if !program.export_meta.is_empty() {
+        let emitted_structured = ExportMetadata::from_bytes(&program.export_meta)
+            .ok()
+            .filter(|meta| {
+                !meta.exports.is_empty()
+                    && meta.to_bytes().ok().as_deref() == Some(program.export_meta.as_slice())
+            })
+            .map(|meta| {
+                for (id, exp) in meta.exports.iter().enumerate() {
+                    let params_s =
+                        format_c_export_params(exp.c_arity, &exp.params, &exp.bound_slots);
+                    let ret_s = format_c_export_ret(exp.ret);
+                    let _ = writeln!(
+                        out,
+                        "c_export {id} func={} sym=\"{}\" params={params_s} ret={ret_s}",
+                        exp.func_id, exp.sym
+                    );
+                }
+            })
+            .is_some();
+        if !emitted_structured {
+            let _ = writeln!(
+                out,
+                "export_meta hex \"{}\"",
+                encode_hex(&program.export_meta)
+            );
         }
     }
 
@@ -1637,6 +1686,9 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
     let mut ffi_lib_indices: HashMap<String, u16> = HashMap::new();
     let mut ffi_imports: Vec<FfiImport> = Vec::new();
     let mut has_raw_ffi_meta = false;
+    let mut export_meta: Vec<u8> = Vec::new();
+    let mut c_exports: Vec<ExportSymbol> = Vec::new();
+    let mut has_raw_export_meta = false;
     let mut seg_symbols: HashMap<String, u16> = HashMap::new();
     let mut next_seg_id: u16 = 0;
     let mut global_symbols: HashMap<String, u32> = HashMap::new();
@@ -1740,6 +1792,28 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
                     &mut ffi_imports,
                 )?;
             }
+            "export_meta" => {
+                if !c_exports.is_empty() {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "cannot mix raw export_meta directive with c_export directives"
+                            .to_owned(),
+                    });
+                }
+                has_raw_export_meta = true;
+                let bytes = parse_hex_section_line(line_no, line, "export_meta")?;
+                export_meta.extend_from_slice(&bytes);
+            }
+            "c_export" => {
+                if has_raw_export_meta {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "cannot mix c_export directives with raw export_meta directive"
+                            .to_owned(),
+                    });
+                }
+                parse_c_export_line(line_no, line, &mut c_exports)?;
+            }
             "br_table" => {
                 let proof = parse_br_table_line(line_no, parts, &mut const_data)?;
                 proofs.push(proof);
@@ -1811,6 +1885,15 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
         })?;
     }
 
+    if !c_exports.is_empty() {
+        export_meta = ExportMetadata { exports: c_exports }
+            .to_bytes()
+            .map_err(|e| RlsError::LineParse {
+                line: 0,
+                message: e.to_string(),
+            })?;
+    }
+
     let output_node = if let Some(sym) = explicit_output {
         resolve_sym_or_u32(0, &sym, &global_symbols)?
     } else {
@@ -1826,6 +1909,7 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
         const_data,
         link_meta,
         ffi_meta,
+        export_meta,
     })
 }
 
@@ -4396,6 +4480,253 @@ fn parse_ffi_line(
         arity,
         params,
         ret,
+    });
+    Ok(())
+}
+
+fn format_c_export_ret(ret: ExportRetKind) -> &'static str {
+    match ret {
+        ExportRetKind::Void => "void",
+        ExportRetKind::I64 => "i64",
+        ExportRetKind::F64 => "f64",
+    }
+}
+
+fn format_c_export_params(
+    c_arity: u8,
+    params: &[ExportParamKind; MAX_C_EXPORT_ARITY],
+    bound_slots: &[u8; MAX_C_EXPORT_ARITY],
+) -> String {
+    let n = usize::from(c_arity);
+    if n == 0 {
+        return "void".to_owned();
+    }
+    let mut out = String::new();
+    for (idx, (&p, &slot)) in params.iter().zip(bound_slots.iter()).take(n).enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match p {
+            ExportParamKind::I64 => out.push_str("i64"),
+            ExportParamKind::F64 => out.push_str("f64"),
+            ExportParamKind::CallerBufRo => {
+                let _ = write!(out, "buf_ro({slot})");
+            }
+            ExportParamKind::CallerBufMut => {
+                let _ = write!(out, "buf_mut({slot})");
+            }
+        }
+    }
+    out
+}
+
+fn parse_c_export_param(line_no: usize, tok: &str) -> Result<(ExportParamKind, u8), RlsError> {
+    if tok == "i64" {
+        return Ok((ExportParamKind::I64, 0));
+    }
+    if tok == "f64" {
+        return Ok((ExportParamKind::F64, 0));
+    }
+    if let Some(inner) = tok
+        .strip_prefix("buf_ro(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let slot = inner.parse::<u8>().map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid buf_ro slot '{inner}' in c_export params"),
+        })?;
+        if usize::from(slot) >= MAX_REGION_SLOTS {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("c_export buf_ro slot {slot} out of bounds (must be 0..64)"),
+            });
+        }
+        return Ok((ExportParamKind::CallerBufRo, slot));
+    }
+    if let Some(inner) = tok
+        .strip_prefix("buf_mut(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let slot = inner.parse::<u8>().map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid buf_mut slot '{inner}' in c_export params"),
+        })?;
+        if usize::from(slot) >= MAX_REGION_SLOTS {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("c_export buf_mut slot {slot} out of bounds (must be 0..64)"),
+            });
+        }
+        return Ok((ExportParamKind::CallerBufMut, slot));
+    }
+    Err(RlsError::LineParse {
+        line: line_no,
+        message: format!(
+            "invalid c_export param '{tok}' (expected i64, f64, buf_ro(<slot>), or buf_mut(<slot>))"
+        ),
+    })
+}
+
+fn parse_c_export_ret(line_no: usize, tok: &str) -> Result<ExportRetKind, RlsError> {
+    match tok {
+        "void" => Ok(ExportRetKind::Void),
+        "i64" => Ok(ExportRetKind::I64),
+        "f64" => Ok(ExportRetKind::F64),
+        _ => Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid c_export ret '{tok}' (expected void, i64, or f64)"),
+        }),
+    }
+}
+
+fn parse_c_export_line(
+    line_no: usize,
+    line: &str,
+    c_exports: &mut Vec<ExportSymbol>,
+) -> Result<(), RlsError> {
+    let tokens = split_quote_aware_tokens(line_no, line)?;
+    let mut iter = tokens.into_iter();
+    let _directive = iter.next();
+    let id_tok = iter.next().ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "c_export directive requires dense <id>".to_owned(),
+    })?;
+    let id = id_tok.parse::<u16>().map_err(|_e| RlsError::LineParse {
+        line: line_no,
+        message: format!("invalid c_export id '{id_tok}'"),
+    })?;
+    if usize::from(id) != c_exports.len() {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!(
+                "c_export id {id} must be dense and sequential (expected {})",
+                c_exports.len()
+            ),
+        });
+    }
+
+    let mut func_val: Option<u16> = None;
+    let mut sym_val: Option<String> = None;
+    let mut params_val: Option<(
+        u8,
+        [ExportParamKind; MAX_C_EXPORT_ARITY],
+        [u8; MAX_C_EXPORT_ARITY],
+    )> = None;
+    let mut ret_val: Option<ExportRetKind> = None;
+
+    for kv in iter {
+        let Some((k, v)) = kv.split_once('=') else {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("expected key=value in c_export directive, got '{kv}'"),
+            });
+        };
+        match k {
+            "func" => {
+                let fid = v.parse::<u16>().map_err(|_e| RlsError::LineParse {
+                    line: line_no,
+                    message: format!("invalid c_export func id '{v}'"),
+                })?;
+                func_val = Some(fid);
+            }
+            "sym" => {
+                let raw_bytes = parse_quoted_rls_string(line_no, v)?;
+                let sym_str = String::from_utf8(raw_bytes).map_err(|_e| RlsError::LineParse {
+                    line: line_no,
+                    message: "c_export C symbol name must be valid ASCII/UTF-8".to_owned(),
+                })?;
+                if !is_valid_c_export_sym_name(&sym_str) {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid c_export C symbol identifier '{sym_str}'"),
+                    });
+                }
+                sym_val = Some(sym_str);
+            }
+            "params" => {
+                let mut p_arr = [ExportParamKind::I64; MAX_C_EXPORT_ARITY];
+                let mut s_arr = [0u8; MAX_C_EXPORT_ARITY];
+                if matches!(v, "void" | "none" | "0" | "") {
+                    params_val = Some((0, p_arr, s_arr));
+                } else {
+                    let mut count = 0usize;
+                    let mut used_slots: u64 = 0;
+                    for tok in v.split(',') {
+                        if count >= MAX_C_EXPORT_ARITY {
+                            return Err(RlsError::LineParse {
+                                line: line_no,
+                                message: "c_export directive supports at most 6 parameters"
+                                    .to_owned(),
+                            });
+                        }
+                        let (kind, slot) = parse_c_export_param(line_no, tok)?;
+                        if kind.is_buffer() {
+                            let bit = 1u64 << slot;
+                            if (used_slots & bit) != 0 {
+                                return Err(RlsError::LineParse {
+                                    line: line_no,
+                                    message: format!(
+                                        "duplicate buffer slot {slot} in c_export params"
+                                    ),
+                                });
+                            }
+                            used_slots |= bit;
+                        }
+                        if let Some(dst_p) = p_arr.get_mut(count) {
+                            *dst_p = kind;
+                        }
+                        if let Some(dst_s) = s_arr.get_mut(count) {
+                            *dst_s = slot;
+                        }
+                        count += 1;
+                    }
+                    let c_arity = u8::try_from(count).unwrap_or(0);
+                    params_val = Some((c_arity, p_arr, s_arr));
+                }
+            }
+            "ret" => {
+                ret_val = Some(parse_c_export_ret(line_no, v)?);
+            }
+            _ => {
+                return Err(RlsError::LineParse {
+                    line: line_no,
+                    message: format!("unknown c_export attribute '{k}'"),
+                });
+            }
+        }
+    }
+
+    let func_id = func_val.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "c_export directive requires func=<func_id>".to_owned(),
+    })?;
+    let sym = sym_val.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "c_export directive requires sym=\"<c_symbol>\"".to_owned(),
+    })?;
+    let (c_arity, params, bound_slots) = params_val.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "c_export directive requires params=<void|p0,p1,...>".to_owned(),
+    })?;
+    let ret = ret_val.ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: "c_export directive requires ret=<void|i64|f64>".to_owned(),
+    })?;
+
+    if c_exports.iter().any(|existing| existing.sym == sym) {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("duplicate c_export symbol '{sym}'"),
+        });
+    }
+
+    c_exports.push(ExportSymbol {
+        func_id,
+        sym,
+        c_arity,
+        ret,
+        params,
+        bound_slots,
     });
     Ok(())
 }

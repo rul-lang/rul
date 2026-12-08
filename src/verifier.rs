@@ -14,13 +14,13 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::bytecode::{
     columnar_func_frame_units, func_frame_units, shared_chan_arena_bytes, ArenaDescriptor,
-    ChanDeclInfo, ChanKind, ElemType, FfiBufMode, FfiMetadata, FfiParamKind, FfiRetKind,
-    FuncSigInfo, LinkDirection, LinkMetadata, LinkSymbolKind, NodeFrame, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RegionState, RulFormatError, RulProgram, SimdWidth, TokenMode,
-    TokenOp, TypeLane, CALL_ARG_SENTINEL, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
-    CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS,
-    MAX_CONST_DATA_BYTES, MAX_FUNC_NODES, MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS,
-    MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
+    ChanDeclInfo, ChanKind, ElemType, ExportMetadata, ExportParamKind, ExportRetKind, FfiBufMode,
+    FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, LinkDirection, LinkMetadata,
+    LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RegionState,
+    RulFormatError, RulProgram, SimdWidth, TokenMode, TokenOp, TypeLane, CALL_ARG_SENTINEL,
+    CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO,
+    CAP_TASK, MAX_CHAN_CAPACITY, MAX_CHAN_SLOTS, MAX_CONST_DATA_BYTES, MAX_FUNC_NODES,
+    MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS, MAX_TABLE_ENTRIES,
 };
 
 /// Shape and static length inferred in $O(1)$ per node during the single-pass scan.
@@ -337,6 +337,11 @@ pub enum VerifyErrorKind {
         /// Offending worker function identifier.
         func_id: u16,
     },
+    /// Invalid or malformed Section 5d (`export_meta`) C-ABI shared-library export table or contract mismatch.
+    InvalidExportMetadata {
+        /// Reason the C-ABI export metadata was rejected.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for VerifyDiagnostic {
@@ -553,6 +558,7 @@ struct CallTableSummary {
 pub(crate) enum VerifyMode {
     Executable,
     Module,
+    SharedLibrary,
 }
 
 struct ScannedLinkMeta {
@@ -1786,7 +1792,7 @@ fn scan_link_meta(
         }
     }
 
-    if mode == VerifyMode::Executable {
+    if mode != VerifyMode::Module {
         if let Some((kind, local_id, name)) = first_import {
             return Err(VerifyDiagnostic {
                 node_idx: 0,
@@ -2152,6 +2158,219 @@ pub fn verify_module(program: &RulProgram) -> Result<VerifiedSummary, VerifyDiag
     verify_program_core(program, VerifyMode::Module).map(|(summary, _)| summary)
 }
 
+/// Verifies a self-contained C-ABI shared-library [`RulProgram`] (`Section 5d RLFX` v1) in a single
+/// forward pass ($O(N)$).
+///
+/// Rejects any unresolved Section 5b `import` declarations (`UnresolvedImport`) and requires at least
+/// one valid `c_export` entry in Section 5d (`export_meta`), without requiring a dummy `arity == 0`
+/// standalone executable `_start` function. When `(capability_mask & CAP_DIVERGE) == 0`, computes
+/// [`StaticCostSummary`] as the worst-case maximum across all exported `func_id`s.
+///
+/// # Errors
+/// Returns a structured [`VerifyDiagnostic`] if any export contract, unresolved import, type,
+/// region typestate, bounds, or capability invariant fails.
+pub fn verify_shared_library(program: &RulProgram) -> Result<VerifiedSummary, VerifyDiagnostic> {
+    verify_program_core(program, VerifyMode::SharedLibrary).map(|(summary, _)| summary)
+}
+
+fn validate_export_meta(
+    export_meta: &ExportMetadata,
+    has_func_mode: bool,
+    regions: &[Option<RegionDeclInfo>; MAX_REGION_SLOTS],
+    io_region_mask: u64,
+    func_sigs: &[FuncSigInfo],
+    imported_funcs: &[bool],
+    func_contracts: &[FuncRegionContract],
+) -> Result<(), VerifyDiagnostic> {
+    if export_meta.exports.is_empty() {
+        return Ok(());
+    }
+    if !has_func_mode {
+        return Err(VerifyDiagnostic {
+            node_idx: 0,
+            kind: VerifyErrorKind::InvalidExportMetadata {
+                reason: "c_export declarations require a Func-mode program",
+            },
+        });
+    }
+    for exp in &export_meta.exports {
+        let fid = usize::from(exp.func_id);
+        let Some(&sig) = func_sigs.get(fid) else {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidExportMetadata {
+                    reason: "c_export func_id out of range",
+                },
+            });
+        };
+        if imported_funcs.get(fid).copied().unwrap_or(false) {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidExportMetadata {
+                    reason: "c_export cannot target an imported function",
+                },
+            });
+        }
+        let Some(&contract) = func_contracts.get(fid) else {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidExportMetadata {
+                    reason: "c_export target function missing region contract",
+                },
+            });
+        };
+
+        // Validate return kind against FuncSig::ret_elem.
+        let ret_ok = matches!(
+            (exp.ret, sig.ret_elem),
+            (ExportRetKind::Void, None)
+                | (ExportRetKind::I64, Some(ElemType::I64))
+                | (ExportRetKind::F64, Some(ElemType::F64))
+        );
+        if !ret_ok {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidExportMetadata {
+                    reason: "c_export return type does not match target FuncSig return type",
+                },
+            });
+        }
+
+        // Validate scalar parameter order/types and CallerBuf* region declarations.
+        let mut scalar_elems: [ElemType; 4] = [ElemType::I64; 4];
+        let mut scalar_count: usize = 0;
+        let mut ro_mask: u64 = 0;
+        let mut mut_mask: u64 = 0;
+        let c_arity = usize::from(exp.c_arity);
+        for (&p, &slot_u8) in exp.params.iter().zip(exp.bound_slots.iter()).take(c_arity) {
+            match p {
+                ExportParamKind::I64 => {
+                    if let Some(dst) = scalar_elems.get_mut(scalar_count) {
+                        *dst = ElemType::I64;
+                        scalar_count += 1;
+                    } else {
+                        return Err(VerifyDiagnostic {
+                            node_idx: 0,
+                            kind: VerifyErrorKind::InvalidExportMetadata {
+                                reason: "c_export scalar parameter count exceeds FuncSig limit (4)",
+                            },
+                        });
+                    }
+                }
+                ExportParamKind::F64 => {
+                    if let Some(dst) = scalar_elems.get_mut(scalar_count) {
+                        *dst = ElemType::F64;
+                        scalar_count += 1;
+                    } else {
+                        return Err(VerifyDiagnostic {
+                            node_idx: 0,
+                            kind: VerifyErrorKind::InvalidExportMetadata {
+                                reason: "c_export scalar parameter count exceeds FuncSig limit (4)",
+                            },
+                        });
+                    }
+                }
+                ExportParamKind::CallerBufRo | ExportParamKind::CallerBufMut => {
+                    let slot = usize::from(slot_u8);
+                    let Some(decl) = regions.get(slot).and_then(|r| *r) else {
+                        return Err(VerifyDiagnostic {
+                            node_idx: 0,
+                            kind: VerifyErrorKind::InvalidExportMetadata {
+                                reason: "c_export CallerBuf references undeclared region slot",
+                            },
+                        });
+                    };
+                    if decl.role != RegionRole::Plain {
+                        return Err(VerifyDiagnostic {
+                            node_idx: 0,
+                            kind: VerifyErrorKind::InvalidExportMetadata {
+                                reason: "c_export CallerBuf must target a Plain region (Input/Output forbidden)",
+                            },
+                        });
+                    }
+                    if !matches!(decl.elem, ElemType::U8 | ElemType::I64 | ElemType::F64) {
+                        return Err(VerifyDiagnostic {
+                            node_idx: 0,
+                            kind: VerifyErrorKind::InvalidExportMetadata {
+                                reason:
+                                    "c_export CallerBuf region element type must be u8, i64, or f64",
+                            },
+                        });
+                    }
+                    let bit = 1u64 << slot;
+                    if p == ExportParamKind::CallerBufRo {
+                        ro_mask |= bit;
+                    } else {
+                        mut_mask |= bit;
+                    }
+                }
+            }
+        }
+
+        if scalar_count != usize::from(sig.arity) {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidExportMetadata {
+                    reason: "c_export scalar parameter count does not match target FuncSig arity",
+                },
+            });
+        }
+        for (expected, actual) in sig
+            .params
+            .iter()
+            .zip(scalar_elems.iter())
+            .take(scalar_count)
+        {
+            if expected != actual {
+                return Err(VerifyDiagnostic {
+                    node_idx: 0,
+                    kind: VerifyErrorKind::InvalidExportMetadata {
+                        reason: "c_export scalar parameter types do not match target FuncSig",
+                    },
+                });
+            }
+        }
+
+        // O(1) bitmask checks against FuncRegionContract.
+        if (contract.dom_mask & io_region_mask) != 0 {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidExportMetadata {
+                    reason: "c_export target function cannot access Input/Output regions",
+                },
+            });
+        }
+        if (contract.pre_leased & ro_mask) != ro_mask || (contract.post_leased & ro_mask) != ro_mask
+        {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidExportMetadata {
+                    reason: "c_export CallerBufRo region must have pre=leased and post=leased in FuncRegionEffect",
+                },
+            });
+        }
+        if (contract.pre_owned & mut_mask) != mut_mask
+            || (contract.post_owned & mut_mask) != mut_mask
+        {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidExportMetadata {
+                    reason: "c_export CallerBufMut region must have pre=owned and post=owned in FuncRegionEffect",
+                },
+            });
+        }
+        if (contract.pre_leased & !ro_mask) != 0 || (contract.post_leased & !ro_mask) != 0 {
+            return Err(VerifyDiagnostic {
+                node_idx: 0,
+                kind: VerifyErrorKind::InvalidExportMetadata {
+                    reason: "c_export target function cannot have leased regions outside CallerBufRo parameters",
+                },
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn verify_program_with_join_work(
     program: &RulProgram,
@@ -2218,6 +2437,34 @@ fn verify_program_core(
     }
     let mut func_contracts =
         scan_func_region_contracts(program, &regions, declared_mask, &func_sigs, mode)?;
+    let export_meta = program.decode_export_meta().map_err(|e| VerifyDiagnostic {
+        node_idx: 0,
+        kind: VerifyErrorKind::InvalidExportMetadata {
+            reason: match e {
+                RulFormatError::InvalidExportMetadata(r) => r,
+                _ => "malformed Section 5d export_meta",
+            },
+        },
+    })?;
+    if mode == VerifyMode::SharedLibrary && export_meta.exports.is_empty() {
+        return Err(VerifyDiagnostic {
+            node_idx: 0,
+            kind: VerifyErrorKind::InvalidExportMetadata {
+                reason:
+                    "shared library must declare at least one c_export in Section 5d export_meta",
+            },
+        });
+    }
+    let has_func_mode = !func_sigs.is_empty();
+    validate_export_meta(
+        &export_meta,
+        has_func_mode,
+        &regions,
+        io_region_mask,
+        &func_sigs,
+        &imported_funcs,
+        &func_contracts,
+    )?;
     let ScannedConstTables {
         const_data_segs,
         br_tables,
@@ -2225,7 +2472,6 @@ fn verify_program_core(
     } = scan_const_data_tables(program, &func_sigs, &func_contracts, &imported_funcs)?;
     propagate_func_has_ffi(program, &call_tables, &mut func_contracts);
     let br_table_used = vec![false; br_tables.len()];
-    let has_func_mode = !func_sigs.is_empty();
     let sandbox_mode = (program.capability_mask & CAP_DIVERGE) == 0;
     let next_func_id = advance_next_func_id(0, &imported_funcs);
     let completed_funcs = vec![None; func_sigs.len()];
@@ -2452,6 +2698,47 @@ fn verify_program_core(
                     reason: "Func count does not match FuncSig proof count",
                 },
             });
+        }
+        if mode == VerifyMode::SharedLibrary {
+            let output_elem = export_meta
+                .exports
+                .first()
+                .and_then(|exp| state.func_sigs.get(usize::from(exp.func_id)))
+                .and_then(|sig| sig.ret_elem)
+                .unwrap_or(ElemType::I64);
+            let static_cost = if sandbox_mode {
+                let mut worst_steps: u64 = 0;
+                let mut max_depth: u32 = 0;
+                let mut max_units: u32 = 0;
+                for exp in &export_meta.exports {
+                    if let Some(Some(cf)) = state.completed_funcs.get(usize::from(exp.func_id)) {
+                        worst_steps = worst_steps.max(cf.worst_case_steps);
+                        max_depth = max_depth.max(cf.max_call_depth);
+                        max_units = max_units.max(cf.max_stack_units);
+                    }
+                }
+                let max_stack_bytes = u64::from(max_units).saturating_mul(8).saturating_add(4096);
+                Some(StaticCostSummary {
+                    worst_case_steps: worst_steps,
+                    max_call_depth: max_depth,
+                    max_stack_units: max_units,
+                    max_stack_bytes,
+                    max_region_bytes,
+                })
+            } else {
+                None
+            };
+            return Ok((
+                VerifiedSummary {
+                    node_count,
+                    fusion_groups: usize::from(max_fusion_group),
+                    output_shape: ValueShape::Scalar,
+                    output_elem,
+                    zero_runtime_bounds_checks: !has_gather && !state.has_unproven_region_access,
+                    static_cost,
+                },
+                state.arena_state.join_work_steps(),
+            ));
         }
         if mode == VerifyMode::Module {
             let last = state.last_completed_func;

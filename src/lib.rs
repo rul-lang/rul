@@ -79,6 +79,8 @@ mod v10_conformance_tests;
 mod v10_fuzz_tests;
 #[cfg(test)]
 mod v10_mcp_rc2_tests;
+#[cfg(test)]
+mod v11_rlfx_shared_lib_tests;
 
 #[cfg(test)]
 mod tests {
@@ -147,6 +149,7 @@ mod tests {
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         })
     }
 
@@ -228,6 +231,7 @@ mod tests {
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
 
         let res = verify_program(&prog);
@@ -303,6 +307,7 @@ mod tests {
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         let res = verify_program(&prog_mismatch);
         assert!(matches!(
@@ -352,6 +357,7 @@ mod tests {
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         let res_proof = verify_program(&prog_bad_proof);
         assert!(matches!(
@@ -383,6 +389,7 @@ mod tests {
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         let res = verify_program(&prog);
         assert_eq!(
@@ -627,6 +634,7 @@ mod tests {
                 const_data: Vec::new(),
                 link_meta: Vec::new(),
                 ffi_meta: Vec::new(),
+                export_meta: Vec::new(),
             };
 
             let res = verify_program(&prog_forged);
@@ -1200,6 +1208,7 @@ mod tests {
                 const_data: Vec::new(),
                 link_meta: Vec::new(),
                 ffi_meta: Vec::new(),
+                export_meta: Vec::new(),
             };
             assert_eq!(
                 verify_program(&prog_overflow).err().map(|d| d.kind),
@@ -3649,6 +3658,7 @@ output $c
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         };
         let t_linear = std::time::Instant::now();
         let large_sum = verify_program(&large_prog).map_err(|e| format!("{e:?}"))?;
@@ -4565,6 +4575,7 @@ output $out
                     const_data: Vec::new(),
                     link_meta: Vec::new(),
                     ffi_meta: Vec::new(),
+                    export_meta: Vec::new(),
                 },
             ),
             (
@@ -4589,6 +4600,7 @@ output $out
                     const_data: Vec::new(),
                     link_meta: Vec::new(),
                     ffi_meta: Vec::new(),
+                    export_meta: Vec::new(),
                 },
             ),
             (
@@ -4613,6 +4625,7 @@ output $out
                     const_data: Vec::new(),
                     link_meta: Vec::new(),
                     ffi_meta: Vec::new(),
+                    export_meta: Vec::new(),
                 },
             ),
             (
@@ -4637,6 +4650,7 @@ output $out
                     const_data: Vec::new(),
                     link_meta: Vec::new(),
                     ffi_meta: Vec::new(),
+                    export_meta: Vec::new(),
                 },
             ),
             (
@@ -4661,6 +4675,7 @@ output $out
                     const_data: Vec::new(),
                     link_meta: Vec::new(),
                     ffi_meta: Vec::new(),
+                    export_meta: Vec::new(),
                 },
             ),
             (
@@ -4685,6 +4700,7 @@ output $out
                     const_data: Vec::new(),
                     link_meta: Vec::new(),
                     ffi_meta: Vec::new(),
+                    export_meta: Vec::new(),
                 },
             ),
             (
@@ -4709,6 +4725,7 @@ output $out
                     const_data: Vec::new(),
                     link_meta: Vec::new(),
                     ffi_meta: Vec::new(),
+                    export_meta: Vec::new(),
                 },
             ),
             (
@@ -4733,6 +4750,7 @@ output $out
                     const_data: Vec::new(),
                     link_meta: Vec::new(),
                     ffi_meta: Vec::new(),
+                    export_meta: Vec::new(),
                 },
             ),
             (
@@ -4757,6 +4775,7 @@ output $out
                     const_data: Vec::new(),
                     link_meta: Vec::new(),
                     ffi_meta: Vec::new(),
+                    export_meta: Vec::new(),
                 },
             ),
         ];

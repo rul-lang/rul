@@ -1901,6 +1901,7 @@ fn test_v07_sys_write_linear_aot_codegen_scaling() -> Result<(), String> {
             const_data: Vec::new(),
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
         }
     };
 

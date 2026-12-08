@@ -314,6 +314,7 @@ fn build_large_synthetic_graph(node_count: usize) -> RulProgram {
         const_data: Vec::new(),
         link_meta: Vec::new(),
         ffi_meta: Vec::new(),
+        export_meta: Vec::new(),
     }
 }
 
