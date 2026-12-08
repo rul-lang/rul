@@ -31,20 +31,21 @@ use crate::aot::{
     AOT_EXIT_STACK_OVERFLOW,
 };
 use crate::bytecode::{
-    columnar_func_frame_units, func_frame_units, validate_c_abi_slice_bounds_and_non_overlap,
-    CAbiSliceCheck, ChanKind, ElemType, ExecPolicy, ExportParamKind, ExportRetKind, FfiBufMode,
-    FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, NodeFrame, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RulProgram, ScheduleHint, ALLOWED_EPOLL_CREATE_FLAGS,
-    ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
-    ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
-    MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_LIVE_TASKS, MAX_REGION_SLOTS,
-    MAX_STACK_UNITS, RUL_ABI_OK, SYS_AF_INET, SYS_AF_INET6, SYS_AT_FDCWD, SYS_AT_SYMLINK_NOFOLLOW,
-    SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME, SYS_EFD_NONBLOCK, SYS_EPOLLERR, SYS_EPOLLHUP,
-    SYS_EPOLLIN, SYS_EPOLLOUT, SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD,
-    SYS_EPOLL_MAX_EVENTS, SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT, SYS_O_DIRECTORY,
-    SYS_O_EXCL, SYS_O_NONBLOCK, SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC, SYS_O_WRONLY,
-    SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN, SYS_SOCKOPT_REUSEADDR, SYS_SOCKOPT_REUSEPORT,
-    SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK, SYS_SOCK_STREAM,
+    columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
+    validate_c_abi_slice_bounds_and_non_overlap, CAbiSliceCheck, ChanKind, ElemType, ExecPolicy,
+    ExportParamKind, ExportRetKind, FfiBufMode, FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo,
+    NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RulProgram, ScheduleHint,
+    ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS,
+    ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET,
+    CAP_STDIO, MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_LIVE_TASKS,
+    MAX_REGION_SLOTS, MAX_STACK_UNITS, RUL_ABI_OK, SYS_AF_INET, SYS_AF_INET6, SYS_AT_FDCWD,
+    SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME, SYS_EFD_NONBLOCK,
+    SYS_EPOLLERR, SYS_EPOLLHUP, SYS_EPOLLIN, SYS_EPOLLOUT, SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL,
+    SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS, SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT,
+    SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_NONBLOCK, SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC,
+    SYS_O_WRONLY, SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN, SYS_SOCKOPT_REUSEADDR,
+    SYS_SOCKOPT_REUSEPORT, SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK,
+    SYS_SOCK_STREAM,
 };
 use crate::verifier::{verify_program, verify_shared_library, VerifyDiagnostic};
 
@@ -3511,9 +3512,18 @@ pub fn execute_tier0_with_io(
     } else {
         let mut vals: Vec<EvalValue<'_>> = Vec::with_capacity(program.nodes.len());
         let mut inter_bytes = 0usize;
+        let proof_window = default_proof_window(program);
         for (idx, frame) in program.nodes.iter().enumerate() {
             let node_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-            let val = eval_node_tier0(program, frame, node_idx, inputs, &vals, &mut inter_bytes)?;
+            let val = eval_node_tier0(
+                program,
+                frame,
+                node_idx,
+                inputs,
+                &vals,
+                proof_window,
+                &mut inter_bytes,
+            )?;
             vals.push(val);
         }
         let exec_ns = u64::try_from(t_exec.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3561,9 +3571,18 @@ pub fn execute_tier0_interpreter_with_input(
     } else {
         let mut vals: Vec<EvalValue<'_>> = Vec::with_capacity(program.nodes.len());
         let mut inter_bytes = 0usize;
+        let proof_window = default_proof_window(program);
         for (idx, frame) in program.nodes.iter().enumerate() {
             let node_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-            let val = eval_node_tier0(program, frame, node_idx, inputs, &vals, &mut inter_bytes)?;
+            let val = eval_node_tier0(
+                program,
+                frame,
+                node_idx,
+                inputs,
+                &vals,
+                proof_window,
+                &mut inter_bytes,
+            )?;
             vals.push(val);
         }
         (vals, inter_bytes, None)
@@ -5309,6 +5328,7 @@ struct Tier0FuncMeta {
     frame_units: u32,
     sig: FuncSigInfo,
     columnar_len_key: u16,
+    proof_window: (u32, u32),
 }
 
 struct Tier0Activation<'a> {
@@ -5316,6 +5336,7 @@ struct Tier0Activation<'a> {
     func_start: usize,
     func_end: usize,
     frame_units: u32,
+    proof_window: (u32, u32),
     pc: usize,
     return_dest_rel: Option<usize>,
     values: Vec<EvalValue<'a>>,
@@ -5783,12 +5804,19 @@ fn compile_tier0_funcs(
     let n = program.nodes.len();
 
     let mut sigs_raw: Vec<FuncSigInfo> = Vec::new();
+    let mut raw_proof_windows: Vec<(u16, (u32, u32))> = Vec::new();
     for proof in &program.proofs {
-        if proof.rule_kind == ProofRuleKind::FuncSig {
-            let sig = proof
-                .decode_func_sig()
-                .ok_or(ExecError::InvalidOperandState(0))?;
-            sigs_raw.push(sig);
+        match proof.rule_kind {
+            ProofRuleKind::FuncSig => {
+                let sig = proof
+                    .decode_func_sig()
+                    .ok_or(ExecError::InvalidOperandState(0))?;
+                sigs_raw.push(sig);
+            }
+            ProofRuleKind::FuncProofBase => {
+                raw_proof_windows.push((proof.target_arena, (proof.bound_lo, proof.bound_hi)));
+            }
+            _ => {}
         }
     }
     let func_count = sigs_raw.len();
@@ -5796,6 +5824,13 @@ fn compile_tier0_funcs(
     for sig in sigs_raw {
         if let Some(slot) = sig_table.get_mut(usize::from(sig.func_id)) {
             *slot = Some(sig);
+        }
+    }
+    let default_window = default_proof_window(program);
+    let mut func_proof_windows: Vec<(u32, u32)> = vec![default_window; func_count];
+    for (fid, window) in raw_proof_windows {
+        if let Some(slot) = func_proof_windows.get_mut(usize::from(fid)) {
+            *slot = window;
         }
     }
 
@@ -5986,6 +6021,10 @@ fn compile_tier0_funcs(
             frame_units,
             sig,
             columnar_len_key,
+            proof_window: func_proof_windows
+                .get(fid)
+                .copied()
+                .unwrap_or(default_window),
         });
         func_columnar_slots.push(col_slots);
     }
@@ -6166,6 +6205,7 @@ fn run_tier0_func_thread(
             func_start: meta.start,
             func_end: meta.end,
             frame_units: meta.frame_units,
+            proof_window: meta.proof_window,
             pc: meta.start + 1,
             return_dest_rel: ret_dest_rel,
             values,
@@ -6298,10 +6338,9 @@ fn run_tier0_func_thread(
                 }
                 Opcode::Loop => {
                     if frame.proof_idx > 0 {
-                        let proof = program
-                            .proofs
-                            .get(usize::from(frame.proof_idx - 1))
-                            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                        let proof =
+                            resolve_windowed_proof(program, act.proof_window, frame.proof_idx)
+                                .ok_or(ExecError::InvalidOperandState(node_idx))?;
                         let fuel_slot = act
                             .loop_fuel
                             .get_mut(rel_pc)
@@ -6396,6 +6435,7 @@ fn run_tier0_func_thread(
                         program,
                         hdr,
                         act.func_start,
+                        act.proof_window,
                         node_idx,
                         header_to_end,
                         &mut act.loop_fuel,
@@ -6419,6 +6459,7 @@ fn run_tier0_func_thread(
                             program,
                             hdr,
                             act.func_start,
+                            act.proof_window,
                             node_idx,
                             header_to_end,
                             &mut act.loop_fuel,
@@ -6442,6 +6483,7 @@ fn run_tier0_func_thread(
                         program,
                         hdr,
                         act.func_start,
+                        act.proof_window,
                         node_idx,
                         header_to_end,
                         &mut act.loop_fuel,
@@ -7141,6 +7183,7 @@ fn run_tier0_func_thread(
                         node_idx,
                         inputs,
                         &act.values,
+                        act.proof_window,
                         &mut intermediate_bytes,
                     )?;
                     let slot = act
@@ -7300,6 +7343,7 @@ fn step_func_branch_target(
     program: &RulProgram,
     hdr: usize,
     func_start: usize,
+    proof_window: (u32, u32),
     branch_node: u32,
     header_to_end: &[usize],
     loop_fuel: &mut [u32],
@@ -7310,9 +7354,7 @@ fn step_func_branch_target(
         .ok_or(ExecError::InvalidOperandState(branch_node))?;
     if hdr_frame.opcode == Opcode::Loop {
         if hdr_frame.proof_idx > 0 {
-            let proof = program
-                .proofs
-                .get(usize::from(hdr_frame.proof_idx - 1))
+            let proof = resolve_windowed_proof(program, proof_window, hdr_frame.proof_idx)
                 .ok_or(ExecError::InvalidOperandState(branch_node))?;
             let rel_hdr = hdr
                 .checked_sub(func_start)
@@ -7336,6 +7378,19 @@ fn step_func_branch_target(
             .ok_or(ExecError::InvalidOperandState(branch_node))?;
         Ok(end_pc + 1)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn eval_structured_tier0_unverified_for_test(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+) -> Result<RuntimeValue, ExecError> {
+    let (values, _intermediate_bytes, _output_bytes) = eval_structured_tier0(program, inputs, &[])?;
+    let out_eval = values
+        .get(program.output_node as usize)
+        .cloned()
+        .ok_or(ExecError::InvalidOperandState(program.output_node))?;
+    out_eval.into_runtime_value(program.output_node)
 }
 
 fn eval_structured_tier0<'a>(
@@ -8016,6 +8071,7 @@ fn eval_structured_tier0_with_io<'a>(
                     node_idx,
                     inputs,
                     &values,
+                    default_proof_window(program),
                     &mut intermediate_bytes,
                 )?;
                 let slot = values
@@ -8070,12 +8126,29 @@ fn step_branch_target(
     }
 }
 
+fn default_proof_window(program: &RulProgram) -> (u32, u32) {
+    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+    (0, proof_count.min(255))
+}
+
+fn resolve_windowed_proof(
+    program: &RulProgram,
+    proof_window: (u32, u32),
+    proof_idx: u8,
+) -> Option<&ProofEntry> {
+    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+    let abs_idx =
+        resolve_func_proof_table_index(proof_window.0, proof_window.1, proof_count, proof_idx)?;
+    program.proofs.get(abs_idx)
+}
+
 fn eval_node_tier0<'a>(
     program: &RulProgram,
     frame: &NodeFrame,
     node_idx: u32,
     inputs: &[&'a [f64]],
     values: &[EvalValue<'a>],
+    proof_window: (u32, u32),
     intermediate_bytes: &mut usize,
 ) -> Result<EvalValue<'a>, ExecError> {
     match frame.opcode {
@@ -8090,9 +8163,7 @@ fn eval_node_tier0<'a>(
         Opcode::ConstF64 => Ok(EvalValue::Scalar(frame.decode_const_f64())),
         Opcode::ConstI64 => Ok(EvalValue::ScalarI64(frame.decode_const_i64())),
         Opcode::ArenaSlice => {
-            let proof = program
-                .proofs
-                .get(usize::from(frame.proof_idx.saturating_sub(1)))
+            let proof = resolve_windowed_proof(program, proof_window, frame.proof_idx)
                 .ok_or(ExecError::InvalidOperandState(node_idx))?;
             let src = values
                 .get(frame.in_a as usize)
@@ -8407,9 +8478,7 @@ fn eval_node_tier0<'a>(
             }
         }
         Opcode::Gather => {
-            let proof = program
-                .proofs
-                .get(usize::from(frame.proof_idx.saturating_sub(1)))
+            let proof = resolve_windowed_proof(program, proof_window, frame.proof_idx)
                 .ok_or(ExecError::InvalidOperandState(node_idx))?;
             let target_val = values
                 .get(frame.in_a as usize)
@@ -8869,6 +8938,7 @@ pub fn execute_tier1_stencil(
     let live = compute_live_nodes(program);
     let mut values: Vec<EvalValue<'_>> = Vec::with_capacity(program.nodes.len());
     let mut intermediate_bytes = 0usize;
+    let proof_window = default_proof_window(program);
 
     for (idx, frame) in program.nodes.iter().enumerate() {
         if !live.get(idx).copied().unwrap_or(false) {
@@ -8882,6 +8952,7 @@ pub fn execute_tier1_stencil(
             node_idx,
             inputs,
             &values,
+            proof_window,
             &mut intermediate_bytes,
         )?;
         values.push(val);
@@ -10395,10 +10466,19 @@ pub fn trace_program(
     } else {
         let mut vals: Vec<EvalValue<'_>> = Vec::with_capacity(program.nodes.len());
         let mut inter_bytes = 0usize;
+        let proof_window = default_proof_window(program);
         for (idx, frame) in program.nodes.iter().enumerate() {
             let node_idx = u32::try_from(idx).unwrap_or(u32::MAX);
             let is_live = live.get(idx).copied().unwrap_or(false);
-            let val = eval_node_tier0(program, frame, node_idx, inputs, &vals, &mut inter_bytes)?;
+            let val = eval_node_tier0(
+                program,
+                frame,
+                node_idx,
+                inputs,
+                &vals,
+                proof_window,
+                &mut inter_bytes,
+            )?;
             let entry = summarize_eval_value(node_idx, frame.opcode, is_live, &val);
             entries.push(entry);
             vals.push(val);

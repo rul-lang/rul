@@ -10,18 +10,19 @@
 //!   theorem ALSO cross-checks its kernel outcome against full end-to-end `verify_program(&prog)`
 //!   across `>= 10,000` boundary and pseudo-random inputs so the extracted production kernels and
 //!   full `verify_program` pipeline are continuously proven equivalent.
-//! - Under `#[cfg(kani)]` (`cargo kani --lib` in `verify-kani`), the 8 `#[kani::proof]` harnesses
+//! - Under `#[cfg(kani)]` (`cargo kani --lib` in `verify-kani`), the 9 `#[kani::proof]` harnesses
 //!   verify the exact production kernels symbolically with `#[kani::solver(cadical)]` and tight
-//!   concrete loop bounds so all 8 proofs complete cleanly within the CI verification budget.
+//!   concrete loop bounds so all 9 proofs complete cleanly within the CI verification budget.
 
 use crate::bytecode::{
     decode_rlff_header, decode_rlff_import_record, decode_rlff_lib_entry, decode_rlfx_header,
     decode_rlfx_record, encode_rlff_single_record_stack, encode_rlfx_single_record_stack,
     is_valid_c_export_sym_bytes, is_valid_ffi_lib_bytes, is_valid_ffi_sym_bytes,
-    validate_c_abi_slice_bounds_and_non_overlap, ArenaDescriptor, CAbiSliceCheck, ElemType,
-    ExportParamKind, FfiBufMode, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole,
-    RulFormatError, RulProgram, TokenMode, TokenOp, TypeLane, CAP_CLOCK, CAP_DIVERGE, CAP_FFI,
-    CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, FFI_IMPORT_WORKER_SAFE,
+    resolve_func_proof_table_index, validate_c_abi_slice_bounds_and_non_overlap,
+    validate_func_proof_base_fields, ArenaDescriptor, CAbiSliceCheck, ElemType, ExportParamKind,
+    FfiBufMode, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RulFormatError,
+    RulProgram, TokenMode, TokenOp, TypeLane, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
+    CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, FFI_IMPORT_WORKER_SAFE,
     FFI_META_VERSION, FFI_META_VERSION_V2, MAX_CONST_DATA_BYTES, MAX_C_EXPORTS, MAX_C_EXPORT_ARITY,
     MAX_EXPORT_META_BYTES, MAX_FFI_ARITY, MAX_FFI_IMPORTS, MAX_FFI_LIBS, MAX_FFI_META_BYTES,
     MAX_LINK_META_BYTES, MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS, RL_HEADER_SIZE,
@@ -1797,6 +1798,146 @@ fn kani_verify_rlfx_codec_and_abi_slice_bounds() {
 }
 
 // ============================================================================
+// Theorem 9 (`v1.1` Slice 3): Per-Function Proof Window (`FuncProofBase`) Resolution
+// ============================================================================
+
+/// Property 9: `validate_func_proof_base_fields` and `resolve_func_proof_table_index` never
+/// overflow `u32`/`usize` arithmetic, never produce an index `>= proof_count`, reject
+/// `proof_idx == 0` and `proof_idx > window_len`, and default to `(0, min(255, proof_count))`
+/// identically to `v1.0`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure stack-only symbolic Kani property covering all FuncProofBase fields"
+)]
+pub(crate) fn prop_func_proof_base_resolution(
+    func_id: u16,
+    func_count: u16,
+    is_imported_func: bool,
+    already_seen: bool,
+    proof_base: u32,
+    window_len: u32,
+    witness_node: u32,
+    proof_count: u32,
+    proof_idx: u8,
+) -> Result<(), &'static str> {
+    let valid_expected = func_count > 0
+        && func_id < func_count
+        && !is_imported_func
+        && !already_seen
+        && witness_node == 0
+        && (1..=255).contains(&window_len)
+        && proof_base
+            .checked_add(window_len)
+            .is_some_and(|end| end <= proof_count);
+
+    match validate_func_proof_base_fields(
+        func_id,
+        func_count,
+        is_imported_func,
+        already_seen,
+        proof_base,
+        window_len,
+        witness_node,
+        proof_count,
+    ) {
+        Ok((b, len)) => {
+            if !valid_expected || b != proof_base || len != window_len {
+                return Err("validate_func_proof_base_fields accepted invalid window");
+            }
+            let resolved = resolve_func_proof_table_index(b, len, proof_count, proof_idx);
+            let k = u32::from(proof_idx);
+            if k == 0 || k > len {
+                if resolved.is_some() {
+                    return Err("resolve_func_proof_table_index accepted 0 or > window_len");
+                }
+            } else {
+                let Some(idx) = resolved else {
+                    return Err(
+                        "resolve_func_proof_table_index rejected valid in-window proof_idx",
+                    );
+                };
+                if (idx as u64) >= u64::from(proof_count) {
+                    return Err("resolved proof index >= proof_count");
+                }
+                let expected = u64::from(b) + u64::from(k) - 1;
+                if (idx as u64) != expected {
+                    return Err("resolved proof index != proof_base + proof_idx - 1");
+                }
+            }
+        }
+        Err(_) => {
+            if valid_expected {
+                return Err("validate_func_proof_base_fields rejected valid window");
+            }
+        }
+    }
+
+    // Arbitrary (possibly unvalidated) inputs never panic, overflow, or exceed `proof_count`.
+    if let Some(idx) =
+        resolve_func_proof_table_index(proof_base, window_len, proof_count, proof_idx)
+    {
+        let k = u32::from(proof_idx);
+        if k == 0 || k > window_len || (idx as u64) >= u64::from(proof_count) {
+            return Err("resolve_func_proof_table_index violated bounds invariant");
+        }
+        let expected = u64::from(proof_base) + u64::from(k) - 1;
+        if (idx as u64) != expected {
+            return Err("resolve_func_proof_table_index arithmetic mismatch");
+        }
+    }
+
+    // Default v1.0 window `(0, min(255, proof_count))` agrees with v1.0 `proof_idx - 1 < proof_count`.
+    let default_wlen = if proof_count < 255 { proof_count } else { 255 };
+    let default_res = resolve_func_proof_table_index(0, default_wlen, proof_count, proof_idx);
+    let v10_res = if proof_idx == 0 {
+        None
+    } else {
+        let i = u32::from(proof_idx) - 1;
+        if i < proof_count {
+            Some(i as usize)
+        } else {
+            None
+        }
+    };
+    if default_res != v10_res {
+        return Err("default FuncProofBase window disagreed with v1.0 resolution");
+    }
+
+    Ok(())
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::solver(cadical)]
+#[kani::unwind(4)]
+fn kani_verify_func_proof_base_resolution() {
+    let func_id: u16 = kani::any();
+    let func_count: u16 = kani::any();
+    let is_imported_func: bool = kani::any();
+    let already_seen: bool = kani::any();
+    let proof_base: u32 = kani::any();
+    let window_len: u32 = kani::any();
+    let witness_node: u32 = kani::any();
+    let proof_count: u32 = kani::any();
+    let proof_idx: u8 = kani::any();
+    kani::assert(
+        prop_func_proof_base_resolution(
+            func_id,
+            func_count,
+            is_imported_func,
+            already_seen,
+            proof_base,
+            window_len,
+            witness_node,
+            proof_count,
+            proof_idx,
+        )
+        .is_ok(),
+        "FuncProofBase validation and O(1) window resolution must be overflow-free and sound",
+    );
+}
+
+// ============================================================================
 // Local Concrete & Sampled Proof-Body Verification (`#[cfg(test)]`)
 // ============================================================================
 
@@ -2333,6 +2474,72 @@ mod tests {
                 uses_table,
                 node_flags,
                 ffi_buf_mask,
+            )?;
+        }
+
+        // 9. Property 9 (v1.1 Slice 3): >= 2,500 boundary + random FuncProofBase window cases
+        let boundary_cases = [
+            (0u16, 0u16, false, false, 0u32, 1u32, 0u32, 10u32, 1u8),
+            (0, 1, false, false, 0, 0, 0, 10, 0),
+            (0, 1, false, false, 0, 256, 0, 1000, 1),
+            (0, 1, false, false, u32::MAX, 1, 0, u32::MAX, 1),
+            (0, 1, false, false, u32::MAX - 254, 255, 0, u32::MAX, 255),
+            (0, 1, false, false, 999_745, 255, 0, 1_000_000, 255),
+            (0, 1, false, false, 999_746, 255, 0, 1_000_000, 1),
+            (0, 1, true, false, 0, 1, 0, 10, 1),
+            (0, 1, false, true, 0, 1, 0, 10, 1),
+            (0, 1, false, false, 0, 1, 1, 10, 1),
+            (1, 1, false, false, 0, 1, 0, 10, 1),
+        ];
+        for (fid, fcnt, imp, dup, base, wlen, wit, pcnt, pidx) in boundary_cases {
+            prop_func_proof_base_resolution(fid, fcnt, imp, dup, base, wlen, wit, pcnt, pidx)?;
+        }
+        for _ in 0..2_500usize {
+            let fcnt = match rng.next_usize(4) {
+                0 => 0u16,
+                1 => 1u16,
+                2 => 8u16,
+                _ => u16::MAX,
+            };
+            let fid = if fcnt == 0 {
+                rng.next_u8() as u16
+            } else if rng.gen_bool() {
+                (rng.next_u32() % u32::from(fcnt)) as u16
+            } else {
+                fcnt.saturating_add(u16::from(rng.next_u8() & 3))
+            };
+            let pcnt = match rng.next_usize(5) {
+                0 => 0u32,
+                1 => 10u32,
+                2 => 255u32,
+                3 => 1_000_000u32,
+                _ => u32::MAX,
+            };
+            let base = match rng.next_usize(4) {
+                0 => 0u32,
+                1 => pcnt.saturating_sub(255),
+                2 => pcnt.saturating_sub(u32::from(rng.next_u8())),
+                _ => rng.next_u32(),
+            };
+            let wlen = match rng.next_usize(5) {
+                0 => 0u32,
+                1 => 1u32,
+                2 => 255u32,
+                3 => 256u32,
+                _ => u32::from(rng.next_u8()),
+            };
+            let wit = if rng.next_usize(5) == 0 { 1 } else { 0 };
+            let pidx = rng.next_u8();
+            prop_func_proof_base_resolution(
+                fid,
+                fcnt,
+                rng.next_usize(6) == 0,
+                rng.next_usize(6) == 0,
+                base,
+                wlen,
+                wit,
+                pcnt,
+                pidx,
             )?;
         }
 

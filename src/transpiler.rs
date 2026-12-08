@@ -5,7 +5,7 @@
 //! during emission. [`SymbolicGraphBuilder`] lets an AI Agent emit symbolic node names that
 //! are stripped into pure `u32` flat indices when packed into `.rl`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
 use crate::bytecode::{
@@ -415,15 +415,27 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
     }
 
     for (idx, proof) in program.proofs.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "PROOF[{}]: Rule={:?} | Target=Arena({}) | Bounds=[{}..{}]",
-            idx + 1,
-            proof.rule_kind,
-            proof.target_arena,
-            proof.bound_lo,
-            proof.bound_hi
-        );
+        if proof.rule_kind == ProofRuleKind::FuncProofBase {
+            let _ = writeln!(
+                out,
+                "PROOF[{}]: Rule=FuncProofBase | Func={} | Window=[{}..+{}) | Witness={}",
+                idx + 1,
+                proof.target_arena,
+                proof.bound_lo,
+                proof.bound_hi,
+                proof.witness_node
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "PROOF[{}]: Rule={:?} | Target=Arena({}) | Bounds=[{}..{}]",
+                idx + 1,
+                proof.rule_kind,
+                proof.target_arena,
+                proof.bound_lo,
+                proof.bound_hi
+            );
+        }
     }
 
     let _ = writeln!(
@@ -939,6 +951,7 @@ pub fn program_to_rls(program: &RulProgram) -> String {
             ProofRuleKind::BrTableSpec => "br_table_spec",
             ProofRuleKind::CallTable => "call_table",
             ProofRuleKind::ChanDecl => "chan_decl",
+            ProofRuleKind::FuncProofBase => "func_proof_base",
         };
         let (hi_str, witness_str) = if proof.rule_kind == ProofRuleKind::FuncSig {
             if let Some(sig) = proof.decode_func_sig() {
@@ -1701,6 +1714,9 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
     let mut has_raw_export_meta = false;
     let mut seg_symbols: HashMap<String, u16> = HashMap::new();
     let mut next_seg_id: u16 = 0;
+    let mut const_symbols: HashMap<String, i64> = HashMap::new();
+    let mut declared_records: HashSet<String> = HashSet::new();
+    let mut active_record: Option<ActiveRecordBuilder> = None;
     let mut global_symbols: HashMap<String, u32> = HashMap::new();
     let mut func_symbols: HashMap<String, u32> = HashMap::new();
     let mut current_func_start: Option<u32> = None;
@@ -1714,12 +1730,46 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
             continue;
         }
 
+        if let Some(mut rec) = active_record.take() {
+            if let Some((before_close, after_close)) = line.split_once('}') {
+                if !after_close.trim().is_empty() {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!(
+                            "unexpected tokens after '}}' closing record '{}': '{}'",
+                            rec.name,
+                            after_close.trim()
+                        ),
+                    });
+                }
+                parse_record_fields_chunk(line_no, before_close, &mut rec, &mut const_symbols)?;
+                finalize_record_builder(line_no, rec, &mut const_symbols, &mut declared_records)?;
+            } else {
+                parse_record_fields_chunk(line_no, line, &mut rec, &mut const_symbols)?;
+                active_record = Some(rec);
+            }
+            continue;
+        }
+
         let mut parts = line.split_whitespace();
         let Some(directive) = parts.next() else {
             continue;
         };
 
         match directive {
+            "const" => {
+                parse_const_line(line_no, line, &mut const_symbols, &declared_records)?;
+            }
+            "record" => {
+                if let Some(rec) = parse_record_start_line(
+                    line_no,
+                    line,
+                    &mut const_symbols,
+                    &mut declared_records,
+                )? {
+                    active_record = Some(rec);
+                }
+            }
             "cap" => {
                 let raw_val = parts.next().ok_or_else(|| RlsError::LineParse {
                     line: line_no,
@@ -1833,11 +1883,11 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
                 proofs.push(proof);
             }
             "chan" => {
-                let proof = parse_chan_line(line_no, parts)?;
+                let proof = parse_chan_line(line_no, parts, &const_symbols)?;
                 proofs.push(proof);
             }
             "proof" => {
-                let proof = parse_proof_line(line_no, parts, &seg_symbols)?;
+                let proof = parse_proof_line(line_no, parts, &seg_symbols, &const_symbols)?;
                 proofs.push(proof);
             }
             "node" => {
@@ -1848,6 +1898,7 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
                     &mut global_symbols,
                     &mut func_symbols,
                     &seg_symbols,
+                    &const_symbols,
                     &mut current_func_start,
                     &mut ctrl_depth,
                 )?;
@@ -1866,6 +1917,13 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
                 });
             }
         }
+    }
+
+    if let Some(unclosed) = active_record {
+        return Err(RlsError::LineParse {
+            line: unclosed.start_line,
+            message: format!("unclosed record '{}' block (missing '}}')", unclosed.name),
+        });
     }
 
     if nodes.is_empty() {
@@ -2037,6 +2095,7 @@ fn parse_proof_line<'a>(
     line_no: usize,
     mut parts: impl Iterator<Item = &'a str>,
     seg_symbols: &HashMap<String, u16>,
+    const_symbols: &HashMap<String, i64>,
 ) -> Result<ProofEntry, RlsError> {
     let first_tok = parts.next().ok_or_else(|| RlsError::LineParse {
         line: line_no,
@@ -2045,6 +2104,7 @@ fn parse_proof_line<'a>(
 
     let mut rule_kind = match first_tok {
         "func_region_effect" | "FuncRegionEffect" => ProofRuleKind::FuncRegionEffect,
+        "func_proof_base" | "FuncProofBase" => ProofRuleKind::FuncProofBase,
         _ => ProofRuleKind::SliceBounds,
     };
     let mut target_arena: u16 = 0;
@@ -2083,6 +2143,7 @@ fn parse_proof_line<'a>(
                     "br_table_spec" | "BrTableSpec" | "11" => ProofRuleKind::BrTableSpec,
                     "call_table" | "CallTable" | "12" => ProofRuleKind::CallTable,
                     "chan_decl" | "ChanDecl" | "13" => ProofRuleKind::ChanDecl,
+                    "func_proof_base" | "FuncProofBase" | "14" => ProofRuleKind::FuncProofBase,
                     _ => {
                         return Err(RlsError::LineParse {
                             line: line_no,
@@ -2101,7 +2162,7 @@ fn parse_proof_line<'a>(
                     })?
                 };
             }
-            "lo" | "slot" => {
+            "lo" | "slot" | "base" => {
                 bound_lo = if v == "none" || v == "None" {
                     REGION_FOOTPRINT_NONE
                 } else if let Some(num) = parse_u64_auto(v) {
@@ -2110,13 +2171,10 @@ fn parse_proof_line<'a>(
                         message: format!("invalid bound_lo '{v}'"),
                     })?
                 } else {
-                    return Err(RlsError::LineParse {
-                        line: line_no,
-                        message: format!("invalid bound_lo '{v}'"),
-                    });
+                    eval_const_expr_u32(line_no, v, const_symbols, "bound_lo")?
                 };
             }
-            "hi" | "pre" => {
+            "hi" | "pre" | "len" => {
                 raw_hi = Some(v);
             }
             "witness" | "post" => {
@@ -2188,10 +2246,7 @@ fn parse_proof_line<'a>(
             packed
         }
     } else {
-        return Err(RlsError::LineParse {
-            line: line_no,
-            message: format!("invalid bound_hi '{hi_str}'"),
-        });
+        eval_const_expr_u32(line_no, hi_str, const_symbols, "bound_hi")?
     };
 
     let witness_node = if let Some(v) = raw_witness {
@@ -2257,6 +2312,7 @@ fn parse_node_line<'a>(
     global_symbols: &mut HashMap<String, u32>,
     func_symbols: &mut HashMap<String, u32>,
     seg_symbols: &HashMap<String, u16>,
+    const_symbols: &HashMap<String, i64>,
     current_func_start: &mut Option<u32>,
     ctrl_depth: &mut usize,
 ) -> Result<(), RlsError> {
@@ -2328,10 +2384,11 @@ fn parse_node_line<'a>(
             }
             "const" => {
                 if opcode == Opcode::ConstI64 {
-                    const_i64_val = Some(parse_i64_auto(v).ok_or_else(|| RlsError::LineParse {
-                        line: line_no,
-                        message: format!("invalid i64 constant '{v}'"),
-                    })?);
+                    const_i64_val = Some(if let Some(lit) = parse_i64_auto(v) {
+                        lit
+                    } else {
+                        eval_const_expr(line_no, v, const_symbols)?
+                    });
                 } else {
                     const_val = Some(v.parse::<f64>().map_err(|_e| RlsError::LineParse {
                         line: line_no,
@@ -2340,10 +2397,11 @@ fn parse_node_line<'a>(
                 }
             }
             "const_i64" => {
-                const_i64_val = Some(parse_i64_auto(v).ok_or_else(|| RlsError::LineParse {
-                    line: line_no,
-                    message: format!("invalid i64 constant '{v}'"),
-                })?);
+                const_i64_val = Some(if let Some(lit) = parse_i64_auto(v) {
+                    lit
+                } else {
+                    eval_const_expr(line_no, v, const_symbols)?
+                });
             }
             "a" => {
                 raw_a = Some(v);
@@ -3110,6 +3168,594 @@ fn parse_i64_auto(raw: &str) -> Option<i64> {
     } else {
         raw.parse::<i64>().ok()
     }
+}
+
+const MAX_CONST_EXPR_DEPTH: usize = 64;
+
+struct ActiveRecordBuilder {
+    name: String,
+    start_line: usize,
+    cursor: i64,
+    max_align: i64,
+    field_count: usize,
+    seen_fields: HashSet<String>,
+}
+
+fn is_valid_rls_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_reserved_rls_const_or_record_name(name: &str) -> bool {
+    matches!(
+        name,
+        "none"
+            | "None"
+            | "true"
+            | "false"
+            | "void"
+            | "owned"
+            | "Owned"
+            | "leased"
+            | "Leased"
+            | "moved"
+            | "Moved"
+            | "cap"
+            | "arena"
+            | "data"
+            | "const"
+            | "record"
+            | "proof"
+            | "node"
+            | "output"
+            | "export"
+            | "import"
+            | "ffi"
+            | "c_export"
+            | "chan"
+            | "br_table"
+            | "call_table"
+            | "const_data"
+            | "link_meta"
+            | "ffi_meta"
+            | "export_meta"
+            | "i64"
+            | "I64"
+            | "f64"
+            | "F64"
+            | "u8"
+            | "U8"
+            | "mask"
+            | "Mask"
+            | "bool"
+            | "Bool"
+            | "BoolMask"
+            | "plain"
+            | "Plain"
+            | "input"
+            | "Input"
+            | "Output"
+            | "scalar"
+            | "region"
+            | "ptr_ro"
+            | "ptr_nul"
+            | "ptr_mut"
+    )
+}
+
+fn align_up_i64(offset: i64, align: i64) -> Option<i64> {
+    if align <= 1 {
+        return Some(offset);
+    }
+    let rem = offset.checked_rem(align)?;
+    if rem == 0 {
+        Some(offset)
+    } else {
+        offset.checked_add(align - rem)
+    }
+}
+
+fn parse_record_field_layout(line_no: usize, ty: &str) -> Result<(i64, i64), RlsError> {
+    match ty {
+        "u8" | "U8" | "mask" | "Mask" | "bool" | "Bool" | "BoolMask" => Ok((1, 1)),
+        "i64" | "I64" | "f64" | "F64" => Ok((8, 8)),
+        _ => Err(RlsError::LineParse {
+            line: line_no,
+            message: format!(
+                "unknown record field type '{ty}' (expected u8, mask, bool, i64, or f64)"
+            ),
+        }),
+    }
+}
+
+fn parse_const_line(
+    line_no: usize,
+    line: &str,
+    const_symbols: &mut HashMap<String, i64>,
+    declared_records: &HashSet<String>,
+) -> Result<(), RlsError> {
+    let Some(rest) = line.strip_prefix("const") else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "expected 'const <NAME> = <expr>'".to_owned(),
+        });
+    };
+    let rest = rest.trim();
+    let Some((lhs, rhs)) = rest.split_once('=') else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "const directive requires '=' (expected 'const <NAME> = <expr>')".to_owned(),
+        });
+    };
+    let name = lhs.trim();
+    if !is_valid_rls_ident(name) {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid const identifier '{name}'"),
+        });
+    }
+    if is_reserved_rls_const_or_record_name(name) {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("const name '{name}' is a reserved keyword or literal"),
+        });
+    }
+    if const_symbols.contains_key(name) || declared_records.contains(name) {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("duplicate const symbol '{name}'"),
+        });
+    }
+    let expr = rhs.trim();
+    if expr.is_empty() {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("const '{name}' requires a constant expression"),
+        });
+    }
+    let val = eval_const_expr(line_no, expr, const_symbols)?;
+    const_symbols.insert(name.to_owned(), val);
+    Ok(())
+}
+
+fn parse_record_start_line(
+    line_no: usize,
+    line: &str,
+    const_symbols: &mut HashMap<String, i64>,
+    declared_records: &mut HashSet<String>,
+) -> Result<Option<ActiveRecordBuilder>, RlsError> {
+    let Some(rest) = line.strip_prefix("record") else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "expected 'record <Name> { ... }'".to_owned(),
+        });
+    };
+    let rest = rest.trim();
+    let Some((raw_name, after_open)) = rest.split_once('{') else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "record directive requires '{' (expected 'record <Name> { ... }')".to_owned(),
+        });
+    };
+    let name = raw_name.trim();
+    if !is_valid_rls_ident(name) {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid record identifier '{name}'"),
+        });
+    }
+    if is_reserved_rls_const_or_record_name(name) {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("record name '{name}' is a reserved keyword or literal"),
+        });
+    }
+    if declared_records.contains(name) || const_symbols.contains_key(name) {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("duplicate record symbol '{name}'"),
+        });
+    }
+
+    let mut builder = ActiveRecordBuilder {
+        name: name.to_owned(),
+        start_line: line_no,
+        cursor: 0,
+        max_align: 1,
+        field_count: 0,
+        seen_fields: HashSet::new(),
+    };
+
+    if let Some((before_close, after_close)) = after_open.split_once('}') {
+        if !after_close.trim().is_empty() {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!(
+                    "unexpected tokens after '}}' closing record '{}': '{}'",
+                    builder.name,
+                    after_close.trim()
+                ),
+            });
+        }
+        parse_record_fields_chunk(line_no, before_close, &mut builder, const_symbols)?;
+        finalize_record_builder(line_no, builder, const_symbols, declared_records)?;
+        Ok(None)
+    } else {
+        parse_record_fields_chunk(line_no, after_open, &mut builder, const_symbols)?;
+        Ok(Some(builder))
+    }
+}
+
+fn parse_record_fields_chunk(
+    line_no: usize,
+    chunk: &str,
+    builder: &mut ActiveRecordBuilder,
+    const_symbols: &mut HashMap<String, i64>,
+) -> Result<(), RlsError> {
+    if chunk.contains('{') || chunk.contains('}') {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("unexpected brace inside record '{}' body", builder.name),
+        });
+    }
+    for raw_item in chunk.split([',', ';']) {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((raw_field, raw_ty)) = item.split_once(':') else {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!(
+                    "invalid field declaration '{item}' in record '{}' (expected '<field>: <type>')",
+                    builder.name
+                ),
+            });
+        };
+        if raw_ty.contains(':') {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!(
+                    "invalid field declaration '{item}' in record '{}' (unexpected extra ':')",
+                    builder.name
+                ),
+            });
+        }
+        let field_name = raw_field.trim();
+        let field_ty = raw_ty.trim();
+        if !is_valid_rls_ident(field_name) {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!(
+                    "invalid field identifier '{field_name}' in record '{}'",
+                    builder.name
+                ),
+            });
+        }
+        if matches!(field_name, "SIZE" | "ALIGN") {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!(
+                    "field name '{field_name}' is reserved in record '{}'",
+                    builder.name
+                ),
+            });
+        }
+        if !builder.seen_fields.insert(field_name.to_owned()) {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!(
+                    "duplicate field '{field_name}' in record '{}'",
+                    builder.name
+                ),
+            });
+        }
+        let (size, align) = parse_record_field_layout(line_no, field_ty)?;
+        let aligned_off =
+            align_up_i64(builder.cursor, align).ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: format!(
+                    "byte offset overflow laying out field '{}.{}'",
+                    builder.name, field_name
+                ),
+            })?;
+        let next_cursor = aligned_off
+            .checked_add(size)
+            .ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: format!(
+                    "byte size overflow laying out field '{}.{}'",
+                    builder.name, field_name
+                ),
+            })?;
+        const_symbols.insert(format!("{}.{field_name}", builder.name), aligned_off);
+        builder.cursor = next_cursor;
+        if align > builder.max_align {
+            builder.max_align = align;
+        }
+        builder.field_count += 1;
+    }
+    Ok(())
+}
+
+fn finalize_record_builder(
+    line_no: usize,
+    builder: ActiveRecordBuilder,
+    const_symbols: &mut HashMap<String, i64>,
+    declared_records: &mut HashSet<String>,
+) -> Result<(), RlsError> {
+    if builder.field_count == 0 {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("record '{}' must declare at least one field", builder.name),
+        });
+    }
+    let total_size =
+        align_up_i64(builder.cursor, builder.max_align).ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: format!("byte size overflow finalizing record '{}'", builder.name),
+        })?;
+    const_symbols.insert(format!("{}.ALIGN", builder.name), builder.max_align);
+    const_symbols.insert(format!("{}.SIZE", builder.name), total_size);
+    declared_records.insert(builder.name);
+    Ok(())
+}
+
+struct ConstExprParser<'a> {
+    line_no: usize,
+    bytes: &'a [u8],
+    src: &'a str,
+    pos: usize,
+    symbols: &'a HashMap<String, i64>,
+}
+
+impl<'a> ConstExprParser<'a> {
+    fn new(line_no: usize, src: &'a str, symbols: &'a HashMap<String, i64>) -> Self {
+        Self {
+            line_no,
+            bytes: src.as_bytes(),
+            src,
+            pos: 0,
+            symbols,
+        }
+    }
+
+    fn err(&self, msg: impl Into<String>) -> RlsError {
+        RlsError::LineParse {
+            line: self.line_no,
+            message: msg.into(),
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_expr(&mut self, depth: usize) -> Result<i64, RlsError> {
+        if depth > MAX_CONST_EXPR_DEPTH {
+            return Err(self.err("const expression nesting exceeds maximum depth (64)"));
+        }
+        let mut lhs = self.parse_term(depth)?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'+') => {
+                    self.pos += 1;
+                    let rhs = self.parse_term(depth)?;
+                    lhs = lhs
+                        .checked_add(rhs)
+                        .ok_or_else(|| self.err("i64 arithmetic overflow in const '+'"))?;
+                }
+                Some(b'-') => {
+                    self.pos += 1;
+                    let rhs = self.parse_term(depth)?;
+                    lhs = lhs
+                        .checked_sub(rhs)
+                        .ok_or_else(|| self.err("i64 arithmetic overflow in const '-'"))?;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_term(&mut self, depth: usize) -> Result<i64, RlsError> {
+        let mut lhs = self.parse_unary(depth)?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'*') => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary(depth)?;
+                    lhs = lhs
+                        .checked_mul(rhs)
+                        .ok_or_else(|| self.err("i64 arithmetic overflow in const '*'"))?;
+                }
+                Some(b'/' | b'%') => {
+                    return Err(
+                        self.err("division '/' and modulo '%' are forbidden in const expressions")
+                    );
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self, depth: usize) -> Result<i64, RlsError> {
+        if depth > MAX_CONST_EXPR_DEPTH {
+            return Err(self.err("const expression nesting exceeds maximum depth (64)"));
+        }
+        self.skip_ws();
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+            // Handle `-9223372036854775808` and `-0x8000000000000000` (`i64::MIN`) directly.
+            if self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                let mag = self.parse_unsigned_literal()?;
+                if mag == (1_u64 << 63) {
+                    return Ok(i64::MIN);
+                }
+                let pos_i64 = i64::try_from(mag)
+                    .map_err(|_e| self.err("i64 literal overflow in const expression"))?;
+                return pos_i64
+                    .checked_neg()
+                    .ok_or_else(|| self.err("i64 arithmetic overflow in unary '-'"));
+            }
+            let inner = self.parse_unary(depth + 1)?;
+            return inner
+                .checked_neg()
+                .ok_or_else(|| self.err("i64 arithmetic overflow in unary '-'"));
+        }
+        self.parse_primary(depth)
+    }
+
+    fn parse_primary(&mut self, depth: usize) -> Result<i64, RlsError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'(') => {
+                self.pos += 1;
+                let val = self.parse_expr(depth + 1)?;
+                self.skip_ws();
+                if self.peek() != Some(b')') {
+                    return Err(self.err("expected closing ')' in const expression"));
+                }
+                self.pos += 1;
+                Ok(val)
+            }
+            Some(b) if b.is_ascii_digit() => {
+                let mag = self.parse_unsigned_literal()?;
+                i64::try_from(mag)
+                    .map_err(|_e| self.err("i64 literal overflow in const expression"))
+            }
+            Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = self.pos;
+                while let Some(&c) = self.bytes.get(self.pos) {
+                    if c.is_ascii_alphanumeric() || c == b'_' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.peek() == Some(b'.') {
+                    self.pos += 1;
+                    let field_start = self.pos;
+                    while let Some(&c) = self.bytes.get(self.pos) {
+                        if c.is_ascii_alphanumeric() || c == b'_' {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if self.pos == field_start {
+                        return Err(self.err("expected field name after '.' in const expression"));
+                    }
+                }
+                let sym = self
+                    .src
+                    .get(start..self.pos)
+                    .ok_or_else(|| self.err("invalid symbol slice in const expression"))?;
+                self.symbols.get(sym).copied().ok_or_else(|| {
+                    self.err(format!(
+                        "unknown or forward-referenced const symbol '{sym}'"
+                    ))
+                })
+            }
+            Some(b) => Err(self.err(format!(
+                "unexpected character '{}' in const expression",
+                char::from(b)
+            ))),
+            None => Err(self.err("unexpected end of const expression")),
+        }
+    }
+
+    fn parse_unsigned_literal(&mut self) -> Result<u64, RlsError> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'0')
+            && matches!(self.bytes.get(self.pos + 1), Some(b'x' | b'X'))
+        {
+            self.pos += 2;
+            let hex_start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b.is_ascii_hexdigit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.pos == hex_start {
+                return Err(self.err("expected hex digits after '0x' in const expression"));
+            }
+            let hex = self
+                .src
+                .get(hex_start..self.pos)
+                .ok_or_else(|| self.err("invalid hex literal slice"))?;
+            u64::from_str_radix(hex, 16)
+                .map_err(|_e| self.err(format!("integer overflow in hex literal '0x{hex}'")))
+        } else {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let dec = self
+                .src
+                .get(start..self.pos)
+                .ok_or_else(|| self.err("invalid integer literal slice"))?;
+            dec.parse::<u64>()
+                .map_err(|_e| self.err(format!("integer overflow in literal '{dec}'")))
+        }
+    }
+}
+
+fn eval_const_expr(
+    line_no: usize,
+    expr: &str,
+    const_symbols: &HashMap<String, i64>,
+) -> Result<i64, RlsError> {
+    let mut parser = ConstExprParser::new(line_no, expr, const_symbols);
+    let val = parser.parse_expr(0)?;
+    parser.skip_ws();
+    if parser.peek().is_some() {
+        let tail = expr.get(parser.pos..).unwrap_or("");
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("unexpected trailing token '{tail}' in const expression '{expr}'"),
+        });
+    }
+    Ok(val)
+}
+
+fn eval_const_expr_u32(
+    line_no: usize,
+    expr: &str,
+    const_symbols: &HashMap<String, i64>,
+    attr_name: &str,
+) -> Result<u32, RlsError> {
+    let val = eval_const_expr(line_no, expr, const_symbols)?;
+    u32::try_from(val).map_err(|_e| RlsError::LineParse {
+        line: line_no,
+        message: format!("{attr_name} '{expr}' evaluated to {val}, outside 0..=u32::MAX"),
+    })
 }
 
 fn parse_cap_mask(raw: &str) -> Option<u64> {
@@ -4110,6 +4756,7 @@ fn parse_link_symbol_line<'a>(
 fn parse_chan_line<'a>(
     line_no: usize,
     mut parts: impl Iterator<Item = &'a str>,
+    const_symbols: &HashMap<String, i64>,
 ) -> Result<ProofEntry, RlsError> {
     let slot_tok = parts.next().ok_or_else(|| RlsError::LineParse {
         line: line_no,
@@ -4133,12 +4780,14 @@ fn parse_chan_line<'a>(
         };
         match k {
             "cap" => {
-                let parsed = parse_u64_auto(v)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| RlsError::LineParse {
+                let parsed = if let Some(n) = parse_u64_auto(v) {
+                    u32::try_from(n).map_err(|_e| RlsError::LineParse {
                         line: line_no,
                         message: format!("invalid chan capacity '{v}'"),
-                    })?;
+                    })?
+                } else {
+                    eval_const_expr_u32(line_no, v, const_symbols, "chan capacity")?
+                };
                 capacity = Some(parsed);
             }
             "kind" => {
@@ -4160,12 +4809,14 @@ fn parse_chan_line<'a>(
                 }
             }
             "max" => {
-                let parsed = parse_u64_auto(v)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| RlsError::LineParse {
+                let parsed = if let Some(n) = parse_u64_auto(v) {
+                    u32::try_from(n).map_err(|_e| RlsError::LineParse {
                         line: line_no,
                         message: format!("invalid chan max_len '{v}'"),
-                    })?;
+                    })?
+                } else {
+                    eval_const_expr_u32(line_no, v, const_symbols, "chan max_len")?
+                };
                 max_len = Some(parsed);
             }
             _ => {
