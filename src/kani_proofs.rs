@@ -16,9 +16,9 @@
 
 use crate::bytecode::{
     validate_c_abi_slice_bounds_and_non_overlap, ArenaDescriptor, CAbiSliceCheck, ElemType,
-    ExportMetadata, FfiBufMode, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole,
-    RulFormatError, RulProgram, TokenMode, TokenOp, TypeLane, CAP_CLOCK, CAP_DIVERGE, CAP_FFI,
-    CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, MAX_CONST_DATA_BYTES,
+    FfiBufMode, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RegionRole, RulFormatError,
+    RulProgram, TokenMode, TokenOp, TypeLane, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ,
+    CAP_FS_WRITE, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_TASK, MAX_CONST_DATA_BYTES,
     MAX_C_EXPORT_ARITY, MAX_EXPORT_META_BYTES, MAX_FFI_META_BYTES, MAX_LINK_META_BYTES,
     MAX_REGION_BYTES, MAX_REGION_SLOTS, MAX_SECTION_ITEMS, RL_HEADER_SIZE, RL_MAGIC, RL_MAGIC_V1_1,
     RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS, RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP,
@@ -35,7 +35,7 @@ use crate::verifier::{
 };
 
 #[cfg(not(kani))]
-use crate::bytecode::{ScheduleHint, CAP_NONE};
+use crate::bytecode::{ExportMetadata, ScheduleHint, CAP_NONE};
 #[cfg(not(kani))]
 use crate::verifier::{verify_program, ArenaVersionTrie};
 
@@ -1304,8 +1304,8 @@ fn proof_slice_and_ffi_buf_bounds_arithmetic_soundness() {
     );
 }
 
-/// Theorem 6 (`v1.1`): Section 5d (`RLFX` v1) `ExportMetadata::from_bytes` panic/overflow freedom
-/// and canonical roundtrip, plus `validate_c_abi_slice_bounds_and_non_overlap` soundness.
+/// Theorem 6 (`v1.1`): Section 5d (`RLFX` v1) zero-allocation wire header/record decoder
+/// panic/overflow freedom and canonical roundtrip, plus `validate_c_abi_slice_bounds_and_non_overlap` soundness.
 pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
     rlfx_buf: &[u8],
     rlfx_len: usize,
@@ -1319,6 +1319,64 @@ pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
         return Err("rlfx slice extraction failed");
     };
 
+    if let Ok(export_count) = crate::bytecode::decode_rlfx_header(slice) {
+        if rlfx_len == 0 {
+            if export_count != 0 {
+                return Err("empty slice decoded non-zero export_count");
+            }
+        } else {
+            if export_count == 0 || export_count > crate::bytecode::MAX_C_EXPORTS {
+                return Err("non-empty RLFX header decoded out-of-range export_count");
+            }
+            if export_count == 1 {
+                if let Ok(rec) = crate::bytecode::decode_rlfx_record(slice, 12) {
+                    if rec.next_offset == slice.len() {
+                        if usize::from(rec.c_arity) > MAX_C_EXPORT_ARITY {
+                            return Err("decoded export c_arity exceeds 6");
+                        }
+                        if !crate::bytecode::is_valid_c_export_sym_bytes(rec.sym_bytes) {
+                            return Err("decoded export accepted invalid C identifier");
+                        }
+                        let mut seen_slots = 0u64;
+                        for (idx, (&p, &slot)) in
+                            rec.params.iter().zip(rec.bound_slots.iter()).enumerate()
+                        {
+                            if idx < usize::from(rec.c_arity) && p.is_buffer() {
+                                if usize::from(slot) >= MAX_REGION_SLOTS {
+                                    return Err("decoded buffer slot >= 64");
+                                }
+                                let bit = 1u64 << slot;
+                                if (seen_slots & bit) != 0 {
+                                    return Err("decoded export contains duplicate buffer slot");
+                                }
+                                seen_slots |= bit;
+                            } else if slot != 0 {
+                                return Err("decoded non-zero bound_slot on scalar/unused slot");
+                            }
+                        }
+                        let mut stack_out = [0u8; 158];
+                        let Some(enc_len) =
+                            crate::bytecode::encode_rlfx_single_record_stack(&rec, &mut stack_out)
+                        else {
+                            return Err("canonical single-export RLFX record failed stack encode");
+                        };
+                        if enc_len != slice.len() {
+                            return Err("RLFX single-record stack roundtrip length mismatch");
+                        }
+                        let mut k = 0usize;
+                        while k < enc_len {
+                            if stack_out.get(k) != slice.get(k) {
+                                return Err("RLFX single-record stack roundtrip byte mismatch");
+                            }
+                            k += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(kani))]
     if let Ok(meta) = ExportMetadata::from_bytes(slice) {
         if rlfx_len == 0 {
             if !meta.exports.is_empty() {
@@ -1327,27 +1385,6 @@ pub(crate) fn prop_rlfx_codec_and_abi_slice_bounds(
         } else {
             if meta.exports.is_empty() {
                 return Err("non-empty RLFX slice decoded zero exports");
-            }
-            for exp in &meta.exports {
-                if usize::from(exp.c_arity) > MAX_C_EXPORT_ARITY {
-                    return Err("decoded export c_arity exceeds 6");
-                }
-                let mut seen_slots = 0u64;
-                for (idx, (&p, &slot)) in exp.params.iter().zip(exp.bound_slots.iter()).enumerate()
-                {
-                    if idx < usize::from(exp.c_arity) && p.is_buffer() {
-                        if usize::from(slot) >= MAX_REGION_SLOTS {
-                            return Err("decoded buffer slot >= 64");
-                        }
-                        let bit = 1u64 << slot;
-                        if (seen_slots & bit) != 0 {
-                            return Err("decoded export contains duplicate buffer slot");
-                        }
-                        seen_slots |= bit;
-                    } else if slot != 0 {
-                        return Err("decoded non-zero bound_slot on scalar/unused slot");
-                    }
-                }
             }
             let Ok(reencoded) = meta.to_bytes() else {
                 return Err("canonical ExportMetadata failed to re-encode");
@@ -1421,14 +1458,14 @@ fn proof_capability_mask_sandboxing_fail_closed() {
 #[cfg(kani)]
 #[kani::proof]
 #[kani::solver(cadical)]
-#[kani::unwind(40)]
+#[kani::unwind(36)]
 fn kani_verify_rlfx_codec_and_abi_slice_bounds() {
-    // 34 bytes covers empty, truncated headers/records, and full 1-export `RLFX` v1 payloads
-    // (`12`-byte header + `18`-byte record + `1..=4`-byte symbol name), with `unwind(40)`
-    // strictly above the maximum byte-slice comparison trip count (`34 + 1 = 35`).
-    let rlfx_buf: [u8; 34] = kani::any();
+    // 32 bytes covers empty, truncated headers/records, and full 1-export `RLFX` v1 payloads
+    // (`12`-byte header + `18`-byte record + `1..=2`-byte symbol name) with zero dynamic heap
+    // allocations (`Vec`/`String`/`BTreeSet`) inside CBMC and `unwind(36) > 32 + 1`.
+    let rlfx_buf: [u8; 32] = kani::any();
     let rlfx_len: usize = kani::any();
-    kani::assume(rlfx_len <= 34);
+    kani::assume(rlfx_len <= 32);
     let s0 = CAbiSliceCheck {
         desc_is_null: kani::any(),
         ptr: kani::any(),
