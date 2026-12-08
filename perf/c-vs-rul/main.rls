@@ -1,0 +1,12 @@
+# Rul (.rls) benchmark kernel — identical math to main.c:
+#   sum += (x > 100.0) ? x * x : 0.0   over the whole f64 column.
+cap 0x0
+arena 0 len=8388608 lane=f64x8
+node $x  = ArenaInput   f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
+node $k  = ConstF64     f64x1 fg=1 pol=simd tok=pure const=100.0
+node $gt = CmpGt       maskx8 fg=1 pol=simd tok=pure a=$x b=$k
+node $sq = Mul         f64x8 fg=1 pol=simd tok=pure a=$x b=$x
+node $sel = SelectZero f64x8 fg=1 pol=simd tok=pure a=$gt b=$sq
+node $sum = ReduceSum  f64x1 fg=1 pol=simd tok=pure a=$sel b=0
+node $out = AssertContract f64x1 fg=1 pol=simd tok=pure a=$sum b=0
+output $out
