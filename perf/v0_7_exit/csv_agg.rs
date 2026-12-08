@@ -1,11 +1,24 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::process;
+
+fn os_str_bytes(s: &OsStr) -> Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        Cow::Borrowed(s.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        Cow::Owned(s.to_string_lossy().into_owned().into_bytes())
+    }
+}
 
 const MAX_EXACT_F64_INT: i64 = 9_007_199_254_740_992; // 2^53
 
@@ -160,11 +173,11 @@ fn main() {
     }
 
     let path_os = &args[0];
-    let path_bytes = OsStr::as_bytes(path_os);
+    let path_bytes = os_str_bytes(path_os);
     let mut file = match File::open(path_os) {
         Ok(f) => f,
         Err(e) => {
-            write_errno_stderr(path_bytes, err_errno(&e));
+            write_errno_stderr(&path_bytes, err_errno(&e));
             process::exit(1);
         }
     };
@@ -187,7 +200,7 @@ fn main() {
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => {
-                write_errno_stderr(path_bytes, err_errno(&e));
+                write_errno_stderr(&path_bytes, err_errno(&e));
                 process::exit(1);
             }
         };

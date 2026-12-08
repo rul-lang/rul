@@ -226,11 +226,15 @@ fn test_v09_cli_check_link_build_run_and_persist_sqlite_service() -> Result<(), 
         "rul build failed: {}",
         String::from_utf8_lossy(&build_out.stderr)
     );
-    let built_elf = dir.join("build/sqlite_service");
+    let built_elf = dir.join(if cfg!(windows) {
+        "build/sqlite_service.exe"
+    } else {
+        "build/sqlite_service"
+    });
     let elf_size = fs::metadata(&built_elf)
         .map_err(|e| format!("stat {}: {e}", built_elf.display()))?
         .len();
-    let max_bin_bytes: u64 = if cfg!(target_os = "macos") {
+    let max_bin_bytes: u64 = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
         65_536

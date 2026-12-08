@@ -859,10 +859,11 @@ fn test_v09_sqlite_http_service_tier0_vs_aot_vs_rust() -> Result<(), String> {
     let prog = link_sqlite_service()?;
 
     // 1. Compile Rul native AOT binary and check size ceiling (64 KiB Linux ELF64, 128 KiB macOS 16 KiB-aligned Mach-O 64)
-    let aot_exe = tmp.path().join("sqlite_service_aot");
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let aot_exe = tmp.path().join(format!("sqlite_service_aot{ext}"));
     let rep = compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile sqlite_service AOT: {e}"))?;
-    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+    let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
         65_536
@@ -874,7 +875,7 @@ fn test_v09_sqlite_http_service_tier0_vs_aot_vs_rust() -> Result<(), String> {
     );
 
     // 2. Compile safe-Rust reference perf/v0_9_exit/sqlite_service.rs
-    let rust_exe = tmp.path().join("sqlite_service_rust");
+    let rust_exe = tmp.path().join(format!("sqlite_service_rust{ext}"));
     let rustc_out = Command::new("rustc")
         .args(["-O"])
         .arg(repo_root().join("perf/v0_9_exit/sqlite_service.rs"))
@@ -1098,11 +1099,12 @@ sys.stdout.buffer.write(term_resp)
 
     let tmp = TempDirGuard::new("ac1_close_window")?;
     let prog = link_sqlite_service()?;
-    let aot_exe = tmp.path().join("sqlite_service_aot");
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let aot_exe = tmp.path().join(format!("sqlite_service_aot{ext}"));
     compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile sqlite_service ELF64: {e}"))?;
 
-    let rust_exe = tmp.path().join("sqlite_service_rust");
+    let rust_exe = tmp.path().join(format!("sqlite_service_rust{ext}"));
     let rustc_out = Command::new("rustc")
         .args(["-O"])
         .arg(repo_root().join("perf/v0_9_exit/sqlite_service.rs"))
@@ -1148,7 +1150,8 @@ sys.stdout.buffer.write(term_resp)
             // Exercise in-band + event-ordered late-PUT close window with SO_RCVBUF = 4096
             let evil_key = format!("evil_{kind}_{n_gets}");
             let inband_key = format!("inband_{kind}_{n_gets}");
-            let out = Command::new("python3")
+            let py = if cfg!(windows) { "python" } else { "python3" };
+            let out = Command::new(py)
                 .args([
                     "-c",
                     PY_CLOSE_WINDOW_CLIENT,
@@ -1286,7 +1289,7 @@ fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
     Ok(utime.saturating_add(stime))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
     let out = Command::new("ps")
         .args(["-o", "cputime=", "-p", &pid.to_string()])
@@ -1337,6 +1340,26 @@ fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
         .saturating_add(cs))
 }
 
+#[cfg(target_os = "windows")]
+fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
+    let script = format!(
+        "[int64]([math]::Floor((Get-Process -Id {pid}).TotalProcessorTime.TotalMilliseconds / 10.0))"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| format!("invoke powershell TotalProcessorTime for pid {pid}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "powershell TotalProcessorTime failed for pid {pid}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    text.parse::<u64>()
+        .map_err(|e| format!("parse powershell cpu ticks ({text:?}) for pid {pid}: {e}"))
+}
+
 /// Regression test proving zero epoll busy-spin when a client stops reading:
 /// - Case A: 120x `GET /kv/big` (64 KiB) + `GET /stats` + `SHUT_WR`, client stalled for 2.0 s.
 /// - Case B: ~850 KiB of pipelined requests filling the 131,072 B RX buffer without `SHUT_WR`,
@@ -1348,7 +1371,8 @@ fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
 fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String> {
     let tmp = TempDirGuard::new("ac1_cpu_spin")?;
     let prog = link_sqlite_service()?;
-    let aot_exe = tmp.path().join("sqlite_service_aot");
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let aot_exe = tmp.path().join(format!("sqlite_service_aot{ext}"));
     compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile sqlite_service ELF64: {e}"))?;
 
@@ -1546,7 +1570,8 @@ else:
 cur.close()
 conn.close()
 "#;
-    let mut child = Command::new("python3")
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let mut child = Command::new(py)
         .args([
             "-u",
             "-c",
@@ -1843,11 +1868,12 @@ fn test_v09_sqlite_service_lock_contention_tier0_vs_aot_vs_rust() -> Result<(), 
     let tmp = TempDirGuard::new("ac1_lock_contention")?;
     let prog = link_sqlite_service()?;
 
-    let aot_exe = tmp.path().join("sqlite_service_aot");
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let aot_exe = tmp.path().join(format!("sqlite_service_aot{ext}"));
     compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile sqlite_service ELF64: {e}"))?;
 
-    let rust_exe = tmp.path().join("sqlite_service_rust");
+    let rust_exe = tmp.path().join(format!("sqlite_service_rust{ext}"));
     let rustc_out = Command::new("rustc")
         .args(["-O"])
         .arg(repo_root().join("perf/v0_9_exit/sqlite_service.rs"))
@@ -2277,7 +2303,7 @@ fn test_v09_linear_verify_link_codegen() -> Result<(), String> {
     println!("  link_modules  : {rl:.2}x ({l_60k} ns / {l_6k} ns)");
     println!("  AOT codegen   : {rc:.2}x ({c_60k} ns / {c_6k} ns)");
 
-    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+    let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
         65_536

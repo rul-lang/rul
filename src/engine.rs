@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -15,9 +16,14 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{
     Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream, UdpSocket,
 };
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +36,8 @@ use crate::aot::{
     AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM,
     AOT_EXIT_STACK_OVERFLOW,
 };
+#[cfg(unix)]
+use crate::bytecode::SYS_O_NONBLOCK;
 use crate::bytecode::{
     columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
     validate_c_abi_slice_bounds_and_non_overlap, CAbiSliceCheck, ChanKind, ElemType, ExecPolicy,
@@ -42,10 +50,9 @@ use crate::bytecode::{
     SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME, SYS_EFD_NONBLOCK,
     SYS_EPOLLERR, SYS_EPOLLHUP, SYS_EPOLLIN, SYS_EPOLLOUT, SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL,
     SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS, SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT,
-    SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_NONBLOCK, SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC,
-    SYS_O_WRONLY, SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN, SYS_SOCKOPT_REUSEADDR,
-    SYS_SOCKOPT_REUSEPORT, SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK,
-    SYS_SOCK_STREAM,
+    SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC, SYS_O_WRONLY,
+    SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN, SYS_SOCKOPT_REUSEADDR, SYS_SOCKOPT_REUSEPORT,
+    SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK, SYS_SOCK_STREAM,
 };
 use crate::verifier::{verify_program, verify_shared_library, VerifyDiagnostic};
 
@@ -1117,8 +1124,22 @@ impl Tier0FdTable {
     }
 
     fn resolve_path(&self, dirfd: i64, path_bytes: &[u8]) -> Result<PathBuf, i64> {
-        let os_path = OsStr::from_bytes(path_bytes);
-        if path_bytes.first() == Some(&b'/') {
+        #[cfg(unix)]
+        let (os_path, is_abs) = (
+            OsStr::from_bytes(path_bytes),
+            path_bytes.first() == Some(&b'/'),
+        );
+        #[cfg(windows)]
+        let (os_path, is_abs) = {
+            let Ok(s) = std::str::from_utf8(path_bytes) else {
+                return Err(-22); // -EINVAL
+            };
+            let abs = path_bytes.first() == Some(&b'/')
+                || path_bytes.first() == Some(&b'\\')
+                || (path_bytes.len() >= 2 && path_bytes.get(1) == Some(&b':'));
+            (Path::new(s), abs)
+        };
+        if is_abs {
             return Ok(PathBuf::from(os_path));
         }
         if dirfd == SYS_AT_FDCWD {
@@ -1545,6 +1566,8 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
             };
             match res {
                 Ok(_) => ev | 1, // EPOLLIN
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(10040) => ev | 1, // WSAEMSGSIZE: >1B datagram queued
                 Err(e) if e.kind() == ErrorKind::WouldBlock => ev,
                 Err(_) => {
                     ev |= 8; // EPOLLERR
@@ -1556,13 +1579,18 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
 }
 
 fn io_err_to_neg_errno(err: &std::io::Error) -> i64 {
-    let raw = err.raw_os_error().unwrap_or(5);
+    #[cfg(target_os = "windows")]
+    {
+        crate::aot_windows::windows_io_err_to_neg_errno(err)
+    }
     #[cfg(target_os = "macos")]
     {
+        let raw = err.raw_os_error().unwrap_or(5);
         -i64::from(crate::aot_macos::darwin_errno_to_portable(raw))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
+        let raw = err.raw_os_error().unwrap_or(5);
         -i64::from(raw)
     }
 }
@@ -1609,20 +1637,46 @@ fn validate_path_bytes(path_bytes: &[u8]) -> Result<(), i64> {
 }
 
 fn write_stat_fields(meta: &std::fs::Metadata, out_slice: &mut [i64]) {
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "Linux stat u64 fields bit-cast canonically into I64"
-    )]
-    let fields: [i64; 8] = [
-        meta.size() as i64,
-        i64::from(meta.mode()),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ino() as i64,
-        meta.dev() as i64,
-        meta.nlink() as i64,
-        (i64::from(meta.uid()) << 32) | i64::from(meta.gid()),
-    ];
+    #[cfg(unix)]
+    let fields: [i64; 8] = {
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "Linux stat u64 fields bit-cast canonically into I64"
+        )]
+        [
+            meta.size() as i64,
+            i64::from(meta.mode()),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ino() as i64,
+            meta.dev() as i64,
+            meta.nlink() as i64,
+            (i64::from(meta.uid()) << 32) | i64::from(meta.gid()),
+        ]
+    };
+    #[cfg(windows)]
+    let fields: [i64; 8] = {
+        let ft = meta.file_type();
+        let mode: i64 = if ft.is_symlink() {
+            0o120_777
+        } else if ft.is_dir() {
+            0o040_755
+        } else {
+            0o100_644
+        };
+        let (mtime_sec, mtime_nsec) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((0i64, 0i64), |d| {
+                (
+                    i64::try_from(d.as_secs()).unwrap_or(0),
+                    i64::from(d.subsec_nanos()),
+                )
+            });
+        let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+        [size, mode, mtime_sec, mtime_nsec, 0, 0, 1, 0]
+    };
     if let Some(dst) = out_slice.get_mut(..8) {
         dst.copy_from_slice(&fields);
     }
@@ -1784,70 +1838,201 @@ fn eval_sys_op_tier0<'a>(
                 Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
             };
 
-            let mut opts = OpenOptions::new();
-            match acc {
-                SYS_O_RDONLY => {
-                    opts.read(true);
-                }
-                SYS_O_WRONLY => {
-                    opts.write(true);
-                }
-                SYS_O_RDWR => {
-                    opts.read(true).write(true);
-                }
-                _ => return Ok(SysEvalOutcome::Value(-22)),
-            }
-            #[cfg(target_os = "macos")]
-            let extra_flags: i64 = {
-                let mut df: i64 = 0;
-                if (flags & SYS_O_CREAT) != 0 {
-                    df |= crate::aot_macos::DARWIN_O_CREAT as i64;
-                }
-                if (flags & SYS_O_EXCL) != 0 {
-                    df |= crate::aot_macos::DARWIN_O_EXCL as i64;
-                }
-                if (flags & SYS_O_TRUNC) != 0 {
-                    df |= crate::aot_macos::DARWIN_O_TRUNC as i64;
-                }
-                if (flags & SYS_O_APPEND) != 0 {
-                    df |= crate::aot_macos::DARWIN_O_APPEND as i64;
-                }
-                if (flags & SYS_O_NONBLOCK) != 0 {
-                    df |= crate::aot_macos::DARWIN_O_NONBLOCK as i64;
-                }
-                if (flags & SYS_O_DIRECTORY) != 0 {
-                    df |= crate::aot_macos::DARWIN_O_DIRECTORY as i64;
-                }
-                df
-            };
-            #[cfg(not(target_os = "macos"))]
-            let extra_flags: i64 = {
-                let mut lf = flags
-                    & (SYS_O_CREAT | SYS_O_EXCL | SYS_O_TRUNC | SYS_O_APPEND | SYS_O_NONBLOCK);
-                if (flags & SYS_O_DIRECTORY) != 0 {
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        lf |= 0x4000;
+            #[cfg(unix)]
+            let file = {
+                let mut opts = OpenOptions::new();
+                match acc {
+                    SYS_O_RDONLY => {
+                        opts.read(true);
                     }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    {
-                        lf |= SYS_O_DIRECTORY;
+                    SYS_O_WRONLY => {
+                        opts.write(true);
                     }
+                    SYS_O_RDWR => {
+                        opts.read(true).write(true);
+                    }
+                    _ => return Ok(SysEvalOutcome::Value(-22)),
                 }
-                lf
-            };
-            let extra_i32 = extra_flags as i32;
-            opts.custom_flags(extra_i32);
-            #[expect(
-                clippy::cast_sign_loss,
-                reason = "mode masked to 0o7777 permission bits"
-            )]
-            let mode_u32 = (mode & 0o7777) as u32;
-            opts.mode(mode_u32);
+                #[cfg(target_os = "macos")]
+                let extra_flags: i64 = {
+                    let mut df: i64 = 0;
+                    if (flags & SYS_O_CREAT) != 0 {
+                        df |= crate::aot_macos::DARWIN_O_CREAT as i64;
+                    }
+                    if (flags & SYS_O_EXCL) != 0 {
+                        df |= crate::aot_macos::DARWIN_O_EXCL as i64;
+                    }
+                    if (flags & SYS_O_TRUNC) != 0 {
+                        df |= crate::aot_macos::DARWIN_O_TRUNC as i64;
+                    }
+                    if (flags & SYS_O_APPEND) != 0 {
+                        df |= crate::aot_macos::DARWIN_O_APPEND as i64;
+                    }
+                    if (flags & SYS_O_NONBLOCK) != 0 {
+                        df |= crate::aot_macos::DARWIN_O_NONBLOCK as i64;
+                    }
+                    if (flags & SYS_O_DIRECTORY) != 0 {
+                        df |= crate::aot_macos::DARWIN_O_DIRECTORY as i64;
+                    }
+                    df
+                };
+                #[cfg(not(target_os = "macos"))]
+                let extra_flags: i64 = {
+                    let mut lf = flags
+                        & (SYS_O_CREAT | SYS_O_EXCL | SYS_O_TRUNC | SYS_O_APPEND | SYS_O_NONBLOCK);
+                    if (flags & SYS_O_DIRECTORY) != 0 {
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            lf |= 0x4000;
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            lf |= SYS_O_DIRECTORY;
+                        }
+                    }
+                    lf
+                };
+                let extra_i32 = extra_flags as i32;
+                opts.custom_flags(extra_i32);
+                #[expect(
+                    clippy::cast_sign_loss,
+                    reason = "mode masked to 0o7777 permission bits"
+                )]
+                let mode_u32 = (mode & 0o7777) as u32;
+                opts.mode(mode_u32);
 
-            let file = match opts.open(&full_path) {
-                Ok(f) => f,
-                Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                match opts.open(&full_path) {
+                    Ok(f) => f,
+                    Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                }
+            };
+            #[cfg(windows)]
+            let file = {
+                let _ = mode;
+                let want_dir = (flags & SYS_O_DIRECTORY) != 0;
+                let has_creat = (flags & SYS_O_CREAT) != 0;
+                let has_excl = (flags & SYS_O_EXCL) != 0;
+                let has_trunc = (flags & SYS_O_TRUNC) != 0;
+                let has_append = (flags & SYS_O_APPEND) != 0;
+                let existing_meta = fs::metadata(&full_path).ok();
+                if let Some(ref em) = existing_meta {
+                    if has_creat && has_excl {
+                        return Ok(SysEvalOutcome::Value(-17)); // -EEXIST
+                    }
+                    if em.is_dir() {
+                        if needs_write {
+                            return Ok(SysEvalOutcome::Value(-21)); // -EISDIR
+                        }
+                        let mut dir_opts = OpenOptions::new();
+                        dir_opts.read(true).custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+                        match dir_opts.open(&full_path) {
+                            Ok(f) => f,
+                            Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                        }
+                    } else if want_dir {
+                        return Ok(SysEvalOutcome::Value(-20)); // -ENOTDIR
+                    } else if has_trunc && has_append {
+                        // Rust's Windows stdlib rejects `truncate(true) + append(true)` without
+                        // `create_new(true)`. Truncate/create via a transient `GENERIC_WRITE`
+                        // handle first, then open with atomic `append(true)` (`FILE_APPEND_DATA`).
+                        let mut trunc_opts = OpenOptions::new();
+                        trunc_opts.write(true).create(has_creat).truncate(true);
+                        if let Err(e) = trunc_opts.open(&full_path) {
+                            return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                        }
+                        let mut opts = OpenOptions::new();
+                        if acc != SYS_O_WRONLY {
+                            opts.read(true);
+                        }
+                        opts.append(true);
+                        match opts.open(&full_path) {
+                            Ok(f) => f,
+                            Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                        }
+                    } else {
+                        let mut opts = OpenOptions::new();
+                        match acc {
+                            SYS_O_RDONLY => {
+                                opts.read(true);
+                                if has_creat || has_trunc {
+                                    opts.write(true);
+                                }
+                            }
+                            SYS_O_WRONLY => {
+                                opts.write(true);
+                            }
+                            SYS_O_RDWR => {
+                                opts.read(true).write(true);
+                            }
+                            _ => return Ok(SysEvalOutcome::Value(-22)),
+                        }
+                        if has_creat {
+                            opts.create(true);
+                        }
+                        if has_trunc {
+                            opts.truncate(true);
+                        }
+                        if has_append {
+                            opts.append(true);
+                        }
+                        match opts.open(&full_path) {
+                            Ok(f) => f,
+                            Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                        }
+                    }
+                } else if want_dir {
+                    return Ok(SysEvalOutcome::Value(-2)); // -ENOENT
+                } else if has_trunc && has_append && !(has_creat && has_excl) {
+                    if !has_creat {
+                        return Ok(SysEvalOutcome::Value(-2)); // -ENOENT
+                    }
+                    let mut trunc_opts = OpenOptions::new();
+                    trunc_opts.write(true).create(true).truncate(true);
+                    if let Err(e) = trunc_opts.open(&full_path) {
+                        return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                    }
+                    let mut opts = OpenOptions::new();
+                    if acc != SYS_O_WRONLY {
+                        opts.read(true);
+                    }
+                    opts.append(true);
+                    match opts.open(&full_path) {
+                        Ok(f) => f,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    }
+                } else {
+                    let mut opts = OpenOptions::new();
+                    match acc {
+                        SYS_O_RDONLY => {
+                            opts.read(true);
+                            if has_creat || has_trunc {
+                                opts.write(true);
+                            }
+                        }
+                        SYS_O_WRONLY => {
+                            opts.write(true);
+                        }
+                        SYS_O_RDWR => {
+                            opts.read(true).write(true);
+                        }
+                        _ => return Ok(SysEvalOutcome::Value(-22)),
+                    }
+                    if has_creat && has_excl {
+                        opts.create_new(true);
+                    } else if has_creat {
+                        opts.create(true);
+                    }
+                    if has_trunc {
+                        opts.truncate(true);
+                    }
+                    if has_append {
+                        opts.append(true);
+                    }
+                    match opts.open(&full_path) {
+                        Ok(f) => f,
+                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    }
+                }
             };
             let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
             let stored_path = if full_path.is_absolute() {
@@ -3875,31 +4060,39 @@ impl Tier0TaskSlot {
 
 static TIER0_FFI_WORKER_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Out-of-process dynamically linked `ELF64` multi-threaded `AF_UNIX` FFI bridge server owned by
-/// a single `Tier 0` run.
+/// Out-of-process dynamically linked multi-threaded FFI bridge server owned by a single `Tier 0`
+/// run.
 ///
 /// Isolates foreign C state/crashes outside the zero-unsafe Rust host while spawning one persistent
-/// POSIX `pthread` inside the bridge process per connected `Tier 0` thread (`main` + every
-/// `TaskSpawn` worker) — giving all `Tier 0` threads one shared C virtual address space, 1-to-1
-/// `pthread` TLS/`errno` affinity, and true parallel blocking C execution with zero mutex contention.
+/// OS worker thread (`pthread` over `AF_UNIX` on Unix; `CreateThread` over authenticated loopback
+/// `127.0.0.1:0` TCP on Windows) inside the bridge process per connected `Tier 0` thread.
 struct Tier0FfiBridge {
     child: Mutex<Child>,
     sock_dir: PathBuf,
+    #[cfg(unix)]
     sock_path: PathBuf,
+    #[cfg(windows)]
+    tcp_port: u16,
+    #[cfg(windows)]
+    session_token: [u8; 8],
     exe_path: PathBuf,
     stderr_pipe: Mutex<Option<ChildStderr>>,
 }
 
-/// Per-thread dedicated `AF_UNIX` `SOCK_STREAM` connection bound 1-to-1 to a persistent `pthread`
-/// inside [`Tier0FfiBridge`].
+/// Per-thread dedicated stream connection bound 1-to-1 to a persistent OS thread inside
+/// [`Tier0FfiBridge`].
 struct Tier0FfiConn {
+    #[cfg(unix)]
     stream: UnixStream,
+    #[cfg(windows)]
+    stream: TcpStream,
     bridge: Arc<Tier0FfiBridge>,
 }
 
 type FfiWritebackBuffers = [Option<Vec<u8>>; 6];
 
 impl Tier0FfiBridge {
+    #[cfg(unix)]
     fn spawn(ffi_meta: &FfiMetadata) -> Result<Arc<Self>, ExecError> {
         let elf_bytes = compile_ffi_bridge_worker_elf64(ffi_meta)
             .map_err(|e| ExecError::FfiBridgeFailed(format!("worker ELF64 build failed: {e}")))?;
@@ -4042,11 +4235,145 @@ impl Tier0FfiBridge {
         }))
     }
 
+    #[cfg(windows)]
+    fn spawn(ffi_meta: &FfiMetadata) -> Result<Arc<Self>, ExecError> {
+        let pe_bytes = compile_ffi_bridge_worker_elf64(ffi_meta)
+            .map_err(|e| ExecError::FfiBridgeFailed(format!("worker PE32+ build failed: {e}")))?;
+        let seq = TIER0_FFI_WORKER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let ts_short = (ts & 0xFFFF_FFFF) as u32;
+        let sock_dir = std::env::temp_dir().join(format!("rul_ffi_{pid}_{seq}_{ts_short:x}"));
+        let tmp_path = sock_dir.join("w.tmp");
+        let exe_path = sock_dir.join("w.exe");
+        fs::create_dir(&sock_dir).map_err(|e| {
+            ExecError::FfiBridgeFailed(format!("create FFI bridge temp dir failed: {e}"))
+        })?;
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    let _ = fs::remove_dir(&sock_dir);
+                    ExecError::FfiBridgeFailed(format!("create worker temp binary failed: {e}"))
+                })?;
+            f.write_all(&pe_bytes).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_dir(&sock_dir);
+                ExecError::FfiBridgeFailed(format!("write worker temp binary failed: {e}"))
+            })?;
+            f.flush().map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_dir(&sock_dir);
+                ExecError::FfiBridgeFailed(format!("flush worker temp binary failed: {e}"))
+            })?;
+        }
+        fs::rename(&tmp_path, &exe_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_dir(&sock_dir);
+            ExecError::FfiBridgeFailed(format!("rename worker temp binary failed: {e}"))
+        })?;
+
+        // Derive an 8-byte per-session token via SplitMix64 mixing of time, PID, and sequence.
+        let mut z = (ts as u64)
+            ^ (u64::from(pid).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ (seq.wrapping_add(1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let session_token = z.to_be_bytes();
+        let token_hex = format!("{z:016x}");
+
+        let mut child = Command::new(&exe_path)
+            .arg(&token_hex)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                let _ = fs::remove_file(&exe_path);
+                let _ = fs::remove_dir(&sock_dir);
+                ExecError::FfiBridgeFailed(format!("spawn FFI bridge worker failed: {e}"))
+            })?;
+
+        let stderr_pipe = Mutex::new(child.stderr.take());
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&exe_path);
+            let _ = fs::remove_dir(&sock_dir);
+            return Err(ExecError::FfiBridgeFailed(
+                "FFI bridge worker missing stdout pipe".to_owned(),
+            ));
+        };
+
+        // Read 3-byte ready banner `[b'R', port_be_hi, port_be_lo]`.
+        let mut ready = [0u8; 3];
+        if let Err(e) = stdout.read_exact(&mut ready) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr_note = Self::drain_stderr(&stderr_pipe);
+            let _ = fs::remove_file(&exe_path);
+            let _ = fs::remove_dir(&sock_dir);
+            return Err(ExecError::FfiBridgeFailed(format!(
+                "FFI bridge worker failed before loopback TCP listen ready: {e}{stderr_note}"
+            )));
+        }
+        if ready[0] != b'R' {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr_note = Self::drain_stderr(&stderr_pipe);
+            let _ = fs::remove_file(&exe_path);
+            let _ = fs::remove_dir(&sock_dir);
+            return Err(ExecError::FfiBridgeFailed(format!(
+                "FFI bridge worker sent unexpected ready byte {:#x}{stderr_note}",
+                ready[0]
+            )));
+        }
+        let tcp_port = u16::from_be_bytes([ready[1], ready[2]]);
+        drop(stdout);
+
+        Ok(Arc::new(Self {
+            child: Mutex::new(child),
+            sock_dir,
+            tcp_port,
+            session_token,
+            exe_path,
+            stderr_pipe,
+        }))
+    }
+
+    #[cfg(unix)]
     fn connect(self: &Arc<Self>) -> Result<Tier0FfiConn, ExecError> {
         let stream = UnixStream::connect(&self.sock_path).map_err(|e| {
             let stderr_note = self.collect_stderr_note();
             ExecError::FfiBridgeFailed(format!(
                 "connect to FFI bridge AF_UNIX socket failed: {e}{stderr_note}"
+            ))
+        })?;
+        Ok(Tier0FfiConn {
+            stream,
+            bridge: Arc::clone(self),
+        })
+    }
+
+    #[cfg(windows)]
+    fn connect(self: &Arc<Self>) -> Result<Tier0FfiConn, ExecError> {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.tcp_port)).map_err(|e| {
+            let stderr_note = self.collect_stderr_note();
+            ExecError::FfiBridgeFailed(format!(
+                "connect to FFI bridge loopback TCP port {} failed: {e}{stderr_note}",
+                self.tcp_port
+            ))
+        })?;
+        let _ = stream.set_nodelay(true);
+        stream.write_all(&self.session_token).map_err(|e| {
+            let stderr_note = self.collect_stderr_note();
+            ExecError::FfiBridgeFailed(format!(
+                "write FFI bridge session token failed: {e}{stderr_note}"
             ))
         })?;
         Ok(Tier0FfiConn {
@@ -4166,8 +4493,18 @@ impl Tier0FfiConn {
 
 impl Drop for Tier0FfiBridge {
     fn drop(&mut self) {
-        // Send a clean process-wide shutdown header (`ffi_id = 0xFFFF`) over AF_UNIX.
+        // Send a clean process-wide shutdown header (`ffi_id = 0xFFFF`).
+        #[cfg(unix)]
         if let Ok(mut ctrl) = UnixStream::connect(&self.sock_path) {
+            let mut shutdown_hdr = [0u8; 64];
+            shutdown_hdr[0] = 0xFF;
+            shutdown_hdr[1] = 0xFF;
+            let _ = ctrl.write_all(&shutdown_hdr);
+            let _ = ctrl.flush();
+        }
+        #[cfg(windows)]
+        if let Ok(mut ctrl) = TcpStream::connect((Ipv4Addr::LOCALHOST, self.tcp_port)) {
+            let _ = ctrl.write_all(&self.session_token);
             let mut shutdown_hdr = [0u8; 64];
             shutdown_hdr[0] = 0xFF;
             shutdown_hdr[1] = 0xFF;
@@ -4193,6 +4530,7 @@ impl Drop for Tier0FfiBridge {
             let _ = child.kill();
             let _ = child.wait();
         }
+        #[cfg(unix)]
         let _ = fs::remove_file(&self.sock_path);
         let _ = fs::remove_file(&self.exe_path);
         let _ = fs::remove_dir(&self.sock_dir);
@@ -10766,13 +11104,16 @@ mod tier0_ffi_bridge_tests {
         let bridge =
             Tier0FfiBridge::spawn(&ffi_meta).map_err(|e| format!("spawn bridge failed: {e}"))?;
 
-        // Verify socket directory has strict 0700 permissions.
-        let dir_mode = fs::metadata(&bridge.sock_dir)
-            .map_err(|e| format!("stat sock_dir failed: {e}"))?
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o700, "AF_UNIX socket dir must be 0700");
+        // Verify socket directory has strict 0700 permissions on Unix.
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(&bridge.sock_dir)
+                .map_err(|e| format!("stat sock_dir failed: {e}"))?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "AF_UNIX socket dir must be 0700");
+        }
 
         let mut conn1 = bridge
             .connect()

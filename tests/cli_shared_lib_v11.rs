@@ -209,48 +209,131 @@ fn test_cli_v11_shared_link_check_build_and_dlopen() -> Result<(), String> {
     let hdr_text = fs::read_to_string(&hdr_path).map_err(|e| format!("read header: {e}"))?;
     assert!(hdr_text.contains("rul_abi_result_t rul_cli_triple_plus(int64_t arg0, int64_t arg1);"));
 
-    // 4. Execute host shared library (`.so` on Linux, `.dylib` on macOS) from a compiled C harness!
+    // 3c. Cross-compile `x86_64-windows` `.dll` via CLI (both explicit `-o` and default `build/<stem>.dll`).
+    let dll_win = dir.join("demo_win.dll");
+    let out_win = Command::new(rul_bin)
+        .current_dir(&dir)
+        .args([
+            "build",
+            "--shared",
+            "--target",
+            "x86_64-windows",
+            "-o",
+            dll_win.to_str().ok_or("utf8 dll_win")?,
+            linked_rl.to_str().ok_or("utf8 linked_rl")?,
+        ])
+        .output()
+        .map_err(|e| format!("run rul build --shared x86_64-windows: {e}"))?;
+    assert!(
+        out_win.status.success(),
+        "rul build --shared x86_64-windows failed:\nstderr: {}",
+        String::from_utf8_lossy(&out_win.stderr)
+    );
+    let win_stdout = String::from_utf8_lossy(&out_win.stdout);
+    assert!(
+        win_stdout.contains("[RUL BUILD SHARED OK]")
+            && win_stdout.contains("PE32+ DLL x86_64-windows"),
+        "unexpected x86_64-windows shared build stdout: {win_stdout}"
+    );
+    let win_dll_bytes = fs::read(&dll_win).map_err(|e| format!("read demo_win.dll: {e}"))?;
+    assert_eq!(win_dll_bytes.get(0..2), Some(&b"MZ"[..]));
+    assert_eq!(win_dll_bytes.get(0x80..0x84), Some(&b"PE\0\0"[..]));
+    assert_eq!(
+        win_dll_bytes.get(0x84..0x86),
+        Some(&0x8664_u16.to_le_bytes()[..])
+    );
+
+    let out_win_def = Command::new(rul_bin)
+        .current_dir(&dir)
+        .args([
+            "build",
+            "--shared",
+            "--target=win64",
+            linked_rl.to_str().ok_or("utf8 linked_rl")?,
+        ])
+        .output()
+        .map_err(|e| format!("run rul build --shared --target=win64 default: {e}"))?;
+    assert!(
+        out_win_def.status.success(),
+        "rul build --shared --target=win64 default failed: {}",
+        String::from_utf8_lossy(&out_win_def.stderr)
+    );
+    let def_win_dll = dir.join("build").join("libdemo.dll");
+    let def_win_bytes =
+        fs::read(&def_win_dll).map_err(|e| format!("read default build/libdemo.dll: {e}"))?;
+    assert_eq!(def_win_bytes.get(0..2), Some(&b"MZ"[..]));
+
+    // 4. Execute host shared library (`.so` on Linux, `.dylib` on macOS, `.dll` on Windows) from a compiled C harness!
     let host_so = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         &dylib_macos
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        &dll_win
     } else if cfg!(target_arch = "aarch64") {
         &so_a64
     } else {
         &so_x86
     };
     let host_c = dir.join("cli_host.c");
-    let host_bin = dir.join("cli_host");
+    let host_bin = dir.join(if cfg!(windows) {
+        "cli_host.exe"
+    } else {
+        "cli_host"
+    });
     fs::write(
         &host_c,
         r#"
+#ifdef _WIN32
+#include <windows.h>
+#define DL_OPEN(p) ((void *)LoadLibraryA(p))
+#define DL_SYM(h, s) ((void *)GetProcAddress((HMODULE)(h), (s)))
+#define DL_CLOSE(h) FreeLibrary((HMODULE)(h))
+#else
 #include <dlfcn.h>
+#define DL_OPEN(p) dlopen((p), RTLD_NOW | RTLD_LOCAL)
+#define DL_SYM(h, s) dlsym((h), (s))
+#define DL_CLOSE(h) dlclose(h)
+#endif
 #include <stdio.h>
 #include "demo.h"
 
 int main(int argc, char **argv) {
     if (argc != 2) return 1;
-    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
+    void *h = DL_OPEN(argv[1]);
+    if (!h) { fprintf(stderr, "load library failed\n"); return 2; }
     typedef rul_abi_result_t (*fn_t)(int64_t, int64_t);
-    fn_t f = (fn_t)dlsym(h, "rul_cli_triple_plus");
+    fn_t f = (fn_t)DL_SYM(h, "rul_cli_triple_plus");
     if (!f) return 3;
     rul_abi_result_t r = f(12, 6);
-    dlclose(h);
+    DL_CLOSE(h);
     if (r.status != 0 || r.reserved != 0 || r.bits != 42ULL) return 4;
     return 0;
 }
 "#,
     )
     .map_err(|e| format!("write cli_host.c: {e}"))?;
-    let cc_out = Command::new("cc")
-        .arg("-O2")
-        .arg("-I")
-        .arg(&dir)
-        .arg(&host_c)
-        .arg("-o")
-        .arg(&host_bin)
-        .arg("-ldl")
-        .output()
-        .map_err(|e| format!("cc cli_host: {e}"))?;
+    let cc_candidates: &[&str] = if cfg!(windows) {
+        &["clang", "gcc", "cc"]
+    } else {
+        &["cc", "clang", "gcc"]
+    };
+    let mut cc_out_opt = None;
+    for &cc in cc_candidates {
+        let mut cmd = Command::new(cc);
+        cmd.arg("-O2")
+            .arg("-I")
+            .arg(&dir)
+            .arg(&host_c)
+            .arg("-o")
+            .arg(&host_bin);
+        if !cfg!(windows) {
+            cmd.arg("-ldl");
+        }
+        if let Ok(out) = cmd.output() {
+            cc_out_opt = Some(out);
+            break;
+        }
+    }
+    let cc_out = cc_out_opt.ok_or_else(|| "no C compiler (cc/clang/gcc) found".to_owned())?;
     if !cc_out.status.success() {
         let _ = fs::remove_dir_all(&dir);
         return Err(format!(

@@ -772,12 +772,13 @@ fn run_ephemeral_smoke(exe: &Path, label: &str) -> Result<(), String> {
 fn test_v08_http_kv_server_multicore_tier0_vs_aot_vs_rust() -> Result<(), String> {
     let prog = link_http_kv_server()?;
     let tmp_dir = unique_tmp_dir("ac1")?;
-    let aot_exe = tmp_dir.path().join("rul_http_kv_server");
-    let rs_exe = tmp_dir.path().join("rust_http_kv_server");
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let aot_exe = tmp_dir.path().join(format!("rul_http_kv_server{ext}"));
+    let rs_exe = tmp_dir.path().join(format!("rust_http_kv_server{ext}"));
 
     let aot_rep: AotCompileReport = compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile http_kv_server ELF64: {e}"))?;
-    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+    let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
         65_536
@@ -1264,7 +1265,7 @@ fn test_v08_http_kv_vs_go_and_axum_gate() -> Result<(), String> {
     println!(
         "Rul vs Axum : RPS={rps_vs_axum:.2}x (gate >= 0.85x), p99={p99_vs_axum:.2}x (gate <= 1.50x)"
     );
-    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+    let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
         65_536

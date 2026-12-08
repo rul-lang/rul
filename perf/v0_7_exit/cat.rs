@@ -1,11 +1,24 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::process;
+
+fn os_str_bytes(s: &OsStr) -> Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        Cow::Borrowed(s.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        Cow::Owned(s.to_string_lossy().into_owned().into_bytes())
+    }
+}
 
 fn err_errno(err: &io::Error) -> i32 {
     err.raw_os_error().unwrap_or(5)
@@ -57,15 +70,15 @@ fn main() {
 
     let mut had_err = false;
     for arg in &args {
-        let path_bytes = OsStr::as_bytes(arg);
+        let path_bytes = os_str_bytes(arg);
         match File::open(arg) {
             Ok(mut file) => {
-                if !copy_stream(&mut file, &mut stdout, &mut buf, path_bytes) {
+                if !copy_stream(&mut file, &mut stdout, &mut buf, &path_bytes) {
                     had_err = true;
                 }
             }
             Err(e) => {
-                write_errno_stderr(path_bytes, err_errno(&e));
+                write_errno_stderr(&path_bytes, err_errno(&e));
                 had_err = true;
             }
         }

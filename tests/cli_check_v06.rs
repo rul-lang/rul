@@ -166,20 +166,40 @@ output $v
     assert!(err_stderr.contains("MutationUnderLiveLease"));
 
     // 5. Special characters in file path are properly JSON-escaped via shared `escape_json_string`.
-    let quoted_path = work_dir.join("quote\"file.rls");
-    std::fs::write(&quoted_path, diverge_rls).map_err(|e| e.to_string())?;
-    let quoted_json = Command::new(rul_bin)
-        .arg("check")
-        .arg("--json")
-        .arg(&quoted_path)
-        .output()
-        .map_err(|e| e.to_string())?;
-    assert!(quoted_json.status.success());
-    let quoted_out = String::from_utf8_lossy(&quoted_json.stdout);
-    assert!(
-        quoted_out.contains("quote\\\"file.rls"),
-        "expected escaped quote in JSON file field: {quoted_out}"
-    );
+    #[cfg(unix)]
+    {
+        let quoted_path = work_dir.join("quote\"file.rls");
+        std::fs::write(&quoted_path, diverge_rls).map_err(|e| e.to_string())?;
+        let quoted_json = Command::new(rul_bin)
+            .arg("check")
+            .arg("--json")
+            .arg(&quoted_path)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(quoted_json.status.success());
+        let quoted_out = String::from_utf8_lossy(&quoted_json.stdout);
+        assert!(
+            quoted_out.contains("quote\\\"file.rls"),
+            "expected escaped quote in JSON file field: {quoted_out}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let escaped_path = work_dir.join("escape_file.rls");
+        std::fs::write(&escaped_path, diverge_rls).map_err(|e| e.to_string())?;
+        let escaped_json = Command::new(rul_bin)
+            .arg("check")
+            .arg("--json")
+            .arg(&escaped_path)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(escaped_json.status.success());
+        let escaped_out = String::from_utf8_lossy(&escaped_json.stdout);
+        assert!(
+            escaped_out.contains("\\\\escape_file.rls"),
+            "expected escaped backslash in JSON file field: {escaped_out}"
+        );
+    }
 
     // 6. Argument errors with `--json` emit a JSON error object and exit non-zero.
     let bad_flag_json = Command::new(rul_bin)

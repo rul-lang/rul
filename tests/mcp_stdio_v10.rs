@@ -204,7 +204,11 @@ output $f3
     assert!(linked_diff_resp.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS"));
     assert!(linked_diff_resp.contains("I64=99"));
 
-    let linked_elf = work.join("linked_app.elf");
+    let linked_elf = work.join(if cfg!(windows) {
+        "linked_app.exe"
+    } else {
+        "linked_app.elf"
+    });
     let linked_comp_req = format!(
         r#"{{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rl_path":"{}","output_path":"{}"}}}}}}"#,
         escape_json_string(&linked_rl.display().to_string()),
@@ -226,7 +230,11 @@ output $f3
     assert!(diff_resp.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS"));
     assert!(diff_resp.contains("I64=42"));
 
-    let out_elf = work.join("answer.elf");
+    let out_elf = work.join(if cfg!(windows) {
+        "answer.exe"
+    } else {
+        "answer.elf"
+    });
     let comp_req = format!(
         r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"{}","output_path":"{}"}}}}}}"#,
         escape_json_string(prog_rls),

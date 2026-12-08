@@ -232,20 +232,36 @@ fn compile_and_run_c_host(
     args: &[&str],
 ) -> Result<String, String> {
     let c_path = dir.join(format!("{tag}.c"));
-    let bin_path = dir.join(tag);
+    let bin_path = dir.join(if cfg!(windows) {
+        format!("{tag}.exe")
+    } else {
+        tag.to_owned()
+    });
     fs::write(&c_path, c_src).map_err(|e| format!("write C host {tag}: {e}"))?;
-    let cc_out = Command::new("cc")
-        .arg("-O2")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-Werror")
-        .arg(&c_path)
-        .arg("-o")
-        .arg(&bin_path)
-        .arg("-ldl")
-        .arg("-lpthread")
-        .output()
-        .map_err(|e| format!("invoke cc for {tag}: {e}"))?;
+    let cc_candidates: &[&str] = if cfg!(windows) {
+        &["clang", "gcc", "cc"]
+    } else {
+        &["cc", "clang", "gcc"]
+    };
+    let mut cc_out_opt = None;
+    for &cc in cc_candidates {
+        let mut cmd = Command::new(cc);
+        cmd.arg("-O2")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path);
+        if !cfg!(windows) {
+            cmd.arg("-ldl").arg("-lpthread");
+        }
+        if let Ok(out) = cmd.output() {
+            cc_out_opt = Some(out);
+            break;
+        }
+    }
+    let cc_out = cc_out_opt.ok_or_else(|| format!("no C compiler found for {tag}"))?;
     if !cc_out.status.success() {
         return Err(format!(
             "cc failed for {tag}:\nstdout: {}\nstderr: {}",
@@ -678,6 +694,8 @@ fn build_tls_errno_isolation_program(with_c_export: bool) -> Result<RulProgram, 
     };
     let errno_sym = if cfg!(target_os = "macos") {
         "__error"
+    } else if cfg!(target_os = "windows") {
+        "_errno"
     } else {
         "__errno_location"
     };
@@ -1371,7 +1389,7 @@ output $f1
             let (host_machine, host_reloc, host_exec_base) = match host_target {
                 AotTarget::X86_64Linux => (62u16, 6u64, 0x0040_0000u64),
                 AotTarget::AArch64Linux => (183u16, 1025u64, 0x0040_0000u64),
-                AotTarget::AArch64Macos => (183u16, 0u64, 0u64),
+                AotTarget::AArch64Macos | AotTarget::X86_64Windows => (183u16, 0u64, 0u64),
             };
             let (s_libs, s_syms, s_interp) = parse_elf64_dynamic_imports(
                 &static_elf,
@@ -1397,6 +1415,16 @@ output $f1
                 "v11_static_task_macos",
             )?;
             assert_eq!(info.loaded_dylibs, vec!["/usr/lib/libSystem.B.dylib"]);
+        }
+        AotTarget::X86_64Windows => {
+            crate::aot_windows::validate_pe64_image(&static_elf, false, "v11_static_task_windows")?;
+            let imports = crate::aot_windows::list_pe64_imports(&static_elf)?;
+            assert!(
+                imports
+                    .iter()
+                    .any(|(d, _)| d.eq_ignore_ascii_case("kernel32.dll")),
+                "Windows PE32+ must import kernel32.dll"
+            );
         }
     }
 
@@ -1447,7 +1475,8 @@ output $f1
     assert_eq!(t0_so_tls.status, RUL_ABI_OK);
     assert_eq!(t0_so_tls.bits, 1008);
 
-    let tls_so_path = dir.0.join("libtls_errno.so");
+    let so_ext = host_target.shared_lib_extension();
+    let tls_so_path = dir.0.join(format!("libtls_errno.{so_ext}"));
     compile_shared_lib_elf64_for_target(&tls_so_prog, &tls_so_path, host_target)
         .map_err(|e| format!("compile libtls_errno.so: {e}"))?;
 
@@ -1523,7 +1552,7 @@ output $f1
     let t0_so_sq_val = t0_so_sq.bits as i64;
     assert_eq!(t0_so_sq_val, t0_sq_val);
 
-    let sq_so_path = dir.0.join("libsqlite_sha256.so");
+    let sq_so_path = dir.0.join(format!("libsqlite_sha256.{so_ext}"));
     compile_shared_lib_elf64_for_target(&prog_so, &sq_so_path, host_target)
         .map_err(|e| format!("compile libsqlite_sha256.so: {e}"))?;
 
@@ -1566,7 +1595,7 @@ output $f1
     assert_eq!(t0_unjoined.status, RUL_ABI_OK);
     assert_eq!(t0_unjoined.bits, 42);
 
-    let trap_so_path = dir.0.join("libworker_traps.so");
+    let trap_so_path = dir.0.join(format!("libworker_traps.{so_ext}"));
     compile_shared_lib_elf64_for_target(&trap_so_prog, &trap_so_path, host_target)
         .map_err(|e| format!("compile libworker_traps.so: {e}"))?;
     let trap_hdr_path = dir.0.join("worker_traps.h");
@@ -1575,7 +1604,17 @@ output $f1
     fs::write(&trap_hdr_path, hdr_text).map_err(|e| format!("write header: {e}"))?;
 
     let c_host = r#"
+#ifdef _WIN32
+#include <windows.h>
+#define dlopen(p, f) ((void *)LoadLibraryA(p))
+#define dlsym(h, s) ((void *)GetProcAddress((HMODULE)(h), (s)))
+#define dlclose(h) FreeLibrary((HMODULE)(h))
+#define dlerror() "LoadLibraryA/GetProcAddress failed"
+#define usleep(us) Sleep(((us) + 999) / 1000)
+#else
 #include <dlfcn.h>
+#include <unistd.h>
+#endif
 #include <inttypes.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -1585,7 +1624,6 @@ output $f1
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 typedef struct rul_abi_result_t {
     int32_t  status;
@@ -1597,7 +1635,11 @@ typedef rul_abi_result_t (*fn0_t)(void);
 typedef rul_abi_result_t (*fn1_i64_t)(int64_t);
 
 static int count_proc_maps_lines(void) {
-#ifdef __APPLE__
+#ifdef _WIN32
+    DWORD hcnt = 0;
+    if (!GetProcessHandleCount(GetCurrentProcess(), &hcnt)) return 1;
+    return (int)hcnt;
+#elif defined(__APPLE__)
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
     int count = 0;
@@ -1634,7 +1676,9 @@ static int count_proc_maps_lines(void) {
 }
 
 static int read_proc_threads(void) {
-#ifdef __APPLE__
+#ifdef _WIN32
+    return 1;
+#elif defined(__APPLE__)
     thread_act_array_t list = NULL;
     mach_msg_type_number_t count = 0;
     if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) return -1;
@@ -1929,12 +1973,21 @@ output $f3
     assert_eq!(t0_res.status, RUL_ABI_OK);
     assert_eq!(t0_res.bits, 42);
 
-    let aba_so_path = dir.0.join("libepilogue_aba.so");
+    let aba_ext = host_target.shared_lib_extension();
+    let aba_so_path = dir.0.join(format!("libepilogue_aba.{aba_ext}"));
     compile_shared_lib_elf64_for_target(&aba_prog, &aba_so_path, host_target)
-        .map_err(|e| format!("compile libepilogue_aba.so: {e}"))?;
+        .map_err(|e| format!("compile libepilogue_aba: {e}"))?;
 
     let c_host = r#"
+#ifdef _WIN32
+#include <windows.h>
+#define dlopen(p, f) ((void *)LoadLibraryA(p))
+#define dlsym(h, s) ((void *)GetProcAddress((HMODULE)(h), (s)))
+#define dlclose(h) FreeLibrary((HMODULE)(h))
+#define dlerror() "LoadLibraryA/GetProcAddress failed"
+#else
 #include <dlfcn.h>
+#endif
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>

@@ -6,11 +6,12 @@
 //! - AC-6: Host-independent stack budget (`MAX_STACK_UNITS = 1 << 20`) verified under `ulimit -s 64`.
 
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::process::Command;
 
-use crate::aot::{
-    compile_rl_to_executable, run_compiled_structured_executable, AotError, AOT_EXIT_STACK_OVERFLOW,
-};
+#[cfg(unix)]
+use crate::aot::AOT_EXIT_STACK_OVERFLOW;
+use crate::aot::{compile_rl_to_executable, run_compiled_structured_executable, AotError};
 use crate::bytecode::{
     func_frame_units, ElemType, NodeFrame, Opcode, ProofEntry, RulProgram, ScheduleHint, TokenOp,
     TypeLane, CALL_ARG_SENTINEL, CAP_DIVERGE, CAP_NONE, MAX_CALL_DEPTH, MAX_FUNC_NODES,
@@ -2778,25 +2779,28 @@ fn test_tc_core3_stack_budget_is_host_independent() -> Result<(), String> {
     );
     assert_eq!(default_val, ok_n);
 
-    let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
-    let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
-    let limited_ok = Command::new("bash")
-        .arg("-c")
-        .arg(&ulimit_cmd)
-        .arg("_")
-        .arg(&exe_ok)
-        .output()
-        .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
+    #[cfg(unix)]
+    {
+        let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
+        let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
+        let limited_ok = Command::new("bash")
+            .arg("-c")
+            .arg(&ulimit_cmd)
+            .arg("_")
+            .arg(&exe_ok)
+            .output()
+            .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
+        assert!(
+            limited_ok.status.success(),
+            "under ulimit -s {ulimit_s_kb}, within-budget binary must exit 0, got {:?}",
+            limited_ok.status
+        );
+        assert_eq!(
+            limited_ok.stdout, default_out,
+            "output under ulimit -s {ulimit_s_kb} must match default"
+        );
+    }
     let _ = std::fs::remove_file(&exe_ok);
-    assert!(
-        limited_ok.status.success(),
-        "under ulimit -s {ulimit_s_kb}, within-budget binary must exit 0, got {:?}",
-        limited_ok.status
-    );
-    assert_eq!(
-        limited_ok.stdout, default_out,
-        "output under ulimit -s {ulimit_s_kb} must match default"
-    );
 
     // 2. Exceeding budget by 1 frame: Tier 0 CallDepthExceeded == AOT exit 75 (both default and `ulimit -s 64`)
     let (over_prog, _, _) = build_big_rec(over_n)?;
@@ -2817,24 +2821,29 @@ fn test_tc_core3_stack_budget_is_host_independent() -> Result<(), String> {
         "AOT default stack expected StackOverflow (75), got {aot_over:?}"
     );
 
-    let limited_over = Command::new("bash")
-        .arg("-c")
-        .arg(&ulimit_cmd)
-        .arg("_")
-        .arg(&exe_over)
-        .output()
-        .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
+    #[cfg(unix)]
+    {
+        let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
+        let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
+        let limited_over = Command::new("bash")
+            .arg("-c")
+            .arg(&ulimit_cmd)
+            .arg("_")
+            .arg(&exe_over)
+            .output()
+            .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
+        assert_eq!(
+            limited_over.status.code(),
+            Some(AOT_EXIT_STACK_OVERFLOW),
+            "under ulimit -s {ulimit_s_kb}, over-budget binary must fail closed with exit 75 (not SIGSEGV), got {:?}",
+            limited_over.status
+        );
+        assert!(
+            limited_over.stdout.is_empty(),
+            "over-budget binary must emit zero stdout bytes"
+        );
+    }
     let _ = std::fs::remove_file(&exe_over);
-    assert_eq!(
-        limited_over.status.code(),
-        Some(AOT_EXIT_STACK_OVERFLOW),
-        "under ulimit -s {ulimit_s_kb}, over-budget binary must fail closed with exit 75 (not SIGSEGV), got {:?}",
-        limited_over.status
-    );
-    assert!(
-        limited_over.stdout.is_empty(),
-        "over-budget binary must emit zero stdout bytes"
-    );
 
     Ok(())
 }

@@ -132,11 +132,15 @@ fn test_v08_cli_link_build_and_run_http_kv_server() -> Result<(), String> {
         "rul build failed: {}",
         String::from_utf8_lossy(&build_out.stderr)
     );
-    let built_elf = dir.join("build/http_kv");
+    let built_elf = dir.join(if cfg!(windows) {
+        "build/http_kv.exe"
+    } else {
+        "build/http_kv"
+    });
     let elf_size = fs::metadata(&built_elf)
         .map_err(|e| format!("stat {}: {e}", built_elf.display()))?
         .len();
-    let max_bin_bytes: u64 = if cfg!(target_os = "macos") {
+    let max_bin_bytes: u64 = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
         65_536

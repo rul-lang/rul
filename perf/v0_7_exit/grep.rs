@@ -1,11 +1,24 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::process;
+
+fn os_str_bytes(s: &OsStr) -> Cow<'_, [u8]> {
+    #[cfg(unix)]
+    {
+        Cow::Borrowed(s.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        Cow::Owned(s.to_string_lossy().into_owned().into_bytes())
+    }
+}
 
 fn err_errno(err: &io::Error) -> i32 {
     err.raw_os_error().unwrap_or(5)
@@ -176,7 +189,7 @@ fn main() {
         process::exit(2);
     }
 
-    let pat = OsStr::as_bytes(&args[0]).to_vec();
+    let pat = os_str_bytes(&args[0]).into_owned();
     let pat_has_nl = pat.contains(&b'\n');
     let files = &args[1..];
     let show_prefix = files.len() >= 2;
@@ -204,8 +217,8 @@ fn main() {
         );
     } else {
         for arg in files {
-            let path_bytes = OsStr::as_bytes(arg);
-            let prefix = if show_prefix { Some(path_bytes) } else { None };
+            let path_bytes = os_str_bytes(arg);
+            let prefix = if show_prefix { Some(path_bytes.as_ref()) } else { None };
             match File::open(arg) {
                 Ok(mut file) => {
                     search_reader(
@@ -215,14 +228,14 @@ fn main() {
                         &pat,
                         pat_has_nl,
                         prefix,
-                        path_bytes,
+                        &path_bytes,
                         &mut stdout,
                         &mut any_match,
                         &mut had_err,
                     );
                 }
                 Err(e) => {
-                    write_errno_stderr(&mut stdout, path_bytes, err_errno(&e));
+                    write_errno_stderr(&mut stdout, &path_bytes, err_errno(&e));
                     had_err = true;
                 }
             }

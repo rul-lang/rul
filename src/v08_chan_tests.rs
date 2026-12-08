@@ -981,11 +981,13 @@ output $sum
     assert_eq!(host_report.target, crate::aot::AotTarget::host());
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let has_exit_group = elf_bytes.starts_with(&0xFEED_FACF_u32.to_le_bytes());
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    let has_exit_group = elf_bytes.starts_with(b"MZ");
     #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
     let has_exit_group = elf_bytes
         .windows(8)
         .any(|w| w == [0xC8, 0x0B, 0x80, 0xD2, 0x01, 0x00, 0x00, 0xD4]);
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(not(target_os = "windows"), not(target_arch = "aarch64")))]
     let has_exit_group = elf_bytes
         .windows(7)
         .any(|w| w == [0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05]);

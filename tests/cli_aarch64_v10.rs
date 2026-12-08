@@ -128,6 +128,36 @@ output $s
         assert_eq!(macos_bytes.get(12..16), Some(&2u32.to_le_bytes()[..]));
     }
 
+    // 3c. `--target x86_64-windows` and `--target=win64` -> PE32+ `.exe` (`build/sample.exe`).
+    let expected_win_exe = work.join("build").join("sample.exe");
+    for flag_args in [
+        vec!["build", "--target", "x86_64-windows", "sample.rls"],
+        vec!["build", "--target=win64", "sample.rls"],
+    ] {
+        let out_win = Command::new(bin)
+            .current_dir(&work)
+            .args(&flag_args)
+            .output()
+            .map_err(|e| format!("run rul {flag_args:?}: {e}"))?;
+        assert!(
+            out_win.status.success(),
+            "rul {flag_args:?} failed: {}",
+            String::from_utf8_lossy(&out_win.stderr)
+        );
+        let stdout_win = String::from_utf8_lossy(&out_win.stdout);
+        assert!(
+            stdout_win.contains("PE32+ x86_64-windows"),
+            "unexpected stdout for {flag_args:?}: {stdout_win}"
+        );
+        let win_bytes = fs::read(&expected_win_exe).map_err(|e| format!("read PE32+ exe: {e}"))?;
+        assert_eq!(win_bytes.get(0..2), Some(&b"MZ"[..]));
+        assert_eq!(win_bytes.get(0x80..0x84), Some(&b"PE\0\0"[..]));
+        assert_eq!(
+            win_bytes.get(0x84..0x86),
+            Some(&0x8664_u16.to_le_bytes()[..])
+        );
+    }
+
     // 4. Default (no `--target`) matches host architecture/OS.
     let out_host = Command::new(bin)
         .current_dir(&work)
@@ -141,6 +171,14 @@ output $s
             host_bytes.get(0..4),
             Some(&0xFEED_FACF_u32.to_le_bytes()[..]),
             "expected Mach-O 64 magic on macOS ARM64"
+        );
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        let host_bytes =
+            fs::read(&expected_win_exe).map_err(|e| format!("read host PE32+: {e}"))?;
+        assert_eq!(
+            host_bytes.get(0..2),
+            Some(&b"MZ"[..]),
+            "expected PE32+ MZ header on Windows x64"
         );
     } else {
         let expected_host_machine = if cfg!(target_arch = "aarch64") {
@@ -168,6 +206,7 @@ output $s
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn test_install_sh_clean_extraction_and_sha256_verification() -> Result<(), String> {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

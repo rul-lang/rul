@@ -19,9 +19,11 @@
 #![deny(clippy::unimplemented)]
 #![deny(clippy::indexing_slicing)]
 
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -87,8 +89,8 @@ COMMANDS:
                           Run the single-pass O(N) static verifier (defaults to src/main.rls)
     link [--json] <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
                           Verify and link modular .rl/.rls files into a single verified .rl executable
-    build [--target x86_64|aarch64|aarch64-macos] [file]
-                        Pack .rls -> build/*.rl and compile standalone Linux ELF64 binary (defaults to host CPU)
+    build [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [file]
+                        Pack .rls -> build/*.rl and compile standalone native binary (defaults to host OS/CPU)
     run [--tier0 | --diff-ro] [file] [-- <args...>]
                         Verify and execute (.rl/.rls); defaults to dual Tier 0 == AOT for pure compute or single native AOT for OS I/O
     autotune [file]     Autotune hardware ScheduleHint (AutoL1Tile, SimdStream, MultiCore)
@@ -769,7 +771,7 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
         };
         if arg == "--target" {
             let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
-                "missing value after `--target` (expected `x86_64`, `aarch64`, or `aarch64-macos`)"
+                "missing value after `--target` (expected `x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`)"
                     .to_owned()
             })?;
             target = AotTarget::parse(val)?;
@@ -805,14 +807,14 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
             i += 1;
         } else if arg.starts_with('-') {
             return Err(format!(
-                "unknown flag `{arg}` for `rul build` (supported: `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64|aarch64-macos`)"
+                "unknown flag `{arg}` for `rul build` (supported: `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64|aarch64-macos|x86_64-windows`)"
             ));
         } else if file_arg.is_none() {
             file_arg = Some(arg);
             i += 1;
         } else {
             return Err(format!(
-                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--shared] [--header <path.h>] [-o <out>] [--target x86_64|aarch64|aarch64-macos] [file]`)"
+                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--shared] [--header <path.h>] [-o <out>] [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [file]`)"
             ));
         }
     }
@@ -876,8 +878,9 @@ fn build_shared_library_for_target(
             .to_str()
             .ok_or_else(|| "invalid UTF-8 output path".to_owned())?;
         let _ = save_rl_file(rl_str, &prog).map_err(|e| e.to_string())?;
+        let prefix = target.shared_lib_prefix();
         let ext = target.shared_lib_extension();
-        (rl_path, build_dir.join(format!("lib{stem}.{ext}")))
+        (rl_path, build_dir.join(format!("{prefix}{stem}.{ext}")))
     };
 
     let aot_rep =
@@ -900,7 +903,9 @@ fn build_shared_library_for_target(
 
     let total_us = t0.elapsed().as_secs_f64() * 1e6;
     let export_count = prog.decode_export_meta().map_or(0, |m| m.exports.len());
-    let fmt_label = if aot_rep.target.is_macho() {
+    let fmt_label = if aot_rep.target.is_pe() {
+        "PE32+ DLL"
+    } else if aot_rep.target.is_macho() {
         "Mach-O 64 MH_DYLIB"
     } else {
         "ELF64 ET_DYN"
@@ -959,12 +964,19 @@ fn build_program_for_target_with_out(
             .to_str()
             .ok_or_else(|| "invalid UTF-8 output path".to_owned())?;
         let n = save_rl_file(rl_str, &prog).map_err(|e| e.to_string())?;
-        (rl_path, build_dir.join(stem), n)
+        let exe_name = if target.is_pe() {
+            format!("{stem}.exe")
+        } else {
+            stem.to_owned()
+        };
+        (rl_path, build_dir.join(exe_name), n)
     };
     let aot_rep =
         compile_rl_to_executable_for_target(&prog, &exe_out, target).map_err(|e| e.to_string())?;
     let total_us = t0.elapsed().as_secs_f64() * 1e6;
-    let fmt_label = if aot_rep.target.is_macho() {
+    let fmt_label = if aot_rep.target.is_pe() {
+        "PE32+"
+    } else if aot_rep.target.is_macho() {
         "Mach-O 64"
     } else {
         "ELF64"
@@ -1209,7 +1221,10 @@ fn spawn_native_streaming(exe_path: &Path, user_args: &[Vec<u8>]) -> Result<Exit
     let status = loop {
         let mut cmd = Command::new(exe_path);
         for arg in user_args {
+            #[cfg(unix)]
             cmd.arg(OsStr::from_bytes(arg));
+            #[cfg(not(unix))]
+            cmd.arg(String::from_utf8_lossy(arg).as_ref());
         }
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())

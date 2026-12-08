@@ -6,11 +6,11 @@
 //!    `.rls` symbolic text, Section 5b (`RLMK`) linker metadata, and Section 5c (`RLFF`) FFI tables
 //!    and drives `RulProgram::from_rl_bytes`, `assemble_rls`, `verify_module`, `verify_program`,
 //!    `link_modules`, structured diagnostics (`diagnose_*` + `.to_json()`), and cross-target
-//!    `compile_to_elf64_bytes_for_target` (`X86_64Linux`, `AArch64Linux`, & `AArch64Macos`).
+//!    `compile_to_elf64_bytes_for_target` (`X86_64Linux`, `AArch64Linux`, `AArch64Macos`, & `X86_64Windows`).
 //! 2. **Grammar-Guided Differential Fuzzing** ([`run_differential_fuzz`]): synthesizes valid
 //!    Columnar SIMD DAGs (`Tier 0 == Tier 1 == Tier 2 == host AOT`) and Structured /
 //!    Region / Function / Branch / Loop / Channel programs (`Tier 0 == host AOT`), compiling
-//!    `X86_64Linux` ELF64, `AArch64Linux` ELF64, and `AArch64Macos` Mach-O 64 outputs and sampling
+//!    `X86_64Linux` ELF64, `AArch64Linux` ELF64, `AArch64Macos` Mach-O 64, and `X86_64Windows` PE32+ outputs and sampling
 //!    `llvm-objdump --arch=aarch64 -d` disassembly when available on the host.
 
 use std::fmt::Write as _;
@@ -1006,7 +1006,7 @@ fn exercise_program_pipeline(
         Ok(_) => {
             report.verified_ok += 1;
             mix_digest(&mut report.digest, 0x21);
-            // Whenever verify_program succeeds, compile to ALL 3 targets (`X86_64Linux`, `AArch64Linux`, `AArch64Macos`)!
+            // Whenever verify_program succeeds, compile to ALL 4 targets (`X86_64Linux`, `AArch64Linux`, `AArch64Macos`, `X86_64Windows`)!
             if let Ok((elf_x64, _)) =
                 compile_to_elf64_bytes_for_target(prog, AotTarget::X86_64Linux)
             {
@@ -1023,6 +1023,11 @@ fn exercise_program_pipeline(
                 compile_to_elf64_bytes_for_target(prog, AotTarget::AArch64Macos)
             {
                 mix_digest(&mut report.digest, macho_arm64.len() as u64);
+            }
+            if let Ok((pe_x64, _)) =
+                compile_to_elf64_bytes_for_target(prog, AotTarget::X86_64Windows)
+            {
+                mix_digest(&mut report.digest, pe_x64.len() as u64);
             }
         }
         Err(diag) => {
@@ -2117,7 +2122,7 @@ pub fn run_differential_fuzz(
             }
         }
 
-        // Cross-target compilation on ALL 3 targets (X86_64Linux, AArch64Linux, AArch64Macos)
+        // Cross-target compilation on ALL 4 targets (X86_64Linux, AArch64Linux, AArch64Macos, X86_64Windows)
         let (elf_x64, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Linux)
             .map_err(|e| format!("columnar case {case_idx} x86_64 AOT compile failed: {e}"))?;
         validate_elf64_image(
@@ -2144,6 +2149,12 @@ pub fn run_differential_fuzz(
             &format!("col_{case_idx}_macos"),
         )?;
 
+        let (pe_x64, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Windows)
+            .map_err(|e| {
+                format!("columnar case {case_idx} x86_64-windows AOT compile failed: {e}")
+            })?;
+        crate::aot_windows::validate_pe64_image(&pe_x64, false, &format!("col_{case_idx}_win64"))?;
+
         if config.check_aarch64_objdump && (case_idx % 25 == 0) && has_llvm_objdump() {
             disassemble_aarch64_elf(&elf_a64, &format!("col_{case_idx}_a64"))?;
             report.aarch64_disassembled += 1;
@@ -2164,7 +2175,8 @@ pub fn run_differential_fuzz(
             return Err(format!("columnar case {case_idx}: expected scalar output"));
         };
 
-        let exe_path = next_tmp_path("col", "");
+        let exe_ext = if host_target.is_pe() { ".exe" } else { "" };
+        let exe_path = next_tmp_path("col", exe_ext);
         let data_path = next_tmp_path("col", ".bin");
         compile_rl_to_executable_for_target(&prog, &exe_path, host_target)
             .map_err(|e| format!("columnar case {case_idx} host AOT write failed: {e}"))?;
@@ -2208,7 +2220,7 @@ pub fn run_differential_fuzz(
             return Err(format!("structured case {case_idx} .rl roundtrip mismatch"));
         }
 
-        // Cross-target compilation on ALL 3 targets (X86_64Linux, AArch64Linux, AArch64Macos)
+        // Cross-target compilation on ALL 4 targets (X86_64Linux, AArch64Linux, AArch64Macos, X86_64Windows)
         let (elf_x64, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Linux)
             .map_err(|e| format!("structured case {case_idx} x86_64 AOT compile failed: {e}"))?;
         validate_elf64_image(
@@ -2235,6 +2247,16 @@ pub fn run_differential_fuzz(
             &format!("struct_{case_idx}_macos"),
         )?;
 
+        let (pe_x64, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Windows)
+            .map_err(|e| {
+                format!("structured case {case_idx} x86_64-windows AOT compile failed: {e}")
+            })?;
+        crate::aot_windows::validate_pe64_image(
+            &pe_x64,
+            false,
+            &format!("struct_{case_idx}_win64"),
+        )?;
+
         if config.check_aarch64_objdump && (case_idx % 25 == 0) && has_llvm_objdump() {
             disassemble_aarch64_elf(&elf_a64, &format!("struct_{case_idx}_a64"))?;
             report.aarch64_disassembled += 1;
@@ -2251,7 +2273,8 @@ pub fn run_differential_fuzz(
         };
         let t0_bits = ts.bits;
 
-        let exe_path = next_tmp_path("struct", "");
+        let exe_ext = if host_target.is_pe() { ".exe" } else { "" };
+        let exe_path = next_tmp_path("struct", exe_ext);
         compile_rl_to_executable_for_target(&prog, &exe_path, host_target)
             .map_err(|e| format!("structured case {case_idx} host AOT write failed: {e}"))?;
         let aot_res = run_compiled_structured_executable(&exe_path, &[]);
