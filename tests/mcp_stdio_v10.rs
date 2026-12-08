@@ -79,6 +79,7 @@ fn test_rul_mcp_stdio_cold_start_end_to_end_in_empty_dir() -> Result<(), String>
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
     )?;
     assert!(init_resp.contains(r#""name":"rul-mcp""#));
+    assert!(init_resp.contains(concat!(r#""version":""#, env!("CARGO_PKG_VERSION"), r#"""#)));
     assert!(init_resp.contains(r#""instructions":"#));
     assert!(init_resp.contains(r#""resources":"#));
     assert!(init_resp.contains(r#""prompts":"#));

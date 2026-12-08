@@ -372,6 +372,10 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     let res = init.field("result")?;
     assert_eq!(res.field("protocolVersion")?.as_str()?, "2024-11-05");
     assert_eq!(res.field("serverInfo")?.field("name")?.as_str()?, "rul-mcp");
+    assert_eq!(
+        res.field("serverInfo")?.field("version")?.as_str()?,
+        env!("CARGO_PKG_VERSION")
+    );
     let caps = res.field("capabilities")?;
     assert!(!caps.field("tools")?.field("listChanged")?.as_bool()?);
     assert!(!caps.field("resources")?.field("subscribe")?.as_bool()?);

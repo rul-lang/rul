@@ -280,3 +280,33 @@ fn test_mcp_v11_shared_link_and_compile_end_to_end() -> Result<(), String> {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn test_cli_v11_toolchain_version_binaries_match_crate_version() -> Result<(), String> {
+    let expected = env!("CARGO_PKG_VERSION");
+    assert_eq!(expected, "1.1.0");
+
+    for (label, bin) in [
+        ("rul", env!("CARGO_BIN_EXE_rul")),
+        ("rul-bench", env!("CARGO_BIN_EXE_rul-bench")),
+    ] {
+        let out = Command::new(bin)
+            .arg("--version")
+            .output()
+            .map_err(|e| format!("run {label} --version: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{label} --version failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(expected),
+            "{label} --version output '{stdout}' missing expected version '{expected}'"
+        );
+    }
+
+    Ok(())
+}

@@ -494,6 +494,13 @@ fn handle_cli(args: &[String]) -> Result<bool, String> {
     let Some(cmd) = args.get(1).map(String::as_str) else {
         return Ok(false);
     };
+    if matches!(cmd, "version" | "--version" | "-V") {
+        println!(
+            "rul-bench {} (128-bit schedule- and proof-carrying binary benchmark & fuzzing suite)",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(true);
+    }
     if cmd == "--fuzz" {
         handle_fuzz_cli(args)?;
         return Ok(true);
