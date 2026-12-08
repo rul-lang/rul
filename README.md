@@ -246,6 +246,12 @@ cargo test
 
 ---
 
+## Infrastructure & Open-Source Support
+
+Multi-architecture (`AArch64` AWS Graviton & `x86_64`) differential verification, continuous benchmarking, and formal verification infrastructure for Rul are supported by promotional credits from the **[AWS Open Source Credits Program](https://aws.amazon.com/opensource/)**.
+
+---
+
 ## License, Citation & Trademark
 
 - **License**: Dual-licensed under either the **[MIT License](./LICENSE-MIT)** or the **[Apache License, Version 2.0](./LICENSE-APACHE)** at your option.
