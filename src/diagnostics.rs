@@ -1863,12 +1863,15 @@ fn diagnose_verify_with_ctx(
             }
             (
                 "RUL-E064",
-                Some(format!("TaskSpawn worker func #{fid} with zero direct or transitive FfiCall")),
-                Some(format!("func #{fid} executes FfiCall")),
+                Some(format!(
+                    "TaskSpawn worker func #{fid} reaching only worker_safe=true FfiCall imports"
+                )),
+                Some(format!("func #{fid} reaches a main-thread-only FfiCall")),
                 format!(
-                    "Worker function #{fid} spawned via `TaskSpawn` may not directly or transitively execute `FfiCall` (v0.9 thread-safety boundary). Perform the FFI call on the main task or send data over a channel."
+                    "Worker function #{fid} spawned via `TaskSpawn` may not directly or transitively execute a main-thread-only `FfiCall`. Either mark the audited thread-safe foreign function `worker_safe=true` on its `ffi` directive (Section 5c `RLFF` v2), or execute the call on the main task over a channel."
                 ),
-                "node $res = FfiCall i64x1 a=0 b=$arg0 c=none d=none".to_owned(),
+                "ffi 0 lib=\"libsqlite3.so.0\" sym=\"sqlite3_step\" params=i64 ret=i64 worker_safe=true"
+                    .to_owned(),
             )
         }
         VerifyErrorKind::InvalidExportMetadata { reason } => (

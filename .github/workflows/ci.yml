@@ -49,7 +49,7 @@ jobs:
   verify-kani:
     name: Kani Bounded Model Checking (O(N) Verifier & Deserializer Proofs)
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:

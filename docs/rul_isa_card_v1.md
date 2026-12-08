@@ -33,7 +33,7 @@ Place all header directives before the first `node` line.
 - `br_table <id> default=<depth> targets=<d0>,<d1>,...` — Dense switch target table (`id` dense `0..B-1`). Appends a `BrTableSpec` proof entry automatically.
 - `call_table <id> funcs=<f0>,<f1>,...` — Typed indirect call table (`id` dense `0..T-1`); all listed `func_id`s must share identical `FuncSig` and `FuncRegionEffect`. Appends a `CallTable` proof entry automatically.
 - `chan <slot> cap=<C> kind=i64` or `chan <slot> cap=<C> kind=region:<u8|i64|f64|mask> max=<M>` — Bounded MPMC channel (`slot` in `0..63`, `C` in `1..=65536`). Appends a `ChanDecl` proof entry automatically.
-- `ffi <id> lib="<soname>" sym="<c_name>" params=<p0,p1,...|none> ret=<i64|f64|void>` — Section 5c (`RLFF` v1) C ABI import (`id` dense `0..F-1`, `0..=6` params; kinds: `i64`, `f64`, `ptr_ro`, `ptr_nul`, `ptr_mut`; requires `cap FFI`).
+- `ffi <id> lib="<soname>" sym="<c_name>" params=<p0,p1,...|none> ret=<i64|f64|void> [worker_safe=true|false]` — Section 5c (`RLFF` v1 / v2) C ABI import (`id` dense `0..F-1`, `0..=6` params; kinds: `i64`, `f64`, `ptr_ro`, `ptr_nul`, `ptr_mut`; requires `cap FFI`; setting `worker_safe=true` emits `RLFF` v2 + `.rl` `minor = 1` and permits `TaskSpawn` workers to call this import under `pthread` TLS).
 
 ### 1.3 All 13 Frozen `ProofRuleKind`s & Proof Numbering Rules
 
@@ -195,7 +195,7 @@ All kernel FDs `>= 3` are isolated inside a program-owned 1,024-entry atomic Vir
 - `ChanBindEventfd` (`0x8C`): `ChanBindEventfd i64x1 a=<chan_slot> b=$evfd` (requires `cap TASK|NET`; binds `SysEventfd` VFD so `ChanSend`/`ChanTrySend`/`ChanClose` wakes `SysEpollWait`; `-1` unbinds).
 
 ### 6.2 Share-Nothing `1:1` Worker Tasks (`cap TASK|DIVERGE`)
-Worker `Func`s MUST have `func_region_effect` touching NO `Input`/`Output` regions, NO `pre=leased`, and NO `pre=owned` on `min_len > 0` regions (use `slot=none` for pure workers).
+Worker `Func`s MUST have `func_region_effect` touching NO `Input`/`Output` regions, NO `pre=leased`, and NO `pre=owned` on `min_len > 0` regions (use `slot=none` for pure workers). Workers may call `FfiBuf` and `FfiCall` ONLY for `RLFF` v2 imports explicitly marked `worker_safe=true` (`RUL-E064` otherwise); when `cap FFI` or `ET_DYN` shared-library mode is active, `TaskSpawn`/`TaskJoin` lower to `pthread_create`/`pthread_join` with genuine per-worker `libc` TLS.
 - `TaskSpawn` (`0x8D`): `TaskSpawn i64x1 a=<worker_fid> b=<$arg0|none> c=<$arg1|none>` (precede with `CallArg` for 3–4 args; returns generation-tagged handle `i64` or `-11`).
 - `TaskJoin` (`0x8E`): `TaskJoin i64x1 a=$handle b=0` — Joins worker, reclaims stack, returns worker `i64` result (`0` for `void`).
 - `TaskSelf` (`0x8F`): `TaskSelf i64x1 a=0 b=0` (`cap TASK`; `0` on main thread, `> 0` on worker).

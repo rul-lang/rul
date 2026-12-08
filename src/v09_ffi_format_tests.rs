@@ -29,6 +29,7 @@ fn make_import(
         arity: u8::try_from(params_slice.len()).unwrap_or(0),
         params,
         ret,
+        import_flags: 0,
     }
 }
 
