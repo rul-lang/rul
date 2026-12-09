@@ -2726,6 +2726,312 @@ fn v12_windows_cli_mcp_and_fuzz() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Tier 0 multicore SO_REUSEPORT keep-alive + RegionGrow + pipelining regression test"
+)]
+fn v12_tier0_http_kv_server_multicore_keepalive_and_region_grow() -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use crate::engine::{execute_tier0_with_io, Tier0IoEnv, Tier0IoReport};
+
+    fn build_req(method: &str, path: &str, body: &[u8], keep_alive: bool) -> Vec<u8> {
+        let conn = if keep_alive { "keep-alive" } else { "close" };
+        let mut out = Vec::with_capacity(128 + body.len());
+        let _ = write!(
+            out,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: {conn}\r\n"
+        );
+        if !body.is_empty() || method == "PUT" {
+            let _ = write!(out, "Content-Length: {}\r\n", body.len());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn read_resp(stream: &mut TcpStream, stash: &mut Vec<u8>) -> Result<Vec<u8>, String> {
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = stash.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = loop {
+                match stream.read(&mut tmp) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            }
+            .map_err(|e| format!("read http headers: {e}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "unexpected EOF reading HTTP headers (buffered={} B)",
+                    stash.len()
+                ));
+            }
+            if let Some(slice) = tmp.get(..n) {
+                stash.extend_from_slice(slice);
+            }
+        };
+
+        let header_bytes = stash
+            .get(..header_end)
+            .ok_or_else(|| "header_end out of range".to_owned())?;
+        let mut content_len = 0usize;
+        for line in String::from_utf8_lossy(header_bytes).split("\r\n").skip(1) {
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = val
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid Content-Length {:?}: {e}", val))?;
+                    break;
+                }
+            }
+        }
+        let total_needed = header_end + content_len;
+        while stash.len() < total_needed {
+            let n = loop {
+                match stream.read(&mut tmp) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            }
+            .map_err(|e| format!("read http body: {e}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "unexpected EOF reading HTTP body ({}/{} B)",
+                    stash.len(),
+                    total_needed
+                ));
+            }
+            if let Some(slice) = tmp.get(..n) {
+                stash.extend_from_slice(slice);
+            }
+        }
+        let rest = stash.split_off(total_needed);
+        Ok(std::mem::replace(stash, rest))
+    }
+
+    fn send_req(
+        stream: &mut TcpStream,
+        stash: &mut Vec<u8>,
+        req: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        stream
+            .write_all(req)
+            .map_err(|e| format!("write request: {e}"))?;
+        read_resp(stream, stash)
+    }
+
+    fn connect_ka(port: u16) -> Result<TcpStream, String> {
+        let s = TcpStream::connect(("127.0.0.1", port))
+            .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
+        let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+        Ok(s)
+    }
+
+    let listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind ephemeral port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?
+        .port();
+    drop(listener);
+
+    let prog = link_http_kv_server()?;
+    let t0_handle = thread::spawn(move || -> Result<Tier0IoReport, String> {
+        let args = vec![port.to_string().into_bytes(), b"4".to_vec()];
+        let env = Tier0IoEnv {
+            args: &args,
+            stdin: &[],
+            cwd: None,
+        };
+        execute_tier0_with_io(&prog, &[], &env).map_err(|e| format!("Tier 0 exec error: {e}"))
+    });
+
+    // Wait for server readiness on 127.0.0.1:<port>.
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_nodelay(true);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s
+                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            if buf.starts_with(b"HTTP/1.1 200 OK\r\n") {
+                break;
+            }
+        }
+        if Instant::now() >= ready_deadline {
+            return Err(format!(
+                "timed out waiting for Tier 0 HTTP KV server readiness on 127.0.0.1:{port}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // 1. Open 20 simultaneous persistent keep-alive connections (> 16 initial capacity -> RegionGrow).
+    const NUM_CONNS: usize = 20;
+    const NUM_KEYS: usize = 24;
+    let mut conns: Vec<(TcpStream, Vec<u8>)> = Vec::with_capacity(NUM_CONNS);
+    for cid in 0..NUM_CONNS {
+        let s = connect_ka(port).map_err(|e| format!("open keep-alive conn {cid}: {e}"))?;
+        conns.push((s, Vec::new()));
+    }
+
+    // Verify GET /health across all 20 simultaneous persistent connections.
+    for (cid, (s, st)) in conns.iter_mut().enumerate() {
+        let r = send_req(s, st, &build_req("GET", "/health", b"", true))
+            .map_err(|e| format!("conn {cid} GET /health: {e}"))?;
+        assert!(
+            r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(b"\r\n\r\nok"),
+            "conn {cid} unexpected /health response: {:?}",
+            String::from_utf8_lossy(&r)
+        );
+    }
+
+    // 2. Cross-worker PUT / GET / overwrite PUT / GET / DELETE / 404 rounds across all 20 connections.
+    for k in 0..NUM_KEYS {
+        let path = format!("/kv/t0_grow_{k:02}");
+        let v1 = format!("v1-payload-{k:02}-across-20-conns");
+        let c_put = k % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_put) {
+            let r = send_req(s, st, &build_req("PUT", &path, v1.as_bytes(), true))
+                .map_err(|e| format!("PUT {path} on conn {c_put}: {e}"))?;
+            assert!(r.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        }
+        let c_get = (k + 7) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_get) {
+            let r = send_req(s, st, &build_req("GET", &path, b"", true))
+                .map_err(|e| format!("GET {path} on conn {c_get}: {e}"))?;
+            assert!(
+                r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(v1.as_bytes()),
+                "cross-worker GET {path} mismatch: {:?}",
+                String::from_utf8_lossy(&r)
+            );
+        }
+    }
+
+    for k in 0..NUM_KEYS {
+        let path = format!("/kv/t0_grow_{k:02}");
+        let v2 = format!("v2-updated-{k:02}-linearizable");
+        let c_put2 = (k + 11) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_put2) {
+            let r = send_req(s, st, &build_req("PUT", &path, v2.as_bytes(), true))
+                .map_err(|e| format!("overwrite PUT {path} on conn {c_put2}: {e}"))?;
+            assert!(r.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        }
+        let c_get2 = (k + 17) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_get2) {
+            let r = send_req(s, st, &build_req("GET", &path, b"", true))
+                .map_err(|e| format!("overwrite GET {path} on conn {c_get2}: {e}"))?;
+            assert!(
+                r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(v2.as_bytes()),
+                "overwrite GET {path} mismatch: {:?}",
+                String::from_utf8_lossy(&r)
+            );
+        }
+        let c_del = (k + 3) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_del) {
+            let r = send_req(s, st, &build_req("DELETE", &path, b"", true))
+                .map_err(|e| format!("DELETE {path} on conn {c_del}: {e}"))?;
+            assert!(r.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        }
+        let c_miss = (k + 13) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_miss) {
+            let r = send_req(s, st, &build_req("GET", &path, b"", true))
+                .map_err(|e| format!("post-DELETE GET {path} on conn {c_miss}: {e}"))?;
+            assert!(
+                r.starts_with(b"HTTP/1.1 404 Not Found\r\n"),
+                "expected 404 after DELETE {path}, got {:?}",
+                String::from_utf8_lossy(&r)
+            );
+        }
+    }
+
+    // 3. Pipelined keep-alive batch on an active persistent connection (strict FIFO order).
+    if let Some((s, st)) = conns.get_mut(NUM_CONNS - 1) {
+        let reqs = [
+            build_req("GET", "/health", b"", true),
+            build_req("PUT", "/kv/t0_pipe_a", b"pipe-alpha", true),
+            build_req("PUT", "/kv/t0_pipe_b", b"pipe-beta", true),
+            build_req("GET", "/kv/t0_pipe_a", b"", true),
+            build_req("DELETE", "/kv/t0_pipe_a", b"", true),
+            build_req("GET", "/kv/t0_pipe_a", b"", true),
+            build_req("GET", "/kv/t0_pipe_b", b"", true),
+        ];
+        let mut batch = Vec::new();
+        for req in &reqs {
+            batch.extend_from_slice(req);
+        }
+        s.write_all(&batch)
+            .map_err(|e| format!("write pipelined batch: {e}"))?;
+        let mut resps = Vec::with_capacity(reqs.len());
+        for idx in 0..reqs.len() {
+            let resp = read_resp(s, st).map_err(|e| format!("read pipelined resp #{idx}: {e}"))?;
+            resps.push(resp);
+        }
+        assert!(resps
+            .first()
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(b"\r\n\r\nok")));
+        assert!(resps
+            .get(1)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n")));
+        assert!(resps
+            .get(2)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n")));
+        assert!(resps
+            .get(3)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(b"pipe-alpha")));
+        assert!(resps
+            .get(4)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n")));
+        assert!(resps
+            .get(5)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 404 Not Found\r\n")));
+        assert!(resps
+            .get(6)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(b"pipe-beta")));
+    }
+
+    // 4. Clean POST /shutdown and verify exit_code == 0 + READY stdout.
+    {
+        let mut sd_conn = connect_ka(port).map_err(|e| format!("connect for shutdown: {e}"))?;
+        let mut sd_st = Vec::new();
+        let r_sd = send_req(
+            &mut sd_conn,
+            &mut sd_st,
+            &build_req("POST", "/shutdown", b"", false),
+        )
+        .map_err(|e| format!("POST /shutdown: {e}"))?;
+        assert!(
+            r_sd.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "unexpected /shutdown response: {:?}",
+            String::from_utf8_lossy(&r_sd)
+        );
+    }
+    drop(conns);
+
+    let rep = t0_handle
+        .join()
+        .map_err(|_err| "Tier 0 server thread panicked".to_owned())??;
+    assert_eq!(rep.exit_code, 0, "Tier 0 server must exit cleanly with 0");
+    assert_eq!(
+        rep.stdout,
+        format!("READY {port}\n").into_bytes(),
+        "Tier 0 server stdout mismatch"
+    );
+
+    Ok(())
+}
+
 // =========================================================================
 // Native Windows x64 Execution Tests (`windows-latest` CI)
 // =========================================================================

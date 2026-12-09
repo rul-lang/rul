@@ -137,9 +137,18 @@ fn reserve_free_port() -> Result<u16, String> {
 }
 
 struct SpawnedServer {
-    child: Child,
+    child: Option<Child>,
     ready_line: String,
     port: u16,
+}
+
+impl Drop for SpawnedServer {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
 }
 
 fn spawn_server_process(
@@ -235,13 +244,16 @@ fn spawn_server_process(
     }
 
     Ok(SpawnedServer {
-        child,
+        child: Some(child),
         ready_line: line,
         port,
     })
 }
 
-fn wait_server_clean_exit(mut child: Child, label: &str) -> Result<(), String> {
+fn wait_server_clean_exit(mut srv: SpawnedServer, label: &str) -> Result<(), String> {
+    let Some(mut child) = srv.child.take() else {
+        return Err(format!("{label} child process handle already consumed"));
+    };
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match child.try_wait() {
@@ -269,7 +281,11 @@ fn wait_server_clean_exit(mut child: Child, label: &str) -> Result<(), String> {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            Err(e) => return Err(format!("{label} try_wait failed: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{label} try_wait failed: {e}"));
+            }
         }
     }
 }
@@ -415,16 +431,17 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
 
     // 1. GET /health
     {
-        let mut s = connect_http(port)?;
+        let mut s = connect_http(port).map_err(|e| format!("{label} [sec 1] connect: {e}"))?;
         let mut stash = Vec::new();
         let resp = send_http_request(
             &mut s,
             &mut stash,
             &build_kv_req("GET", "/health", b"", true),
-        )?;
+        )
+        .map_err(|e| format!("{label} [sec 1] GET /health: {e}"))?;
         if !resp.starts_with(b"HTTP/1.1 200 OK\r\n") || !resp.ends_with(b"\r\n\r\nok") {
             return Err(format!(
-                "{label}: unexpected /health response: {:?}",
+                "{label} [sec 1]: unexpected /health response: {:?}",
                 String::from_utf8_lossy(&resp)
             ));
         }
@@ -434,8 +451,10 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
     // 2. Global cross-worker KV linearizability across 16 persistent connections (W = 4)
     {
         let mut conns: Vec<(TcpStream, Vec<u8>)> = Vec::with_capacity(16);
-        for _ in 0..16 {
-            conns.push((connect_http(port)?, Vec::new()));
+        for c_idx in 0..16 {
+            let s = connect_http(port)
+                .map_err(|e| format!("{label} [sec 2] connect conn {c_idx}: {e}"))?;
+            conns.push((s, Vec::new()));
         }
         for i in 0usize..32 {
             let path = format!("/kv/key_{i:02}");
@@ -445,10 +464,11 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
             // PUT on conn A
             let idx_a = i % 16;
             if let Some((s, st)) = conns.get_mut(idx_a) {
-                let r = send_http_request(s, st, &build_kv_req("PUT", &path, v1.as_bytes(), true))?;
+                let r = send_http_request(s, st, &build_kv_req("PUT", &path, v1.as_bytes(), true))
+                    .map_err(|e| format!("{label} [sec 2] round {i} PUT conn {idx_a}: {e}"))?;
                 if !r.starts_with(b"HTTP/1.1 200 OK\r\n") {
                     return Err(format!(
-                        "{label}: PUT {path} failed: {:?}",
+                        "{label} [sec 2]: PUT {path} failed: {:?}",
                         String::from_utf8_lossy(&r)
                     ));
                 }
@@ -457,10 +477,11 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
             // Immediate GET on conn B != A
             let idx_b = (i + 5) % 16;
             if let Some((s, st)) = conns.get_mut(idx_b) {
-                let r = send_http_request(s, st, &build_kv_req("GET", &path, b"", true))?;
+                let r = send_http_request(s, st, &build_kv_req("GET", &path, b"", true))
+                    .map_err(|e| format!("{label} [sec 2] round {i} GET1 conn {idx_b}: {e}"))?;
                 if !r.starts_with(b"HTTP/1.1 200 OK\r\n") || !r.ends_with(v1.as_bytes()) {
                     return Err(format!(
-                        "{label}: cross-worker GET {path} mismatch: {:?}",
+                        "{label} [sec 2]: cross-worker GET {path} mismatch: {:?}",
                         String::from_utf8_lossy(&r)
                     ));
                 }
@@ -469,16 +490,18 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
             // Overwrite PUT on conn C
             let idx_c = (i + 9) % 16;
             if let Some((s, st)) = conns.get_mut(idx_c) {
-                let r = send_http_request(s, st, &build_kv_req("PUT", &path, v2.as_bytes(), true))?;
+                let r = send_http_request(s, st, &build_kv_req("PUT", &path, v2.as_bytes(), true))
+                    .map_err(|e| format!("{label} [sec 2] round {i} PUT2 conn {idx_c}: {e}"))?;
                 transcript.push(r);
             }
             // Immediate GET on conn D
             let idx_d = (i + 13) % 16;
             if let Some((s, st)) = conns.get_mut(idx_d) {
-                let r = send_http_request(s, st, &build_kv_req("GET", &path, b"", true))?;
+                let r = send_http_request(s, st, &build_kv_req("GET", &path, b"", true))
+                    .map_err(|e| format!("{label} [sec 2] round {i} GET2 conn {idx_d}: {e}"))?;
                 if !r.starts_with(b"HTTP/1.1 200 OK\r\n") || !r.ends_with(v2.as_bytes()) {
                     return Err(format!(
-                        "{label}: overwrite GET {path} mismatch: {:?}",
+                        "{label} [sec 2]: overwrite GET {path} mismatch: {:?}",
                         String::from_utf8_lossy(&r)
                     ));
                 }
@@ -487,10 +510,11 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
             // DELETE on conn E
             let idx_e = (i + 3) % 16;
             if let Some((s, st)) = conns.get_mut(idx_e) {
-                let r = send_http_request(s, st, &build_kv_req("DELETE", &path, b"", true))?;
+                let r = send_http_request(s, st, &build_kv_req("DELETE", &path, b"", true))
+                    .map_err(|e| format!("{label} [sec 2] round {i} DELETE1 conn {idx_e}: {e}"))?;
                 if !r.starts_with(b"HTTP/1.1 200 OK\r\n") {
                     return Err(format!(
-                        "{label}: DELETE {path} failed: {:?}",
+                        "{label} [sec 2]: DELETE {path} failed: {:?}",
                         String::from_utf8_lossy(&r)
                     ));
                 }
@@ -499,10 +523,11 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
             // Immediate GET on conn F -> 404
             let idx_f = (i + 7) % 16;
             if let Some((s, st)) = conns.get_mut(idx_f) {
-                let r = send_http_request(s, st, &build_kv_req("GET", &path, b"", true))?;
+                let r = send_http_request(s, st, &build_kv_req("GET", &path, b"", true))
+                    .map_err(|e| format!("{label} [sec 2] round {i} GET404 conn {idx_f}: {e}"))?;
                 if !r.starts_with(b"HTTP/1.1 404 Not Found\r\n") {
                     return Err(format!(
-                        "{label}: post-DELETE GET {path} expected 404, got {:?}",
+                        "{label} [sec 2]: post-DELETE GET {path} expected 404, got {:?}",
                         String::from_utf8_lossy(&r)
                     ));
                 }
@@ -511,10 +536,11 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
             // Second DELETE on conn G -> 404
             let idx_g = (i + 11) % 16;
             if let Some((s, st)) = conns.get_mut(idx_g) {
-                let r = send_http_request(s, st, &build_kv_req("DELETE", &path, b"", true))?;
+                let r = send_http_request(s, st, &build_kv_req("DELETE", &path, b"", true))
+                    .map_err(|e| format!("{label} [sec 2] round {i} DELETE2 conn {idx_g}: {e}"))?;
                 if !r.starts_with(b"HTTP/1.1 404 Not Found\r\n") {
                     return Err(format!(
-                        "{label}: repeat DELETE {path} expected 404, got {:?}",
+                        "{label} [sec 2]: repeat DELETE {path} expected 404, got {:?}",
                         String::from_utf8_lossy(&r)
                     ));
                 }
@@ -525,64 +551,78 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
 
     // 3. Binary payload containing 0x00, \r\n, 0xFF + 32 KiB payload (partial EPOLLOUT writes)
     {
-        let mut s1 = connect_http(port)?;
+        let mut s1 = connect_http(port).map_err(|e| format!("{label} [sec 3] connect s1: {e}"))?;
         let mut st1 = Vec::new();
-        let mut s2 = connect_http(port)?;
+        let mut s2 = connect_http(port).map_err(|e| format!("{label} [sec 3] connect s2: {e}"))?;
         let mut st2 = Vec::new();
 
         let bin_val: Vec<u8> = b"\x00\x01\r\nHTTP/1.1 999 Fake\r\n\r\n\xfe\xff\x00tail".to_vec();
-        transcript.push(send_http_request(
-            &mut s1,
-            &mut st1,
-            &build_kv_req("PUT", "/kv/bin_key", &bin_val, true),
-        )?);
+        transcript.push(
+            send_http_request(
+                &mut s1,
+                &mut st1,
+                &build_kv_req("PUT", "/kv/bin_key", &bin_val, true),
+            )
+            .map_err(|e| format!("{label} [sec 3] PUT bin_key: {e}"))?,
+        );
         let r_bin = send_http_request(
             &mut s2,
             &mut st2,
             &build_kv_req("GET", "/kv/bin_key", b"", true),
-        )?;
+        )
+        .map_err(|e| format!("{label} [sec 3] GET bin_key: {e}"))?;
         if !r_bin.ends_with(&bin_val) {
-            return Err(format!("{label}: binary payload corrupted"));
+            return Err(format!("{label} [sec 3]: binary payload corrupted"));
         }
         transcript.push(r_bin);
-        transcript.push(send_http_request(
-            &mut s1,
-            &mut st1,
-            &build_kv_req("DELETE", "/kv/bin_key", b"", true),
-        )?);
+        transcript.push(
+            send_http_request(
+                &mut s1,
+                &mut st1,
+                &build_kv_req("DELETE", "/kv/bin_key", b"", true),
+            )
+            .map_err(|e| format!("{label} [sec 3] DELETE bin_key: {e}"))?,
+        );
 
         // 32 KiB payload (32,768 bytes)
         let mut big_val = Vec::with_capacity(32_768);
         for i in 0u32..32_768 {
             big_val.push(((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8);
         }
-        transcript.push(send_http_request(
-            &mut s1,
-            &mut st1,
-            &build_kv_req("PUT", "/kv/big_32k", &big_val, true),
-        )?);
+        transcript.push(
+            send_http_request(
+                &mut s1,
+                &mut st1,
+                &build_kv_req("PUT", "/kv/big_32k", &big_val, true),
+            )
+            .map_err(|e| format!("{label} [sec 3] PUT big_32k: {e}"))?,
+        );
         let r_big = send_http_request(
             &mut s2,
             &mut st2,
             &build_kv_req("GET", "/kv/big_32k", b"", true),
-        )?;
+        )
+        .map_err(|e| format!("{label} [sec 3] GET big_32k: {e}"))?;
         if !r_big.starts_with(b"HTTP/1.1 200 OK\r\n") || !r_big.ends_with(&big_val) {
             return Err(format!(
-                "{label}: 32 KiB GET mismatch (resp len={})",
+                "{label} [sec 3]: 32 KiB GET mismatch (resp len={})",
                 r_big.len()
             ));
         }
         transcript.push(r_big);
-        transcript.push(send_http_request(
-            &mut s1,
-            &mut st1,
-            &build_kv_req("DELETE", "/kv/big_32k", b"", true),
-        )?);
+        transcript.push(
+            send_http_request(
+                &mut s1,
+                &mut st1,
+                &build_kv_req("DELETE", "/kv/big_32k", b"", true),
+            )
+            .map_err(|e| format!("{label} [sec 3] DELETE big_32k: {e}"))?,
+        );
     }
 
     // 4. Pipelined keep-alive batch (10 requests in one TCP write, strict FIFO order)
     {
-        let mut s = connect_http(port)?;
+        let mut s = connect_http(port).map_err(|e| format!("{label} [sec 4] connect: {e}"))?;
         let mut st = Vec::new();
         let mut batch = Vec::new();
         let reqs = [
@@ -601,53 +641,60 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
             batch.extend_from_slice(r);
         }
         s.write_all(&batch)
-            .map_err(|e| format!("{label}: write pipelined batch: {e}"))?;
+            .map_err(|e| format!("{label} [sec 4]: write pipelined batch: {e}"))?;
         for idx in 0..reqs.len() {
             let resp = read_http_response(&mut s, &mut st)
-                .map_err(|e| format!("{label}: pipelined resp #{idx}: {e}"))?;
+                .map_err(|e| format!("{label} [sec 4]: pipelined resp #{idx}: {e}"))?;
             transcript.push(resp);
         }
     }
 
     // 5. Split 7-byte TCP segments
     {
-        let mut s = connect_http(port)?;
+        let mut s = connect_http(port).map_err(|e| format!("{label} [sec 5] connect: {e}"))?;
         let mut st = Vec::new();
         let r1 = build_kv_req("PUT", "/kv/split7", b"chunked-seven-byte-value", true);
         for chunk in r1.chunks(7) {
             s.write_all(chunk)
-                .map_err(|e| format!("{label}: split PUT chunk: {e}"))?;
+                .map_err(|e| format!("{label} [sec 5]: split PUT chunk: {e}"))?;
             thread::sleep(Duration::from_millis(1));
         }
-        transcript.push(read_http_response(&mut s, &mut st)?);
+        transcript.push(
+            read_http_response(&mut s, &mut st)
+                .map_err(|e| format!("{label} [sec 5] read split PUT: {e}"))?,
+        );
 
         let r2 = build_kv_req("GET", "/kv/split7", b"", true);
         for chunk in r2.chunks(7) {
             s.write_all(chunk)
-                .map_err(|e| format!("{label}: split GET chunk: {e}"))?;
+                .map_err(|e| format!("{label} [sec 5]: split GET chunk: {e}"))?;
             thread::sleep(Duration::from_millis(1));
         }
-        let resp2 = read_http_response(&mut s, &mut st)?;
+        let resp2 = read_http_response(&mut s, &mut st)
+            .map_err(|e| format!("{label} [sec 5] read split GET: {e}"))?;
         if !resp2.ends_with(b"chunked-seven-byte-value") {
-            return Err(format!("{label}: split 7-byte GET mismatch"));
+            return Err(format!("{label} [sec 5]: split 7-byte GET mismatch"));
         }
         transcript.push(resp2);
     }
 
     // 6. Connection: close (verify response + peer EOF)
     {
-        let mut s = connect_http(port)?;
+        let mut s = connect_http(port).map_err(|e| format!("{label} [sec 6] connect: {e}"))?;
         let mut st = Vec::new();
-        let resp = send_http_request(&mut s, &mut st, &build_kv_req("GET", "/health", b"", false))?;
+        let resp = send_http_request(&mut s, &mut st, &build_kv_req("GET", "/health", b"", false))
+            .map_err(|e| format!("{label} [sec 6] GET /health close: {e}"))?;
         if !resp.starts_with(b"HTTP/1.1 200 OK\r\n") {
-            return Err(format!("{label}: Connection: close unexpected response"));
+            return Err(format!(
+                "{label} [sec 6]: Connection: close unexpected response"
+            ));
         }
         let mut eof_buf = [0u8; 16];
         let n = read_retry_eintr(&mut s, &mut eof_buf)
-            .map_err(|e| format!("{label}: read EOF after Connection: close: {e}"))?;
+            .map_err(|e| format!("{label} [sec 6]: read EOF after Connection: close: {e}"))?;
         if n != 0 || !st.is_empty() {
             return Err(format!(
-                "{label}: expected EOF after Connection: close, got {n} bytes (stash={})",
+                "{label} [sec 6]: expected EOF after Connection: close, got {n} bytes (stash={})",
                 st.len()
             ));
         }
@@ -657,31 +704,33 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
     // 7. Error responses: 400, 404, 405, 413
     {
         // 400 Bad Request
-        let mut s = connect_http(port)?;
+        let mut s = connect_http(port).map_err(|e| format!("{label} [sec 7] connect 400: {e}"))?;
         let mut st = Vec::new();
-        let r400 = send_http_request(&mut s, &mut st, b"BADREQUEST\r\n\r\n")?;
+        let r400 = send_http_request(&mut s, &mut st, b"BADREQUEST\r\n\r\n")
+            .map_err(|e| format!("{label} [sec 7] 400 Bad Request: {e}"))?;
         if !r400.starts_with(b"HTTP/1.1 400 Bad Request\r\n") {
             return Err(format!(
-                "{label}: expected 400, got {:?}",
+                "{label} [sec 7]: expected 400, got {:?}",
                 String::from_utf8_lossy(&r400)
             ));
         }
         transcript.push(r400);
 
         // 404 Not Found (unknown route + missing key)
-        let mut s = connect_http(port)?;
+        let mut s = connect_http(port).map_err(|e| format!("{label} [sec 7] connect 404: {e}"))?;
         let mut st = Vec::new();
-        let r404a =
-            send_http_request(&mut s, &mut st, &build_kv_req("GET", "/unknown", b"", true))?;
+        let r404a = send_http_request(&mut s, &mut st, &build_kv_req("GET", "/unknown", b"", true))
+            .map_err(|e| format!("{label} [sec 7] GET /unknown: {e}"))?;
         let r404b = send_http_request(
             &mut s,
             &mut st,
             &build_kv_req("GET", "/kv/never_inserted", b"", true),
-        )?;
+        )
+        .map_err(|e| format!("{label} [sec 7] GET /kv/never_inserted: {e}"))?;
         if !r404a.starts_with(b"HTTP/1.1 404 Not Found\r\n")
             || !r404b.starts_with(b"HTTP/1.1 404 Not Found\r\n")
         {
-            return Err(format!("{label}: expected 404 responses"));
+            return Err(format!("{label} [sec 7]: expected 404 responses"));
         }
         transcript.push(r404a);
         transcript.push(r404b);
@@ -691,24 +740,27 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
             &mut s,
             &mut st,
             &build_kv_req("POST", "/kv/method_err", b"x", true),
-        )?;
+        )
+        .map_err(|e| format!("{label} [sec 7] POST /kv/method_err: {e}"))?;
         if !r405.starts_with(b"HTTP/1.1 405 Method Not Allowed\r\n") {
             return Err(format!(
-                "{label}: expected 405, got {:?}",
+                "{label} [sec 7]: expected 405, got {:?}",
                 String::from_utf8_lossy(&r405)
             ));
         }
         transcript.push(r405);
 
         // 413 Payload Too Large (> 65536)
-        let mut s413 = connect_http(port)?;
+        let mut s413 =
+            connect_http(port).map_err(|e| format!("{label} [sec 7] connect 413: {e}"))?;
         let mut st413 = Vec::new();
         let req413 =
             b"PUT /kv/too_big HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 70000\r\n\r\n";
-        let r413 = send_http_request(&mut s413, &mut st413, req413)?;
+        let r413 = send_http_request(&mut s413, &mut st413, req413)
+            .map_err(|e| format!("{label} [sec 7] PUT too_big 413: {e}"))?;
         if !r413.starts_with(b"HTTP/1.1 413 Content Too Large\r\n") {
             return Err(format!(
-                "{label}: expected 413, got {:?}",
+                "{label} [sec 7]: expected 413, got {:?}",
                 String::from_utf8_lossy(&r413)
             ));
         }
@@ -717,16 +769,17 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
 
     // 8. Clean POST /shutdown
     {
-        let mut s = connect_http(port)?;
+        let mut s = connect_http(port).map_err(|e| format!("{label} [sec 8] connect: {e}"))?;
         let mut st = Vec::new();
         let r_sd = send_http_request(
             &mut s,
             &mut st,
             &build_kv_req("POST", "/shutdown", b"", false),
-        )?;
+        )
+        .map_err(|e| format!("{label} [sec 8] POST /shutdown: {e}"))?;
         if !r_sd.starts_with(b"HTTP/1.1 200 OK\r\n") {
             return Err(format!(
-                "{label}: POST /shutdown failed: {:?}",
+                "{label} [sec 8]: POST /shutdown failed: {:?}",
                 String::from_utf8_lossy(&r_sd)
             ));
         }
@@ -737,32 +790,37 @@ fn run_full_conformance_transcript(port: u16, label: &str) -> Result<Vec<Vec<u8>
 }
 
 fn run_ephemeral_smoke(exe: &Path, label: &str) -> Result<(), String> {
-    let srv = spawn_server_process(exe, 0, 4, &[])?;
+    let srv = spawn_server_process(exe, 0, 4, &[])
+        .map_err(|e| format!("{label} [ephemeral spawn]: {e}"))?;
     assert_eq!(srv.ready_line, format!("READY {}\n", srv.port));
 
-    let mut s = connect_http(srv.port)?;
+    let mut s = connect_http(srv.port).map_err(|e| format!("{label} [ephemeral connect]: {e}"))?;
     let mut st = Vec::new();
-    let r_h = send_http_request(&mut s, &mut st, &build_kv_req("GET", "/health", b"", true))?;
+    let r_h = send_http_request(&mut s, &mut st, &build_kv_req("GET", "/health", b"", true))
+        .map_err(|e| format!("{label} [ephemeral GET /health]: {e}"))?;
     assert!(r_h.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let r_p = send_http_request(
         &mut s,
         &mut st,
         &build_kv_req("PUT", "/kv/ephem", b"ok42", true),
-    )?;
+    )
+    .map_err(|e| format!("{label} [ephemeral PUT /kv/ephem]: {e}"))?;
     assert!(r_p.starts_with(b"HTTP/1.1 200 OK\r\n"));
     let r_g = send_http_request(
         &mut s,
         &mut st,
         &build_kv_req("GET", "/kv/ephem", b"", true),
-    )?;
+    )
+    .map_err(|e| format!("{label} [ephemeral GET /kv/ephem]: {e}"))?;
     assert!(r_g.starts_with(b"HTTP/1.1 200 OK\r\n") && r_g.ends_with(b"ok42"));
     let r_sd = send_http_request(
         &mut s,
         &mut st,
         &build_kv_req("POST", "/shutdown", b"", false),
-    )?;
+    )
+    .map_err(|e| format!("{label} [ephemeral POST /shutdown]: {e}"))?;
     assert!(r_sd.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    wait_server_clean_exit(srv.child, label)
+    wait_server_clean_exit(srv, label)
 }
 
 // =========================================================================
@@ -802,13 +860,13 @@ fn test_v08_http_kv_server_multicore_tier0_vs_aot_vs_rust() -> Result<(), String
     let srv_aot = spawn_server_process(&aot_exe, port_aot, 4, &[])?;
     assert_eq!(srv_aot.ready_line, format!("READY {port_aot}\n"));
     let aot_transcript = run_full_conformance_transcript(port_aot, "ELF64 AOT")?;
-    wait_server_clean_exit(srv_aot.child, "ELF64 AOT")?;
+    wait_server_clean_exit(srv_aot, "ELF64 AOT")?;
 
     let port_rs = reserve_free_port()?;
     let srv_rs = spawn_server_process(&rs_exe, port_rs, 4, &[])?;
     assert_eq!(srv_rs.ready_line, format!("READY {port_rs}\n"));
     let rs_transcript = run_full_conformance_transcript(port_rs, "rustc -O")?;
-    wait_server_clean_exit(srv_rs.child, "rustc -O")?;
+    wait_server_clean_exit(srv_rs, "rustc -O")?;
 
     let port_t0 = reserve_free_port()?;
     let prog_t0 = prog.clone();
@@ -940,7 +998,7 @@ fn run_benchmark_precheck(
     if !r_sd.starts_with(b"HTTP/1.1 200") {
         return Err(format!("{label}: precheck POST /shutdown failed"));
     }
-    wait_server_clean_exit(srv.child, label)
+    wait_server_clean_exit(srv, label)
 }
 
 /// Fast zero-allocation HTTP/1.1 response reader used inside the benchmark client threads.
@@ -1155,7 +1213,7 @@ fn benchmark_server(
         &mut st,
         &build_kv_req("POST", "/shutdown", b"", false),
     )?;
-    wait_server_clean_exit(srv.child, label)?;
+    wait_server_clean_exit(srv, label)?;
 
     Ok(BenchRunMetrics {
         rps: median_f64(rps_list),

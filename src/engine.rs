@@ -817,6 +817,10 @@ pub(crate) const fn clamp_sys_exit_code(code: i64) -> i32 {
 const MAX_TIER0_FDS: usize = 1024;
 /// Number of allocatable user file descriptor slots (`3..1024`).
 const MAX_TIER0_USER_FDS: usize = MAX_TIER0_FDS - 3;
+/// Number of initial yield-only epoll poll iterations before sleeping in `Condvar::wait_timeout`,
+/// avoiding coarse OS timer ticks (e.g. Windows 15.625 ms) on active loopback keep-alive traffic
+/// while keeping idle/stalled sockets at 0% CPU spin.
+const TIER0_EPOLL_FAST_POLLS: u32 = 32;
 
 #[derive(Debug)]
 enum Tier0Socket {
@@ -2154,7 +2158,7 @@ fn eval_sys_op_tier0<'a>(
                     }
                     enum ReadTarget {
                         Tcp(Arc<TcpStream>),
-                        Udp(Arc<UdpSocket>, bool),
+                        Udp(Arc<UdpSocket>, Option<Arc<Mutex<()>>>, bool),
                         Err(i64),
                     }
                     let target = {
@@ -2167,11 +2171,17 @@ fn eval_sys_op_tier0<'a>(
                             }
                             Tier0Socket::Udp {
                                 socket,
+                                probe_lock,
                                 nonblocking,
                                 shared_reuseport,
                                 ..
                             } => ReadTarget::Udp(
                                 Arc::clone(socket),
+                                if *shared_reuseport {
+                                    Some(Arc::clone(probe_lock))
+                                } else {
+                                    None
+                                },
                                 *shared_reuseport && !*nonblocking,
                             ),
                             Tier0Socket::Unbound {
@@ -2191,8 +2201,15 @@ fn eval_sys_op_tier0<'a>(
                             }
                             Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         },
-                        ReadTarget::Udp(socket, emulate_blocking) => loop {
-                            match socket.recv(dst) {
+                        ReadTarget::Udp(socket, shared_lock, emulate_blocking) => loop {
+                            let recv_res = if let Some(ref lk) = shared_lock {
+                                let _guard =
+                                    lk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                socket.recv(dst)
+                            } else {
+                                socket.recv(dst)
+                            };
+                            match recv_res {
                                 Ok(n) => {
                                     break Ok(SysEvalOutcome::Value(
                                         i64::try_from(n).unwrap_or(i64::MAX),
@@ -2315,7 +2332,7 @@ fn eval_sys_op_tier0<'a>(
                     }
                     enum WriteTarget {
                         Tcp(Arc<TcpStream>),
-                        Udp(Arc<UdpSocket>, bool),
+                        Udp(Arc<UdpSocket>, Option<Arc<Mutex<()>>>, bool),
                         Err(i64),
                     }
                     let target = {
@@ -2328,12 +2345,18 @@ fn eval_sys_op_tier0<'a>(
                             }
                             Tier0Socket::Udp {
                                 socket,
+                                probe_lock,
                                 nonblocking,
                                 shared_reuseport,
                                 connected: true,
                                 ..
                             } => WriteTarget::Udp(
                                 Arc::clone(socket),
+                                if *shared_reuseport {
+                                    Some(Arc::clone(probe_lock))
+                                } else {
+                                    None
+                                },
                                 *shared_reuseport && !*nonblocking,
                             ),
                             Tier0Socket::Udp {
@@ -2352,8 +2375,15 @@ fn eval_sys_op_tier0<'a>(
                             }
                             Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         },
-                        WriteTarget::Udp(socket, emulate_blocking) => loop {
-                            match socket.send(src) {
+                        WriteTarget::Udp(socket, shared_lock, emulate_blocking) => loop {
+                            let send_res = if let Some(ref lk) = shared_lock {
+                                let _guard =
+                                    lk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                socket.send(src)
+                            } else {
+                                socket.send(src)
+                            };
+                            match send_res {
                                 Ok(n) => {
                                     break Ok(SysEvalOutcome::Value(
                                         i64::try_from(n).unwrap_or(i64::MAX),
@@ -2683,22 +2713,11 @@ fn eval_sys_op_tier0<'a>(
                         None
                     };
                     if let Some((existing_udp, lk)) = existing {
-                        let cloned = match existing_udp.try_clone() {
-                            Ok(c) => c,
-                            Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
-                        };
-                        if let Err(e) = cloned.set_nonblocking(true) {
-                            return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
-                        }
-                        let la = match cloned.local_addr() {
+                        let la = match existing_udp.local_addr() {
                             Ok(a) => a,
                             Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         };
-                        let arc = Arc::new(cloned);
-                        map.entry((domain, la))
-                            .or_default()
-                            .push((Arc::downgrade(&arc), Arc::clone(&lk)));
-                        (arc, lk, la)
+                        (existing_udp, lk, la)
                     } else {
                         let udp = match UdpSocket::bind(target_addr) {
                             Ok(u) => u,
@@ -2757,22 +2776,11 @@ fn eval_sys_op_tier0<'a>(
                         None
                     };
                     if let Some((existing_l, lk)) = existing {
-                        let cloned = match existing_l.try_clone() {
-                            Ok(c) => c,
-                            Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
-                        };
-                        if let Err(e) = cloned.set_nonblocking(true) {
-                            return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
-                        }
-                        let la = match cloned.local_addr() {
+                        let la = match existing_l.local_addr() {
                             Ok(a) => a,
                             Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         };
-                        let arc = Arc::new(cloned);
-                        map.entry((domain, la))
-                            .or_default()
-                            .push((Arc::downgrade(&arc), Arc::clone(&lk)));
-                        (arc, lk, la)
+                        (existing_l, lk, la)
                     } else {
                         let listener = match TcpListener::bind(target_addr) {
                             Ok(l) => l,
@@ -2917,7 +2925,7 @@ fn eval_sys_op_tier0<'a>(
                 };
                 enum AcceptAction {
                     Immediate(TcpStream, SocketAddr, i64, bool),
-                    Blocking(Arc<TcpListener>, i64, bool, bool),
+                    Blocking(Arc<TcpListener>, Option<Arc<Mutex<()>>>, i64, bool, bool),
                     Err(i64),
                 }
                 let action = {
@@ -2927,6 +2935,7 @@ fn eval_sys_op_tier0<'a>(
                     match &mut *sock {
                         Tier0Socket::TcpListener {
                             listener,
+                            probe_lock,
                             domain,
                             nonblocking,
                             shared_reuseport,
@@ -2942,6 +2951,11 @@ fn eval_sys_op_tier0<'a>(
                             } else {
                                 AcceptAction::Blocking(
                                     Arc::clone(listener),
+                                    if *shared_reuseport {
+                                        Some(Arc::clone(probe_lock))
+                                    } else {
+                                        None
+                                    },
                                     *domain,
                                     *nodelay,
                                     *shared_reuseport && !*nonblocking,
@@ -2960,34 +2974,45 @@ fn eval_sys_op_tier0<'a>(
                 };
                 match action {
                     AcceptAction::Immediate(st, pa, dom, nd) => (st, pa, dom, nd),
-                    AcceptAction::Blocking(listener, dom, nd, emulate_blocking) => loop {
-                        match listener.accept() {
-                            Ok((st, pa)) => break (st, pa, dom, nd),
-                            Err(e) if emulate_blocking && e.kind() == ErrorKind::WouldBlock => {
-                                if shared.is_terminated() {
-                                    return Ok(SysEvalOutcome::Terminated);
-                                }
-                                if fd_table.resolve_socket(fd).is_err() {
-                                    return Ok(SysEvalOutcome::Value(-9));
-                                }
-                                {
-                                    let mut sock = sock_arc
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    if let Tier0Socket::TcpListener {
-                                        pending_accepted, ..
-                                    } = &mut *sock
+                    AcceptAction::Blocking(listener, shared_lock, dom, nd, emulate_blocking) => {
+                        loop {
+                            let accept_res = if let Some(ref lk) = shared_lock {
+                                let _guard =
+                                    lk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                listener.accept()
+                            } else {
+                                listener.accept()
+                            };
+                            match accept_res {
+                                Ok((st, pa)) => break (st, pa, dom, nd),
+                                Err(e) if emulate_blocking && e.kind() == ErrorKind::WouldBlock => {
+                                    if shared.is_terminated() {
+                                        return Ok(SysEvalOutcome::Terminated);
+                                    }
+                                    if fd_table.resolve_socket(fd).is_err() {
+                                        return Ok(SysEvalOutcome::Value(-9));
+                                    }
                                     {
-                                        if let Some((st, pa)) = pending_accepted.pop_front() {
-                                            break (st, pa, dom, nd);
+                                        let mut sock = sock_arc
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        if let Tier0Socket::TcpListener {
+                                            pending_accepted, ..
+                                        } = &mut *sock
+                                        {
+                                            if let Some((st, pa)) = pending_accepted.pop_front() {
+                                                break (st, pa, dom, nd);
+                                            }
                                         }
                                     }
+                                    std::thread::sleep(Duration::from_millis(1));
                                 }
-                                std::thread::sleep(Duration::from_millis(1));
+                                Err(e) => {
+                                    return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                                }
                             }
-                            Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         }
-                    },
+                    }
                     AcceptAction::Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
                 }
             };
@@ -3146,14 +3171,28 @@ fn eval_sys_op_tier0<'a>(
                     Ok(SysEvalOutcome::Value(0))
                 }
                 Tier0Socket::Udp {
-                    socket, connected, ..
-                } => match socket.connect(target_addr) {
-                    Ok(()) => {
-                        *connected = true;
-                        Ok(SysEvalOutcome::Value(0))
+                    socket,
+                    probe_lock,
+                    shared_reuseport,
+                    connected,
+                    ..
+                } => {
+                    let conn_res = if *shared_reuseport {
+                        let _guard = probe_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        socket.connect(target_addr)
+                    } else {
+                        socket.connect(target_addr)
+                    };
+                    match conn_res {
+                        Ok(()) => {
+                            *connected = true;
+                            Ok(SysEvalOutcome::Value(0))
+                        }
+                        Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                     }
-                    Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
-                },
+                }
                 Tier0Socket::TcpStream { .. } => Ok(SysEvalOutcome::Value(-106)), // -EISCONN
                 Tier0Socket::TcpListener { .. } => Ok(SysEvalOutcome::Value(-22)), // -EINVAL
             }
@@ -3293,8 +3332,8 @@ fn eval_sys_op_tier0<'a>(
                 Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
             };
             enum SendAction {
-                UdpTo(Arc<UdpSocket>, SocketAddr, bool),
-                UdpConn(Arc<UdpSocket>, bool),
+                UdpTo(Arc<UdpSocket>, Option<Arc<Mutex<()>>>, SocketAddr, bool),
+                UdpConn(Arc<UdpSocket>, Option<Arc<Mutex<()>>>, bool),
                 Tcp(Arc<TcpStream>),
                 Err(i64),
             }
@@ -3347,11 +3386,12 @@ fn eval_sys_op_tier0<'a>(
                             shared_reuseport: false,
                             connected: false,
                         };
-                        SendAction::UdpTo(udp_arc, target, false)
+                        SendAction::UdpTo(udp_arc, None, target, false)
                     }
                     (
                         Tier0Socket::Udp {
                             socket,
+                            probe_lock,
                             nonblocking,
                             shared_reuseport,
                             ..
@@ -3359,21 +3399,33 @@ fn eval_sys_op_tier0<'a>(
                         Some(target),
                     ) => SendAction::UdpTo(
                         Arc::clone(socket),
+                        if *shared_reuseport {
+                            Some(Arc::clone(probe_lock))
+                        } else {
+                            None
+                        },
                         target,
                         *shared_reuseport && !*nonblocking,
                     ),
                     (
                         Tier0Socket::Udp {
                             socket,
+                            probe_lock,
                             nonblocking,
                             shared_reuseport,
                             connected: true,
                             ..
                         },
                         None,
-                    ) => {
-                        SendAction::UdpConn(Arc::clone(socket), *shared_reuseport && !*nonblocking)
-                    }
+                    ) => SendAction::UdpConn(
+                        Arc::clone(socket),
+                        if *shared_reuseport {
+                            Some(Arc::clone(probe_lock))
+                        } else {
+                            None
+                        },
+                        *shared_reuseport && !*nonblocking,
+                    ),
                     (
                         Tier0Socket::Udp {
                             connected: false, ..
@@ -3390,8 +3442,14 @@ fn eval_sys_op_tier0<'a>(
                 }
             };
             match action {
-                SendAction::UdpTo(udp, target, emulate_blocking) => loop {
-                    match udp.send_to(&payload, target) {
+                SendAction::UdpTo(udp, shared_lock, target, emulate_blocking) => loop {
+                    let send_res = if let Some(ref lk) = shared_lock {
+                        let _guard = lk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        udp.send_to(&payload, target)
+                    } else {
+                        udp.send_to(&payload, target)
+                    };
+                    match send_res {
                         Ok(n) => {
                             break Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)));
                         }
@@ -3407,8 +3465,14 @@ fn eval_sys_op_tier0<'a>(
                         Err(e) => break Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                     }
                 },
-                SendAction::UdpConn(udp, emulate_blocking) => loop {
-                    match udp.send(&payload) {
+                SendAction::UdpConn(udp, shared_lock, emulate_blocking) => loop {
+                    let send_res = if let Some(ref lk) = shared_lock {
+                        let _guard = lk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        udp.send(&payload)
+                    } else {
+                        udp.send(&payload)
+                    };
+                    match send_res {
                         Ok(n) => {
                             break Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)));
                         }
@@ -3488,7 +3552,7 @@ fn eval_sys_op_tier0<'a>(
                     Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
                 };
                 enum RecvAction {
-                    Udp(Arc<UdpSocket>, usize, bool),
+                    Udp(Arc<UdpSocket>, Option<Arc<Mutex<()>>>, usize, bool),
                     Tcp(Arc<TcpStream>, usize),
                     Err(i64),
                 }
@@ -3505,11 +3569,17 @@ fn eval_sys_op_tier0<'a>(
                     match &*sock {
                         Tier0Socket::Udp {
                             socket,
+                            probe_lock,
                             nonblocking,
                             shared_reuseport,
                             ..
                         } => RecvAction::Udp(
                             Arc::clone(socket),
+                            if *shared_reuseport {
+                                Some(Arc::clone(probe_lock))
+                            } else {
+                                None
+                            },
                             exp_len,
                             *shared_reuseport && !*nonblocking,
                         ),
@@ -3527,8 +3597,15 @@ fn eval_sys_op_tier0<'a>(
                     }
                 };
                 match action {
-                    RecvAction::Udp(socket, exp_len, emulate_blocking) => loop {
-                        match socket.recv_from(&mut recv_buf) {
+                    RecvAction::Udp(socket, shared_lock, exp_len, emulate_blocking) => loop {
+                        let recv_res = if let Some(ref lk) = shared_lock {
+                            let _guard =
+                                lk.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            socket.recv_from(&mut recv_buf)
+                        } else {
+                            socket.recv_from(&mut recv_buf)
+                        };
+                        match recv_res {
                             Ok((n, peer)) => break (n, Some(peer), exp_len),
                             Err(e) if emulate_blocking && e.kind() == ErrorKind::WouldBlock => {
                                 if shared.is_terminated() {
@@ -3729,6 +3806,7 @@ fn eval_sys_op_tier0<'a>(
 
             let mut ready: Vec<(i64, i64)> = Vec::new();
             let err_hup_mask = u32::try_from(SYS_EPOLLERR | SYS_EPOLLHUP).unwrap_or(24);
+            let mut fast_polls: u32 = 0;
             loop {
                 if shared.is_terminated() {
                     return Ok(SysEvalOutcome::Terminated);
@@ -3802,6 +3880,10 @@ fn eval_sys_op_tier0<'a>(
                                     .unwrap_or_else(std::sync::PoisonError::into_inner),
                             );
                         }
+                    } else if fast_polls < TIER0_EPOLL_FAST_POLLS {
+                        fast_polls += 1;
+                        drop(g);
+                        std::thread::yield_now();
                     } else {
                         let slice = deadline.map_or(Duration::from_millis(1), |dl| {
                             dl.saturating_duration_since(Instant::now())
