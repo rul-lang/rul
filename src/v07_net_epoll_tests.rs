@@ -3,8 +3,10 @@
 //! (`SysEpollCreate = 0x82`..`SysEpollWait = 0x84`) across verifier, `.rls` roundtrip,
 //! module linker Stage 8 relocation, `Tier 0`, and standalone `ELF64` AOT.
 
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1512,7 +1514,18 @@ output $out
     assert_eq!(code, 0);
     assert!(stdout.is_empty());
     assert!(stderr.is_empty());
+    #[cfg(not(windows))]
     assert_eq!(ret, Some(-197));
+    #[cfg(windows)]
+    {
+        // Winsock2 send() on a peer-closed TCP socket returns WSAECONNRESET (-104) or WSAECONNABORTED (-103)
+        // (matching Tier 0 == PE32+ AOT already verified above), so w2 + w3 are each in {-32, -103, -104}.
+        let allowed = [-197i64, -268, -269, -339, -340, -341];
+        assert!(
+            ret.is_some_and(|v| allowed.contains(&v)),
+            "unexpected Windows peer-closed TCP SysWrite checksum: {ret:?}"
+        );
+    }
 
     // 8. Regression (Fix 2): SOCK_NONBLOCK TCP SysConnect matches Tier 0 == ELF64 AOT
     // (returns 0 on listening loopback, preserves O_NONBLOCK for subsequent SysRead -> -11,
@@ -2230,34 +2243,44 @@ output $out
     )?;
     assert_eq!(t0_val, -17);
 
-    // Spawn ELF64 AOT binary with inherited raw host os_fd=3 open!
+    // Spawn native AOT binary (with inherited raw host os_fd=3 open on Unix).
     let exe_path = test_exe_path("inherited_net_fd3");
     compile_rl_to_executable(&iso_prog, &exe_path).map_err(|e| format!("compile iso: {e}"))?;
-    let mut sh_attempt = 0u32;
-    let out = loop {
-        let res = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("exec 3<>\"$1\" && exec \"$2\"")
-            .arg("_")
-            .arg(OsStr::from_bytes(host_file.as_os_str().as_bytes()))
-            .arg(OsStr::from_bytes(exe_path.as_os_str().as_bytes()))
-            .output()
-            .map_err(|e| format!("spawn sh failed: {e}"))?;
-        if res.status.code() == Some(126)
-            && String::from_utf8_lossy(&res.stderr).contains("Text file busy")
-            && sh_attempt < 200
-        {
-            sh_attempt += 1;
-            std::thread::sleep(std::time::Duration::from_micros(250));
-            continue;
-        }
-        break res;
+    #[cfg(unix)]
+    let aot_stdout = {
+        let mut sh_attempt = 0u32;
+        let out = loop {
+            let res = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exec 3<>\"$1\" && exec \"$2\"")
+                .arg("_")
+                .arg(OsStr::from_bytes(host_file.as_os_str().as_bytes()))
+                .arg(OsStr::from_bytes(exe_path.as_os_str().as_bytes()))
+                .output()
+                .map_err(|e| format!("spawn sh failed: {e}"))?;
+            if res.status.code() == Some(126)
+                && String::from_utf8_lossy(&res.stderr).contains("Text file busy")
+                && sh_attempt < 200
+            {
+                sh_attempt += 1;
+                std::thread::sleep(std::time::Duration::from_micros(250));
+                continue;
+            }
+            break res;
+        };
+        assert_eq!(out.status.code(), Some(0), "stderr: {:?}", out.stderr);
+        out.stdout
+    };
+    #[cfg(not(unix))]
+    let aot_stdout = {
+        let io_out = run_compiled_executable_with_io(&exe_path, &[], &[], None)
+            .map_err(|e| format!("run iso aot: {e}"))?;
+        assert_eq!(io_out.exit_code, 0, "stderr: {:?}", io_out.stderr);
+        io_out.stdout
     };
     let _ = std::fs::remove_file(&exe_path);
-    assert_eq!(out.status.code(), Some(0), "stderr: {:?}", out.stderr);
-    assert_eq!(out.stdout.len(), 8);
-    let aot_bytes: [u8; 8] = out
-        .stdout
+    assert_eq!(aot_stdout.len(), 8);
+    let aot_bytes: [u8; 8] = aot_stdout
         .as_slice()
         .try_into()
         .map_err(|_e| "expected 8-byte trailer".to_owned())?;
@@ -2313,6 +2336,8 @@ output $out
         compile_to_elf64_bytes(&prog_16k).map_err(|e| format!("compile 16k net: {e}"))?;
     let expected_magic: &[u8] = if crate::aot::AotTarget::host().is_macho() {
         &0xFEED_FACF_u32.to_le_bytes()
+    } else if crate::aot::AotTarget::host().is_pe() {
+        b"MZ"
     } else {
         b"\x7fELF"
     };

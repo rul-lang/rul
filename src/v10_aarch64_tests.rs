@@ -1514,7 +1514,7 @@ output $s
 ";
         let out_elf = tmp_path("mcp_a64", ".elf");
         let escaped_rls = rls_src.replace('\n', "\\n");
-        let escaped_out = out_elf.display().to_string();
+        let escaped_out = crate::mcp::escape_json_string(&out_elf.display().to_string());
         let req = format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"rul_compile_standalone\",\"arguments\":{{\"rls_source\":\"{escaped_rls}\",\"output_path\":\"{escaped_out}\",\"target\":\"aarch64\"}}}}}}"
         );

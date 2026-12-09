@@ -117,8 +117,30 @@ fn find_free_loopback_port() -> Result<u16, String> {
 }
 
 struct SpawnedServer {
-    child: Child,
+    child: Option<Child>,
     port: u16,
+}
+
+impl SpawnedServer {
+    fn take_child(&mut self) -> Option<Child> {
+        self.child.take()
+    }
+
+    fn pid(&self) -> Result<u32, String> {
+        self.child
+            .as_ref()
+            .map(Child::id)
+            .ok_or_else(|| "spawned server child already consumed".to_owned())
+    }
+}
+
+impl Drop for SpawnedServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn spawn_sqlite_server(exe: &Path, db_path: &Path, port_arg: u16) -> Result<SpawnedServer, String> {
@@ -192,10 +214,16 @@ fn spawn_sqlite_server(exe: &Path, db_path: &Path, port_arg: u16) -> Result<Spaw
         let _ = child.wait();
         return Err(format!("{} reported port 0", exe.display()));
     }
-    Ok(SpawnedServer { child, port })
+    Ok(SpawnedServer {
+        child: Some(child),
+        port,
+    })
 }
 
-fn wait_server_clean_exit(mut child: Child, label: &str) -> Result<(), String> {
+fn wait_server_clean_exit(mut srv: SpawnedServer, label: &str) -> Result<(), String> {
+    let mut child = srv
+        .take_child()
+        .ok_or_else(|| format!("{label} child process already consumed"))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match child.try_wait() {
@@ -221,7 +249,11 @@ fn wait_server_clean_exit(mut child: Child, label: &str) -> Result<(), String> {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            Err(e) => return Err(format!("{label} try_wait failed: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{label} try_wait failed: {e}"));
+            }
         }
     }
 }
@@ -849,7 +881,7 @@ fn run_binary_session(
 ) -> Result<Vec<Vec<u8>>, String> {
     let srv = spawn_sqlite_server(exe, db_path, 0)?;
     let transcript = workload(srv.port)?;
-    wait_server_clean_exit(srv.child, label)?;
+    wait_server_clean_exit(srv, label)?;
     Ok(transcript)
 }
 
@@ -859,10 +891,11 @@ fn test_v09_sqlite_http_service_tier0_vs_aot_vs_rust() -> Result<(), String> {
     let prog = link_sqlite_service()?;
 
     // 1. Compile Rul native AOT binary and check size ceiling (64 KiB Linux ELF64, 128 KiB macOS 16 KiB-aligned Mach-O 64)
-    let aot_exe = tmp.path().join("sqlite_service_aot");
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let aot_exe = tmp.path().join(format!("sqlite_service_aot{ext}"));
     let rep = compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile sqlite_service AOT: {e}"))?;
-    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+    let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
         65_536
@@ -874,7 +907,7 @@ fn test_v09_sqlite_http_service_tier0_vs_aot_vs_rust() -> Result<(), String> {
     );
 
     // 2. Compile safe-Rust reference perf/v0_9_exit/sqlite_service.rs
-    let rust_exe = tmp.path().join("sqlite_service_rust");
+    let rust_exe = tmp.path().join(format!("sqlite_service_rust{ext}"));
     let rustc_out = Command::new("rustc")
         .args(["-O"])
         .arg(repo_root().join("perf/v0_9_exit/sqlite_service.rs"))
@@ -1085,7 +1118,7 @@ try:
         if not d:
             break
         trailing += d
-except (ConnectionResetError, BrokenPipeError):
+except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
     pass
 s.close()
 
@@ -1098,11 +1131,12 @@ sys.stdout.buffer.write(term_resp)
 
     let tmp = TempDirGuard::new("ac1_close_window")?;
     let prog = link_sqlite_service()?;
-    let aot_exe = tmp.path().join("sqlite_service_aot");
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let aot_exe = tmp.path().join(format!("sqlite_service_aot{ext}"));
     compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile sqlite_service ELF64: {e}"))?;
 
-    let rust_exe = tmp.path().join("sqlite_service_rust");
+    let rust_exe = tmp.path().join(format!("sqlite_service_rust{ext}"));
     let rustc_out = Command::new("rustc")
         .args(["-O"])
         .arg(repo_root().join("perf/v0_9_exit/sqlite_service.rs"))
@@ -1148,7 +1182,8 @@ sys.stdout.buffer.write(term_resp)
             // Exercise in-band + event-ordered late-PUT close window with SO_RCVBUF = 4096
             let evil_key = format!("evil_{kind}_{n_gets}");
             let inband_key = format!("inband_{kind}_{n_gets}");
-            let out = Command::new("python3")
+            let py = if cfg!(windows) { "python" } else { "python3" };
+            let out = Command::new(py)
                 .args([
                     "-c",
                     PY_CLOSE_WINDOW_CLIENT,
@@ -1168,7 +1203,7 @@ sys.stdout.buffer.write(term_resp)
             results.push(out.stdout);
 
             if kind == "shutdown" {
-                wait_server_clean_exit(srv.child, &format!("{impl_name}-cw-shutdown"))?;
+                wait_server_clean_exit(srv, &format!("{impl_name}-cw-shutdown"))?;
             } else {
                 // Verify both evil and in-band keys are absent immediately before restart
                 {
@@ -1208,7 +1243,7 @@ sys.stdout.buffer.write(term_resp)
                         3,
                     )?;
                 }
-                wait_server_clean_exit(srv.child, &format!("{impl_name}-cw-{kind}"))?;
+                wait_server_clean_exit(srv, &format!("{impl_name}-cw-{kind}"))?;
             }
 
             // Restart on the SAME DB file and confirm both evil and in-band keys remain absent
@@ -1249,7 +1284,7 @@ sys.stdout.buffer.write(term_resp)
                     3,
                 )?;
             }
-            wait_server_clean_exit(srv2.child, &format!("{impl_name}-cw-restart-{kind}"))?;
+            wait_server_clean_exit(srv2, &format!("{impl_name}-cw-restart-{kind}"))?;
         }
         assert_eq!(
             results.first(),
@@ -1286,7 +1321,7 @@ fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
     Ok(utime.saturating_add(stime))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
     let out = Command::new("ps")
         .args(["-o", "cputime=", "-p", &pid.to_string()])
@@ -1337,6 +1372,26 @@ fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
         .saturating_add(cs))
 }
 
+#[cfg(target_os = "windows")]
+fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
+    let script = format!(
+        "[int64]([math]::Floor((Get-Process -Id {pid}).TotalProcessorTime.TotalMilliseconds / 10.0))"
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .map_err(|e| format!("invoke powershell TotalProcessorTime for pid {pid}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "powershell TotalProcessorTime failed for pid {pid}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    text.parse::<u64>()
+        .map_err(|e| format!("parse powershell cpu ticks ({text:?}) for pid {pid}: {e}"))
+}
+
 /// Regression test proving zero epoll busy-spin when a client stops reading:
 /// - Case A: 120x `GET /kv/big` (64 KiB) + `GET /stats` + `SHUT_WR`, client stalled for 2.0 s.
 /// - Case B: ~850 KiB of pipelined requests filling the 131,072 B RX buffer without `SHUT_WR`,
@@ -1348,7 +1403,8 @@ fn read_proc_cpu_ticks(pid: u32) -> Result<u64, String> {
 fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String> {
     let tmp = TempDirGuard::new("ac1_cpu_spin")?;
     let prog = link_sqlite_service()?;
-    let aot_exe = tmp.path().join("sqlite_service_aot");
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let aot_exe = tmp.path().join(format!("sqlite_service_aot{ext}"));
     compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile sqlite_service ELF64: {e}"))?;
 
@@ -1384,9 +1440,9 @@ fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String>
         let _ = s.shutdown(Shutdown::Write);
 
         thread::sleep(Duration::from_millis(250));
-        let t0 = read_proc_cpu_ticks(srv.child.id())?;
+        let t0 = read_proc_cpu_ticks(srv.pid()?)?;
         thread::sleep(Duration::from_secs(2));
-        let t1 = read_proc_cpu_ticks(srv.child.id())?;
+        let t1 = read_proc_cpu_ticks(srv.pid()?)?;
         let ticks_per_sec = (t1.saturating_sub(t0) as f64) / 2.0;
         assert!(
             ticks_per_sec < 20.0,
@@ -1415,7 +1471,7 @@ fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String>
             "CPU-A-sd",
             0,
         )?;
-        wait_server_clean_exit(srv.child, "AOT-CPU-A")?;
+        wait_server_clean_exit(srv, "AOT-CPU-A")?;
     }
 
     // Case B: ~850 KiB of pipelined requests (120 padded GETs + /stats) filling 131,072 B RX
@@ -1469,9 +1525,9 @@ fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String>
         );
 
         thread::sleep(Duration::from_millis(250));
-        let t0 = read_proc_cpu_ticks(srv.child.id())?;
+        let t0 = read_proc_cpu_ticks(srv.pid()?)?;
         thread::sleep(Duration::from_secs(2));
-        let t1 = read_proc_cpu_ticks(srv.child.id())?;
+        let t1 = read_proc_cpu_ticks(srv.pid()?)?;
         let ticks_per_sec = (t1.saturating_sub(t0) as f64) / 2.0;
         assert!(
             ticks_per_sec < 20.0,
@@ -1512,7 +1568,7 @@ fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String>
             0,
         )?;
         drop(s);
-        wait_server_clean_exit(srv.child, "AOT-CPU-B")?;
+        wait_server_clean_exit(srv, "AOT-CPU-B")?;
     }
 
     Ok(())
@@ -1546,7 +1602,8 @@ else:
 cur.close()
 conn.close()
 "#;
-    let mut child = Command::new("python3")
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let mut child = Command::new(py)
         .args([
             "-u",
             "-c",
@@ -1843,11 +1900,12 @@ fn test_v09_sqlite_service_lock_contention_tier0_vs_aot_vs_rust() -> Result<(), 
     let tmp = TempDirGuard::new("ac1_lock_contention")?;
     let prog = link_sqlite_service()?;
 
-    let aot_exe = tmp.path().join("sqlite_service_aot");
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let aot_exe = tmp.path().join(format!("sqlite_service_aot{ext}"));
     compile_rl_to_executable(&prog, &aot_exe)
         .map_err(|e| format!("compile sqlite_service ELF64: {e}"))?;
 
-    let rust_exe = tmp.path().join("sqlite_service_rust");
+    let rust_exe = tmp.path().join(format!("sqlite_service_rust{ext}"));
     let rustc_out = Command::new("rustc")
         .args(["-O"])
         .arg(repo_root().join("perf/v0_9_exit/sqlite_service.rs"))
@@ -1890,7 +1948,7 @@ fn test_v09_sqlite_service_lock_contention_tier0_vs_aot_vs_rust() -> Result<(), 
     let th_aot = thread::spawn(move || -> Result<TranscriptPair, String> {
         let srv1 = spawn_sqlite_server(&aot_c, &db_aot_c, 0)?;
         let p1 = run_lock_contention_phase1(srv1.port, &db_aot_c)?;
-        wait_server_clean_exit(srv1.child, "AOT-Lock-P1")?;
+        wait_server_clean_exit(srv1, "AOT-Lock-P1")?;
         let p2 = run_binary_session(&aot_c, &db_aot_c, run_lock_contention_phase2, "AOT-Lock-P2")?;
         Ok((p1, p2))
     });
@@ -1900,7 +1958,7 @@ fn test_v09_sqlite_service_lock_contention_tier0_vs_aot_vs_rust() -> Result<(), 
     let th_rs = thread::spawn(move || -> Result<TranscriptPair, String> {
         let srv1 = spawn_sqlite_server(&rs_c, &db_rs_c, 0)?;
         let p1 = run_lock_contention_phase1(srv1.port, &db_rs_c)?;
-        wait_server_clean_exit(srv1.child, "Rust-Lock-P1")?;
+        wait_server_clean_exit(srv1, "Rust-Lock-P1")?;
         let p2 = run_binary_session(&rs_c, &db_rs_c, run_lock_contention_phase2, "Rust-Lock-P2")?;
         Ok((p1, p2))
     });
@@ -2277,7 +2335,7 @@ fn test_v09_linear_verify_link_codegen() -> Result<(), String> {
     println!("  link_modules  : {rl:.2}x ({l_60k} ns / {l_6k} ns)");
     println!("  AOT codegen   : {rc:.2}x ({c_60k} ns / {c_6k} ns)");
 
-    let max_bin_bytes: usize = if cfg!(target_os = "macos") {
+    let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
         65_536

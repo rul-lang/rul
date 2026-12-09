@@ -5,12 +5,15 @@
 //! using Copy-and-Patch machine code stencils — requiring **zero LLVM passes**,
 //! **zero `libc`**, and **zero Rul runtime** at execution time.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -52,6 +55,10 @@ pub enum AotTarget {
     /// `MH_DYLIB`) with 128-bit `NEON` codegen, `libSystem.B.dylib`, `kqueue`/`kevent64`, and
     /// embedded ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
     AArch64Macos,
+    /// Windows x64 (`IMAGE_FILE_MACHINE_AMD64 = 0x8664`) `PE32+` (`.exe` / `.dll`) with
+    /// Microsoft Win64 ABI boundaries, AVX2/SSE2 codegen, `VirtualAlloc` + `PAGE_NOACCESS`,
+    /// `CreateThread`, `WaitOnAddress` MPMC channels, and Winsock2 / `WSAPoll` readiness runtime.
+    X86_64Windows,
 }
 
 impl AotTarget {
@@ -62,18 +69,24 @@ impl AotTarget {
         {
             Self::AArch64Macos
         }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            Self::X86_64Windows
+        }
         #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
         {
             Self::AArch64Linux
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(not(target_os = "windows"), not(target_arch = "aarch64")))]
         {
             Self::X86_64Linux
         }
     }
 
     /// Parses a CLI/MCP target name (`x86_64`/`amd64`/`x86_64-linux`, `aarch64`/`arm64`/`aarch64-linux`,
-    /// or `aarch64-macos`/`arm64-macos`/`aarch64-apple-darwin`/`macos-arm64`, case-insensitive).
+    /// `aarch64-macos`/`arm64-macos`/`aarch64-apple-darwin`/`macos-arm64`, or
+    /// `x86_64-windows`/`win64`/`windows-x86_64`/`x86_64-pc-windows-msvc`/`x86_64-pc-windows-gnu`,
+    /// case-insensitive).
     ///
     /// # Errors
     /// Returns a human-readable diagnostic when `raw` does not name a supported target.
@@ -94,27 +107,54 @@ impl AotTarget {
             || raw.eq_ignore_ascii_case("macos-arm64")
         {
             Ok(Self::AArch64Macos)
+        } else if raw.eq_ignore_ascii_case("x86_64-windows")
+            || raw.eq_ignore_ascii_case("win64")
+            || raw.eq_ignore_ascii_case("windows-x86_64")
+            || raw.eq_ignore_ascii_case("x86_64-pc-windows-msvc")
+            || raw.eq_ignore_ascii_case("x86_64-pc-windows-gnu")
+        {
+            Ok(Self::X86_64Windows)
         } else {
             Err(format!(
-                "unknown target `{raw}` (expected `x86_64`/`amd64`, `aarch64`/`arm64`, or `aarch64-macos`/`arm64-macos`/`aarch64-apple-darwin`/`macos-arm64`)"
+                "unknown target `{raw}` (expected `x86_64`/`amd64`, `aarch64`/`arm64`, `aarch64-macos`, or `x86_64-windows`/`win64`)"
             ))
         }
     }
 
-    /// Returns the canonical lowercase target identifier (`"x86_64"`, `"aarch64"`, or `"aarch64-macos"`).
+    /// Returns the canonical lowercase target identifier (`"x86_64"`, `"aarch64"`, `"aarch64-macos"`, or `"x86_64-windows"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::X86_64Linux => "x86_64",
             Self::AArch64Linux => "aarch64",
             Self::AArch64Macos => "aarch64-macos",
+            Self::X86_64Windows => "x86_64-windows",
         }
     }
 
-    /// Returns the default shared-library file extension for this target (`"dylib"` on macOS, `"so"` on Linux).
+    /// Returns the default standalone executable extension for this target (`"exe"` on Windows, `""` on Unix).
+    #[must_use]
+    pub const fn executable_extension(self) -> &'static str {
+        match self {
+            Self::X86_64Windows => "exe",
+            Self::X86_64Linux | Self::AArch64Linux | Self::AArch64Macos => "",
+        }
+    }
+
+    /// Returns the default shared-library filename prefix (`""` on Windows, `"lib"` on Unix).
+    #[must_use]
+    pub const fn shared_lib_prefix(self) -> &'static str {
+        match self {
+            Self::X86_64Windows => "",
+            Self::X86_64Linux | Self::AArch64Linux | Self::AArch64Macos => "lib",
+        }
+    }
+
+    /// Returns the default shared-library file extension for this target (`"dll"` on Windows, `"dylib"` on macOS, `"so"` on Linux).
     #[must_use]
     pub const fn shared_lib_extension(self) -> &'static str {
         match self {
+            Self::X86_64Windows => "dll",
             Self::AArch64Macos => "dylib",
             Self::X86_64Linux | Self::AArch64Linux => "so",
         }
@@ -126,11 +166,17 @@ impl AotTarget {
         matches!(self, Self::AArch64Macos)
     }
 
-    /// Returns the ELF64 `e_machine` constant (`EM_X86_64 = 62`, `EM_AARCH64 = 183`; returns `183` for `AArch64Macos`).
+    /// Returns `true` when this target emits Windows `PE32+` (`.exe` / `.dll`) images.
+    #[must_use]
+    pub const fn is_pe(self) -> bool {
+        matches!(self, Self::X86_64Windows)
+    }
+
+    /// Returns the ELF64 `e_machine` constant (`EM_X86_64 = 62`, `EM_AARCH64 = 183`).
     #[must_use]
     pub const fn elf_machine(self) -> u16 {
         match self {
-            Self::X86_64Linux => 0x3E,
+            Self::X86_64Linux | Self::X86_64Windows => 0x3E,
             Self::AArch64Linux | Self::AArch64Macos => 0xB7,
         }
     }
@@ -383,6 +429,65 @@ pub fn compile_to_elf64_bytes_for_target(
 
             Ok((elf, report))
         }
+        AotTarget::X86_64Windows => {
+            if program.uses_structured_control_or_locals() {
+                return compile_structured_to_pe64_bytes(program, &summary, verify_ns, t_cg);
+            }
+            let analysis = analyze_columnar_program(program)?;
+            let avx2_vectorized = !analysis.has_gather
+                && analysis.filter_mask_node.is_none()
+                && analysis
+                    .final_domain_end
+                    .saturating_sub(analysis.domain_start)
+                    >= 4;
+
+            let _win_guard = WinEmitGuard::enter(true);
+            let mut code = emit_x86_64_machine_code(
+                program,
+                &analysis.live,
+                &analysis.phases,
+                &analysis.col_metas,
+                &analysis.eval_in_loop,
+                &analysis.reductions,
+                &analysis.post_reduce_nodes,
+                analysis.domain_start,
+                analysis.final_domain_end,
+                analysis.filter_mask_node,
+                avx2_vectorized,
+                &analysis.arena_byte_offsets,
+                analysis.total_arena_bytes,
+            )?;
+            let (win_iat, win_data) = win64_finalize_helpers(&mut code, false)?;
+            let machine_code_bytes = code.len();
+            let empty_ffi = FfiMetadata {
+                libs: Vec::new(),
+                imports: Vec::new(),
+            };
+            let pe = crate::aot_windows::build_pe64_image(crate::aot_windows::Pe64BuildInput {
+                text_code: code,
+                entry_point_text_offset: 0,
+                const_data: &[],
+                rodata_patches: &[],
+                ffi_meta: &empty_ffi,
+                got_patches: &[],
+                win_iat_patches: &win_iat,
+                win_data_patches: &win_data,
+                exports: None,
+            })?;
+
+            let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let report = AotCompileReport {
+                target: AotTarget::X86_64Windows,
+                elf_bytes: pe.len(),
+                machine_code_bytes,
+                simd_vectorized: avx2_vectorized,
+                avx2_vectorized,
+                verify_ns,
+                codegen_ns,
+                total_compile_ns: verify_ns.saturating_add(codegen_ns),
+            };
+            Ok((pe, report))
+        }
         AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
             crate::aot_aarch64::compile_aarch64_to_elf64_bytes(
                 program, &summary, verify_ns, t_cg, target,
@@ -609,9 +714,22 @@ fn compile_shared_lib_elf64_bytes_for_target_with_id(
 
     let t_cg = Instant::now();
     match target {
-        AotTarget::X86_64Linux => {
-            compile_shared_lib_x86_64_bytes(program, &summary, verify_ns, t_cg)
-        }
+        AotTarget::X86_64Linux => compile_shared_lib_x86_64_bytes(
+            program,
+            &summary,
+            verify_ns,
+            t_cg,
+            AotTarget::X86_64Linux,
+            None,
+        ),
+        AotTarget::X86_64Windows => compile_shared_lib_x86_64_bytes(
+            program,
+            &summary,
+            verify_ns,
+            t_cg,
+            AotTarget::X86_64Windows,
+            dylib_id,
+        ),
         AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
             crate::aot_aarch64::compile_shared_lib_aarch64_elf64_bytes(
                 program, &summary, verify_ns, t_cg, target, dylib_id,
@@ -636,6 +754,12 @@ pub fn compile_shared_lib_elf64_for_target(
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
             .map(|name| format!("@rpath/{name}"))
+    } else if target.is_pe() {
+        output_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
     } else {
         None
     };
@@ -645,8 +769,11 @@ pub fn compile_shared_lib_elf64_for_target(
     file.write_all(&elf_bytes).map_err(AotError::Io)?;
     file.sync_all().map_err(AotError::Io)?;
     drop(file);
-    let perms = fs::Permissions::from_mode(0o755);
-    fs::set_permissions(output_path, perms).map_err(AotError::Io)?;
+    #[cfg(unix)]
+    {
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(output_path, perms).map_err(AotError::Io)?;
+    }
     Ok(report)
 }
 
@@ -655,6 +782,8 @@ fn compile_shared_lib_x86_64_bytes(
     summary: &VerifiedSummary,
     verify_ns: u64,
     t_cg: Instant,
+    target: AotTarget,
+    dll_name: Option<&str>,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if !program.arenas.is_empty() {
         return Err(AotError::UnsupportedGraph(
@@ -676,6 +805,7 @@ fn compile_shared_lib_x86_64_bytes(
     let export_meta = program
         .decode_export_meta()
         .map_err(|_e| AotError::UnsupportedGraph("invalid Section 5d export_meta"))?;
+    let _win_guard = WinEmitGuard::enter(target.is_pe());
     let ScalarElfLayout {
         elf,
         code_offset,
@@ -683,12 +813,18 @@ fn compile_shared_lib_x86_64_bytes(
         rodata_segment: _,
         headers_written: _,
         avx2_vectorized,
-    } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans, Some(&export_meta))?;
+    } = emit_x86_64_scalar_control_flow(
+        program,
+        flags,
+        &scan.func_spans,
+        Some(&export_meta),
+        dll_name,
+    )?;
 
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
     let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let report = AotCompileReport {
-        target: AotTarget::X86_64Linux,
+        target,
         elf_bytes: elf.len(),
         machine_code_bytes,
         simd_vectorized: avx2_vectorized,
@@ -1395,8 +1531,15 @@ pub fn compile_rl_to_executable_for_target(
         file.write_all(&elf_bytes).map_err(AotError::Io)?;
         file.flush().map_err(AotError::Io)?;
     }
-    let perms = fs::Permissions::from_mode(0o755);
-    fs::set_permissions(&tmp_path, perms).map_err(AotError::Io)?;
+    #[cfg(unix)]
+    {
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(&tmp_path, perms).map_err(AotError::Io)?;
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(path);
+    }
     fs::rename(&tmp_path, path).map_err(AotError::Io)?;
 
     Ok(report)
@@ -1599,7 +1742,10 @@ pub fn run_compiled_executable_with_io(
     let mut child = loop {
         let mut cmd = Command::new(exe_ref);
         for arg in args {
+            #[cfg(unix)]
             cmd.arg(OsStr::from_bytes(arg));
+            #[cfg(not(unix))]
+            cmd.arg(String::from_utf8_lossy(arg).into_owned());
         }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -1667,15 +1813,15 @@ pub fn run_compiled_executable_with_io(
 }
 
 const SC_SHARED_CONC_OFF: i32 = 2048;
-const SC_VFD_BASE_OFF: i32 = 2056;
+pub(crate) const SC_VFD_BASE_OFF: i32 = 2056;
 pub(crate) const SC_SCRATCH_IO_OFF: i32 = 2064;
 pub(crate) const SC_INIT_RSP_OFF: i32 = 2072;
 pub(crate) const SC_R15_SAVE_OFF: i32 = 2080;
-const SC_SYS_ARG0_OFF: i32 = 2136;
-const SC_SYS_ARG1_OFF: i32 = 2144;
-const SC_SYS_ARG2_OFF: i32 = 2152;
-const SC_SYS_ARG3_OFF: i32 = 2160;
-const SC_SYS_ARG4_OFF: i32 = 2168;
+pub(crate) const SC_SYS_ARG0_OFF: i32 = 2136;
+pub(crate) const SC_SYS_ARG1_OFF: i32 = 2144;
+pub(crate) const SC_SYS_ARG2_OFF: i32 = 2152;
+pub(crate) const SC_SYS_ARG3_OFF: i32 = 2160;
+pub(crate) const SC_SYS_ARG4_OFF: i32 = 2168;
 const SC_LAST_CHAN_VAL_OFF: i32 = 2184;
 const SC_TASK_SELF_OFF: i32 = 2192;
 const SC_SYS_STRUCT_OFF: i32 = 2200;
@@ -1705,7 +1851,7 @@ const TASK_OFF_R15_BASE: u8 = 40;
 const TASK_OFF_R15_LEN: u8 = 48;
 const TASK_OFF_TRAP_CODE: u8 = 56;
 
-const SC_NET_SCRATCH_OFF: i32 = 2400;
+pub(crate) const SC_NET_SCRATCH_OFF: i32 = 2400;
 const SC_EPOLL_EVENTS_OFF: i32 = 2432;
 const SC_EPOLL_BATCH_MAX: i32 = 64;
 pub(crate) const SC_LANDING_IP_OFF: i32 = 3584;
@@ -1715,7 +1861,9 @@ pub(crate) const SC_META_BYTES_OFF: i32 = 3608;
 pub(crate) const SC_CALLER_PINNED_MASK_OFF: i32 = 3616;
 pub(crate) const SC_SHARED_ZERO_ARGC_OFF: i32 = 3624;
 pub(crate) const SC_WORKER_SLOT_PTR_OFF: i32 = 3632;
-const SC_PATH_SCRATCH_OFF: i32 = 4096;
+const SC_WIN_TEB_STACK_BASE_OFF: i32 = 3640;
+const SC_WIN_TEB_STACK_LIMIT_OFF: i32 = 3648;
+pub(crate) const SC_PATH_SCRATCH_OFF: i32 = 4096;
 const SC_VFD_TABLE_OFF: i32 = 8192;
 const SC_VFD_MAX_FDS: i32 = 1024;
 const SC_VFD_KIND_MASK: u8 = 0x0F;
@@ -2416,7 +2564,7 @@ pub(crate) fn compile_structured_to_elf64_bytes(
         rodata_segment,
         headers_written,
         avx2_vectorized,
-    } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans, None)?;
+    } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans, None, None)?;
     let total_elf_size = elf.len();
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
     if !headers_written {
@@ -2436,6 +2584,57 @@ pub(crate) fn compile_structured_to_elf64_bytes(
     let report = AotCompileReport {
         target: AotTarget::X86_64Linux,
         elf_bytes: total_elf_size,
+        machine_code_bytes,
+        simd_vectorized: avx2_vectorized,
+        avx2_vectorized,
+        verify_ns,
+        codegen_ns,
+        total_compile_ns: verify_ns.saturating_add(codegen_ns),
+    };
+    Ok((elf, report))
+}
+
+fn compile_structured_to_pe64_bytes(
+    program: &RulProgram,
+    summary: &VerifiedSummary,
+    verify_ns: u64,
+    t_cg: Instant,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    if !program.arenas.is_empty() {
+        return Err(AotError::UnsupportedGraph(
+            "structured control-flow AOT requires scalar-only programs without columnar arenas",
+        ));
+    }
+    let scan = ScProgramFlags::scan_program(program)?;
+    let flags = scan.flags;
+    if !flags.func_mode && program.nodes.len() > 65_536 {
+        return Err(AotError::UnsupportedGraph(
+            "structured control-flow AOT exceeds 65,536-node stack frame limit",
+        ));
+    }
+    if program.nodes.get(program.output_node as usize).is_none() {
+        return Err(AotError::UnsupportedGraph("invalid output node index"));
+    }
+    if summary.output_shape != ValueShape::Scalar {
+        return Err(AotError::UnsupportedGraph(
+            "structured control-flow AOT requires scalar output_node",
+        ));
+    }
+    let _win_guard = WinEmitGuard::enter(true);
+    let ScalarElfLayout {
+        elf,
+        code_offset,
+        text_end_offset,
+        rodata_segment: _,
+        headers_written: _,
+        avx2_vectorized,
+    } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans, None, None)?;
+
+    let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
+    let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let report = AotCompileReport {
+        target: AotTarget::X86_64Windows,
+        elf_bytes: elf.len(),
         machine_code_bytes,
         simd_vectorized: avx2_vectorized,
         avx2_vectorized,
@@ -3080,6 +3279,13 @@ pub(crate) fn sc_region_off(slot: usize, field_off: i32) -> i32 {
 /// Emits `SYS_mmap(NULL, rsi, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`
 /// and fails closed with exit `74` if the kernel returns an error (`rax >= -4095`).
 fn emit_sc_sys_mmap_anon(code: &mut Vec<u8>) {
+    if is_win64_target() {
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::AllocRwOrTrap,
+        );
+        return;
+    }
     code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
     code.extend_from_slice(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov edx, 3
     code.extend_from_slice(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]); // mov r10d, 0x22
@@ -3093,6 +3299,28 @@ fn emit_sc_sys_mmap_anon(code: &mut Vec<u8>) {
 
 /// Emits `SYS_mremap(rdi, rsi, rdx, MREMAP_MAYMOVE=1, 0)` and fails closed with exit `74` on error.
 fn emit_sc_sys_mremap(code: &mut Vec<u8>) {
+    if is_win64_target() {
+        // rdi = old_base, rsi = old_cap, rdx = new_cap -> rax = new_base (VirtualAlloc + copy + VirtualFree).
+        code.extend_from_slice(&[0x57, 0x56, 0x52]); // push rdi; push rsi; push rdx
+        emit_mov_gpr_gpr(code, REG_RSI, REG_RDX); // rsi = new_cap
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::AllocRwOrTrap,
+        );
+        code.extend_from_slice(&[0x5A, 0x5E, 0x5F]); // pop rdx(new_cap); pop rsi(old_cap); pop rdi(old_base)
+                                                     // rcx = min(old_cap, new_cap)
+        emit_mov_gpr_gpr(code, REG_RCX, REG_RSI);
+        code.extend_from_slice(&[0x48, 0x39, 0xD1, 0x48, 0x0F, 0x47, 0xCA]); // cmp rcx, rdx; cmova rcx, rdx
+                                                                             // Save old_base (rdi) and new_base (rax) while copying `[old_base..+rcx]` -> `[new_base..+rcx]`.
+        code.extend_from_slice(&[0x57, 0x50]); // push old_base; push new_base
+        emit_mov_gpr_gpr(code, REG_RSI, REG_RDI); // src = old_base
+        emit_mov_gpr_gpr(code, REG_RDI, REG_RAX); // dst = new_base
+        code.extend_from_slice(&[0xFC, 0xF3, 0xA4]); // cld; rep movsb
+        code.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x08]); // mov rdi, [rsp + 8] (old_base)
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::FreeMem);
+        code.extend_from_slice(&[0x58, 0x48, 0x83, 0xC4, 0x08]); // pop rax (new_base); add rsp, 8
+        return;
+    }
     code.extend_from_slice(&[0x41, 0xBA, 0x01, 0x00, 0x00, 0x00]); // mov r10d, 1
     code.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
     code.extend_from_slice(&[0xB8, 0x19, 0x00, 0x00, 0x00]); // mov eax, 25
@@ -3103,16 +3331,28 @@ fn emit_sc_sys_mremap(code: &mut Vec<u8>) {
 
 /// Emits `SYS_munmap(rdi, rsi)`.
 fn emit_sc_sys_munmap(code: &mut Vec<u8>) {
+    if is_win64_target() {
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::FreeMem);
+        return;
+    }
     code.extend_from_slice(&[0xB8, 0x0B, 0x00, 0x00, 0x00]); // mov eax, 11
     code.extend_from_slice(&[0x0F, 0x05]); // syscall
 }
 
 /// Maps the program-global `r15` metadata/scratch buffer:
-/// - `16384` bytes (`4` pages) when `needs_vfd_table` is `true` (`[r15 + 8192..16384)` 1024-entry VFD table),
-/// - `8192` bytes (`2` pages) when `needs_path_scratch` is `true` (`[r15 + 4096..8192)` path buffer),
+/// - `16384` bytes (`4` pages; `49152` on Windows) when `needs_vfd_table` is `true`,
+/// - `8192` bytes (`2` pages; `16384` on Windows) when `needs_path_scratch` is `true`,
 /// - `4096` bytes (`1` page) otherwise.
 fn emit_sc_map_r15(code: &mut Vec<u8>, needs_path_scratch: bool, needs_vfd_table: bool) {
-    let r15_len: u32 = if needs_vfd_table {
+    let r15_len: u32 = if is_win64_target() {
+        if needs_vfd_table {
+            crate::aot_windows::WIN_META_BYTES_VFD
+        } else if needs_path_scratch {
+            crate::aot_windows::WIN_META_BYTES_PATH
+        } else {
+            crate::aot_windows::WIN_META_BYTES_BASE
+        }
+    } else if needs_vfd_table {
         16384
     } else if needs_path_scratch {
         8192
@@ -3124,8 +3364,12 @@ fn emit_sc_map_r15(code: &mut Vec<u8>, needs_path_scratch: bool, needs_vfd_table
     emit_sc_sys_mmap_anon(code);
     code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
     if needs_vfd_table {
-        // Store process-shared VFD table pointer (`main_r15 + 8192`) at `[r15 + SC_VFD_BASE_OFF]`.
-        emit_lea_r15_disp(code, REG_RAX, SC_VFD_TABLE_OFF);
+        let vfd_off = if is_win64_target() {
+            crate::aot_windows::WIN_VFD_TABLE_OFF
+        } else {
+            SC_VFD_TABLE_OFF
+        };
+        emit_lea_r15_disp(code, REG_RAX, vfd_off);
         emit_store_r15_reg(code, REG_RAX, SC_VFD_BASE_OFF);
     }
 }
@@ -3471,6 +3715,40 @@ fn emit_sc_sys_openat(
         &mut einval_patches,
     )?;
 
+    if is_win64_target() {
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysOpenAt);
+        let mut done_patches = vec![];
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+        done_patches.push(code.len() - 4);
+        let error_blocks: [(&[usize], i64); 4] = [
+            (&einval_patches, -22),
+            (&eperm_patches, -1),
+            (&enoent_patches, -2),
+            (&enametoolong_patches, -36),
+        ];
+        for (plist, errno) in error_blocks {
+            if !plist.is_empty() {
+                let pos = code.len();
+                for &p in plist {
+                    patch_rel32(code, p, pos)?;
+                }
+                #[expect(
+                    clippy::cast_sign_loss,
+                    reason = "negative Linux errno two's complement"
+                )]
+                emit_mov_gpr_imm64(code, REG_RAX, errno as u64);
+                code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                done_patches.push(code.len() - 4);
+            }
+        }
+        let done_pos = code.len();
+        for p in done_patches {
+            patch_rel32(code, p, done_pos)?;
+        }
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
+
     // Resolve guest dirfd through virtual FD table when path is relative BEFORE claiming a VFD slot.
     emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
     emit_lea_r15_disp(code, REG_RSI, SC_PATH_SCRATCH_OFF);
@@ -3592,6 +3870,25 @@ fn emit_sc_sys_read_body(
     dst_slot_opt: Option<usize>,
 ) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
+
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_R12, SC_SYS_ARG1_OFF);
+        emit_load_reg_r15(code, REG_R13, SC_SYS_ARG2_OFF);
+        if let Some(dst_slot) = dst_slot_opt {
+            emit_sc_check_region_slice_r12_r13(code, dst_slot);
+        } else {
+            emit_sc_check_region_slice_r12_r13_from_arg3(code);
+        }
+        // rbx = base, r12 = off, r13 = len -> rdi = vfd, rsi = base + off, rdx = len, rcx = cap
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
+        emit_alu64_rr(code, 0x03, REG_RSI, REG_R12);
+        emit_mov_gpr_gpr(code, REG_RDX, REG_R13);
+        emit_mov_gpr_imm64(code, REG_RCX, cap);
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysRead);
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
 
     emit_load_reg_r15(code, REG_R12, SC_SYS_ARG1_OFF); // dst_off
     emit_load_reg_r15(code, REG_R13, SC_SYS_ARG2_OFF); // len
@@ -3832,6 +4129,24 @@ fn emit_sc_sys_write_body(
     src_slot_opt: Option<usize>,
 ) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
+
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_R12, SC_SYS_ARG1_OFF);
+        emit_load_reg_r15(code, REG_R13, SC_SYS_ARG2_OFF);
+        if let Some(src_slot) = src_slot_opt {
+            emit_sc_check_region_slice_r12_r13(code, src_slot);
+        } else {
+            emit_sc_check_region_slice_r12_r13_from_arg3(code);
+        }
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
+        emit_alu64_rr(code, 0x03, REG_RSI, REG_R12);
+        emit_mov_gpr_gpr(code, REG_RDX, REG_R13);
+        emit_mov_gpr_imm64(code, REG_RCX, cap);
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysWrite);
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
 
     emit_load_reg_r15(code, REG_R12, SC_SYS_ARG1_OFF); // src_off
     emit_load_reg_r15(code, REG_R13, SC_SYS_ARG2_OFF); // len
@@ -4096,6 +4411,101 @@ fn emit_sc_sys_close_body(
     has_chan_bind_eventfd: bool,
     chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
 ) -> Result<(), AotError> {
+    if is_win64_target() {
+        emit_sc_save_callee_to_r15(code);
+        let mut ebadf_patches: Vec<usize> = Vec::new();
+        let mut done_patches: Vec<usize> = Vec::new();
+        code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x88, 0, 0, 0, 0]);
+        ebadf_patches.push(code.len() - 4);
+        code.extend_from_slice(&[0x48, 0x83, 0xFF, 2, 0x0F, 0x86, 0, 0, 0, 0]);
+        let eperm_patch = code.len() - 4;
+        if !has_vfd_table {
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+            ebadf_patches.push(code.len() - 4);
+        } else {
+            // Validate `vfd < SC_VFD_MAX_FDS` (1024) before inspecting VFD table or channels so an
+            // invalid 64-bit VFD with matching low 32 bits cannot unbind a live eventfd.
+            code.extend_from_slice(&[0x48, 0x81, 0xFF]); // cmp rdi, 1024
+            code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+            code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae ebadf
+            ebadf_patches.push(code.len() - 4);
+            if has_chan_bind_eventfd && chans.iter().any(Option::is_some) {
+                emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
+                code.extend_from_slice(&[0x48, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test rcx, rcx; jz ebadf
+                ebadf_patches.push(code.len() - 4);
+                code.extend_from_slice(&[0x48, 0x89, 0xF8]); // mov rax, rdi
+                code.extend_from_slice(&[0x48, 0xC1, 0xE0, 0x05]); // shl rax, 5 (32B Windows VFD stride)
+                code.extend_from_slice(&[0x48, 0x01, 0xC1]); // add rcx, rax
+                                                             // Atomically claim live tag_flags (`eax > 0`) -> VFD_TAG_CLAIMING (`0x8000_0000`)
+                                                             // BEFORE locking channels and unbinding `CHAN_OFF_WAKEUP_FD`, matching Linux ordering
+                                                             // so concurrent `ChanBindEventfd` cannot store a dying VFD and concurrent double-close
+                                                             // losers exit `-EBADF` without unbinding a reused slot.
+                code.extend_from_slice(&[0xBA, 0x00, 0x00, 0x00, 0x80]); // mov edx, VFD_TAG_CLAIMING
+                code.extend_from_slice(&[0x8B, 0x41, 0x08]); // mov eax, dword ptr [rcx + 8]
+                let claim_lp = code.len();
+                code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // test eax, eax; jle ebadf
+                ebadf_patches.push(code.len() - 4);
+                code.extend_from_slice(&[0xF0, 0x0F, 0xB1, 0x51, 0x08]); // lock cmpxchg dword ptr [rcx + 8], edx
+                code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz claim_lp
+                let claim_back = code.len() - 4;
+                patch_rel32(code, claim_back, claim_lp)?;
+                code.extend_from_slice(&[0x89, 0xC6]); // mov esi, eax (pass preclaimed tag to WinHelperStubKind::SysClose)
+                code.extend_from_slice(&[
+                    0x83,
+                    0xE0,
+                    SC_VFD_KIND_MASK,
+                    0x83,
+                    0xF8,
+                    SC_VFD_KIND_EVENTFD,
+                    0x0F,
+                    0x85,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]); // and eax, 0x0F; cmp eax, EVENTFD; jne skip_unbind
+                let skip_unbind = code.len() - 4;
+                for chan in chans.iter().flatten() {
+                    emit_chan_load_base_rbx(code, *chan);
+                    emit_chan_lock_rbx(code);
+                    code.extend_from_slice(&[0x39, 0x7B, CHAN_OFF_WAKEUP_FD, 0x75, 0x07]); // cmp [rbx+32], edi; jne +7
+                    code.extend_from_slice(&[
+                        0xC7,
+                        0x43,
+                        CHAN_OFF_WAKEUP_FD,
+                        0xFF,
+                        0xFF,
+                        0xFF,
+                        0xFF,
+                    ]);
+                    emit_chan_unlock_rbx(code);
+                }
+                let skip_unbind_pos = code.len();
+                patch_rel32(code, skip_unbind, skip_unbind_pos)?;
+            } else {
+                code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (not pre-claimed)
+            }
+            win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysClose);
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+            done_patches.push(code.len() - 4);
+        }
+        let eperm_pos = code.len();
+        patch_rel32(code, eperm_patch, eperm_pos)?;
+        emit_mov_gpr_imm64(code, REG_RAX, (-1_i64).cast_unsigned());
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        done_patches.push(code.len() - 4);
+        let ebadf_pos = code.len();
+        for p in ebadf_patches {
+            patch_rel32(code, p, ebadf_pos)?;
+        }
+        emit_mov_gpr_imm64(code, REG_RAX, (-9_i64).cast_unsigned());
+        let done_pos = code.len();
+        for p in done_patches {
+            patch_rel32(code, p, done_pos)?;
+        }
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut done_patches: Vec<usize> = Vec::new();
 
@@ -4255,6 +4665,64 @@ fn emit_sc_sys_stat(
     emit_load_reg_r15(code, REG_R12, SC_SYS_ARG1_OFF);
     emit_mov_gpr_imm64(code, REG_R13, 8);
     emit_sc_check_region_slice_r12_r13(code, out_slot);
+
+    if is_win64_target() {
+        let mut done_patches: Vec<usize> = Vec::new();
+        if let Some(path_slot) = path_slot_opt {
+            emit_load_reg_r15(code, REG_RBX, sc_region_off(path_slot, 0));
+            emit_load_reg_r15(code, REG_R12, SC_SYS_ARG2_OFF);
+            emit_load_reg_r15(code, REG_R13, SC_SYS_ARG3_OFF);
+            emit_load_reg_r15(code, REG_R14, SC_SYS_ARG4_OFF);
+            #[expect(clippy::cast_sign_loss, reason = "bitmask two's complement")]
+            let disallowed_stat = (!ALLOWED_STAT_FLAGS) as u64;
+            emit_movabs_reg(code, REG_RAX, disallowed_stat);
+            emit_alu64_rr(code, 0x85, REG_R14, REG_RAX);
+            code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);
+            einval_patches.push(code.len() - 4);
+            emit_sc_copy_validate_path(
+                code,
+                &mut enoent_patches,
+                &mut enametoolong_patches,
+                &mut einval_patches,
+            )?;
+            emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF); // dirfd
+            emit_mov_gpr_gpr(code, REG_RSI, REG_R14); // flags
+            emit_load_reg_r15(code, REG_RDX, sc_region_off(out_slot, 0));
+            emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG1_OFF);
+            code.extend_from_slice(&[0x48, 0xC1, 0xE0, 0x03, 0x48, 0x01, 0xC2]); // rdx = out_base + out_off*8
+            win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysStatPath);
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+            done_patches.push(code.len() - 4);
+        } else {
+            if flags_home.is_some() {
+                emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG4_OFF);
+                code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]);
+                einval_patches.push(code.len() - 4);
+            }
+            emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF); // vfd
+            emit_load_reg_r15(code, REG_RDX, sc_region_off(out_slot, 0));
+            emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG1_OFF);
+            code.extend_from_slice(&[0x48, 0xC1, 0xE0, 0x03, 0x48, 0x01, 0xC2]);
+            win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysStatFd);
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+            done_patches.push(code.len() - 4);
+        }
+        emit_sc_error_stubs(
+            code,
+            &[
+                (&einval_patches, -22),
+                (&enoent_patches, -2),
+                (&enametoolong_patches, -36),
+            ],
+            &mut done_patches,
+        )?;
+        let done_pos = code.len();
+        for p in done_patches {
+            patch_rel32(code, p, done_pos)?;
+        }
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
 
     // 3. Execute fstat or newfstatat into `[r15 + SC_SYS_STRUCT_OFF]`.
     if let Some(path_slot) = path_slot_opt {
@@ -4420,6 +4888,15 @@ fn emit_sc_sys_clock_gettime(
     spill_base_slot: u32,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RDI, clock_id_home, spill_base_slot);
+    if is_win64_target() {
+        emit_sc_save_callee_to_r15(code);
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::SysClockGettime,
+        );
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
     // Unsigned compare: only 0 (CLOCK_REALTIME) and 1 (CLOCK_MONOTONIC) are valid.
     code.extend_from_slice(&[0x48, 0x83, 0xFF, 0x01, 0x0F, 0x87, 0x00, 0x00, 0x00, 0x00]); // cmp rdi, 1; ja einval
     let einval_patch = code.len() - 4;
@@ -4460,8 +4937,14 @@ fn emit_sc_sys_exit_clamped(code: &mut Vec<u8>, code_home: ScHome, spill_base_sl
     code.extend_from_slice(&[0xB8, 0x3F, 0x00, 0x00, 0x00]); // mov eax, 63
     code.extend_from_slice(&[0x48, 0x83, 0xFF, 0x3F]); // cmp rdi, 63
     code.extend_from_slice(&[0x48, 0x0F, 0x4F, 0xF8]); // cmovg rdi, rax (code > 63 -> 63)
-    code.extend_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]); // mov eax, 231 (SYS_exit_group)
-    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    if is_win64_target() {
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp win_exit_process_stub
+        let patch_pos = code.len() - 4;
+        WIN64_EXIT_JUMPS.with(|v| v.borrow_mut().push(patch_pos));
+    } else {
+        code.extend_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]); // mov eax, 231 (SYS_exit_group)
+        code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    }
 }
 
 /// Scans `[r15 + SC_VFD_BASE_OFF]` (`vfd = 3..1024`) for the lowest free slot (`tag_flags == 0`),
@@ -4703,6 +5186,15 @@ fn emit_sc_sys_socket(
 
     emit_sc_save_callee_to_r15(code);
 
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_load_reg_r15(code, REG_RSI, SC_SYS_ARG1_OFF);
+        emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF);
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysSocket);
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
+
     let mut eafnosupport_patches: Vec<usize> = Vec::new();
     let mut einval_patches: Vec<usize> = Vec::new();
     let mut emfile_patches: Vec<usize> = Vec::new();
@@ -4844,6 +5336,18 @@ fn emit_sc_sys_setsockopt(
 fn emit_sc_sys_setsockopt_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_load_reg_r15(code, REG_RSI, SC_SYS_ARG1_OFF);
+        emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF);
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::SysSetsockopt,
+        );
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
+
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut enotsock_patches: Vec<usize> = Vec::new();
     let mut enoprotoopt_patches: Vec<usize> = Vec::new();
@@ -4959,6 +5463,23 @@ fn emit_sc_sys_bind_or_connect(
     emit_load_reg_r15(code, REG_R13, SC_SYS_ARG2_OFF); // addr_len
     emit_sc_check_region_slice_r12_r13(code, addr_slot);
 
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
+        emit_alu64_rr(code, 0x03, REG_RSI, REG_R12);
+        emit_mov_gpr_gpr(code, REG_RDX, REG_R13);
+        win64_call_helper(
+            code,
+            if is_connect {
+                crate::aot_windows_rt::WinHelperStubKind::SysConnect
+            } else {
+                crate::aot_windows_rt::WinHelperStubKind::SysBind
+            },
+        );
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
+
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut enotsock_patches: Vec<usize> = Vec::new();
     let mut einval_patches: Vec<usize> = Vec::new();
@@ -5055,6 +5576,14 @@ fn emit_sc_sys_listen(
 
     emit_sc_save_callee_to_r15(code);
 
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_load_reg_r15(code, REG_RSI, SC_SYS_ARG1_OFF);
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysListen);
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
+
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut enotsock_patches: Vec<usize> = Vec::new();
     let mut done_patches: Vec<usize> = Vec::new();
@@ -5114,6 +5643,20 @@ fn emit_sc_sys_accept(
         emit_sc_check_region_slice_r12_r13(code, addr_slot);
         // Save addr_ptr = base + addr_off in rbx (preserved across VFD helpers & syscalls).
         emit_alu64_rr(code, 0x03, REG_RBX, REG_R12);
+    }
+
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        if addr_slot_opt.is_some() {
+            emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
+            emit_mov_gpr_imm64(code, REG_RDX, 28);
+        } else {
+            code.extend_from_slice(&[0x31, 0xF6, 0x31, 0xD2]); // rsi=0, rdx=0
+        }
+        emit_load_reg_r15(code, REG_RCX, SC_SYS_ARG2_OFF);
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysAccept);
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
     }
 
     let mut ebadf_patches: Vec<usize> = Vec::new();
@@ -5244,6 +5787,19 @@ fn emit_sc_sys_getsockname(
     emit_load_reg_r15(code, REG_R13, SC_SYS_ARG2_OFF); // max_len
     emit_sc_check_region_slice_r12_r13(code, addr_slot);
 
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
+        emit_alu64_rr(code, 0x03, REG_RSI, REG_R12);
+        emit_mov_gpr_gpr(code, REG_RDX, REG_R13);
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::SysGetsockname,
+        );
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
+
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut enotsock_patches: Vec<usize> = Vec::new();
     let mut einval_patches: Vec<usize> = Vec::new();
@@ -5357,6 +5913,32 @@ fn emit_sc_sys_sendto_or_recvfrom(
         emit_sc_check_region_slice_r12_r13(code, addr_slot);
     }
 
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_load_reg_r15(code, REG_RSI, sc_region_off(buf_slot, 0));
+        emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG1_OFF);
+        emit_alu64_rr(code, 0x03, REG_RSI, REG_RAX);
+        emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF);
+        if let Some(addr_slot) = addr_slot_opt {
+            emit_load_reg_r15(code, REG_RCX, sc_region_off(addr_slot, 0));
+            emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG3_OFF);
+            emit_alu64_rr(code, 0x03, REG_RCX, REG_RAX);
+            emit_load_reg_r15(code, REG_R8, SC_SYS_ARG4_OFF);
+        } else {
+            code.extend_from_slice(&[0x31, 0xC9, 0x45, 0x31, 0xC0]); // rcx=0, r8=0
+        }
+        win64_call_helper(
+            code,
+            if is_send {
+                crate::aot_windows_rt::WinHelperStubKind::SysSendTo
+            } else {
+                crate::aot_windows_rt::WinHelperStubKind::SysRecvFrom
+            },
+        );
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
+
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut enotsock_patches: Vec<usize> = Vec::new();
     let mut einval_patches: Vec<usize> = Vec::new();
@@ -5458,6 +6040,16 @@ fn emit_sc_sys_epoll_create(
 
     emit_sc_save_callee_to_r15(code);
 
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::SysEpollCreate,
+        );
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
+
     let mut einval_patches: Vec<usize> = Vec::new();
     let mut emfile_patches: Vec<usize> = Vec::new();
 
@@ -5544,6 +6136,17 @@ fn emit_sc_sys_epoll_ctl(
 
 fn emit_sc_sys_epoll_ctl_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
+
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_load_reg_r15(code, REG_RSI, SC_SYS_ARG1_OFF);
+        emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF);
+        emit_load_reg_r15(code, REG_RCX, SC_SYS_ARG3_OFF);
+        emit_load_reg_r15(code, REG_R8, SC_SYS_ARG4_OFF);
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysEpollCtl);
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
 
     let mut ebadf_patches: Vec<usize> = Vec::new();
     let mut einval_patches: Vec<usize> = Vec::new();
@@ -5703,6 +6306,25 @@ fn emit_sc_sys_epoll_wait(
     code.extend_from_slice(&[0x49, 0xD1, 0xE5]); // shl r13, 1 (2 * max_events)
     emit_sc_check_region_slice_r12_r13(code, out_slot);
 
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF); // epfd
+        emit_load_reg_r15(code, REG_RSI, sc_region_off(out_slot, 0));
+        emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG1_OFF);
+        code.extend_from_slice(&[0x48, 0xC1, 0xE0, 0x03, 0x48, 0x01, 0xC6]); // rsi = out_base + out_off*8
+        emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF); // max_events
+        emit_load_reg_r15(code, REG_RCX, SC_SYS_ARG3_OFF); // timeout_ms
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysEpollWait);
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        done_patches.push(code.len() - 4);
+        emit_sc_error_stubs(code, &[(&einval_patches, -22)], &mut done_patches)?;
+        let done_pos = code.len();
+        for p in done_patches {
+            patch_rel32(code, p, done_pos)?;
+        }
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
+
     // 3. Resolve epfd through the Virtual FD Table.
     emit_load_reg_r15(code, REG_R14, SC_SYS_ARG0_OFF);
     emit_sc_resolve_epoll_vfd(code, has_vfd_table, &mut ebadf_patches, &mut einval_patches);
@@ -5839,12 +6461,19 @@ fn emit_sc_chan_startup(
 fn emit_chan_wakeup_eventfd_r13d(code: &mut Vec<u8>) -> Result<(), AotError> {
     code.extend_from_slice(&[0x45, 0x85, 0xED, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test r13d, r13d; js skip
     let skip_patch = code.len() - 4;
-    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
-    emit_store_r15_reg(code, REG_RAX, SC_SCRATCH_IO_OFF);
-    code.extend_from_slice(&[0x49, 0x63, 0xFD]); // movsxd rdi, r13d
-    emit_lea_r15_disp(code, REG_RSI, SC_SCRATCH_IO_OFF);
-    code.extend_from_slice(&[0xBA, 0x08, 0x00, 0x00, 0x00]); // mov edx, 8
-    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 1 (SYS_write); syscall
+    if is_win64_target() {
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::ChanWakeupEventfd,
+        );
+    } else {
+        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+        emit_store_r15_reg(code, REG_RAX, SC_SCRATCH_IO_OFF);
+        code.extend_from_slice(&[0x49, 0x63, 0xFD]); // movsxd rdi, r13d
+        emit_lea_r15_disp(code, REG_RSI, SC_SCRATCH_IO_OFF);
+        code.extend_from_slice(&[0xBA, 0x08, 0x00, 0x00, 0x00]); // mov edx, 8
+        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 1 (SYS_write); syscall
+    }
     let skip_pos = code.len();
     patch_rel32(code, skip_patch, skip_pos)?;
     Ok(())
@@ -5883,6 +6512,15 @@ fn emit_chan_unlock_rbx(code: &mut Vec<u8>) {
 /// Invokes `SYS_futex(rbx + seq_off, FUTEX_WAIT_PRIVATE=128, edx, NULL, 0, 0)`.
 /// Caller must load expected sequence into `edx` BEFORE releasing the lock.
 fn emit_chan_futex_wait_rbx(code: &mut Vec<u8>, seq_off: u8) {
+    if is_win64_target() {
+        // lea rcx, [rbx + seq_off]; edx already expected_seq -> WaitOnAddress(rcx, &edx, 4, INFINITE)
+        code.extend_from_slice(&[0x48, 0x8D, 0x4B, seq_off]);
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::ChanWaitOnAddress,
+        );
+        return;
+    }
     // lea rdi, [rbx + seq_off]
     code.extend_from_slice(&[0x48, 0x8D, 0x7B, seq_off]);
     // mov esi, 128 (FUTEX_WAIT_PRIVATE)
@@ -5893,8 +6531,16 @@ fn emit_chan_futex_wait_rbx(code: &mut Vec<u8>, seq_off: u8) {
     code.extend_from_slice(&[0xB8, 0xCA, 0x00, 0x00, 0x00, 0x0F, 0x05]);
 }
 
-/// Invokes `SYS_futex(rbx + seq_off, FUTEX_WAKE_PRIVATE=129, wake_count, 0, 0, 0)`.
+/// Invokes `SYS_futex(rbx + seq_off, FUTEX_WAKE_PRIVATE=129, wake_count, 0, 0, 0)` (or `WakeByAddressAll` on Windows).
 fn emit_chan_futex_wake_rbx(code: &mut Vec<u8>, seq_off: u8, wake_count: u32) {
+    if is_win64_target() {
+        code.extend_from_slice(&[0x48, 0x8D, 0x4B, seq_off]); // lea rcx, [rbx + seq_off]
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::ChanWakeByAddressAll,
+        );
+        return;
+    }
     // lea rdi, [rbx + seq_off]
     code.extend_from_slice(&[0x48, 0x8D, 0x7B, seq_off]);
     // mov esi, 129 (FUTEX_WAKE_PRIVATE)
@@ -6556,6 +7202,14 @@ fn emit_sc_sys_eventfd(
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
     emit_load_home_into_gpr(code, REG_RAX, flags_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG1_OFF);
+    if is_win64_target() {
+        emit_sc_save_callee_to_r15(code);
+        emit_load_reg_r15(code, REG_RDI, SC_SYS_ARG0_OFF);
+        emit_load_reg_r15(code, REG_RSI, SC_SYS_ARG1_OFF);
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysEventfd);
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
 
     emit_sc_save_callee_to_r15(code);
 
@@ -6685,44 +7339,85 @@ fn emit_sc_chan_bind_eventfd(
         emit_chan_load_base_rbx(code, chan);
         emit_chan_lock_rbx(code);
         emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
-        code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xF1]); // lea rcx, [rcx + r14*8]
-        code.extend_from_slice(&[0x48, 0x8B, 0x01]); // mov rax, qword ptr [rcx] (atomic 64-bit load: eax=os_fd, high32=tag_flags)
-        code.extend_from_slice(&[0x48, 0x89, 0xC2]); // mov rdx, rax
-        code.extend_from_slice(&[0x48, 0xC1, 0xFA, 0x20]); // sar rdx, 32 (signed tag_flags)
-        code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // test edx, edx; jle unlock_ebadf
-        let unlock_ebadf_patch = code.len() - 4;
-        code.extend_from_slice(&[
-            0x83,
-            0xE2,
-            SC_VFD_KIND_MASK,
-            0x83,
-            0xFA,
-            SC_VFD_KIND_EVENTFD,
-            0x0F,
-            0x85,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-        ]); // and edx, 0x0F; cmp edx, EVENTFD; jne unlock_einval
-        let unlock_einval_patch = code.len() - 4;
-        code.extend_from_slice(&[0x89, 0x43, CHAN_OFF_WAKEUP_FD]); // mov dword ptr [rbx + CHAN_OFF_WAKEUP_FD], eax
-        emit_chan_unlock_rbx(code);
-        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (0)
-        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
-        done_patches.push(code.len() - 4);
+        if is_win64_target() {
+            // Windows 32-byte VFD slot: tag_flags at `[rcx + r14*32 + 8]`, store guest VFD `r14d` in CHAN_OFF_WAKEUP_FD.
+            emit_mov_gpr_gpr(code, REG_RAX, REG_R14);
+            code.extend_from_slice(&[0x48, 0xC1, 0xE0, 0x05, 0x48, 0x01, 0xC1]); // rcx += r14 * 32
+            code.extend_from_slice(&[0x8B, 0x51, 0x08]); // mov edx, dword ptr [rcx + 8] (tag_flags)
+            code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // test edx, edx; jle unlock_ebadf
+            let unlock_ebadf_patch = code.len() - 4;
+            code.extend_from_slice(&[
+                0x83,
+                0xE2,
+                SC_VFD_KIND_MASK,
+                0x83,
+                0xFA,
+                SC_VFD_KIND_EVENTFD,
+                0x0F,
+                0x85,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ]); // and edx, 0x0F; cmp edx, EVENTFD; jne unlock_einval
+            let unlock_einval_patch = code.len() - 4;
+            code.extend_from_slice(&[0x44, 0x89, 0x73, CHAN_OFF_WAKEUP_FD]); // mov [rbx+32], r14d (guest VFD!)
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (0)
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
+            done_patches.push(code.len() - 4);
 
-        let unlock_ebadf_pos = code.len();
-        patch_rel32(code, unlock_ebadf_patch, unlock_ebadf_pos)?;
-        emit_chan_unlock_rbx(code);
-        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp ebadf
-        ebadf_patches.push(code.len() - 4);
+            let unlock_ebadf_pos = code.len();
+            patch_rel32(code, unlock_ebadf_patch, unlock_ebadf_pos)?;
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp ebadf
+            ebadf_patches.push(code.len() - 4);
 
-        let unlock_einval_pos = code.len();
-        patch_rel32(code, unlock_einval_patch, unlock_einval_pos)?;
-        emit_chan_unlock_rbx(code);
-        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp einval
-        einval_patches.push(code.len() - 4);
+            let unlock_einval_pos = code.len();
+            patch_rel32(code, unlock_einval_patch, unlock_einval_pos)?;
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp einval
+            einval_patches.push(code.len() - 4);
+        } else {
+            code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xF1]); // lea rcx, [rcx + r14*8]
+            code.extend_from_slice(&[0x48, 0x8B, 0x01]); // mov rax, qword ptr [rcx] (atomic 64-bit load: eax=os_fd, high32=tag_flags)
+            code.extend_from_slice(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+            code.extend_from_slice(&[0x48, 0xC1, 0xFA, 0x20]); // sar rdx, 32 (signed tag_flags)
+            code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // test edx, edx; jle unlock_ebadf
+            let unlock_ebadf_patch = code.len() - 4;
+            code.extend_from_slice(&[
+                0x83,
+                0xE2,
+                SC_VFD_KIND_MASK,
+                0x83,
+                0xFA,
+                SC_VFD_KIND_EVENTFD,
+                0x0F,
+                0x85,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ]); // and edx, 0x0F; cmp edx, EVENTFD; jne unlock_einval
+            let unlock_einval_patch = code.len() - 4;
+            code.extend_from_slice(&[0x89, 0x43, CHAN_OFF_WAKEUP_FD]); // mov dword ptr [rbx + CHAN_OFF_WAKEUP_FD], eax
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (0)
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
+            done_patches.push(code.len() - 4);
+
+            let unlock_ebadf_pos = code.len();
+            patch_rel32(code, unlock_ebadf_patch, unlock_ebadf_pos)?;
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp ebadf
+            ebadf_patches.push(code.len() - 4);
+
+            let unlock_einval_pos = code.len();
+            patch_rel32(code, unlock_einval_patch, unlock_einval_pos)?;
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp einval
+            einval_patches.push(code.len() - 4);
+        }
     }
 
     emit_sc_error_stubs(
@@ -6781,44 +7476,85 @@ fn emit_sc_chan_bind_eventfd_stub(code: &mut Vec<u8>, has_vfd_table: bool) -> Re
         emit_alu64_rr(code, 0x03, REG_RBX, REG_RAX);
         emit_chan_lock_rbx(code);
         emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
-        code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xF1]);
-        code.extend_from_slice(&[0x48, 0x8B, 0x01]);
-        code.extend_from_slice(&[0x48, 0x89, 0xC2]);
-        code.extend_from_slice(&[0x48, 0xC1, 0xFA, 0x20]);
-        code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]);
-        let unlock_ebadf_patch = code.len() - 4;
-        code.extend_from_slice(&[
-            0x83,
-            0xE2,
-            SC_VFD_KIND_MASK,
-            0x83,
-            0xFA,
-            SC_VFD_KIND_EVENTFD,
-            0x0F,
-            0x85,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-        ]);
-        let unlock_einval_patch = code.len() - 4;
-        code.extend_from_slice(&[0x89, 0x43, CHAN_OFF_WAKEUP_FD]);
-        emit_chan_unlock_rbx(code);
-        code.extend_from_slice(&[0x31, 0xC0]);
-        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
-        done_patches.push(code.len() - 4);
+        if is_win64_target() {
+            // Windows 32-byte VFD slot: tag_flags at `[rcx + r14*32 + 8]`, store guest VFD `r14d` in CHAN_OFF_WAKEUP_FD.
+            emit_mov_gpr_gpr(code, REG_RAX, REG_R14);
+            code.extend_from_slice(&[0x48, 0xC1, 0xE0, 0x05, 0x48, 0x01, 0xC1]); // rcx += r14 * 32
+            code.extend_from_slice(&[0x8B, 0x51, 0x08]); // mov edx, dword ptr [rcx + 8] (tag_flags)
+            code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]);
+            let unlock_ebadf_patch = code.len() - 4;
+            code.extend_from_slice(&[
+                0x83,
+                0xE2,
+                SC_VFD_KIND_MASK,
+                0x83,
+                0xFA,
+                SC_VFD_KIND_EVENTFD,
+                0x0F,
+                0x85,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ]);
+            let unlock_einval_patch = code.len() - 4;
+            code.extend_from_slice(&[0x44, 0x89, 0x73, CHAN_OFF_WAKEUP_FD]); // mov [rbx+32], r14d (guest VFD!)
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0x31, 0xC0]);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+            done_patches.push(code.len() - 4);
 
-        let unlock_ebadf_pos = code.len();
-        patch_rel32(code, unlock_ebadf_patch, unlock_ebadf_pos)?;
-        emit_chan_unlock_rbx(code);
-        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
-        ebadf_patches.push(code.len() - 4);
+            let unlock_ebadf_pos = code.len();
+            patch_rel32(code, unlock_ebadf_patch, unlock_ebadf_pos)?;
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+            ebadf_patches.push(code.len() - 4);
 
-        let unlock_einval_pos = code.len();
-        patch_rel32(code, unlock_einval_patch, unlock_einval_pos)?;
-        emit_chan_unlock_rbx(code);
-        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
-        einval_patches.push(code.len() - 4);
+            let unlock_einval_pos = code.len();
+            patch_rel32(code, unlock_einval_patch, unlock_einval_pos)?;
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+            einval_patches.push(code.len() - 4);
+        } else {
+            code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xF1]);
+            code.extend_from_slice(&[0x48, 0x8B, 0x01]);
+            code.extend_from_slice(&[0x48, 0x89, 0xC2]);
+            code.extend_from_slice(&[0x48, 0xC1, 0xFA, 0x20]);
+            code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]);
+            let unlock_ebadf_patch = code.len() - 4;
+            code.extend_from_slice(&[
+                0x83,
+                0xE2,
+                SC_VFD_KIND_MASK,
+                0x83,
+                0xFA,
+                SC_VFD_KIND_EVENTFD,
+                0x0F,
+                0x85,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+            ]);
+            let unlock_einval_patch = code.len() - 4;
+            code.extend_from_slice(&[0x89, 0x43, CHAN_OFF_WAKEUP_FD]);
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0x31, 0xC0]);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+            done_patches.push(code.len() - 4);
+
+            let unlock_ebadf_pos = code.len();
+            patch_rel32(code, unlock_ebadf_patch, unlock_ebadf_pos)?;
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+            ebadf_patches.push(code.len() - 4);
+
+            let unlock_einval_pos = code.len();
+            patch_rel32(code, unlock_einval_patch, unlock_einval_pos)?;
+            emit_chan_unlock_rbx(code);
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+            einval_patches.push(code.len() - 4);
+        }
     }
 
     emit_sc_error_stubs(
@@ -6839,6 +7575,12 @@ fn emit_sc_chan_bind_eventfd_stub(code: &mut Vec<u8>, has_vfd_table: bool) -> Re
 /// Emits `SysCpuCount` via `SYS_sched_getaffinity (204)` into `[r15 + SC_SYS_STRUCT_OFF..+128)`,
 /// counting set CPU bits with a portable bit-clear loop and clamping the result to `>= 1`.
 fn emit_sc_sys_cpu_count(code: &mut Vec<u8>) -> Result<(), AotError> {
+    if is_win64_target() {
+        emit_sc_save_callee_to_r15(code);
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysCpuCount);
+        emit_sc_restore_callee_from_r15(code);
+        return Ok(());
+    }
     emit_sc_save_callee_to_r15(code);
 
     // Zero 128 bytes at `[r15 + SC_SYS_STRUCT_OFF]` (16 qwords).
@@ -6947,6 +7689,18 @@ fn emit_sc_close_all_chans(
 /// Invokes `SYS_mmap(NULL, rsi, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)`, branching
 /// to `fail_patches` if `rax >= -4095` instead of trapping directly (allowing slot cleanup first).
 fn emit_sc_sys_mmap_anon_or_branch(code: &mut Vec<u8>, fail_patches: &mut Vec<usize>) {
+    if is_win64_target() {
+        code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+        emit_mov_gpr_gpr(code, REG_RDX, REG_RSI); // rdx = size
+        code.extend_from_slice(&[0x41, 0xB8]);
+        code.extend_from_slice(&crate::aot_windows::WIN_MEM_COMMIT_RESERVE.to_le_bytes());
+        code.extend_from_slice(&[0x41, 0xB9]);
+        code.extend_from_slice(&crate::aot_windows::WIN_PAGE_READWRITE.to_le_bytes());
+        win64_call_iat(code, crate::aot_windows::WinImportKind::VirtualAlloc);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]);
+        fail_patches.push(code.len() - 4);
+        return;
+    }
     code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
     code.extend_from_slice(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov edx, 3
     code.extend_from_slice(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]); // mov r10d, 0x22
@@ -6970,10 +7724,22 @@ fn emit_sc_pthread_worker_trampoline(
     chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
     shared_trap_code_offset: u64,
 ) -> Result<(), AotError> {
-    // 1. Save System V callee-saved GPRs on pthread's stack (`rsp % 16 == 8` on entry).
-    //    6 pushes (48 bytes) + sub rsp, 8 -> `rsp % 16 == 0`.
-    code.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
-    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    // 1. Save callee-saved GPRs (plus Win64 RDI, RSI, XMM6..XMM15 on Windows) on OS thread stack.
+    if is_win64_target() {
+        // 8 pushes (64B) + sub rsp, 184 -> (8 + 64 + 184 = 256 = 16*16 -> rsp % 16 == 0).
+        // [rsp + 0..160) saved XMM6..XMM15.
+        code.extend_from_slice(&[
+            0x53, 0x55, 0x57, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+        ]);
+        code.extend_from_slice(&[0x48, 0x81, 0xEC, 184, 0, 0, 0]);
+        crate::aot_windows::emit_win64_save_xmm6_15(code, 0);
+        // Move Win64 arg0 (`rcx` = startup_ptr) into `rdi` so rest of trampoline is shared!
+        emit_mov_gpr_gpr(code, REG_RDI, REG_RCX);
+    } else {
+        // 6 pushes (48 bytes) + sub rsp, 8 -> `rsp % 16 == 0`.
+        code.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    }
 
     // 2. Load worker metadata and slot pointer from `[rdi]` (`startup_ptr`).
     code.extend_from_slice(&[0x4C, 0x8B, 0x7F, 0x10]); // mov r15, [rdi + 16] (worker_r15)
@@ -6983,6 +7749,9 @@ fn emit_sc_pthread_worker_trampoline(
     // Save pthread's `rsp` in `[r15 + SC_LANDING_SP_OFF]` (used on normal return and ET_DYN trap).
     code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
     emit_store_r15_reg(code, REG_RAX, SC_LANDING_SP_OFF);
+    if is_win64_target() {
+        emit_win64_save_teb_stack_bounds(code);
+    }
 
     let worker_trap_ip_patch = if shared_lib {
         code.extend_from_slice(&[0x48, 0x8D, 0x05, 0, 0, 0, 0]); // lea rax, [rip + worker_trap_landing]
@@ -7004,6 +7773,9 @@ fn emit_sc_pthread_worker_trampoline(
     code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x13]); // lock cmpxchg qword ptr [rbx], rdx
 
     // 4. Switch `rsp` to Rul's guarded stack (`startup_ptr`), load target + arg0..arg3, call.
+    if is_win64_target() {
+        emit_win64_set_teb_stack_bounds_from_task_r12(code);
+    }
     code.extend_from_slice(&[0x48, 0x89, 0xFC]); // mov rsp, rdi
     code.extend_from_slice(&[0x48, 0x8B, 0x04, 0x24]); // mov rax, [rsp + 0]  (func_entry_addr)
     code.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x20]); // mov rdi, [rsp + 32] (arg0)
@@ -7021,6 +7793,9 @@ fn emit_sc_pthread_worker_trampoline(
     emit_mov_gpr_gpr(code, REG_RBX, REG_R12);
     code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_RET_VAL]); // mov [rbx + 16], rax
     emit_load_reg_r15(code, REG_RSP, SC_LANDING_SP_OFF);
+    if is_win64_target() {
+        emit_win64_restore_teb_stack_bounds(code);
+    }
 
     let normal_to_cleanup_patch = if let Some(ip_patch) = worker_trap_ip_patch {
         code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp worker_cleanup
@@ -7030,6 +7805,9 @@ fn emit_sc_pthread_worker_trampoline(
         let trap_pos = code.len();
         patch_rel32(code, ip_patch, trap_pos)?;
         emit_load_reg_r15(code, REG_RSP, SC_LANDING_SP_OFF);
+        if is_win64_target() {
+            emit_win64_restore_teb_stack_bounds(code);
+        }
         code.extend_from_slice(&[0x41, 0x89, 0xFC]); // mov r12d, edi (zero-extended trap_code)
         emit_load_reg_r15(code, REG_RBX, SC_WORKER_SLOT_PTR_OFF);
         code.extend_from_slice(&[0x4C, 0x89, 0x63, TASK_OFF_TRAP_CODE]); // mov [rbx + 56], r12
@@ -7076,9 +7854,18 @@ fn emit_sc_pthread_worker_trampoline(
     let unmap_done_pos = code.len();
     patch_rel32(code, unmap_done_patch, unmap_done_pos)?;
     code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
-    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
-    code.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B]);
-    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret (return NULL to libc)
+    if is_win64_target() {
+        crate::aot_windows::emit_win64_restore_xmm6_15(code, 0);
+        code.extend_from_slice(&[0x48, 0x81, 0xC4, 184, 0, 0, 0]);
+        code.extend_from_slice(&[
+            0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5E, 0x5F, 0x5D, 0x5B,
+        ]);
+        code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret (DWORD 0 to Win32)
+    } else {
+        code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+        code.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B]);
+        code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret (return NULL to libc)
+    }
     Ok(())
 }
 
@@ -7240,18 +8027,34 @@ fn emit_sc_task_spawn(
         emit_movabs_reg(code, REG_RAX, stack_total_bytes);
         code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_STACK_LEN]);
         emit_mov_gpr_gpr(code, REG_RDI, REG_R12);
-        code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
-        code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (PROT_NONE)
-        code.extend_from_slice(&[0xB8, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mprotect
-        code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x0F, 0x83, 0, 0, 0, 0]);
-        oom_patches.push(code.len() - 4);
+        if is_win64_target() {
+            win64_call_helper(
+                code,
+                crate::aot_windows_rt::WinHelperStubKind::ProtectGuardPage,
+            );
+            code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test eax, eax; jz oom
+            oom_patches.push(code.len() - 4);
+        } else {
+            code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
+            code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (PROT_NONE)
+            code.extend_from_slice(&[0xB8, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mprotect
+            code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x0F, 0x83, 0, 0, 0, 0]);
+            oom_patches.push(code.len() - 4);
+        }
 
-        // 4. Map private 8192-byte `worker_r15`.
-        code.extend_from_slice(&[0xBE, 0x00, 0x20, 0x00, 0x00]); // mov esi, 8192
+        // 4. Map private `worker_r15` (8192B on Linux, 16384B on Windows for UTF-16 path scratch).
+        let worker_r15_bytes: u32 = if is_win64_target() {
+            crate::aot_windows::WIN_META_BYTES_PATH
+        } else {
+            8192
+        };
+        code.push(0xBE); // mov esi, worker_r15_bytes
+        code.extend_from_slice(&worker_r15_bytes.to_le_bytes());
         emit_sc_sys_mmap_anon_or_branch(code, &mut oom_patches);
         emit_mov_gpr_gpr(code, REG_R9, REG_RAX); // r9 = worker_r15_base
         code.extend_from_slice(&[0x4C, 0x89, 0x4B, TASK_OFF_R15_BASE]);
-        code.extend_from_slice(&[0xB8, 0x00, 0x20, 0x00, 0x00]); // mov eax, 8192
+        code.push(0xB8); // mov eax, worker_r15_bytes
+        code.extend_from_slice(&worker_r15_bytes.to_le_bytes());
         code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_R15_LEN]);
 
         // Populate shared pointers, `TaskSelf`, and `SC_WORKER_SLOT_PTR_OFF` in `worker_r15`.
@@ -7284,25 +8087,49 @@ fn emit_sc_task_spawn(
             code.extend_from_slice(&[0x49, 0x89, 0x42, frame_off]); // mov [r10 + 32 + i*8], rax
         }
 
-        // 6. Publish frame before calling `pthread_create(&slot.pthread_id, NULL, trampoline, startup_ptr)`.
+        // 6. Publish frame before spawning OS worker thread (`CreateThread` on Windows, `pthread_create` on Linux).
         code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
-        code.extend_from_slice(&[0x48, 0x8D, 0x7B, TASK_OFF_PTHREAD_ID]); // lea rdi, [rbx + 8]
-        code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (attr = NULL)
-        code.extend_from_slice(&[0x48, 0x8D, 0x15, 0, 0, 0, 0]); // lea rdx, [rip + trampoline]
-        patches.worker_trampoline_patches.push(code.len() - 4);
-        code.extend_from_slice(&[0x4C, 0x89, 0xD1]); // mov rcx, r10 (startup_ptr)
-        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
-                                               // 16-byte stack alignment around GOT call:
-        emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
-        code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
-        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
-        emit_push_gpr(code, REG_R11);
-        code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_create]
-        patches.got_patches.push((code.len() - 4, pt_create_id));
-        code.push(0x5C); // pop rsp
+        let pt_fail_patch = if is_win64_target() {
+            // CreateThread(NULL, 0, trampoline, r10 = startup_ptr, 0, NULL) -> rax = HANDLE (NULL on fail)
+            emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
+            code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x40]); // sub rsp, 64 ([0..32) shadow, [32]=0, [40]=0, [48]=orig_rsp)
+            code.extend_from_slice(&[0x4C, 0x89, 0x5C, 0x24, 0x30]); // [rsp+48] = orig_rsp
+            code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]); // dwCreationFlags = 0
+            code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // lpThreadId = NULL
+            code.extend_from_slice(&[0x31, 0xC9, 0x31, 0xD2]); // rcx=NULL, rdx=0
+            code.extend_from_slice(&[0x4C, 0x8D, 0x05, 0, 0, 0, 0]); // lea r8, [rip + trampoline]
+            patches.worker_trampoline_patches.push(code.len() - 4);
+            emit_mov_gpr_gpr(code, REG_R9, REG_R10); // r9 = startup_ptr
+            code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + CreateThread]
+            win64_record_iat(
+                code.len() - 4,
+                crate::aot_windows::WinImportKind::CreateThread,
+            );
+            code.extend_from_slice(&[0x48, 0x8B, 0x64, 0x24, 0x30]); // mov rsp, [rsp+48]
+            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz pt_fail
+            let fp = code.len() - 4;
+            code.extend_from_slice(&[0x48, 0x89, 0x43, TASK_OFF_PTHREAD_ID]); // store HANDLE in [rbx+8]
+            fp
+        } else {
+            code.extend_from_slice(&[0x48, 0x8D, 0x7B, TASK_OFF_PTHREAD_ID]); // lea rdi, [rbx + 8]
+            code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (attr = NULL)
+            code.extend_from_slice(&[0x48, 0x8D, 0x15, 0, 0, 0, 0]); // lea rdx, [rip + trampoline]
+            patches.worker_trampoline_patches.push(code.len() - 4);
+            code.extend_from_slice(&[0x4C, 0x89, 0xD1]); // mov rcx, r10 (startup_ptr)
+            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+                                                   // 16-byte stack alignment around GOT call:
+            emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
+            code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+            emit_push_gpr(code, REG_R11);
+            code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_create]
+            patches.got_patches.push((code.len() - 4, pt_create_id));
+            code.push(0x5C); // pop rsp
 
-        code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz pt_fail
-        let pt_fail_patch = code.len() - 4;
+            code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz pt_fail
+            code.len() - 4
+        };
 
         // Parent success: publish `pthread_id` and CAS `(Spawning | gen) -> (Running | gen)`.
         code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
@@ -7571,16 +8398,25 @@ fn emit_sc_task_join(
         let got_pt_pos = code.len();
         patch_rel32(code, got_pt_patch, got_pt_pos)?;
 
-        // Call `pthread_join(rdi = pthread_id, rsi = NULL)` via `.got` with 16-byte aligned `rsp`.
-        code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
-        code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
-        emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
-        code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
-        code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
-        emit_push_gpr(code, REG_R11);
-        code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_join]
-        patches.got_patches.push((code.len() - 4, pt_join_id));
-        code.push(0x5C); // pop rsp
+        // Join OS worker thread (`WaitForSingleObject + CloseHandle` on Windows, `pthread_join` on Linux).
+        if is_win64_target() {
+            emit_mov_gpr_gpr(code, REG_RCX, REG_RDI); // rcx = thread HANDLE
+            code.extend_from_slice(&[0xBA, 0xFF, 0xFF, 0xFF, 0xFF]); // mov edx, INFINITE
+            win64_call_iat(code, crate::aot_windows::WinImportKind::WaitForSingleObject);
+            code.extend_from_slice(&[0x48, 0x8B, 0x4B, TASK_OFF_PTHREAD_ID]); // rcx = thread HANDLE
+            win64_call_iat(code, crate::aot_windows::WinImportKind::CloseHandle);
+        } else {
+            // Call `pthread_join(rdi = pthread_id, rsi = NULL)` via `.got` with 16-byte aligned `rsp`.
+            code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
+            code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+            emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
+            code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+            emit_push_gpr(code, REG_R11);
+            code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_join]
+            patches.got_patches.push((code.len() - 4, pt_join_id));
+            code.push(0x5C); // pop rsp
+        }
 
         // Child pthread fully joined; read `ret_val` (`r12`) and `trap_code` (`r14`), unmap, advance gen, free slot.
         code.extend_from_slice(&[0x4C, 0x8B, 0x63, TASK_OFF_RET_VAL]); // mov r12, [rbx + 16]
@@ -7693,7 +8529,81 @@ fn emit_sc_region_startup(
         let off_cap = sc_region_off(slot, 16);
 
         if decl.role == RegionRole::Input {
-            if decl.max_len == 0 {
+            if is_win64_target() {
+                if decl.max_len == 0 {
+                    code.extend_from_slice(&[0x31, 0xFF]); // rdi = 0 (stdin)
+                    emit_lea_r15_disp(code, REG_RSI, SC_SCRATCH_IO_OFF);
+                    code.extend_from_slice(&[0xBA, 1, 0, 0, 0]); // rdx = 1
+                    emit_mov_gpr_imm64(code, REG_RCX, CAP_STDIO);
+                    win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysRead);
+                    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x0C]);
+                    emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+                } else {
+                    let max_cap = align_up_4096(decl.max_len);
+                    code.extend_from_slice(&[0x45, 0x31, 0xE4]); // r12 = len
+                    code.extend_from_slice(&[0x45, 0x31, 0xED]); // r13 = cap
+                    code.extend_from_slice(&[0x45, 0x31, 0xF6]); // r14 = base
+
+                    let read_loop_pos = code.len();
+                    emit_movabs_reg(code, 0, decl.max_len);
+                    code.extend_from_slice(&[0x49, 0x39, 0xC4, 0x0F, 0x82, 0, 0, 0, 0]);
+                    let not_full_patch = code.len() - 4;
+                    // Probe 1 extra byte for overflow past max_len
+                    code.extend_from_slice(&[0x31, 0xFF]);
+                    emit_lea_r15_disp(code, REG_RSI, SC_SCRATCH_IO_OFF);
+                    code.extend_from_slice(&[0xBA, 1, 0, 0, 0]);
+                    emit_mov_gpr_imm64(code, REG_RCX, CAP_STDIO);
+                    win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysRead);
+                    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]);
+                    let probe_done_patch = code.len() - 4;
+                    emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+
+                    let not_full_pos = code.len();
+                    patch_rel32(code, not_full_patch, not_full_pos)?;
+                    code.extend_from_slice(&[0x4D, 0x39, 0xEC, 0x0F, 0x82, 0, 0, 0, 0]);
+                    let have_cap_1 = code.len() - 4;
+                    code.extend_from_slice(&[0x4D, 0x85, 0xED, 0x0F, 0x85, 0, 0, 0, 0]);
+                    let grow_patch = code.len() - 4;
+                    code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]);
+                    emit_sc_sys_mmap_anon(code);
+                    code.extend_from_slice(&[0x49, 0x89, 0xC6, 0x41, 0xBD, 0x00, 0x10, 0x00, 0x00]);
+                    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+                    let have_cap_2 = code.len() - 4;
+
+                    let grow_pos = code.len();
+                    patch_rel32(code, grow_patch, grow_pos)?;
+                    code.extend_from_slice(&[0x4C, 0x89, 0xEA, 0x48, 0xD1, 0xE2]);
+                    emit_movabs_reg(code, 0, max_cap);
+                    code.extend_from_slice(&[0x48, 0x39, 0xC2, 0x48, 0x0F, 0x47, 0xD0]);
+                    code.extend_from_slice(&[0x48, 0x89, 0xD3, 0x4C, 0x89, 0xF7, 0x4C, 0x89, 0xEE]);
+                    emit_sc_sys_mremap(code);
+                    code.extend_from_slice(&[0x49, 0x89, 0xC6, 0x49, 0x89, 0xDD]);
+
+                    let have_cap_pos = code.len();
+                    patch_rel32(code, have_cap_1, have_cap_pos)?;
+                    patch_rel32(code, have_cap_2, have_cap_pos)?;
+                    emit_movabs_reg(code, 2, decl.max_len);
+                    code.extend_from_slice(&[0x49, 0x39, 0xD5, 0x49, 0x0F, 0x42, 0xD5]);
+                    code.extend_from_slice(&[0x4C, 0x29, 0xE2, 0x4C, 0x89, 0xF6, 0x4C, 0x01, 0xE6]);
+                    code.extend_from_slice(&[0x31, 0xFF]); // rdi = 0
+                    emit_mov_gpr_imm64(code, REG_RCX, CAP_STDIO);
+                    win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysRead);
+                    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x79, 0x0C]);
+                    emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+                    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+                    let read_done_patch = code.len() - 4;
+                    code.extend_from_slice(&[0x49, 0x01, 0xC4, 0xE9, 0, 0, 0, 0]);
+                    let loop_back = code.len() - 4;
+                    patch_rel32(code, loop_back, read_loop_pos)?;
+
+                    let input_done_pos = code.len();
+                    patch_rel32(code, probe_done_patch, input_done_pos)?;
+                    patch_rel32(code, read_done_patch, input_done_pos)?;
+                    emit_store_r15_reg(code, 14, off_base);
+                    emit_store_r15_reg(code, 12, off_len);
+                    emit_store_r15_reg(code, 13, off_cap);
+                }
+            } else if decl.max_len == 0 {
                 let probe_pos = code.len();
                 code.extend_from_slice(&[0x31, 0xFF]);
                 code.extend_from_slice(&[0x49, 0x8D, 0xB7]);
@@ -8246,6 +9156,19 @@ fn emit_sc_region_move(code: &mut Vec<u8>, src_slot: usize, dst_slot: usize) {
 fn emit_sc_output_region_epilogue(code: &mut Vec<u8>, out_slot: usize) -> Result<(), AotError> {
     let off_base = sc_region_off(out_slot, 0);
     let off_len = sc_region_off(out_slot, 8);
+
+    if is_win64_target() {
+        emit_load_reg_r15(code, REG_RSI, off_base);
+        emit_load_reg_r15(code, REG_RDX, off_len);
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::StdoutWriteAll,
+        );
+        code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x79, 0x0C]); // test rax, rax; jns +12
+        emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+        emit_sys_exit(code, 0);
+        return Ok(());
+    }
 
     emit_load_reg_r15(code, 12, off_base);
     emit_load_reg_r15(code, 13, off_len);
@@ -11309,8 +12232,18 @@ fn sc_emit_unit(
         code.extend_from_slice(&[0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00]); // sub rsp, imm32
         top_frame_sub_patch = Some(code.len() - 4);
         if map_r15 {
-            emit_sc_map_r15(code, scratch.needs_path_scratch, scratch.needs_vfd_table);
-            emit_store_r15_reg(code, REG_R13, SC_INIT_RSP_OFF);
+            if is_win64_target() {
+                emit_sc_map_r15(code, scratch.needs_path_scratch, scratch.needs_vfd_table);
+                if scratch.has_any_sys_op {
+                    win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::InitArgv);
+                } else {
+                    emit_lea_r15_disp(code, REG_RAX, SC_SHARED_ZERO_ARGC_OFF);
+                    emit_store_r15_reg(code, REG_RAX, SC_INIT_RSP_OFF);
+                }
+            } else {
+                emit_sc_map_r15(code, scratch.needs_path_scratch, scratch.needs_vfd_table);
+                emit_store_r15_reg(code, REG_R13, SC_INIT_RSP_OFF);
+            }
             if has_any_region {
                 emit_sc_region_startup(code, regions, true)?;
             }
@@ -11337,6 +12270,11 @@ fn sc_emit_unit(
     let body_worker_trampoline_patch_start = patches.worker_trampoline_patches.len();
     let body_stub_patch_start = patches.stub_patches.len();
     let body_got_patch_start = patches.got_patches.len();
+    let body_win64_marks = if is_win64_target() {
+        Some(win64_patch_marks())
+    } else {
+        None
+    };
     let mut pending_call_args: Option<(u32, u32)> = None;
 
     {
@@ -13476,7 +14414,15 @@ fn sc_emit_unit(
                     }
                     let ffi_id_u16 = u16::try_from(ffi_id_raw)
                         .map_err(|_e| AotError::UnsupportedGraph("FfiCall id exceeds u16"))?;
-                    emit_sc_ffi_call(out, ffi_id_u16, imp, &arg_homes, spill_base_slot, patches)?;
+                    emit_sc_ffi_call(
+                        out,
+                        ffi_id_u16,
+                        imp,
+                        &tables.ffi_meta,
+                        &arg_homes,
+                        spill_base_slot,
+                        patches,
+                    )?;
                     alloc.expire_at(idx, scratch);
                     if uc > 0 {
                         let ret_elem = match imp.ret {
@@ -13712,6 +14658,9 @@ fn sc_emit_unit(
                 *patch_pos = patch_pos.saturating_add(body_base);
             }
         }
+        if let Some(marks) = body_win64_marks {
+            win64_shift_patches(marks, body_base);
+        }
         scratch.fn_body = fn_body_buf;
     } else {
         scratch.fn_body = fn_body_buf;
@@ -13730,13 +14679,24 @@ fn sc_emit_unit(
             let out_home = scratch.get_home(program.output_node as usize, unit_nodes);
             emit_load_home_into_gpr(code, REG_RAX, out_home, spill_base_slot);
             emit_store_rbp_gpr(code, stdout_disp, REG_RAX);
-            code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (SYS_write)
-            code.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
-            code.extend_from_slice(&[0x48, 0x8D, 0xB5]); // lea rsi, [rbp + stdout_disp]
-            code.extend_from_slice(&stdout_disp.to_le_bytes());
-            code.extend_from_slice(&[0xBA, 0x08, 0x00, 0x00, 0x00]); // mov edx, 8
-            code.extend_from_slice(&[0x0F, 0x05]); // syscall
-            emit_sys_exit(code, 0);
+            if is_win64_target() {
+                code.extend_from_slice(&[0x48, 0x8D, 0xB5]); // lea rsi, [rbp + stdout_disp]
+                code.extend_from_slice(&stdout_disp.to_le_bytes());
+                code.extend_from_slice(&[0xBA, 0x08, 0x00, 0x00, 0x00]); // mov edx, 8
+                win64_call_helper(
+                    code,
+                    crate::aot_windows_rt::WinHelperStubKind::StdoutWriteAll,
+                );
+                emit_sys_exit(code, 0);
+            } else {
+                code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (SYS_write)
+                code.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
+                code.extend_from_slice(&[0x48, 0x8D, 0xB5]); // lea rsi, [rbp + stdout_disp]
+                code.extend_from_slice(&stdout_disp.to_le_bytes());
+                code.extend_from_slice(&[0xBA, 0x08, 0x00, 0x00, 0x00]); // mov edx, 8
+                code.extend_from_slice(&[0x0F, 0x05]); // syscall
+                emit_sys_exit(code, 0);
+            }
         }
     }
 
@@ -13752,7 +14712,9 @@ fn emit_x86_64_scalar_control_flow(
     flags: ScProgramFlags,
     func_spans: &[(usize, usize, usize, bool)],
     export_meta: Option<&ExportMetadata>,
+    dll_name: Option<&str>,
 ) -> Result<ScalarElfLayout, AotError> {
+    let is_windows = is_win64_target();
     let shared_lib = export_meta.is_some();
     let _trap_guard = SharedLibTrapGuard::enter(shared_lib);
     let node_count = program.nodes.len();
@@ -13762,14 +14724,21 @@ fn emit_x86_64_scalar_control_flow(
         .decode_ffi_meta()
         .map_err(|_e| AotError::UnsupportedGraph("invalid Section 5c ffi_meta"))?;
     let use_pthread_workers =
-        flags.has_task_spawn_or_join && (shared_lib || !program.ffi_meta.is_empty());
+        flags.has_task_spawn_or_join && (is_windows || shared_lib || !program.ffi_meta.is_empty());
     let (effective_ffi_meta, pthread_create_got_id, pthread_join_got_id) = if use_pthread_workers {
-        let (eff, pt_c, pt_j) = build_pthread_augmented_ffi_meta(&ffi_meta, false)?;
-        (eff, Some(pt_c), Some(pt_j))
+        if is_windows {
+            // Windows uses Win32 CreateThread/WaitForSingleObject/CloseHandle via WinImportKind (no libpthread.so.0).
+            (ffi_meta.clone(), Some(0), Some(0))
+        } else {
+            let (eff, pt_c, pt_j) = build_pthread_augmented_ffi_meta(&ffi_meta, false)?;
+            (eff, Some(pt_c), Some(pt_j))
+        }
     } else {
         (ffi_meta.clone(), None, None)
     };
-    let dyn_prep = if let Some(exports) = export_meta {
+    let dyn_prep = if is_windows {
+        None
+    } else if let Some(exports) = export_meta {
         Some(prepare_shared_lib_elf64_prefix(
             &effective_ffi_meta,
             exports,
@@ -13783,7 +14752,9 @@ fn emit_x86_64_scalar_control_flow(
             has_const_data,
         )?)
     };
-    let code_offset = if let Some(ref prep) = dyn_prep {
+    let code_offset = if is_windows {
+        0
+    } else if let Some(ref prep) = dyn_prep {
         prep.code_offset
     } else if has_const_data {
         ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
@@ -13795,6 +14766,10 @@ fn emit_x86_64_scalar_control_flow(
         code.extend_from_slice(&prep.prefix_bytes);
     } else {
         code.resize(code_offset, 0);
+    }
+    if is_windows && shared_lib {
+        // Minimal 6-byte `DllMain`: `mov eax, 1; ret` at RVA 0x1000 (`AddressOfEntryPoint`).
+        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
     }
 
     let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
@@ -14085,13 +15060,28 @@ fn emit_x86_64_scalar_control_flow(
                 export_stub_spans.push((stub_start, stub_len));
             }
         } else {
-            // 1. Entry stub: map 4096B / 8192B (path scratch) / 16384B (VFD table) global page range in `r15`.
-            emit_sc_map_r15(&mut code, flags.needs_path_scratch, flags.needs_vfd_table);
-            // Preserve original `_start` rsp before switching to the private guarded stack.
-            code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
-            emit_store_r15_reg(&mut code, REG_RAX, SC_INIT_RSP_OFF);
+            // 1. Entry stub: map global metadata/scratch page range in `r15`.
+            if is_windows {
+                // Align stack to 16B before initial Win32 calls.
+                code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]);
+                emit_sc_map_r15(&mut code, flags.needs_path_scratch, flags.needs_vfd_table);
+                if flags.has_any_sys_op {
+                    win64_call_helper(
+                        &mut code,
+                        crate::aot_windows_rt::WinHelperStubKind::InitArgv,
+                    );
+                } else {
+                    emit_lea_r15_disp(&mut code, REG_RAX, SC_SHARED_ZERO_ARGC_OFF);
+                    emit_store_r15_reg(&mut code, REG_RAX, SC_INIT_RSP_OFF);
+                }
+            } else {
+                emit_sc_map_r15(&mut code, flags.needs_path_scratch, flags.needs_vfd_table);
+                // Preserve original `_start` rsp before switching to the private guarded stack.
+                code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+                emit_store_r15_reg(&mut code, REG_RAX, SC_INIT_RSP_OFF);
+            }
 
-            // 2. Map private stack (`8 * MAX_STACK_UNITS + 4096`) with bottom `PROT_NONE` guard page.
+            // 2. Map private stack (`8 * MAX_STACK_UNITS + 4096`) with bottom guard page.
             let stack_total_bytes = u64::from(MAX_STACK_UNITS)
                 .saturating_mul(8)
                 .saturating_add(4096);
@@ -14099,13 +15089,25 @@ fn emit_x86_64_scalar_control_flow(
             emit_sc_sys_mmap_anon(&mut code);
             code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
             code.extend_from_slice(&[0x48, 0x89, 0xC7]); // mov rdi, rax
-            code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
-            code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (PROT_NONE)
-            code.extend_from_slice(&[0xB8, 0x0A, 0x00, 0x00, 0x00]); // mov eax, 10 (SYS_mprotect)
-            code.extend_from_slice(&[0x0F, 0x05]);
-            code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
-            emit_sys_exit(&mut code, AOT_EXIT_REGION_OOM as u32);
+            if is_windows {
+                win64_call_helper(
+                    &mut code,
+                    crate::aot_windows_rt::WinHelperStubKind::ProtectGuardPage,
+                );
+                code.extend_from_slice(&[0x85, 0xC0, 0x75, 0x0C]); // test eax, eax; jnz +12
+                emit_sys_exit(&mut code, AOT_EXIT_REGION_OOM as u32);
+            } else {
+                code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
+                code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (PROT_NONE)
+                code.extend_from_slice(&[0xB8, 0x0A, 0x00, 0x00, 0x00]); // mov eax, 10 (SYS_mprotect)
+                code.extend_from_slice(&[0x0F, 0x05]);
+                code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
+                emit_sys_exit(&mut code, AOT_EXIT_REGION_OOM as u32);
+            }
 
+            if is_windows {
+                emit_win64_set_teb_stack_bounds_from_r12(&mut code, stack_total_bytes);
+            }
             emit_movabs_reg(&mut code, 0, stack_total_bytes);
             code.extend_from_slice(&[0x49, 0x01, 0xC4]); // add r12, rax
             code.extend_from_slice(&[0x4C, 0x89, 0xE4]); // mov rsp, r12
@@ -14138,6 +15140,17 @@ fn emit_x86_64_scalar_control_flow(
 
             if let Some(out_slot) = output_region_slot {
                 emit_sc_output_region_epilogue(&mut code, out_slot)?;
+            } else if is_windows {
+                emit_store_r15_reg(&mut code, 0, SC_SCRATCH_IO_OFF);
+                emit_lea_r15_disp(&mut code, REG_RSI, SC_SCRATCH_IO_OFF);
+                code.extend_from_slice(&[0xBA, 0x08, 0x00, 0x00, 0x00]);
+                win64_call_helper(
+                    &mut code,
+                    crate::aot_windows_rt::WinHelperStubKind::StdoutWriteAll,
+                );
+                code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x79, 0x0C]);
+                emit_sys_exit(&mut code, AOT_EXIT_REGION_OOM as u32);
+                emit_sys_exit(&mut code, 0);
             } else {
                 emit_store_r15_reg(&mut code, 0, SC_SCRATCH_IO_OFF);
                 code.extend_from_slice(&[0x45, 0x31, 0xE4]); // xor r12d, r12d
@@ -14432,6 +15445,47 @@ fn emit_x86_64_scalar_control_flow(
             &mut patches,
             scratch,
         )?;
+    }
+
+    if is_windows {
+        let (win_iat, win_data) = win64_finalize_helpers(&mut code, shared_lib)?;
+        let text_end_offset = code.len();
+        let pe_exports: Option<(String, Vec<crate::aot_windows::Pe64Export>)> =
+            export_meta.map(|exports| {
+                let name = dll_name.unwrap_or("rul_out.dll").to_owned();
+                let list = exports
+                    .exports
+                    .iter()
+                    .zip(export_stub_spans.iter())
+                    .map(|(exp, &(start, _len))| crate::aot_windows::Pe64Export {
+                        name: exp.sym.clone(),
+                        text_offset: start,
+                    })
+                    .collect();
+                (name, list)
+            });
+        let exports_ref = pe_exports
+            .as_ref()
+            .map(|(n, list)| (n.as_str(), list.as_slice()));
+        let pe = crate::aot_windows::build_pe64_image(crate::aot_windows::Pe64BuildInput {
+            text_code: code,
+            entry_point_text_offset: 0,
+            const_data: &program.const_data,
+            rodata_patches: &patches.rodata_patches,
+            ffi_meta: &effective_ffi_meta,
+            got_patches: &patches.got_patches,
+            win_iat_patches: &win_iat,
+            win_data_patches: &win_data,
+            exports: exports_ref,
+        })?;
+        return Ok(ScalarElfLayout {
+            elf: pe,
+            code_offset: 0,
+            text_end_offset,
+            rodata_segment: None,
+            headers_written: true,
+            avx2_vectorized: any_avx2_vectorized,
+        });
     }
 
     let text_end_offset = code.len();
@@ -16546,11 +17600,13 @@ fn emit_x86_64_machine_code(
     let mut code: Vec<u8> = Vec::with_capacity(1024);
     let node_count = program.nodes.len();
 
-    // 1. Entry prologue: capture `argc` (`r14`) and `argv[1]` (`r13`), align stack to 32B, allocate frame.
-    // mov r14, [rsp]
-    code.extend_from_slice(&[0x4C, 0x8B, 0x34, 0x24]);
-    // mov r13, [rsp + 16]
-    code.extend_from_slice(&[0x4C, 0x8B, 0x6C, 0x24, 0x10]);
+    // 1. Entry prologue: capture `argc` (`r14`) and `argv[1]` (`r13`) on Linux, align stack to 32B, allocate frame.
+    if !is_win64_target() {
+        // mov r14, [rsp]
+        code.extend_from_slice(&[0x4C, 0x8B, 0x34, 0x24]);
+        // mov r13, [rsp + 16]
+        code.extend_from_slice(&[0x4C, 0x8B, 0x6C, 0x24, 0x10]);
+    }
     // and rsp, -32 (32-byte alignment for 256-bit AVX2 YMM stack slots)
     code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xE0]);
     // mov rbp, rsp
@@ -16583,12 +17639,41 @@ fn emit_x86_64_machine_code(
         .saturating_add(reductions.len().saturating_mul(64))
         .saturating_add(math_frame_bytes);
     let frame_bytes = u32::try_from(raw_frame.div_ceil(32) * 32).unwrap_or(16384);
+    if is_win64_target() && frame_bytes > 4096 {
+        let mut probed = 4096u32;
+        while probed < frame_bytes {
+            let neg = i32::try_from(probed).map_or(-4096, i32::wrapping_neg);
+            code.extend_from_slice(&[0x85, 0x84, 0x24]); // test dword ptr [rsp - probed], eax
+            code.extend_from_slice(&neg.to_le_bytes());
+            probed = probed.saturating_add(4096);
+        }
+    }
     // sub rsp, frame_bytes
     code.extend_from_slice(&[0x48, 0x81, 0xEC]);
     code.extend_from_slice(&frame_bytes.to_le_bytes());
 
-    // 2. Zero-copy `mmap` of the arena data file (`argv[1]`) if `total_arena_bytes > 0`.
-    if total_arena_bytes > 0 {
+    // 2. Zero-copy `mmap` (or Win32 `CreateFileW` + `VirtualAlloc` + `ReadFile`) of the arena data file (`argv[1]`) if `total_arena_bytes > 0`.
+    if total_arena_bytes > 0 && is_win64_target() {
+        WIN64_IAT_PATCHES.with(|iat_cell| {
+            WIN64_DATA_PATCHES.with(|data_cell| {
+                WIN64_HELPER_CALLS.with(|hc_cell| {
+                    WIN64_EXIT_JUMPS.with(|ex_cell| {
+                        let mut sink = crate::aot_windows_rt::WinStubPatchSink {
+                            iat: &mut iat_cell.borrow_mut(),
+                            data: &mut data_cell.borrow_mut(),
+                            helper_calls: &mut hc_cell.borrow_mut(),
+                            exit_jumps: &mut ex_cell.borrow_mut(),
+                        };
+                        crate::aot_windows_rt::emit_win_columnar_arena_loader(
+                            &mut code,
+                            total_arena_bytes,
+                            &mut sink,
+                        )
+                    })
+                })
+            })
+        })?;
+    } else if total_arena_bytes > 0 {
         // cmp r14, 2
         code.extend_from_slice(&[0x49, 0x83, 0xFE, 0x02]);
         // jae +12 (skip exit(64))
@@ -17997,23 +19082,41 @@ fn emit_x86_64_machine_code(
     }
 
     // 9. Store final scalar `output_node` to `[rbp - 72]` (`disp8 = 0xB8`),
-    //    write 8-byte little-endian `f64` to `stdout` (`SYS_write = 1`, `fd = 1`), and `SYS_exit(0)`.
+    //    write 8-byte little-endian `f64` to `stdout`, and exit(0).
     emit_load_xmm0_rbp(&mut code, node_disp(program.output_node as usize));
     // movsd [rbp - 72], xmm0
     code.extend_from_slice(&[0xF2, 0x0F, 0x11, 0x45, 0xB8]);
 
-    // mov eax, 1
-    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]);
-    // mov edi, 1
-    code.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]);
-    // lea rsi, [rbp - 72]
-    code.extend_from_slice(&[0x48, 0x8D, 0x75, 0xB8]);
-    // mov edx, 8
-    code.extend_from_slice(&[0xBA, 0x08, 0x00, 0x00, 0x00]);
-    // syscall
-    code.extend_from_slice(&[0x0F, 0x05]);
+    if is_win64_target() {
+        WIN64_IAT_PATCHES.with(|iat_cell| {
+            WIN64_DATA_PATCHES.with(|data_cell| {
+                WIN64_HELPER_CALLS.with(|hc_cell| {
+                    WIN64_EXIT_JUMPS.with(|ex_cell| {
+                        let mut sink = crate::aot_windows_rt::WinStubPatchSink {
+                            iat: &mut iat_cell.borrow_mut(),
+                            data: &mut data_cell.borrow_mut(),
+                            helper_calls: &mut hc_cell.borrow_mut(),
+                            exit_jumps: &mut ex_cell.borrow_mut(),
+                        };
+                        crate::aot_windows_rt::emit_win_columnar_stdout_exit(&mut code, &mut sink);
+                    })
+                })
+            })
+        });
+    } else {
+        // mov eax, 1
+        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]);
+        // mov edi, 1
+        code.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]);
+        // lea rsi, [rbp - 72]
+        code.extend_from_slice(&[0x48, 0x8D, 0x75, 0xB8]);
+        // mov edx, 8
+        code.extend_from_slice(&[0xBA, 0x08, 0x00, 0x00, 0x00]);
+        // syscall
+        code.extend_from_slice(&[0x0F, 0x05]);
 
-    emit_sys_exit(&mut code, 0);
+        emit_sys_exit(&mut code, 0);
+    }
     Ok(code)
 }
 
@@ -18517,6 +19620,14 @@ fn emit_x87_exp_slot(code: &mut Vec<u8>, src_disp: i32, dst_disp: i32) {
 
 thread_local! {
     static EMIT_SHARED_LIB_TRAP: Cell<bool> = const { Cell::new(false) };
+    static EMIT_WIN64_TARGET: Cell<bool> = const { Cell::new(false) };
+    static WIN64_EXIT_JUMPS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static WIN64_IAT_PATCHES: RefCell<Vec<(usize, crate::aot_windows::WinImportKind)>> =
+        const { RefCell::new(Vec::new()) };
+    static WIN64_DATA_PATCHES: RefCell<Vec<(usize, crate::aot_windows::WinDataKind)>> =
+        const { RefCell::new(Vec::new()) };
+    static WIN64_HELPER_CALLS: RefCell<Vec<(usize, crate::aot_windows_rt::WinHelperStubKind)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 struct SharedLibTrapGuard {
@@ -18541,6 +19652,239 @@ impl Drop for SharedLibTrapGuard {
     }
 }
 
+struct WinEmitGuard {
+    prev: bool,
+}
+
+impl WinEmitGuard {
+    fn enter(enabled: bool) -> Self {
+        let prev = EMIT_WIN64_TARGET.with(|flag| {
+            let old = flag.get();
+            flag.set(enabled);
+            old
+        });
+        if enabled {
+            WIN64_EXIT_JUMPS.with(|v| v.borrow_mut().clear());
+            WIN64_IAT_PATCHES.with(|v| v.borrow_mut().clear());
+            WIN64_DATA_PATCHES.with(|v| v.borrow_mut().clear());
+            WIN64_HELPER_CALLS.with(|v| v.borrow_mut().clear());
+        }
+        Self { prev }
+    }
+}
+
+impl Drop for WinEmitGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        let _ = EMIT_WIN64_TARGET.try_with(|flag| flag.set(prev));
+        if !prev {
+            let _ = WIN64_EXIT_JUMPS.try_with(|v| v.borrow_mut().clear());
+            let _ = WIN64_IAT_PATCHES.try_with(|v| v.borrow_mut().clear());
+            let _ = WIN64_DATA_PATCHES.try_with(|v| v.borrow_mut().clear());
+            let _ = WIN64_HELPER_CALLS.try_with(|v| v.borrow_mut().clear());
+        }
+    }
+}
+
+#[inline]
+fn is_win64_target() -> bool {
+    EMIT_WIN64_TARGET.with(Cell::get)
+}
+
+#[inline]
+fn win64_call_helper(code: &mut Vec<u8>, kind: crate::aot_windows_rt::WinHelperStubKind) {
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+    let pos = code.len() - 4;
+    WIN64_HELPER_CALLS.with(|v| v.borrow_mut().push((pos, kind)));
+}
+
+#[inline]
+fn win64_call_iat(code: &mut Vec<u8>, kind: crate::aot_windows::WinImportKind) {
+    WIN64_IAT_PATCHES.with(|v| {
+        crate::aot_windows::emit_win64_iat_call(code, &mut v.borrow_mut(), kind);
+    });
+}
+
+#[inline]
+fn win64_record_iat(pos: usize, kind: crate::aot_windows::WinImportKind) {
+    WIN64_IAT_PATCHES.with(|v| v.borrow_mut().push((pos, kind)));
+}
+
+/// Saves the Windows x64 TEB `NT_TIB.StackBase` (`gs:[0x08]`) and `NT_TIB.StackLimit` (`gs:[0x10]`)
+/// into `[r15 + SC_WIN_TEB_STACK_BASE_OFF / LIMIT_OFF]`. Clobbers `rax`.
+fn emit_win64_save_teb_stack_bounds(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00]); // mov rax, gs:[0x08]
+    emit_store_r15_reg(code, REG_RAX, SC_WIN_TEB_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x65, 0x48, 0x8B, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00]); // mov rax, gs:[0x10]
+    emit_store_r15_reg(code, REG_RAX, SC_WIN_TEB_STACK_LIMIT_OFF);
+}
+
+/// Restores Windows x64 TEB `StackBase` (`gs:[0x08]`) and `StackLimit` (`gs:[0x10]`)
+/// from `[r15 + SC_WIN_TEB_STACK_BASE_OFF / LIMIT_OFF]`. Clobbers `rax`.
+fn emit_win64_restore_teb_stack_bounds(code: &mut Vec<u8>) {
+    emit_load_reg_r15(code, REG_RAX, SC_WIN_TEB_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x65, 0x48, 0x89, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00]); // mov gs:[0x08], rax
+    emit_load_reg_r15(code, REG_RAX, SC_WIN_TEB_STACK_LIMIT_OFF);
+    code.extend_from_slice(&[0x65, 0x48, 0x89, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00]);
+    // mov gs:[0x10], rax
+}
+
+/// Updates Windows x64 TEB `StackBase` (`gs:[0x08]`) = `r12 + stack_total_bytes` and
+/// `StackLimit` (`gs:[0x10]`) = `r12 + 4096` (above the `PAGE_NOACCESS` guard page).
+/// Preserves `r12` and `SC_ARG_GPRS`; clobbers `rax`.
+fn emit_win64_set_teb_stack_bounds_from_r12(code: &mut Vec<u8>, stack_total_bytes: u64) {
+    code.extend_from_slice(&[0x49, 0x8D, 0x84, 0x24, 0x00, 0x10, 0x00, 0x00]); // lea rax, [r12 + 4096]
+    code.extend_from_slice(&[0x65, 0x48, 0x89, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00]); // mov gs:[0x10], rax
+    emit_movabs_reg(code, REG_RAX, stack_total_bytes);
+    code.extend_from_slice(&[0x4C, 0x01, 0xE0]); // add rax, r12
+    code.extend_from_slice(&[0x65, 0x48, 0x89, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00]);
+    // mov gs:[0x08], rax
+}
+
+/// Updates Windows x64 TEB `StackBase`/`StackLimit` from worker task slot `r12`
+/// (`[r12 + TASK_OFF_STACK_BASE]` and `[r12 + TASK_OFF_STACK_LEN]`). Preserves `rdi`/`r12`; clobbers `rax`.
+fn emit_win64_set_teb_stack_bounds_from_task_r12(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x49, 0x8B, 0x44, 0x24, TASK_OFF_STACK_BASE]); // mov rax, [r12 + 24]
+    code.extend_from_slice(&[0x48, 0x05, 0x00, 0x10, 0x00, 0x00]); // add rax, 4096
+    code.extend_from_slice(&[0x65, 0x48, 0x89, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00]); // mov gs:[0x10], rax
+    code.extend_from_slice(&[0x49, 0x8B, 0x44, 0x24, TASK_OFF_STACK_BASE]); // mov rax, [r12 + 24]
+    code.extend_from_slice(&[0x49, 0x03, 0x44, 0x24, TASK_OFF_STACK_LEN]); // add rax, [r12 + 32]
+    code.extend_from_slice(&[0x65, 0x48, 0x89, 0x04, 0x25, 0x08, 0x00, 0x00, 0x00]);
+    // mov gs:[0x08], rax
+}
+
+fn win64_patch_marks() -> (usize, usize, usize, usize) {
+    (
+        WIN64_EXIT_JUMPS.with(|v| v.borrow().len()),
+        WIN64_IAT_PATCHES.with(|v| v.borrow().len()),
+        WIN64_DATA_PATCHES.with(|v| v.borrow().len()),
+        WIN64_HELPER_CALLS.with(|v| v.borrow().len()),
+    )
+}
+
+fn win64_shift_patches(marks: (usize, usize, usize, usize), delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    WIN64_EXIT_JUMPS.with(|v| {
+        if let Some(s) = v.borrow_mut().get_mut(marks.0..) {
+            for p in s {
+                *p = p.saturating_add(delta);
+            }
+        }
+    });
+    WIN64_IAT_PATCHES.with(|v| {
+        if let Some(s) = v.borrow_mut().get_mut(marks.1..) {
+            for (p, _) in s {
+                *p = p.saturating_add(delta);
+            }
+        }
+    });
+    WIN64_DATA_PATCHES.with(|v| {
+        if let Some(s) = v.borrow_mut().get_mut(marks.2..) {
+            for (p, _) in s {
+                *p = p.saturating_add(delta);
+            }
+        }
+    });
+    WIN64_HELPER_CALLS.with(|v| {
+        if let Some(s) = v.borrow_mut().get_mut(marks.3..) {
+            for (p, _) in s {
+                *p = p.saturating_add(delta);
+            }
+        }
+    });
+}
+
+type Win64FinalizedPatches = (
+    Vec<(usize, crate::aot_windows::WinImportKind)>,
+    Vec<(usize, crate::aot_windows::WinDataKind)>,
+);
+
+/// Emits all transitively referenced out-of-line Windows x64 runtime helper stubs at the tail of
+/// `.text`, patches all `WIN64_HELPER_CALLS` and `WIN64_EXIT_JUMPS`, and drains the collected
+/// `(win_iat_patches, win_data_patches)` lists for `build_pe64_image`.
+fn win64_finalize_helpers(
+    code: &mut Vec<u8>,
+    shared_lib: bool,
+) -> Result<Win64FinalizedPatches, AotError> {
+    use crate::aot_windows_rt::{
+        emit_win_helper_stub, WinHelperStubKind, WinStubPatchSink, ALL_WIN_HELPER_STUBS,
+        WIN_HELPER_STUB_COUNT,
+    };
+
+    let mut exit_jumps = WIN64_EXIT_JUMPS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    let mut iat = WIN64_IAT_PATCHES.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    let mut data = WIN64_DATA_PATCHES.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    let mut helper_calls = WIN64_HELPER_CALLS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+
+    let mut emitted = [false; WIN_HELPER_STUB_COUNT];
+    let mut offsets: [Option<usize>; WIN_HELPER_STUB_COUNT] = [None; WIN_HELPER_STUB_COUNT];
+
+    loop {
+        let mut needed = [false; WIN_HELPER_STUB_COUNT];
+        if !exit_jumps.is_empty() {
+            if let Some(slot) = needed.get_mut(WinHelperStubKind::ExitProcess as usize) {
+                *slot = true;
+            }
+        }
+        for &(_, k) in &helper_calls {
+            if let Some(slot) = needed.get_mut(k as usize) {
+                *slot = true;
+            }
+        }
+        let mut any_new = false;
+        for kind in ALL_WIN_HELPER_STUBS {
+            let idx = kind as usize;
+            if needed.get(idx).copied().unwrap_or(false)
+                && !emitted.get(idx).copied().unwrap_or(true)
+            {
+                any_new = true;
+                if let Some(e) = emitted.get_mut(idx) {
+                    *e = true;
+                }
+                while (code.len() & 15) != 0 {
+                    code.push(0x90);
+                }
+                let off = code.len();
+                if let Some(o) = offsets.get_mut(idx) {
+                    *o = Some(off);
+                }
+                let mut sink = WinStubPatchSink {
+                    iat: &mut iat,
+                    data: &mut data,
+                    helper_calls: &mut helper_calls,
+                    exit_jumps: &mut exit_jumps,
+                };
+                emit_win_helper_stub(code, kind, shared_lib, &mut sink)?;
+            }
+        }
+        if !any_new {
+            break;
+        }
+    }
+
+    if let Some(exit_off) = offsets
+        .get(WinHelperStubKind::ExitProcess as usize)
+        .copied()
+        .flatten()
+    {
+        for p in exit_jumps {
+            patch_rel32(code, p, exit_off)?;
+        }
+    }
+    for (p, kind) in helper_calls {
+        let target_off = offsets
+            .get(kind as usize)
+            .copied()
+            .flatten()
+            .ok_or(AotError::UnsupportedGraph("unresolved Win64 helper stub"))?;
+        patch_rel32(code, p, target_off)?;
+    }
+
+    Ok((iat, data))
+}
+
 fn emit_sys_exit(code: &mut Vec<u8>, status: u32) {
     // mov edi, status (5 bytes)
     code.push(0xBF);
@@ -18550,6 +19894,12 @@ fn emit_sys_exit(code: &mut Vec<u8>, status: u32) {
         // jmp qword ptr [r15 + SC_LANDING_IP_OFF] (7 bytes) -> 12 bytes total (zero jump displacement shift!)
         code.extend_from_slice(&[0x41, 0xFF, 0xA7]);
         code.extend_from_slice(&SC_LANDING_IP_OFF.to_le_bytes());
+    } else if is_win64_target() {
+        // jmp rel32 win_exit_process_stub (5 bytes) + 2-byte NOP (0x66 0x90) -> 12 bytes total!
+        code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+        let patch_pos = code.len() - 4;
+        WIN64_EXIT_JUMPS.with(|v| v.borrow_mut().push(patch_pos));
+        code.extend_from_slice(&[0x66, 0x90]);
     } else {
         // mov eax, 231 (SYS_exit_group) (5 bytes)
         code.extend_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]);
@@ -19433,6 +20783,9 @@ fn emit_sc_shared_trap_and_epilogue(
     let epilogue_off = code.len();
     // Switch back to the host stack frame (`rsp = [r15 + SC_LANDING_SP_OFF]`).
     emit_load_reg_r15(code, REG_RSP, SC_LANDING_SP_OFF);
+    if is_win64_target() {
+        emit_win64_restore_teb_stack_bounds(code);
+    }
     // Preserve status in `r12d` and bits in `r13` across cleanup syscalls & pthread_join.
     code.extend_from_slice(&[0x41, 0x89, 0xFC]); // mov r12d, edi
     code.extend_from_slice(&[0x49, 0x89, 0xD5]); // mov r13, rdx
@@ -19482,15 +20835,24 @@ fn emit_sc_shared_trap_and_epilogue(
             let got_pt_pos = code.len();
             patch_rel32(code, got_pt, got_pt_pos)?;
 
-            // Call `pthread_join(rdi = pthread_id, rsi = NULL)` via `.got` (rsp % 16 == 0).
-            code.extend_from_slice(&[0x31, 0xF6, 0x31, 0xC0]); // xor esi, esi; xor eax, eax
-            emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
-            code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
-            code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
-            emit_push_gpr(code, REG_R11);
-            code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_join]
-            patches.got_patches.push((code.len() - 4, pt_join_id));
-            code.push(0x5C); // pop rsp
+            // Join worker thread (`WaitForSingleObject + CloseHandle` on Windows, `pthread_join` on Linux).
+            if is_win64_target() {
+                emit_mov_gpr_gpr(code, REG_RCX, REG_RDI);
+                code.extend_from_slice(&[0xBA, 0xFF, 0xFF, 0xFF, 0xFF]); // INFINITE
+                win64_call_iat(code, crate::aot_windows::WinImportKind::WaitForSingleObject);
+                code.extend_from_slice(&[0x49, 0x8B, 0x4E, TASK_OFF_PTHREAD_ID]); // rcx = handle
+                win64_call_iat(code, crate::aot_windows::WinImportKind::CloseHandle);
+            } else {
+                // Call `pthread_join(rdi = pthread_id, rsi = NULL)` via `.got` (rsp % 16 == 0).
+                code.extend_from_slice(&[0x31, 0xF6, 0x31, 0xC0]); // xor esi, esi; xor eax, eax
+                emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
+                code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+                code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+                emit_push_gpr(code, REG_R11);
+                code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + got_pthread_join]
+                patches.got_patches.push((code.len() - 4, pt_join_id));
+                code.push(0x5C); // pop rsp
+            }
 
             // Unmap worker stack + worker_r15.
             code.extend_from_slice(&[0x49, 0x8B, 0x7E, TASK_OFF_STACK_BASE]);
@@ -19554,8 +20916,35 @@ fn emit_sc_shared_trap_and_epilogue(
     }
 
     // 1. Close any open guest VFDs (`fd = 3..1024`) when `needs_vfd_table`.
-    // Each VFD slot has canonical layout `[os_fd: i32 (+0), tag_flags: u32 (+4)]`.
-    if needs_vfd_table {
+    if needs_vfd_table && is_win64_target() {
+        // Call `WinHelperStubKind::SysClose` for every active Windows VFD slot `3..1024`.
+        code.extend_from_slice(&[0xBB, 3, 0, 0, 0]); // mov ebx, 3 (vfd index)
+        emit_lea_r15_disp(
+            code,
+            REG_R14,
+            crate::aot_windows::WIN_VFD_TABLE_OFF + 3 * crate::aot_windows::WIN_VFD_SLOT_BYTES,
+        );
+        let vfd_loop = code.len();
+        code.extend_from_slice(&[0x41, 0x8B, 0x46, 0x08]); // mov eax, [r14 + 8] (tag_flags)
+        code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]);
+        let skip_vfd = code.len() - 4;
+        emit_mov_gpr_gpr(code, REG_RDI, REG_RBX);
+        code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (not pre-claimed)
+        win64_call_helper(code, crate::aot_windows_rt::WinHelperStubKind::SysClose);
+        let vfd_next = code.len();
+        patch_rel32(code, skip_vfd, vfd_next)?;
+        code.extend_from_slice(&[
+            0x49,
+            0x83,
+            0xC6,
+            crate::aot_windows::WIN_VFD_SLOT_BYTES as u8,
+        ]);
+        code.extend_from_slice(&[0xFF, 0xC3, 0x81, 0xFB]);
+        code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]);
+        let vfd_back = code.len() - 4;
+        patch_rel32(code, vfd_back, vfd_loop)?;
+    } else if needs_vfd_table {
         // r14 = r15 + SC_VFD_TABLE_OFF + 3*8; rbx = 1021
         emit_lea_r15_disp(code, REG_R14, SC_VFD_TABLE_OFF + 24);
         code.extend_from_slice(&[0xBB]); // mov ebx, 1021
@@ -19681,13 +21070,28 @@ fn emit_sc_shared_trap_and_epilogue(
     emit_load_reg_r15(code, REG_RSI, SC_META_BYTES_OFF);
     emit_sc_sys_munmap(code);
 
-    // 6. Populate `rul_abi_result_t` (`rax = zero_ext(r12d)`, `rdx = r13`), restore host stack/regs, `ret`.
-    code.extend_from_slice(&[0x44, 0x89, 0xE0]); // mov eax, r12d (zero-extends to rax -> reserved=0)
-    code.extend_from_slice(&[0x4C, 0x89, 0xEA]); // mov rdx, r13
-    code.extend_from_slice(&[0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00]); // add rsp, 200
-    code.extend_from_slice(&[
-        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
-    ]);
+    // 6. Populate `rul_abi_result_t`, restore host stack/regs, `ret`.
+    if is_win64_target() {
+        // Microsoft Win64 ABI: write `{ status: r12d, reserved: 0, bits: r13 }` into `[saved_sret]`
+        // at `[rsp + 176]`, restore `XMM6..XMM15` from `[rsp + 200..360)` and all 8 Win64 non-volatile
+        // GPRs, and return `rax = saved_sret`.
+        emit_load_gpr_rsp(code, REG_RAX, 176); // rax = sret
+        code.extend_from_slice(&[0x44, 0x89, 0x20]); // mov dword ptr [rax + 0], r12d
+        code.extend_from_slice(&[0xC7, 0x40, 0x04, 0, 0, 0, 0]); // mov dword ptr [rax + 4], 0
+        code.extend_from_slice(&[0x4C, 0x89, 0x68, 0x08]); // mov qword ptr [rax + 8], r13
+        crate::aot_windows::emit_win64_restore_xmm6_15(code, 200);
+        code.extend_from_slice(&[0x48, 0x81, 0xC4, 0x78, 0x01, 0x00, 0x00]); // add rsp, 376
+        code.extend_from_slice(&[
+            0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5E, 0x5F, 0x5D, 0x5B, 0xC3,
+        ]);
+    } else {
+        code.extend_from_slice(&[0x44, 0x89, 0xE0]); // mov eax, r12d (zero-extends to rax -> reserved=0)
+        code.extend_from_slice(&[0x4C, 0x89, 0xEA]); // mov rdx, r13
+        code.extend_from_slice(&[0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00]); // add rsp, 200
+        code.extend_from_slice(&[
+            0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+        ]);
+    }
     Ok(epilogue_off)
 }
 
@@ -19709,9 +21113,22 @@ fn emit_sc_shared_export_stub(
     epilogue_off: usize,
     patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
-    // 1. Save host callee-saved GPRs and allocate 200-byte aligned host stack frame (`rsp % 16 == 0`).
-    code.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
-    code.extend_from_slice(&[0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00]); // sub rsp, 200
+    // 1. Save host callee-saved registers and allocate 16-byte-aligned host stack frame (`rsp % 16 == 0`).
+    let is_windows = is_win64_target();
+    if is_windows {
+        // Microsoft Win64 ABI: push all 8 non-volatile GPRs (64B) + sub rsp, 376 (8+64+376=448=28*16).
+        // [rsp + 0..32)   Rul scalar args; [rsp + 32..176) CallerBuf*; [rsp + 176] saved hidden sret (RCX);
+        // [rsp + 200..360) saved XMM6..XMM15 (160B). Caller stack args w=4..6 live at [rsp + 480..496].
+        code.extend_from_slice(&[
+            0x53, 0x55, 0x57, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+        ]);
+        code.extend_from_slice(&[0x48, 0x81, 0xEC, 0x78, 0x01, 0x00, 0x00]); // sub rsp, 376
+        emit_store_rsp_gpr(code, 176, REG_RCX); // save hidden sret pointer (slot 0)
+        crate::aot_windows::emit_win64_save_xmm6_15(code, 200);
+    } else {
+        code.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+        code.extend_from_slice(&[0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00]); // sub rsp, 200
+    }
 
     // 2. Spill all incoming C-ABI arguments onto the host stack before any scratch work.
     let c_arity = usize::from(exp.c_arity);
@@ -19721,7 +21138,75 @@ fn emit_sc_shared_export_stub(
     let mut buf_specs: Vec<(usize, AotRegionDecl)> = Vec::with_capacity(MAX_C_EXPORT_ARITY);
     let mut pinned_mask: u64 = 0;
 
-    for (&p, &slot_u8) in exp.params.iter().zip(exp.bound_slots.iter()).take(c_arity) {
+    for (c_idx, (&p, &slot_u8)) in exp
+        .params
+        .iter()
+        .zip(exp.bound_slots.iter())
+        .take(c_arity)
+        .enumerate()
+    {
+        if is_windows {
+            // Microsoft Win64 positional slots shifted by +1 (w = 0 is hidden sret in RCX):
+            // w = 1 -> RDX/XMM1, w = 2 -> R8/XMM2, w = 3 -> R9/XMM3, w >= 4 -> [rsp + 440 + 8 + w*8] = [rsp + 448 + w*8]?
+            // Check: entry_rsp = rsp + 64 + 376 = rsp + 440. [entry_rsp + 8 + 32 + (w-4)*8] = [rsp + 480 + (w-4)*8].
+            let w = c_idx + 1;
+            match p {
+                ExportParamKind::I64 => {
+                    let disp = i32::try_from(scalar_count.saturating_mul(8)).unwrap_or(0);
+                    match w {
+                        1 => emit_store_rsp_gpr(code, disp, REG_RDX),
+                        2 => emit_store_rsp_gpr(code, disp, REG_R8),
+                        3 => emit_store_rsp_gpr(code, disp, REG_R9),
+                        _ => {
+                            let stack_off = 480 + i32::try_from(w - 4).unwrap_or(0) * 8;
+                            emit_load_gpr_rsp(code, REG_RAX, stack_off);
+                            emit_store_rsp_gpr(code, disp, REG_RAX);
+                        }
+                    }
+                    scalar_count += 1;
+                }
+                ExportParamKind::F64 => {
+                    let disp = i32::try_from(scalar_count.saturating_mul(8)).unwrap_or(0);
+                    match w {
+                        1 => emit_store_rsp_xmm(code, disp, 1),
+                        2 => emit_store_rsp_xmm(code, disp, 2),
+                        3 => emit_store_rsp_xmm(code, disp, 3),
+                        _ => {
+                            let stack_off = 480 + i32::try_from(w - 4).unwrap_or(0) * 8;
+                            emit_load_gpr_rsp(code, REG_RAX, stack_off);
+                            emit_store_rsp_gpr(code, disp, REG_RAX);
+                        }
+                    }
+                    scalar_count += 1;
+                }
+                ExportParamKind::CallerBufRo | ExportParamKind::CallerBufMut => {
+                    let slot = usize::from(slot_u8);
+                    let decl =
+                        regions
+                            .get(slot)
+                            .and_then(|r| *r)
+                            .ok_or(AotError::UnsupportedGraph(
+                                "C export references undeclared region",
+                            ))?;
+                    let buf_idx = buf_specs.len();
+                    let disp = i32::try_from(32usize.saturating_add(buf_idx.saturating_mul(8)))
+                        .unwrap_or(32);
+                    match w {
+                        1 => emit_store_rsp_gpr(code, disp, REG_RDX),
+                        2 => emit_store_rsp_gpr(code, disp, REG_R8),
+                        3 => emit_store_rsp_gpr(code, disp, REG_R9),
+                        _ => {
+                            let stack_off = 480 + i32::try_from(w - 4).unwrap_or(0) * 8;
+                            emit_load_gpr_rsp(code, REG_RAX, stack_off);
+                            emit_store_rsp_gpr(code, disp, REG_RAX);
+                        }
+                    }
+                    buf_specs.push((slot, decl));
+                    pinned_mask |= 1u64 << slot;
+                }
+            }
+            continue;
+        }
         match p {
             ExportParamKind::I64 => {
                 let gpr =
@@ -19865,29 +21350,53 @@ fn emit_sc_shared_export_stub(
     }
 
     // 4. Map isolated `r15` metadata page(s) (before `r15` is valid, OOM returns 74 directly on host stack!).
-    let r15_len: u32 = if needs_vfd_table {
+    let r15_len: u32 = if is_windows {
+        if needs_vfd_table {
+            crate::aot_windows::WIN_META_BYTES_VFD
+        } else if needs_path_scratch {
+            crate::aot_windows::WIN_META_BYTES_PATH
+        } else {
+            crate::aot_windows::WIN_META_BYTES_BASE
+        }
+    } else if needs_vfd_table {
         16384
     } else if needs_path_scratch {
         8192
     } else {
         4096
     };
-    code.push(0xBE); // mov esi, r15_len
-    code.extend_from_slice(&r15_len.to_le_bytes());
-    code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
-    code.extend_from_slice(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov edx, 3 (PROT_READ|PROT_WRITE)
-    code.extend_from_slice(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]); // mov r10d, 0x22 (MAP_PRIVATE|MAP_ANON)
-    code.extend_from_slice(&[0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov r8, -1
-    code.extend_from_slice(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
-    code.extend_from_slice(&[0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mmap
-    code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x0F, 0x83, 0, 0, 0, 0]); // cmp rax, -4095; jae fail_oom_74
-    let fail_r15_oom_patch = code.len() - 4;
+    let fail_r15_oom_patch = if is_windows {
+        code.extend_from_slice(&[0x31, 0xC9]); // NULL
+        code.push(0xBA); // mov edx, r15_len
+        code.extend_from_slice(&r15_len.to_le_bytes());
+        code.extend_from_slice(&[0x41, 0xB8]);
+        code.extend_from_slice(&crate::aot_windows::WIN_MEM_COMMIT_RESERVE.to_le_bytes());
+        code.extend_from_slice(&[0x41, 0xB9]);
+        code.extend_from_slice(&crate::aot_windows::WIN_PAGE_READWRITE.to_le_bytes());
+        win64_call_iat(code, crate::aot_windows::WinImportKind::VirtualAlloc);
+        code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]);
+        code.len() - 4
+    } else {
+        code.push(0xBE); // mov esi, r15_len
+        code.extend_from_slice(&r15_len.to_le_bytes());
+        code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
+        code.extend_from_slice(&[0xBA, 0x03, 0x00, 0x00, 0x00]); // mov edx, 3 (PROT_READ|PROT_WRITE)
+        code.extend_from_slice(&[0x41, 0xBA, 0x22, 0x00, 0x00, 0x00]); // mov r10d, 0x22 (MAP_PRIVATE|MAP_ANON)
+        code.extend_from_slice(&[0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov r8, -1
+        code.extend_from_slice(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+        code.extend_from_slice(&[0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mmap
+        code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x0F, 0x83, 0, 0, 0, 0]); // cmp rax, -4095; jae fail_oom_74
+        code.len() - 4
+    };
 
     code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
     emit_movabs_reg(code, REG_RAX, u64::from(r15_len));
     emit_store_r15_reg(code, REG_RAX, SC_META_BYTES_OFF);
     code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
     emit_store_r15_reg(code, REG_RAX, SC_LANDING_SP_OFF);
+    if is_windows {
+        emit_win64_save_teb_stack_bounds(code);
+    }
     emit_lea_r15_disp(code, REG_RAX, SC_SHARED_ZERO_ARGC_OFF);
     emit_store_r15_reg(code, REG_RAX, SC_INIT_RSP_OFF);
     code.extend_from_slice(&[0x48, 0x8D, 0x05, 0, 0, 0, 0]); // lea rax, [rip + trap_landing_off]
@@ -19897,20 +21406,34 @@ fn emit_sc_shared_export_stub(
     emit_movabs_reg(code, REG_RAX, pinned_mask);
     emit_store_r15_reg(code, REG_RAX, SC_CALLER_PINNED_MASK_OFF);
     if needs_vfd_table {
-        emit_lea_r15_disp(code, REG_RAX, SC_VFD_TABLE_OFF);
+        let vfd_off = if is_windows {
+            crate::aot_windows::WIN_VFD_TABLE_OFF
+        } else {
+            SC_VFD_TABLE_OFF
+        };
+        emit_lea_r15_disp(code, REG_RAX, vfd_off);
         emit_store_r15_reg(code, REG_RAX, SC_VFD_BASE_OFF);
     }
 
-    // 5. Map private guarded execution stack (`8 * MAX_STACK_UNITS + 4096`) + `PROT_NONE` bottom guard page.
+    // 5. Map private guarded execution stack (`8 * MAX_STACK_UNITS + 4096`) + bottom guard page.
     emit_movabs_reg(code, REG_RSI, stack_total_bytes);
     emit_sc_sys_mmap_anon(code);
     emit_store_r15_reg(code, REG_RAX, SC_STACK_BASE_OFF);
     code.extend_from_slice(&[0x48, 0x89, 0xC7]); // mov rdi, rax
-    code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
-    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (PROT_NONE)
-    code.extend_from_slice(&[0xB8, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mprotect
-    code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
-    emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+    if is_windows {
+        win64_call_helper(
+            code,
+            crate::aot_windows_rt::WinHelperStubKind::ProtectGuardPage,
+        );
+        code.extend_from_slice(&[0x85, 0xC0, 0x75, 0x0C]);
+        emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+    } else {
+        code.extend_from_slice(&[0xBE, 0x00, 0x10, 0x00, 0x00]); // mov esi, 4096
+        code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (PROT_NONE)
+        code.extend_from_slice(&[0xB8, 0x0A, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mprotect
+        code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
+        emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+    }
 
     // 6. Pre-map unbound `Plain` regions with `min_len > 0` (e.g. linked stdlib internal buffers) and channel arena.
     for (slot, decl_opt) in regions.iter().enumerate() {
@@ -19966,6 +21489,9 @@ fn emit_sc_shared_export_stub(
 
     // 9. Switch to private guarded stack, initialize `r14` budget, and `call exp.func_id`.
     emit_load_reg_r15(code, REG_R12, SC_STACK_BASE_OFF);
+    if is_windows {
+        emit_win64_set_teb_stack_bounds_from_r12(code, stack_total_bytes);
+    }
     emit_movabs_reg(code, REG_RAX, stack_total_bytes);
     code.extend_from_slice(&[0x49, 0x01, 0xC4]); // add r12, rax
     code.extend_from_slice(&[0x4C, 0x89, 0xE4]); // mov rsp, r12
@@ -20009,13 +21535,26 @@ fn emit_sc_shared_export_stub(
             reason = "32-bit two's-complement status zero-extended into 64-bit rax clears reserved=0"
         )]
         let status_u32 = status as u32;
-        code.push(0xB8); // mov eax, status_u32
-        code.extend_from_slice(&status_u32.to_le_bytes());
-        code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
-        code.extend_from_slice(&[0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00]); // add rsp, 200
-        code.extend_from_slice(&[
-            0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
-        ]);
+        if is_windows {
+            emit_load_gpr_rsp(code, REG_RAX, 176); // rax = saved sret
+            code.extend_from_slice(&[0xC7, 0x00]); // mov dword ptr [rax], status_u32
+            code.extend_from_slice(&status_u32.to_le_bytes());
+            code.extend_from_slice(&[0xC7, 0x40, 0x04, 0, 0, 0, 0]); // reserved = 0
+            code.extend_from_slice(&[0x48, 0xC7, 0x40, 0x08, 0, 0, 0, 0]); // bits = 0
+            crate::aot_windows::emit_win64_restore_xmm6_15(code, 200);
+            code.extend_from_slice(&[0x48, 0x81, 0xC4, 0x78, 0x01, 0x00, 0x00]); // add rsp, 376
+            code.extend_from_slice(&[
+                0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5E, 0x5F, 0x5D, 0x5B, 0xC3,
+            ]);
+        } else {
+            code.push(0xB8); // mov eax, status_u32
+            code.extend_from_slice(&status_u32.to_le_bytes());
+            code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+            code.extend_from_slice(&[0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00]); // add rsp, 200
+            code.extend_from_slice(&[
+                0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+            ]);
+        }
         Ok(())
     };
     emit_early_err(code, &fail_null_patches, RUL_ABI_ERR_NULL_DESC)?;
@@ -20354,6 +21893,7 @@ fn emit_sc_ffi_call(
     out: &mut Vec<u8>,
     ffi_id: u16,
     imp: &crate::bytecode::FfiImport,
+    ffi_meta: &FfiMetadata,
     arg_homes: &[Option<ScHome>; 6],
     spill_base_slot: u32,
     patches: &mut AotPatchLists,
@@ -20378,7 +21918,57 @@ fn emit_sc_ffi_call(
         emit_store_r15_reg(out, REG_RAX, slot_off);
     }
 
-    // 3. Populate System V AMD64 integer (`rdi..r9`) and SSE (`xmm0..xmm5`) argument registers.
+    // 3. Populate platform C-ABI argument registers and align stack.
+    if is_win64_target() {
+        if crate::aot_windows::ffi_import_targets_sqlite3_dll(ffi_meta, imp) {
+            win64_call_helper(
+                out,
+                crate::aot_windows_rt::WinHelperStubKind::EnsureSqliteInit,
+            );
+        }
+        // Microsoft Win64 x64 ABI: 16-byte aligned RSP + 32-byte shadow space + stack slots [rsp+32], [rsp+40]
+        // + saved orig_rsp at [rsp+48] (`sub rsp, 64`).
+        emit_mov_gpr_gpr(out, REG_R11, REG_RSP);
+        out.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+        out.extend_from_slice(&[0x48, 0x83, 0xEC, 0x40]); // sub rsp, 64
+        out.extend_from_slice(&[0x4C, 0x89, 0x5C, 0x24, 0x30]); // mov [rsp + 48], r11
+        if arity >= 5 {
+            emit_load_reg_r15(out, REG_RAX, SC_SYS_ARG0_OFF + 32);
+            emit_store_rsp_gpr(out, 32, REG_RAX);
+        }
+        if arity >= 6 {
+            emit_load_reg_r15(out, REG_RAX, SC_SYS_ARG0_OFF + 40);
+            emit_store_rsp_gpr(out, 40, REG_RAX);
+        }
+        const WIN64_GPRS: [u8; 4] = [REG_RCX, REG_RDX, REG_R8, REG_R9];
+        for i in 0..arity.min(4) {
+            let slot_off =
+                SC_SYS_ARG0_OFF.saturating_add(i32::try_from(i).unwrap_or(0).saturating_mul(8));
+            let param = imp
+                .params
+                .get(i)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph(
+                    "FfiCall param index out of bounds",
+                ))?;
+            if let Some(&gpr) = WIN64_GPRS.get(i) {
+                emit_load_reg_r15(out, gpr, slot_off);
+                if param == FfiParamKind::F64 {
+                    emit_movq_xmm_gpr(out, u8::try_from(i).unwrap_or(0), gpr);
+                }
+            }
+        }
+        out.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call qword ptr [rip + iat_disp32]
+        patches.got_patches.push((out.len() - 4, ffi_id));
+        out.extend_from_slice(&[0x48, 0x8B, 0x64, 0x24, 0x30]); // mov rsp, [rsp + 48]
+
+        emit_load_reg_r15(out, REG_R8, SC_R15_SAVE_OFF + 24);
+        emit_load_reg_r15(out, REG_R9, SC_R15_SAVE_OFF + 32);
+        emit_load_reg_r15(out, REG_R10, SC_R15_SAVE_OFF + 40);
+        return Ok(());
+    }
+
+    // System V AMD64 integer (`rdi..r9`) and SSE (`xmm0..xmm5`) argument registers.
     let mut int_idx = 0usize;
     let mut fp_idx = 0u8;
     for i in 0..arity {
@@ -20446,6 +22036,9 @@ pub(crate) fn compile_ffi_bridge_worker_elf64_for_target(
 ) -> Result<Vec<u8>, AotError> {
     match target {
         AotTarget::X86_64Linux => compile_x86_64_ffi_bridge_worker_elf64(ffi_meta),
+        AotTarget::X86_64Windows => {
+            crate::aot_windows::compile_windows_x86_64_ffi_bridge_worker_pe64(ffi_meta)
+        }
         AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
             crate::aot_aarch64::compile_aarch64_ffi_bridge_worker_elf64(ffi_meta, target)
         }

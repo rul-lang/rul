@@ -3,10 +3,12 @@
 //! release `<= 2.0x` performance gate, release `O(N)` verify/link/codegen linearity gate, and
 //! `91`-opcode / `12`-proof-rule normative specification consistency test.
 
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write as _};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -100,9 +102,25 @@ fn link_v07_program(
     Ok((prog, aot_rep))
 }
 
+fn path_to_bytes(p: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        p.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        p.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
 fn compile_rust_ref(rel_rs: &str, tag: &str) -> Result<PathBuf, String> {
     let rs_path = repo_root().join(rel_rs);
-    let out_exe = unique_tmp_path(tag, "_rs_bin");
+    let ext = if cfg!(windows) {
+        "_rs_bin.exe"
+    } else {
+        "_rs_bin"
+    };
+    let out_exe = unique_tmp_path(tag, ext);
     let out = Command::new("rustc")
         .arg("-O")
         .arg(&rs_path)
@@ -122,7 +140,12 @@ fn compile_rust_ref(rel_rs: &str, tag: &str) -> Result<PathBuf, String> {
 }
 
 fn compile_rul_bin(prog: &RulProgram, tag: &str) -> Result<(PathBuf, AotCompileReport), String> {
-    let exe = unique_tmp_path(tag, "_rul_elf");
+    let ext = if cfg!(windows) {
+        "_rul.exe"
+    } else {
+        "_rul_elf"
+    };
+    let exe = unique_tmp_path(tag, ext);
     let rep =
         compile_rl_to_executable(prog, &exe).map_err(|e| format!("aot compile {tag}: {e}"))?;
     if let Ok(f) = File::open(&exe) {
@@ -141,7 +164,10 @@ fn run_bin_with_io(
     loop {
         let mut cmd = Command::new(exe);
         for a in args {
+            #[cfg(unix)]
             cmd.arg(OsStr::from_bytes(a));
+            #[cfg(not(unix))]
+            cmd.arg(String::from_utf8_lossy(a).as_ref());
         }
         if let Some(d) = cwd {
             cmd.current_dir(d);
@@ -340,7 +366,7 @@ fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
         &cat_prog,
         &cat_rul,
         &cat_rs,
-        &[small_f.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&small_f)],
         b"",
         None,
         0,
@@ -355,7 +381,7 @@ fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
         &cat_prog,
         &cat_rul,
         &cat_rs,
-        &[empty_f.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&empty_f)],
         b"",
         None,
         0,
@@ -374,9 +400,9 @@ fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
         &cat_rul,
         &cat_rs,
         &[
-            big1_f.as_os_str().as_bytes().to_vec(),
-            empty_f.as_os_str().as_bytes().to_vec(),
-            big2_f.as_os_str().as_bytes().to_vec(),
+            path_to_bytes(&big1_f),
+            path_to_bytes(&empty_f),
+            path_to_bytes(&big2_f),
         ],
         b"",
         None,
@@ -387,7 +413,7 @@ fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
     )?;
 
     // 5. Missing middle file (continues remaining files, stderr errno 2, exit 1)
-    let miss_bytes = missing_f.as_os_str().as_bytes().to_vec();
+    let miss_bytes = path_to_bytes(&missing_f);
     let expected_cat_err = format!("cat: {}: errno 2\n", missing_f.display());
     let mut expected_cat_mid = Vec::new();
     expected_cat_mid.extend_from_slice(small_data);
@@ -398,9 +424,9 @@ fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
         &cat_rul,
         &cat_rs,
         &[
-            small_f.as_os_str().as_bytes().to_vec(),
+            path_to_bytes(&small_f),
             miss_bytes.clone(),
-            ws_f.as_os_str().as_bytes().to_vec(),
+            path_to_bytes(&ws_f),
         ],
         b"",
         None,
@@ -432,7 +458,7 @@ fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
         &wc_prog,
         &wc_rul,
         &wc_rs,
-        &[split_word_f.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&split_word_f)],
         b"",
         None,
         0,
@@ -457,9 +483,9 @@ fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
         &wc_rul,
         &wc_rs,
         &[
-            small_f.as_os_str().as_bytes().to_vec(),
-            empty_f.as_os_str().as_bytes().to_vec(),
-            ws_f.as_os_str().as_bytes().to_vec(),
+            path_to_bytes(&small_f),
+            path_to_bytes(&empty_f),
+            path_to_bytes(&ws_f),
         ],
         b"",
         None,
@@ -484,11 +510,7 @@ fn test_v07_exit_cat_and_wc_tier0_vs_aot() -> Result<(), String> {
         &wc_prog,
         &wc_rul,
         &wc_rs,
-        &[
-            small_f.as_os_str().as_bytes().to_vec(),
-            miss_bytes,
-            ws_f.as_os_str().as_bytes().to_vec(),
-        ],
+        &[path_to_bytes(&small_f), miss_bytes, path_to_bytes(&ws_f)],
         b"",
         None,
         1,
@@ -639,7 +661,7 @@ fn test_v07_exit_grep_tier0_vs_aot() -> Result<(), String> {
         &grep_prog,
         &grep_rul,
         &grep_rs,
-        &[b"needle".to_vec(), f1.as_os_str().as_bytes().to_vec()],
+        &[b"needle".to_vec(), path_to_bytes(&f1)],
         b"",
         None,
         0,
@@ -658,11 +680,7 @@ fn test_v07_exit_grep_tier0_vs_aot() -> Result<(), String> {
         &grep_prog,
         &grep_rul,
         &grep_rs,
-        &[
-            b"needle".to_vec(),
-            f1.as_os_str().as_bytes().to_vec(),
-            f2.as_os_str().as_bytes().to_vec(),
-        ],
+        &[b"needle".to_vec(), path_to_bytes(&f1), path_to_bytes(&f2)],
         b"",
         None,
         0,
@@ -680,10 +698,7 @@ fn test_v07_exit_grep_tier0_vs_aot() -> Result<(), String> {
         &grep_prog,
         &grep_rul,
         &grep_rs,
-        &[
-            b"CROSS_BOUNDARY_NEEDLE".to_vec(),
-            long_f.as_os_str().as_bytes().to_vec(),
-        ],
+        &[b"CROSS_BOUNDARY_NEEDLE".to_vec(), path_to_bytes(&long_f)],
         b"",
         None,
         0,
@@ -707,9 +722,9 @@ fn test_v07_exit_grep_tier0_vs_aot() -> Result<(), String> {
         &grep_rs,
         &[
             b"needle".to_vec(),
-            f1.as_os_str().as_bytes().to_vec(),
-            miss_f.as_os_str().as_bytes().to_vec(),
-            f2.as_os_str().as_bytes().to_vec(),
+            path_to_bytes(&f1),
+            path_to_bytes(&miss_f),
+            path_to_bytes(&f2),
         ],
         b"",
         None,
@@ -876,7 +891,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
         &csv_prog,
         &csv_rul,
         &csv_rs,
-        &[miss_csv.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&miss_csv)],
         b"",
         None,
         1,
@@ -949,7 +964,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
             &csv_prog,
             &csv_rul,
             &csv_rs,
-            &[p.as_os_str().as_bytes().to_vec()],
+            &[path_to_bytes(&p)],
             b"",
             None,
             1,
@@ -969,7 +984,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
         &csv_prog,
         &csv_rul,
         &csv_rs,
-        &[neg_csv.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&neg_csv)],
         b"",
         None,
         0,
@@ -985,7 +1000,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
         &csv_prog,
         &csv_rul,
         &csv_rs,
-        &[hdr_eof_csv.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&hdr_eof_csv)],
         b"",
         None,
         0,
@@ -1005,7 +1020,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
         &csv_prog,
         &csv_rul,
         &csv_rs,
-        &[exact_2p53_csv.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&exact_2p53_csv)],
         b"",
         None,
         0,
@@ -1029,7 +1044,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
         &csv_prog,
         &csv_rul,
         &csv_rs,
-        &[fold_order_csv.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&fold_order_csv)],
         b"",
         None,
         0,
@@ -1053,7 +1068,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
         &csv_prog,
         &csv_rul,
         &csv_rs,
-        &[short_rows_csv.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&short_rows_csv)],
         b"",
         None,
         0,
@@ -1094,7 +1109,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
             &csv_prog,
             &csv_rul,
             &csv_rs,
-            &[split_crlf_csv.as_os_str().as_bytes().to_vec()],
+            &[path_to_bytes(&split_crlf_csv)],
             b"",
             None,
             0,
@@ -1118,7 +1133,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
         &csv_prog,
         &csv_rul,
         &csv_rs,
-        &[long_row_csv.as_os_str().as_bytes().to_vec()],
+        &[path_to_bytes(&long_row_csv)],
         b"",
         None,
         0,
@@ -1143,7 +1158,7 @@ fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
             &csv_prog,
             &csv_rul,
             &csv_rs,
-            &[p.as_os_str().as_bytes().to_vec()],
+            &[path_to_bytes(&p)],
             b"",
             None,
             0,

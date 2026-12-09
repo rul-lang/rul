@@ -1270,8 +1270,9 @@ fn v12_macos_cli_mcp_and_fuzz() -> Result<(), String> {
     let tools_resp =
         handle_mcp_request(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#);
     assert!(
-        tools_resp.contains(r#""enum":["host","x86_64","aarch64","aarch64-macos"]"#),
-        "tools/list schema missing aarch64-macos target enum"
+        tools_resp
+            .contains(r#""enum":["host","x86_64","aarch64","aarch64-macos","x86_64-windows"]"#),
+        "tools/list schema missing aarch64-macos/x86_64-windows target enum"
     );
 
     let dir = TempDirGuard::new("mcp")?;
@@ -1279,9 +1280,12 @@ fn v12_macos_cli_mcp_and_fuzz() -> Result<(), String> {
     let mcp_dylib = dir.path().join("libmcp_out.dylib");
     let mcp_hdr = dir.path().join("mcp_out.h");
 
+    let mcp_exe_json = mcp_exe.to_string_lossy().replace('\\', "\\\\");
+    let mcp_dylib_json = mcp_dylib.to_string_lossy().replace('\\', "\\\\");
+    let mcp_hdr_json = mcp_hdr.to_string_lossy().replace('\\', "\\\\");
+
     let exe_req = format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"cap 0x0\nnode $a = ConstI64 i64x1 const_i64=40\nnode $b = ConstI64 i64x1 const_i64=2\nnode $s = Add i64x1 a=$a b=$b\noutput $s\n","output_path":"{}","target":"aarch64-macos"}}}}}}"#,
-        mcp_exe.display()
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"cap 0x0\nnode $a = ConstI64 i64x1 const_i64=40\nnode $b = ConstI64 i64x1 const_i64=2\nnode $s = Add i64x1 a=$a b=$b\noutput $s\n","output_path":"{mcp_exe_json}","target":"aarch64-macos"}}}}}}"#,
     );
     let exe_resp = handle_mcp_request(&exe_req);
     assert!(exe_resp.contains("STATUS: AOT_ELF64_COMPILED"));
@@ -1290,9 +1294,7 @@ fn v12_macos_cli_mcp_and_fuzz() -> Result<(), String> {
     let _ = validate_macho64_image(&exe_bytes, false, "mcp_exe")?;
 
     let dylib_req = format!(
-        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"cap 0x0\nc_export 0 func=0 sym=\"rul_mcp_add\" params=i64,i64 ret=i64\nproof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64\nproof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned\nnode $f = Func i64x1 a=0 b=0\nnode $x = LocalGet i64x1 a=0 b=0\nnode $y = LocalGet i64x1 a=1 b=0\nnode $s = Add i64x1 a=$x b=$y\nnode $e = End i64x1 a=$s b=1\noutput $f\n","output_path":"{}","shared":true,"header_path":"{}","target":"aarch64-macos"}}}}}}"#,
-        mcp_dylib.display(),
-        mcp_hdr.display()
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"cap 0x0\nc_export 0 func=0 sym=\"rul_mcp_add\" params=i64,i64 ret=i64\nproof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64\nproof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned\nnode $f = Func i64x1 a=0 b=0\nnode $x = LocalGet i64x1 a=0 b=0\nnode $y = LocalGet i64x1 a=1 b=0\nnode $s = Add i64x1 a=$x b=$y\nnode $e = End i64x1 a=$s b=1\noutput $f\n","output_path":"{mcp_dylib_json}","shared":true,"header_path":"{mcp_hdr_json}","target":"aarch64-macos"}}}}}}"#,
     );
     let dylib_resp = handle_mcp_request(&dylib_req);
     assert!(dylib_resp.contains("STATUS: AOT_ELF64_SHARED_COMPILED"));
@@ -1823,16 +1825,19 @@ fn v12_macos_ffi6_chan_sync_no_alias_and_edge_guards() -> Result<(), String> {
     // 2. Compile `chan 0` + 6-arg `FfiCall` + `ChanSend` + `ChanRecv` + `ChanClose` for BOTH
     //    `MH_EXECUTE` and `MH_DYLIB` and verify exact ARM64 instruction encodings + llvm-objdump.
     let prog = build_v12_ffi6_chan_sync_program()?;
-    let t0_rep = crate::engine::execute_tier0_interpreter(&prog, &[])
-        .map_err(|e| format!("Tier 0 ffi6_chan_sync: {e}"))?;
-    assert_eq!(
-        t0_rep
-            .output
-            .as_typed_scalar()
-            .and_then(crate::engine::TypedScalar::as_i64),
-        Some(42),
-        "Tier 0 ffi6_chan_sync output mismatch"
-    );
+    #[cfg(unix)]
+    {
+        let t0_rep = crate::engine::execute_tier0_interpreter(&prog, &[])
+            .map_err(|e| format!("Tier 0 ffi6_chan_sync: {e}"))?;
+        assert_eq!(
+            t0_rep
+                .output
+                .as_typed_scalar()
+                .and_then(crate::engine::TypedScalar::as_i64),
+            Some(42),
+            "Tier 0 ffi6_chan_sync output mismatch"
+        );
+    }
     let (exe_macho, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Macos)
         .map_err(|e| format!("compile ffi6_chan MH_EXECUTE: {e}"))?;
     let (dylib_macho, _) =

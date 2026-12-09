@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use crate::aot::AOT_EXIT_STACK_OVERFLOW;
 use crate::aot::{
     compile_rl_to_executable, compile_to_elf64_bytes, run_compiled_structured_executable, AotError,
-    AOT_EXIT_STACK_OVERFLOW,
 };
 use crate::bytecode::{func_frame_units, RulProgram, MAX_CALL_DEPTH, MAX_STACK_UNITS};
 use crate::engine::{
@@ -1717,29 +1718,32 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
         "Tier 0 != AOT at deepest valid spilled recursion"
     );
 
-    let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
-    let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
-    let lim_ok = Command::new("bash")
-        .arg("-c")
-        .arg(&ulimit_cmd)
-        .arg("_")
-        .arg(&exe_ok)
-        .output()
-        .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
+    #[cfg(unix)]
+    {
+        let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
+        let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
+        let lim_ok = Command::new("bash")
+            .arg("-c")
+            .arg(&ulimit_cmd)
+            .arg("_")
+            .arg(&exe_ok)
+            .output()
+            .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
+        assert!(
+            lim_ok.status.success(),
+            "expected success under ulimit -s {ulimit_s_kb}, got status={:?}",
+            lim_ok.status
+        );
+        let lim_ok_val = i64::from_le_bytes(
+            lim_ok
+                .stdout
+                .as_slice()
+                .try_into()
+                .map_err(|_e| format!("expected 8 bytes under ulimit -s {ulimit_s_kb}"))?,
+        );
+        assert_eq!(lim_ok_val, expected_val);
+    }
     let _ = fs::remove_file(&exe_ok);
-    assert!(
-        lim_ok.status.success(),
-        "expected success under ulimit -s {ulimit_s_kb}, got status={:?}",
-        lim_ok.status
-    );
-    let lim_ok_val = i64::from_le_bytes(
-        lim_ok
-            .stdout
-            .as_slice()
-            .try_into()
-            .map_err(|_e| format!("expected 8 bytes under ulimit -s {ulimit_s_kb}"))?,
-    );
-    assert_eq!(lim_ok_val, expected_val);
 
     // 2. One level deeper (`over_n`): fail closed with CallDepthExceeded / exit 75 (never a signal!)
     let (over_prog, _, _) = build_heavy_rec(over_n)?;
@@ -1759,24 +1763,29 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
         "expected AOT StackOverflow (exit 75), got {aot_over:?}"
     );
 
-    let lim_over = Command::new("bash")
-        .arg("-c")
-        .arg(&ulimit_cmd)
-        .arg("_")
-        .arg(&exe_over)
-        .output()
-        .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
+    #[cfg(unix)]
+    {
+        let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
+        let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
+        let lim_over = Command::new("bash")
+            .arg("-c")
+            .arg(&ulimit_cmd)
+            .arg("_")
+            .arg(&exe_over)
+            .output()
+            .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
+        assert_eq!(
+            lim_over.status.code(),
+            Some(AOT_EXIT_STACK_OVERFLOW),
+            "expected exit code 75 (never a signal) under ulimit -s {ulimit_s_kb}, got {:?}",
+            lim_over.status
+        );
+        assert!(
+            lim_over.stdout.is_empty(),
+            "fail-closed exit 75 must emit zero stdout bytes"
+        );
+    }
     let _ = fs::remove_file(&exe_over);
-    assert_eq!(
-        lim_over.status.code(),
-        Some(AOT_EXIT_STACK_OVERFLOW),
-        "expected exit code 75 (never a signal) under ulimit -s {ulimit_s_kb}, got {:?}",
-        lim_over.status
-    );
-    assert!(
-        lim_over.stdout.is_empty(),
-        "fail-closed exit 75 must emit zero stdout bytes"
-    );
 
     Ok(())
 }

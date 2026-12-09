@@ -17,6 +17,8 @@
 pub mod aot;
 mod aot_aarch64;
 mod aot_macos;
+mod aot_windows;
+mod aot_windows_rt;
 pub mod bytecode;
 pub mod cas;
 pub mod diagnostics;
@@ -88,6 +90,8 @@ mod v11_rlfx_shared_lib_tests;
 mod v11_worker_ffi_pthread_tests;
 #[cfg(test)]
 mod v12_macos_macho_kqueue_tests;
+#[cfg(test)]
+mod v12_windows_pe64_wsapoll_tests;
 
 #[cfg(test)]
 mod tests {
@@ -766,6 +770,8 @@ mod tests {
             }
             if crate::aot::AotTarget::host().is_macho() {
                 assert!(rep.elf_bytes > 16_384 && rep.elf_bytes < 65_536);
+            } else if crate::aot::AotTarget::host().is_pe() {
+                assert!(rep.elf_bytes >= 2048 && rep.elf_bytes < 65_536);
             } else {
                 assert!(rep.elf_bytes > 120 && rep.elf_bytes < 2048);
             }
@@ -921,9 +927,9 @@ mod tests {
         assert!(tune_resp.contains("OPTIMIZED_RLS"));
 
         let tmp_elf = std::env::temp_dir().join("rul_mcp_test_out.elf");
+        let tmp_elf_json = tmp_elf.display().to_string().replace('\\', "\\\\");
         let compile_req = format!(
-            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"arena 0 len=1024 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","output_path":"{}"}}}}}}"#,
-            tmp_elf.display()
+            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"arena 0 len=1024 lane=f64x8\nnode $a = ArenaInput f64x8 a=0\nnode $s = ReduceSum f64x1 a=$a\noutput $s","output_path":"{tmp_elf_json}"}}}}}}"#,
         );
         let compile_resp = server.handle_line(&compile_req);
         assert!(compile_resp.contains("STATUS: AOT_ELF64_COMPILED"));
@@ -1023,10 +1029,12 @@ mod tests {
         assert!(aot_res.elf_bytes > 120);
         let expected_magic: &[u8] = if crate::aot::AotTarget::host().is_macho() {
             &0xFEED_FACF_u32.to_le_bytes()
+        } else if crate::aot::AotTarget::host().is_pe() {
+            b"MZ"
         } else {
             &[0x7F, b'E', b'L', b'F']
         };
-        assert_eq!(elf_buf.get(0..4), Some(expected_magic));
+        assert!(elf_buf.starts_with(expected_magic));
     }
 
     #[test]
@@ -2606,11 +2614,17 @@ mod tests {
         if cfg!(target_arch = "x86_64") {
             assert!(rep_h50_fma.avx2_vectorized);
         }
-        // 50 single-instruction `vfmadd213pd` steps must produce a much smaller ELF64 (< 3,000B)
-        // than the 104-node `Mul+Add` Horner-50 (`3,713B`).
+        // 50 single-instruction `vfmadd213pd` steps must produce a much smaller binary
+        // (< 3,000B ELF64/Mach-O, < 3,600B PE32+ with appended Win32 loader/stdout helpers)
+        // than the 104-node `Mul+Add` Horner-50 (`3,713B` ELF64 / `4,261B` PE32+).
+        let max_fma_bytes: usize = if crate::aot::AotTarget::host().is_pe() {
+            3_600
+        } else {
+            3_000
+        };
         assert!(
-            rep_h50_fma.machine_code_bytes < 3000,
-            "expected compact FMA machine code < 3000B, got {}B",
+            rep_h50_fma.machine_code_bytes < max_fma_bytes,
+            "expected compact FMA machine code < {max_fma_bytes}B, got {}B",
             rep_h50_fma.machine_code_bytes
         );
         assert!((h_t2 - h_t0).abs() / h_t0.abs().max(1.0) < 1e-12);

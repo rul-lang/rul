@@ -358,13 +358,21 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             };
             let out_path =
                 extract_json_string_field(args_slice, "output_path").unwrap_or_else(|| {
-                    if shared {
-                        format!("/tmp/librul_mcp_shared.{}", target.shared_lib_extension())
+                    let tmp = std::env::temp_dir();
+                    let fname = if shared {
+                        format!(
+                            "{}rul_mcp_shared.{}",
+                            target.shared_lib_prefix(),
+                            target.shared_lib_extension()
+                        )
+                    } else if target.is_pe() {
+                        "rul_mcp_standalone.exe".to_string()
                     } else if target.is_macho() {
-                        "/tmp/rul_mcp_standalone.macho".to_string()
+                        "rul_mcp_standalone.macho".to_string()
                     } else {
-                        "/tmp/rul_mcp_standalone.elf".to_string()
-                    }
+                        "rul_mcp_standalone.elf".to_string()
+                    };
+                    tmp.join(fname).to_string_lossy().into_owned()
                 });
             tool_compile_standalone(
                 &program,
@@ -1379,8 +1387,13 @@ fn tool_test_differential(
 
         if program.arenas.is_empty() {
             let seq = AOT_DIFF_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_exe =
-                std::env::temp_dir().join(format!("rul_mcp_diff_{}_{seq}", std::process::id()));
+            let ext = if AotTarget::host().is_pe() {
+                ".exe"
+            } else {
+                ""
+            };
+            let tmp_exe = std::env::temp_dir()
+                .join(format!("rul_mcp_diff_{}_{seq}{ext}", std::process::id()));
             let aot_rep = compile_rl_to_executable(&program, &tmp_exe).map_err(|e| match e {
                 AotError::VerificationFailed(diag) => format_verify_error_text(&program, &diag),
                 other => format!("AOT_COMPILE_ERROR: {other:?}"),
@@ -1723,7 +1736,7 @@ fn tools_list_json() -> &'static str {
         r#"{"name":"rul_decompile_and_inspect","description":"Decode, verify, and losslessly decompile (.rls) or disassemble (128-bit NodeFrame table) a .rl binary (from rl_hex <= 512 KiB or rl_path) or .rls source, mapping malformed .rl bytes through RUL-E001..RUL-E013 diagnostics.","inputSchema":{"type":"object","properties":{"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rl_path and rls_source)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rl_hex and rls_source)"},"rls_source":{"type":"string","description":"Flat symbolic .rls source (mutually exclusive with rl_hex and rl_path)"},"mode":{"type":"string","enum":["decompile","inspect"],"description":"Output mode: 'decompile' (default, lossless .rls) or 'inspect' (128-bit NodeFrame disassembly)"},"verify_mode":{"type":"string","enum":["executable","module"],"description":"Verification mode: 'executable' (default) or 'module'"},"format":{"type":"string","enum":["text","json"],"description":"Output format: 'text' (default) or 'json'"}}}},"#,
         r#"{"name":"rul_test_differential","description":"Run differential execution comparing Tier 0 Interpreter vs native ELF64 AOT (for structured programs, supporting custom stdin_utf8, stdin_hex <= 256 KiB, and args <= 64 while forbidding CAP_FS_WRITE|CAP_NET|CAP_CLOCK|CAP_FFI) or Tier 0/1/2 on generated SYNTHETIC sample arenas (for columnar pipelines). Accepts exactly one of rls_source, rl_path (e.g. output_rl_path from rul_link_modules), or rl_hex (<= 512 KiB).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for synthetic columnar sample arenas"},"stdin_utf8":{"type":"string","description":"Optional UTF-8 stdin payload (<= 256 KiB; mutually exclusive with stdin_hex)"},"stdin_hex":{"type":"string","description":"Optional even-length hex stdin payload (decoded <= 256 KiB; mutually exclusive with stdin_utf8)"},"args":{"type":"array","items":{"type":"string"},"description":"Optional array of <= 64 user CLI arguments (<= 64 KiB total)"}}}},"#,
         r#"{"name":"rul_autotune_schedule","description":"Sweep ScheduleHint policies (AutoL1Tile, SimdStream, MultiCore) on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), pick the highest hardware reward score, and return the tuned .rls program. Accepts exactly one of rls_source, rl_path, or rl_hex (<= 512 KiB).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for autotuning"}}}},"#,
-        r#"{"name":"rul_compile_standalone","description":"Compile a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) directly into a zero-runtime standalone native executable (Linux ELF64 or Apple Silicon Mach-O 64) or position-independent C-ABI shared library (.so / .dylib with optional C header when shared: true) for x86_64, aarch64, or aarch64-macos in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"output_path":{"type":"string","description":"Output filesystem path for the standalone binary or shared library (.so / .dylib)"},"shared":{"type":"boolean","description":"When true, emits a position-independent shared library (.so / .dylib) exporting Section 5d RLFX v1 symbols"},"header_path":{"type":"string","description":"Optional output path for the generated C99/C++ header (.h); requires shared: true"},"target":{"type":"string","enum":["host","x86_64","aarch64","aarch64-macos"],"description":"Optional target architecture/OS ('host' | 'x86_64' | 'amd64' | 'aarch64' | 'arm64' | 'aarch64-macos' | 'arm64-macos' | 'aarch64-apple-darwin' | 'macos-arm64'; defaults to host OS/CPU)"}}}},"#,
+        r#"{"name":"rul_compile_standalone","description":"Compile a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) directly into a zero-runtime standalone native executable (Linux ELF64, Apple Silicon Mach-O 64, or Windows x64 PE32+ .exe) or position-independent C-ABI shared library (.so / .dylib / .dll with optional C header when shared: true) for x86_64, aarch64, aarch64-macos, or x86_64-windows in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"output_path":{"type":"string","description":"Output filesystem path for the standalone binary or shared library (.so / .dylib / .dll)"},"shared":{"type":"boolean","description":"When true, emits a position-independent shared library (.so / .dylib / .dll) exporting Section 5d RLFX v1 symbols"},"header_path":{"type":"string","description":"Optional output path for the generated C99/C++ header (.h); requires shared: true"},"target":{"type":"string","enum":["host","x86_64","aarch64","aarch64-macos","x86_64-windows"],"description":"Optional target architecture/OS ('host' | 'x86_64' | 'amd64' | 'aarch64' | 'arm64' | 'aarch64-macos' | 'arm64-macos' | 'aarch64-apple-darwin' | 'macos-arm64' | 'x86_64-windows' | 'win64' | 'windows-x86_64' | 'x86_64-pc-windows-msvc' | 'x86_64-pc-windows-gnu'; defaults to host OS/CPU)"}}}},"#,
         r#"{"name":"rul_trace","description":"Execute a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) in White-Box Trace mode on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), returning deterministic per-node statistics (min, max, sum/trues, NaN/Inf count, sample values) for every SSA node.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for sample arenas"}}}},"#,
         r#"{"name":"rul_cas_intrinsics","description":"List content-addressed 64-bit verified intrinsics (I64 Sort, HashJoin, GroupBy, U8 SIMD Scan) in rul-cas.","inputSchema":{"type":"object","properties":{}}}"#,
         r#"]}"#

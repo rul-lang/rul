@@ -258,8 +258,8 @@ fn verify_elf64_structural(
                     }
                     0xFFFFu64
                 }
-                AotTarget::AArch64Macos => {
-                    return Err(format!("{tag}/{target}: Mach-O target is not ELF64"));
+                AotTarget::AArch64Macos | AotTarget::X86_64Windows => {
+                    return Err(format!("{tag}/{target}: non-ELF target is not ELF64"));
                 }
             };
             if (p1_offset & congruence_mask) != (p1_vaddr & congruence_mask) {
@@ -279,8 +279,8 @@ fn verify_elf64_structural(
     let (min_phnum, max_phnum, min_loads) = match target {
         AotTarget::X86_64Linux => (6usize, 7usize, 2usize),
         AotTarget::AArch64Linux => (7usize, 8usize, 3usize),
-        AotTarget::AArch64Macos => {
-            return Err(format!("{tag}/{target}: Mach-O target is not ELF64"));
+        AotTarget::AArch64Macos | AotTarget::X86_64Windows => {
+            return Err(format!("{tag}/{target}: non-ELF target is not ELF64"));
         }
     };
     if e_phnum < min_phnum || e_phnum > max_phnum {
@@ -380,8 +380,8 @@ fn verify_elf64_structural(
     let expected_interp: &[u8] = match target {
         AotTarget::X86_64Linux => b"/lib64/ld-linux-x86-64.so.2\0",
         AotTarget::AArch64Linux => b"/lib/ld-linux-aarch64.so.1\0",
-        AotTarget::AArch64Macos => {
-            return Err(format!("{tag}/{target}: Mach-O target is not ELF64"));
+        AotTarget::AArch64Macos | AotTarget::X86_64Windows => {
+            return Err(format!("{tag}/{target}: non-ELF target is not ELF64"));
         }
     };
     let (ioff, ilen) = interp_slice.ok_or_else(|| format!("{tag}/{target}: missing PT_INTERP"))?;
@@ -460,8 +460,8 @@ fn verify_elf64_structural(
     let expected_reloc_type: u64 = match target {
         AotTarget::X86_64Linux => 6,     // R_X86_64_GLOB_DAT
         AotTarget::AArch64Linux => 1025, // R_AARCH64_GLOB_DAT
-        AotTarget::AArch64Macos => {
-            return Err(format!("{tag}/{target}: Mach-O target is not ELF64"));
+        AotTarget::AArch64Macos | AotTarget::X86_64Windows => {
+            return Err(format!("{tag}/{target}: non-ELF target is not ELF64"));
         }
     };
     let mut rcur = rela_off;

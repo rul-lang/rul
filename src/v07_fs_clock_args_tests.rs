@@ -3,6 +3,9 @@
 //! file/clock syscalls (`SysOpenAt`, `SysRead`, `SysWrite`, `SysClose`, `SysStat`, `SysClockGettime`)
 //! across verifier, `.rls` roundtrip, module linker Stage 8, `Tier 0`, and standalone `ELF64` AOT.
 
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,7 +38,22 @@ fn unique_test_dir(tag: &str) -> PathBuf {
 
 fn test_exe_path(tag: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("rul_v07_exe_{tag}_{}_{seq}", std::process::id()))
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    std::env::temp_dir().join(format!(
+        "rul_v07_exe_{tag}_{}_{seq}{ext}",
+        std::process::id()
+    ))
+}
+
+fn path_to_arg_bytes(p: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        p.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        p.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 fn scalar_i64_of(rv: &RuntimeValue) -> Result<i64, String> {
@@ -151,7 +169,10 @@ fn assert_tier0_and_aot_trap_oob(
     let out_res = loop {
         let mut cmd = std::process::Command::new(&exe_path);
         for a in args {
+            #[cfg(unix)]
             cmd.arg(std::ffi::OsStr::from_bytes(a));
+            #[cfg(not(unix))]
+            cmd.arg(String::from_utf8_lossy(a).as_ref());
         }
         match cmd.output() {
             Ok(out) => break Ok(out),
@@ -178,8 +199,6 @@ fn assert_tier0_and_aot_trap_oob(
     }
     Ok(())
 }
-
-use std::os::unix::ffi::OsStrExt;
 
 #[test]
 #[expect(
@@ -777,7 +796,11 @@ fn test_v07_fs_and_clock_syscalls_tier0_vs_aot() -> Result<(), String> {
     for d in [&dir_t0, &dir_aot] {
         std::fs::create_dir_all(d.join("sub")).map_err(|e| e.to_string())?;
         std::fs::write(d.join("sub/target.txt"), b"hello-dirfd!").map_err(|e| e.to_string())?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink("target.txt", d.join("sub/link.txt"))
+            .map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        std::fs::copy(d.join("sub/target.txt"), d.join("sub/link.txt"))
             .map_err(|e| e.to_string())?;
     }
 
@@ -933,12 +956,19 @@ output $final
     assert_eq!(code, 0);
     assert_eq!(stdout, b"created.txthello-dirfd!");
     assert!(stderr.is_empty());
-    // Exact check: fd_w(3) + fd_r(3) + nw(11) + nr1(11) + nr2(0) + sz_created(11) + sz_link(10, "target.txt") + sz_follow(12, "hello-dirfd!")
+    // Exact check: fd_w(3) + fd_r(3) + nw(11) + nr1(11) + nr2(0) + sz_created(11) + sz_link(10 on Unix symlink "target.txt", 12 on Windows copy) + sz_follow(12, "hello-dirfd!")
     // + e_miss(-2) + e_cl_bad(-9) + e_cl_0(-1) + e_cl_1(-1) + e_cl_2(-1) + e_rd_bad(-9) + w_echo(11) + w_sub(12)
     // + fsum_i(floor(3.75 + 9.375 + 10.625 + 14.375) = 38) + gsum(3+6+10+18+34+66+130+226 = 493)
+    let expected_sz_link = if cfg!(windows) { 12 } else { 10 };
     assert_eq!(
         ret,
-        Some(3 + 3 + 11 + 11 + 11 + 10 + 12 - 2 - 9 - 1 - 1 - 1 - 9 + 11 + 12 + 38 + 493)
+        Some(
+            3 + 3 + 11 + 11 + 11 + expected_sz_link + 12 - 2 - 9 - 1 - 1 - 1 - 9
+                + 11
+                + 12
+                + 38
+                + 493
+        )
     );
     assert_eq!(
         std::fs::read(dir_t0.join("created.txt")).map_err(|e| e.to_string())?,
@@ -990,19 +1020,46 @@ output $res
     let stat8_prog = assemble_rls(stat8_rls).map_err(|e| e.to_string())?;
     let target_file = dir_t0.join("sub/target.txt");
     let meta = std::fs::metadata(&target_file).map_err(|e| e.to_string())?;
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "canonical bit-cast of Linux stat u64 fields"
-    )]
-    let expected_xor = (meta.size() as i64)
-        ^ i64::from(meta.mode())
-        ^ meta.mtime()
-        ^ meta.mtime_nsec()
-        ^ (meta.ino() as i64)
-        ^ (meta.dev() as i64)
-        ^ (meta.nlink() as i64)
-        ^ ((i64::from(meta.uid()) << 32) | i64::from(meta.gid()));
-    let target_arg = target_file.as_os_str().as_bytes().to_vec();
+    #[cfg(unix)]
+    let expected_xor = {
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "canonical bit-cast of Linux stat u64 fields"
+        )]
+        let v = (meta.size() as i64)
+            ^ i64::from(meta.mode())
+            ^ meta.mtime()
+            ^ meta.mtime_nsec()
+            ^ (meta.ino() as i64)
+            ^ (meta.dev() as i64)
+            ^ (meta.nlink() as i64)
+            ^ ((i64::from(meta.uid()) << 32) | i64::from(meta.gid()));
+        v
+    };
+    #[cfg(windows)]
+    let expected_xor = {
+        let ft = meta.file_type();
+        let mode: i64 = if ft.is_symlink() {
+            0o120_777
+        } else if ft.is_dir() {
+            0o040_755
+        } else {
+            0o100_644
+        };
+        let (mtime_sec, mtime_nsec) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0i64, 0i64), |d| {
+                (
+                    i64::try_from(d.as_secs()).unwrap_or(0),
+                    i64::from(d.subsec_nanos()),
+                )
+            });
+        let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+        size ^ mode ^ mtime_sec ^ mtime_nsec ^ 1
+    };
+    let target_arg = path_to_arg_bytes(&target_file);
     let (_ec, _so, _se, stat_xor) =
         assert_tier0_eq_aot_io(&stat8_prog, "stat8_fields", &[target_arg], &[], None, None)?;
     assert_eq!(stat_xor, Some(expected_xor));
@@ -1257,6 +1314,7 @@ output $res
     Ok(())
 }
 
+#[cfg(unix)]
 fn spawn_with_sh_output(
     sh_script: &str,
     sh_args: &[&std::ffi::OsStr],
@@ -1292,6 +1350,7 @@ fn spawn_with_sh_output(
     }
 }
 
+#[cfg(unix)]
 fn split_aot_stdout_and_scalar<'a>(stdout: &'a [u8], tag: &str) -> Result<(&'a [u8], i64), String> {
     if stdout.len() < 8 {
         return Err(format!(
@@ -1313,16 +1372,18 @@ fn split_aot_stdout_and_scalar<'a>(stdout: &'a [u8], tag: &str) -> Result<(&'a [
     reason = "comprehensive security test covering inherited host FD isolation, VFD numbering, per-kind CAP_FS vs CAP_NET checks, and all 4 r15 cost tiers"
 )]
 fn test_v07_inherited_host_fd_isolation_and_vfd_table() -> Result<(), String> {
-    let secret_bytes = b"TOP_SECRET_HOST_FD3_CONTENT";
+    #[cfg(unix)]
+    {
+        let secret_bytes = b"TOP_SECRET_HOST_FD3_CONTENT";
 
-    // 1. `!needs_vfd_table` binary spawned with inherited host `os_fd = 3` (without FD_CLOEXEC).
-    //    Must return `-9` (-EBADF) on SysRead(3), SysWrite(3), SysClose(3), SysStat(fd=3),
-    //    and relative SysStat(dirfd=3, "x") without reading, modifying, or closing host fd 3.
-    let no_vfd_dir = unique_test_dir("inherited_no_vfd");
-    let no_vfd_secret = no_vfd_dir.join("secret_host.txt");
-    std::fs::write(&no_vfd_secret, secret_bytes).map_err(|e| e.to_string())?;
+        // 1. `!needs_vfd_table` binary spawned with inherited host `os_fd = 3` (without FD_CLOEXEC).
+        //    Must return `-9` (-EBADF) on SysRead(3), SysWrite(3), SysClose(3), SysStat(fd=3),
+        //    and relative SysStat(dirfd=3, "x") without reading, modifying, or closing host fd 3.
+        let no_vfd_dir = unique_test_dir("inherited_no_vfd");
+        let no_vfd_secret = no_vfd_dir.join("secret_host.txt");
+        std::fs::write(&no_vfd_secret, secret_bytes).map_err(|e| e.to_string())?;
 
-    let no_vfd_rls = "\
+        let no_vfd_rls = "\
 cap STDIO|FS_READ|FS_WRITE
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=16 hi=16 witness=i64:plain
@@ -1351,59 +1412,59 @@ node $s4 = Add i64x1 a=$s3 b=$sp3
 node $res = Add i64x1 a=$s4 b=$rd_byte
 output $res
 ";
-    let no_vfd_prog = assemble_rls(no_vfd_rls).map_err(|e| e.to_string())?;
-    assert!(!no_vfd_prog.needs_vfd_table());
-    assert!(no_vfd_prog.needs_path_scratch());
+        let no_vfd_prog = assemble_rls(no_vfd_rls).map_err(|e| e.to_string())?;
+        assert!(!no_vfd_prog.needs_vfd_table());
+        assert!(no_vfd_prog.needs_path_scratch());
 
-    let t0_no_vfd = execute_tier0_with_io(
-        &no_vfd_prog,
-        &[],
-        &Tier0IoEnv {
-            args: &[],
-            stdin: &[],
-            cwd: Some(&no_vfd_dir),
-        },
-    )
-    .map_err(|e| format!("no_vfd Tier 0 failed: {e}"))?;
-    let t0_no_vfd_val = scalar_i64_of(&t0_no_vfd.report.ok_or("missing report")?.output)?;
-    assert_eq!(t0_no_vfd_val, -45); // 5 * (-9) + 0 unread byte
+        let t0_no_vfd = execute_tier0_with_io(
+            &no_vfd_prog,
+            &[],
+            &Tier0IoEnv {
+                args: &[],
+                stdin: &[],
+                cwd: Some(&no_vfd_dir),
+            },
+        )
+        .map_err(|e| format!("no_vfd Tier 0 failed: {e}"))?;
+        let t0_no_vfd_val = scalar_i64_of(&t0_no_vfd.report.ok_or("missing report")?.output)?;
+        assert_eq!(t0_no_vfd_val, -45); // 5 * (-9) + 0 unread byte
 
-    let no_vfd_exe = test_exe_path("inherited_no_vfd");
-    compile_rl_to_executable(&no_vfd_prog, &no_vfd_exe).map_err(|e| e.to_string())?;
-    let no_vfd_out = spawn_with_sh_output(
-        r#"exec 3<>"$1" && exec "$2""#,
-        &[no_vfd_secret.as_os_str(), no_vfd_exe.as_os_str()],
-        Some(&no_vfd_dir),
-        "inherited_no_vfd",
-    );
-    let _ = std::fs::remove_file(&no_vfd_exe);
-    let no_vfd_out = no_vfd_out?;
-    assert_eq!(no_vfd_out.status.code(), Some(0));
-    assert!(no_vfd_out.stderr.is_empty());
-    let (no_vfd_stream, aot_no_vfd_val) =
-        split_aot_stdout_and_scalar(&no_vfd_out.stdout, "inherited_no_vfd")?;
-    assert!(no_vfd_stream.is_empty());
-    assert_eq!(aot_no_vfd_val, t0_no_vfd_val);
-    assert_eq!(
-        std::fs::read(&no_vfd_secret).map_err(|e| e.to_string())?,
-        secret_bytes,
-        "inherited host fd 3 file must remain unread and unmodified by !needs_vfd_table AOT"
-    );
-    let _ = std::fs::remove_dir_all(&no_vfd_dir);
+        let no_vfd_exe = test_exe_path("inherited_no_vfd");
+        compile_rl_to_executable(&no_vfd_prog, &no_vfd_exe).map_err(|e| e.to_string())?;
+        let no_vfd_out = spawn_with_sh_output(
+            r#"exec 3<>"$1" && exec "$2""#,
+            &[no_vfd_secret.as_os_str(), no_vfd_exe.as_os_str()],
+            Some(&no_vfd_dir),
+            "inherited_no_vfd",
+        );
+        let _ = std::fs::remove_file(&no_vfd_exe);
+        let no_vfd_out = no_vfd_out?;
+        assert_eq!(no_vfd_out.status.code(), Some(0));
+        assert!(no_vfd_out.stderr.is_empty());
+        let (no_vfd_stream, aot_no_vfd_val) =
+            split_aot_stdout_and_scalar(&no_vfd_out.stdout, "inherited_no_vfd")?;
+        assert!(no_vfd_stream.is_empty());
+        assert_eq!(aot_no_vfd_val, t0_no_vfd_val);
+        assert_eq!(
+            std::fs::read(&no_vfd_secret).map_err(|e| e.to_string())?,
+            secret_bytes,
+            "inherited host fd 3 file must remain unread and unmodified by !needs_vfd_table AOT"
+        );
+        let _ = std::fs::remove_dir_all(&no_vfd_dir);
 
-    // 2. `needs_vfd_table` binary spawned with inherited host `os_fd = 3` (without FD_CLOEXEC):
-    //    - Before opening any file: SysRead(3), SysWrite(3), SysClose(3), SysStat(fd=3),
-    //      SysStat(dirfd=3, "own.txt"), and SysOpenAt(dirfd=3, "own.txt", ...) all return `-9`.
-    //    - Opening "own.txt" via AT_FDCWD returns virtual FD `3` (matching Tier 0 bit-for-bit
-    //      even though host `os_fd 3` is occupied by `<secret_host_file>`), writes/reads "own.txt",
-    //      closes vfd 3, rejects subsequent SysRead(3) with `-9`, reuses vfd 3 on reopen, and
-    //      leaves `<secret_host_file>` completely intact.
-    let vfd_dir_t0 = unique_test_dir("inherited_vfd_t0");
-    let vfd_dir_aot = unique_test_dir("inherited_vfd_aot");
-    let vfd_secret = vfd_dir_aot.join("secret_host.txt");
-    std::fs::write(&vfd_secret, secret_bytes).map_err(|e| e.to_string())?;
+        // 2. `needs_vfd_table` binary spawned with inherited host `os_fd = 3` (without FD_CLOEXEC):
+        //    - Before opening any file: SysRead(3), SysWrite(3), SysClose(3), SysStat(fd=3),
+        //      SysStat(dirfd=3, "own.txt"), and SysOpenAt(dirfd=3, "own.txt", ...) all return `-9`.
+        //    - Opening "own.txt" via AT_FDCWD returns virtual FD `3` (matching Tier 0 bit-for-bit
+        //      even though host `os_fd 3` is occupied by `<secret_host_file>`), writes/reads "own.txt",
+        //      closes vfd 3, rejects subsequent SysRead(3) with `-9`, reuses vfd 3 on reopen, and
+        //      leaves `<secret_host_file>` completely intact.
+        let vfd_dir_t0 = unique_test_dir("inherited_vfd_t0");
+        let vfd_dir_aot = unique_test_dir("inherited_vfd_aot");
+        let vfd_secret = vfd_dir_aot.join("secret_host.txt");
+        std::fs::write(&vfd_secret, secret_bytes).map_err(|e| e.to_string())?;
 
-    let vfd_rls = "\
+        let vfd_rls = "\
 cap STDIO|FS_READ|FS_WRITE
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=16 hi=16 witness=i64:plain
@@ -1477,75 +1538,77 @@ node $t1 = Add i64x1 a=$vfd_scaled b=$io_scaled
 node $res = Add i64x1 a=$t1 b=$err_tot
 output $res
 ";
-    let vfd_prog = assemble_rls(vfd_rls).map_err(|e| e.to_string())?;
-    assert!(vfd_prog.needs_vfd_table());
+        let vfd_prog = assemble_rls(vfd_rls).map_err(|e| e.to_string())?;
+        assert!(vfd_prog.needs_vfd_table());
 
-    let own_arg = b"own.txt".to_vec();
-    let t0_vfd = execute_tier0_with_io(
-        &vfd_prog,
-        &[],
-        &Tier0IoEnv {
-            args: std::slice::from_ref(&own_arg),
-            stdin: &[],
-            cwd: Some(&vfd_dir_t0),
-        },
-    )
-    .map_err(|e| format!("vfd Tier 0 failed: {e}"))?;
-    let t0_vfd_val = scalar_i64_of(&t0_vfd.report.ok_or("missing report")?.output)?;
-    // vfd_w(3) + vfd_r(3) = 6 -> 6000; nw(7)+nr(7)+echo(7)+sz_own(7)+0 = 28 -> 2800; 8 * (-9) = -72
-    assert_eq!(t0_vfd_val, 6000 + 2800 - 72);
-    assert_eq!(t0_vfd.stdout, b"own.txt");
+        let own_arg = b"own.txt".to_vec();
+        let t0_vfd = execute_tier0_with_io(
+            &vfd_prog,
+            &[],
+            &Tier0IoEnv {
+                args: std::slice::from_ref(&own_arg),
+                stdin: &[],
+                cwd: Some(&vfd_dir_t0),
+            },
+        )
+        .map_err(|e| format!("vfd Tier 0 failed: {e}"))?;
+        let t0_vfd_val = scalar_i64_of(&t0_vfd.report.ok_or("missing report")?.output)?;
+        // vfd_w(3) + vfd_r(3) = 6 -> 6000; nw(7)+nr(7)+echo(7)+sz_own(7)+0 = 28 -> 2800; 8 * (-9) = -72
+        assert_eq!(t0_vfd_val, 6000 + 2800 - 72);
+        assert_eq!(t0_vfd.stdout, b"own.txt");
 
-    let vfd_exe = test_exe_path("inherited_vfd");
-    compile_rl_to_executable(&vfd_prog, &vfd_exe).map_err(|e| e.to_string())?;
-    let vfd_out = spawn_with_sh_output(
-        r#"exec 3<>"$1" && exec "$2" "$3""#,
-        &[
-            vfd_secret.as_os_str(),
-            vfd_exe.as_os_str(),
-            std::ffi::OsStr::new("own.txt"),
-        ],
-        Some(&vfd_dir_aot),
-        "inherited_vfd",
-    );
-    let _ = std::fs::remove_file(&vfd_exe);
-    let vfd_out = vfd_out?;
-    assert_eq!(vfd_out.status.code(), Some(0));
-    assert!(vfd_out.stderr.is_empty());
-    let (vfd_stream, aot_vfd_val) = split_aot_stdout_and_scalar(&vfd_out.stdout, "inherited_vfd")?;
-    assert_eq!(vfd_stream, b"own.txt");
-    assert_eq!(aot_vfd_val, t0_vfd_val);
-    assert_eq!(
-        std::fs::read(vfd_dir_aot.join("own.txt")).map_err(|e| e.to_string())?,
-        b"own.txt"
-    );
-    assert_eq!(
-        std::fs::read(&vfd_secret).map_err(|e| e.to_string())?,
-        secret_bytes,
-        "inherited host fd 3 file must remain completely untouched after VFD table operations"
-    );
+        let vfd_exe = test_exe_path("inherited_vfd");
+        compile_rl_to_executable(&vfd_prog, &vfd_exe).map_err(|e| e.to_string())?;
+        let vfd_out = spawn_with_sh_output(
+            r#"exec 3<>"$1" && exec "$2" "$3""#,
+            &[
+                vfd_secret.as_os_str(),
+                vfd_exe.as_os_str(),
+                std::ffi::OsStr::new("own.txt"),
+            ],
+            Some(&vfd_dir_aot),
+            "inherited_vfd",
+        );
+        let _ = std::fs::remove_file(&vfd_exe);
+        let vfd_out = vfd_out?;
+        assert_eq!(vfd_out.status.code(), Some(0));
+        assert!(vfd_out.stderr.is_empty());
+        let (vfd_stream, aot_vfd_val) =
+            split_aot_stdout_and_scalar(&vfd_out.stdout, "inherited_vfd")?;
+        assert_eq!(vfd_stream, b"own.txt");
+        assert_eq!(aot_vfd_val, t0_vfd_val);
+        assert_eq!(
+            std::fs::read(vfd_dir_aot.join("own.txt")).map_err(|e| e.to_string())?,
+            b"own.txt"
+        );
+        assert_eq!(
+            std::fs::read(&vfd_secret).map_err(|e| e.to_string())?,
+            secret_bytes,
+            "inherited host fd 3 file must remain completely untouched after VFD table operations"
+        );
 
-    // 2b. Verify `F_DUPFD_CLOEXEC` relocation when parent closes stdin (fd 0) before exec:
-    //     kernel `SYS_openat` returns os_fd 0 (< 3), which AOT relocates to >= 3 while returning vfd 3.
-    let closed0_dir = unique_test_dir("closed_stdin_fd0");
-    let closed0_exe = test_exe_path("closed_stdin_fd0");
-    compile_rl_to_executable(&vfd_prog, &closed0_exe).map_err(|e| e.to_string())?;
-    let closed0_out = spawn_with_sh_output(
-        r#"exec 0<&- && exec "$1" "$2""#,
-        &[closed0_exe.as_os_str(), std::ffi::OsStr::new("own.txt")],
-        Some(&closed0_dir),
-        "closed_stdin_fd0",
-    );
-    let _ = std::fs::remove_file(&closed0_exe);
-    let closed0_out = closed0_out?;
-    assert_eq!(closed0_out.status.code(), Some(0));
-    let (closed0_stream, closed0_val) =
-        split_aot_stdout_and_scalar(&closed0_out.stdout, "closed_stdin_fd0")?;
-    assert_eq!(closed0_stream, b"own.txt");
-    assert_eq!(closed0_val, t0_vfd_val);
-    let _ = std::fs::remove_dir_all(&closed0_dir);
-    let _ = std::fs::remove_dir_all(&vfd_dir_t0);
-    let _ = std::fs::remove_dir_all(&vfd_dir_aot);
+        // 2b. Verify `F_DUPFD_CLOEXEC` relocation when parent closes stdin (fd 0) before exec:
+        //     kernel `SYS_openat` returns os_fd 0 (< 3), which AOT relocates to >= 3 while returning vfd 3.
+        let closed0_dir = unique_test_dir("closed_stdin_fd0");
+        let closed0_exe = test_exe_path("closed_stdin_fd0");
+        compile_rl_to_executable(&vfd_prog, &closed0_exe).map_err(|e| e.to_string())?;
+        let closed0_out = spawn_with_sh_output(
+            r#"exec 0<&- && exec "$1" "$2""#,
+            &[closed0_exe.as_os_str(), std::ffi::OsStr::new("own.txt")],
+            Some(&closed0_dir),
+            "closed_stdin_fd0",
+        );
+        let _ = std::fs::remove_file(&closed0_exe);
+        let closed0_out = closed0_out?;
+        assert_eq!(closed0_out.status.code(), Some(0));
+        let (closed0_stream, closed0_val) =
+            split_aot_stdout_and_scalar(&closed0_out.stdout, "closed_stdin_fd0")?;
+        assert_eq!(closed0_stream, b"own.txt");
+        assert_eq!(closed0_val, t0_vfd_val);
+        let _ = std::fs::remove_dir_all(&closed0_dir);
+        let _ = std::fs::remove_dir_all(&vfd_dir_t0);
+        let _ = std::fs::remove_dir_all(&vfd_dir_aot);
+    }
 
     // 3. Per-descriptor-kind capability enforcement (`CAP_FS_*` vs `CAP_NET`) across Tier 0 == AOT:
     // 3a. `CAP_STDIO | CAP_FS_READ | CAP_NET` (no `CAP_FS_WRITE`): open O_RDONLY file fd 3 -> SysWrite(3) MUST return -1 (-EPERM).
@@ -1919,6 +1982,8 @@ fn test_v07_sys_write_linear_aot_codegen_scaling() -> Result<(), String> {
 
     let expected_magic: &[u8] = if crate::aot::AotTarget::host().is_macho() {
         &0xFEED_FACF_u32.to_le_bytes()
+    } else if crate::aot::AotTarget::host().is_pe() {
+        b"MZ"
     } else {
         b"\x7fELF"
     };

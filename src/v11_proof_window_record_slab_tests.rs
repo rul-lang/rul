@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,7 +21,7 @@ use crate::aot::{
     compile_structured_to_elf64_bytes, compile_to_elf64_bytes_for_target,
     run_compiled_structured_executable, AotError, AotTarget,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::aot::{compile_shared_lib_elf64_for_target, generate_c_header};
 use crate::aot_aarch64::compile_aarch64_to_elf64_bytes;
 use crate::bytecode::{
@@ -659,8 +659,8 @@ output $f
             .map_err(|e| format!("AArch64 ET_DYN emission failed: {e}"))?;
     assert_eq!(a64_so.get(0..4), Some(b"\x7fELF".as_slice()));
 
-    // Emit native x86_64 ET_DYN `.so` and invoke via real `dlopen`/`dlsym` C host!
-    #[cfg(target_arch = "x86_64")]
+    // Emit native Linux x86_64 ET_DYN `.so` and invoke via real `dlopen`/`dlsym` C host!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         let dir = unique_tmp_dir("dlopen_1250")?;
         let so_path = dir.join("libproof1250.so");

@@ -768,7 +768,7 @@ output $void_r
 "#
     );
     let p_libc = assemble_rls(&libc_rls).map_err(|e| format!("assemble libc_rls: {e}"))?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         let (void_bits, out_bytes) = run_tier0_and_aot_scalar(&p_libc, "ac2_libc", &[])?;
         assert_eq!(void_bits, 0);
@@ -782,10 +782,11 @@ output $void_r
         assert_eq!(out_bytes.get(26), Some(&11)); // snprintf(NULL, 0, ...) == 11
         assert_eq!(out_bytes.get(27), Some(&11)); // snprintf(buf, 32, ...) == 11
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "linux"))]
     {
-        // Apple Silicon ARM64 passes variadic `snprintf(...)` args on the stack rather than registers;
-        // verify non-variadic libc `strlen`, `memcmp` (including NULL/empty), and `srand` natively on macOS.
+        // On macOS ARM64 variadic `snprintf(...)` uses stack args; on Windows `ucrtbase.dll` does
+        // not export `snprintf` as a bare symbol. Verify non-variadic `strlen`, `memcmp` (including
+        // NULL/empty), and `srand` natively on non-Linux hosts.
         let _ = p_libc;
         let mac_libc_rls = format!(
             r#"

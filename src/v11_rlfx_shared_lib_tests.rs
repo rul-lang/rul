@@ -938,11 +938,23 @@ fn run_native_c_host_shared_lib_suite(program: &RulProgram, tmp_dir: &Path) -> R
     // Harness 1: dlopen + dlsym host verifying normal calls, SIMD, stdlib/vec, CAP_FFI,
     // all negative ABI errors (-1..-4), all traps (70..75), host survival, and zero mmap leaks!
     let dlopen_c = tmp_dir.join("host_dlopen.c");
-    let dlopen_bin = tmp_dir.join("host_dlopen");
+    let dlopen_bin = tmp_dir.join(if cfg!(windows) {
+        "host_dlopen.exe"
+    } else {
+        "host_dlopen"
+    });
     let expected_sin_bits = t0_sin.bits;
     let dlopen_src = format!(
         r#"
+#ifdef _WIN32
+#include <windows.h>
+#define dlopen(p, f) ((void *)LoadLibraryA(p))
+#define dlsym(h, s) ((void *)GetProcAddress((HMODULE)(h), (s)))
+#define dlclose(h) FreeLibrary((HMODULE)(h))
+#define dlerror() "LoadLibraryA/GetProcAddress failed"
+#else
 #include <dlfcn.h>
+#endif
 #include <math.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -955,7 +967,11 @@ fn run_native_c_host_shared_lib_suite(program: &RulProgram, tmp_dir: &Path) -> R
 #include "rul_v11_test.h"
 
 static int count_proc_maps_lines(void) {{
-#ifdef __APPLE__
+#ifdef _WIN32
+    DWORD hcnt = 0;
+    if (!GetProcessHandleCount(GetCurrentProcess(), &hcnt)) return 1;
+    return (int)hcnt;
+#elif defined(__APPLE__)
     mach_vm_address_t addr = 0;
     mach_vm_size_t size = 0;
     int lines = 0;
@@ -1175,19 +1191,31 @@ int main(int argc, char **argv) {{
     );
     fs::write(&dlopen_c, dlopen_src.as_bytes()).map_err(|e| format!("write dlopen_c: {e}"))?;
 
-    let cc_dl = Command::new("cc")
-        .arg("-O2")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-I")
-        .arg(tmp_dir)
-        .arg(&dlopen_c)
-        .arg("-o")
-        .arg(&dlopen_bin)
-        .arg("-ldl")
-        .arg("-lm")
-        .output()
-        .map_err(|e| format!("invoke cc (dlopen): {e}"))?;
+    let cc_candidates: &[&str] = if cfg!(windows) {
+        &["clang", "gcc", "cc"]
+    } else {
+        &["cc", "clang", "gcc"]
+    };
+    let mut cc_dl_opt = None;
+    for &cc in cc_candidates {
+        let mut cmd = Command::new(cc);
+        cmd.arg("-O2")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-I")
+            .arg(tmp_dir)
+            .arg(&dlopen_c)
+            .arg("-o")
+            .arg(&dlopen_bin);
+        if !cfg!(windows) {
+            cmd.arg("-ldl").arg("-lm");
+        }
+        if let Ok(out) = cmd.output() {
+            cc_dl_opt = Some(out);
+            break;
+        }
+    }
+    let cc_dl = cc_dl_opt.ok_or_else(|| "no C compiler found for host_dlopen".to_owned())?;
     if !cc_dl.status.success() {
         return Err(format!(
             "cc (dlopen) failed:\nstdout: {}\nstderr: {}",
@@ -1208,10 +1236,12 @@ int main(int argc, char **argv) {{
         ));
     }
 
-    // Harness 2: direct `-L<dir> -lrul_v11_test -Wl,-rpath,<dir>` compile-time linking!
-    let link_c = tmp_dir.join("host_link.c");
-    let link_bin = tmp_dir.join("host_link");
-    let link_src = r#"
+    // Harness 2: direct `-L<dir> -lrul_v11_test -Wl,-rpath,<dir>` compile-time linking (Unix).
+    #[cfg(unix)]
+    {
+        let link_c = tmp_dir.join("host_link.c");
+        let link_bin = tmp_dir.join("host_link");
+        let link_src = r#"
 #include <stdio.h>
 #include "rul_v11_test.h"
 
@@ -1230,40 +1260,41 @@ int main(void) {
     return 0;
 }
 "#;
-    fs::write(&link_c, link_src.as_bytes()).map_err(|e| format!("write link_c: {e}"))?;
-    let rpath_arg = format!("-Wl,-rpath,{}", tmp_dir.display());
-    let cc_link = Command::new("cc")
-        .arg("-O2")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-I")
-        .arg(tmp_dir)
-        .arg(&link_c)
-        .arg("-L")
-        .arg(tmp_dir)
-        .arg("-lrul_v11_test")
-        .arg(&rpath_arg)
-        .arg("-o")
-        .arg(&link_bin)
-        .output()
-        .map_err(|e| format!("invoke cc (-l): {e}"))?;
-    if !cc_link.status.success() {
-        return Err(format!(
-            "cc (-l) failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&cc_link.stdout),
-            String::from_utf8_lossy(&cc_link.stderr)
-        ));
-    }
-    let run_link = Command::new(&link_bin)
-        .output()
-        .map_err(|e| format!("run host_link: {e}"))?;
-    if !run_link.status.success() {
-        return Err(format!(
-            "host_link failed (status {:?}):\nstdout: {}\nstderr: {}",
-            run_link.status.code(),
-            String::from_utf8_lossy(&run_link.stdout),
-            String::from_utf8_lossy(&run_link.stderr)
-        ));
+        fs::write(&link_c, link_src.as_bytes()).map_err(|e| format!("write link_c: {e}"))?;
+        let rpath_arg = format!("-Wl,-rpath,{}", tmp_dir.display());
+        let cc_link = Command::new("cc")
+            .arg("-O2")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-I")
+            .arg(tmp_dir)
+            .arg(&link_c)
+            .arg("-L")
+            .arg(tmp_dir)
+            .arg("-lrul_v11_test")
+            .arg(&rpath_arg)
+            .arg("-o")
+            .arg(&link_bin)
+            .output()
+            .map_err(|e| format!("invoke cc (-l): {e}"))?;
+        if !cc_link.status.success() {
+            return Err(format!(
+                "cc (-l) failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&cc_link.stdout),
+                String::from_utf8_lossy(&cc_link.stderr)
+            ));
+        }
+        let run_link = Command::new(&link_bin)
+            .output()
+            .map_err(|e| format!("run host_link: {e}"))?;
+        if !run_link.status.success() {
+            return Err(format!(
+                "host_link failed (status {:?}):\nstdout: {}\nstderr: {}",
+                run_link.status.code(),
+                String::from_utf8_lossy(&run_link.stdout),
+                String::from_utf8_lossy(&run_link.stderr)
+            ));
+        }
     }
     Ok(())
 }
@@ -1519,10 +1550,12 @@ fn run_v11_shared_lib_safety_regressions(
         }
     );
 
-    // Live native C host harness via `dlopen` verifying every safety invariant!
-    let safety_c = tmp_dir.join("host_safety.c");
-    let safety_bin = tmp_dir.join("host_safety");
-    let safety_src = r#"
+    // Live native C host harness via `dlopen` verifying every safety invariant (Unix `/proc/self/fd` + `mmap`).
+    #[cfg(unix)]
+    {
+        let safety_c = tmp_dir.join("host_safety.c");
+        let safety_bin = tmp_dir.join("host_safety");
+        let safety_src = r#"
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -1696,39 +1729,40 @@ int main(int argc, char **argv) {
     return 0;
 }
 "#;
-    fs::write(&safety_c, safety_src.as_bytes()).map_err(|e| format!("write safety_c: {e}"))?;
+        fs::write(&safety_c, safety_src.as_bytes()).map_err(|e| format!("write safety_c: {e}"))?;
 
-    let cc_safety = Command::new("cc")
-        .arg("-O2")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-Werror")
-        .arg("-I")
-        .arg(tmp_dir)
-        .arg(&safety_c)
-        .arg("-o")
-        .arg(&safety_bin)
-        .arg("-ldl")
-        .output()
-        .map_err(|e| format!("invoke cc (safety): {e}"))?;
-    if !cc_safety.status.success() {
-        return Err(format!(
-            "cc (safety) failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&cc_safety.stdout),
-            String::from_utf8_lossy(&cc_safety.stderr)
-        ));
-    }
-    let run_safety = Command::new(&safety_bin)
-        .arg(&so_path)
-        .output()
-        .map_err(|e| format!("run host_safety: {e}"))?;
-    if !run_safety.status.success() {
-        return Err(format!(
-            "host_safety failed (status {:?}):\nstdout: {}\nstderr: {}",
-            run_safety.status.code(),
-            String::from_utf8_lossy(&run_safety.stdout),
-            String::from_utf8_lossy(&run_safety.stderr)
-        ));
+        let cc_safety = Command::new("cc")
+            .arg("-O2")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror")
+            .arg("-I")
+            .arg(tmp_dir)
+            .arg(&safety_c)
+            .arg("-o")
+            .arg(&safety_bin)
+            .arg("-ldl")
+            .output()
+            .map_err(|e| format!("invoke cc (safety): {e}"))?;
+        if !cc_safety.status.success() {
+            return Err(format!(
+                "cc (safety) failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&cc_safety.stdout),
+                String::from_utf8_lossy(&cc_safety.stderr)
+            ));
+        }
+        let run_safety = Command::new(&safety_bin)
+            .arg(&so_path)
+            .output()
+            .map_err(|e| format!("run host_safety: {e}"))?;
+        if !run_safety.status.success() {
+            return Err(format!(
+                "host_safety failed (status {:?}):\nstdout: {}\nstderr: {}",
+                run_safety.status.code(),
+                String::from_utf8_lossy(&run_safety.stdout),
+                String::from_utf8_lossy(&run_safety.stderr)
+            ));
+        }
     }
     Ok(())
 }

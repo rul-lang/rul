@@ -137,7 +137,8 @@ struct PySqliteBackend {
 
 impl PySqliteBackend {
     fn open(db_path: &str) -> Result<Self, String> {
-        let mut child = Command::new("python3")
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let mut child = Command::new(py)
             .args(["-u", "-c", PY_SQLITE_HELPER, db_path])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

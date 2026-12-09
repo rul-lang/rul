@@ -124,5 +124,90 @@ jobs:
       - name: Build release binaries on macOS ARM64
         run: cargo build --release --bins
 
-      - name: Run 50,000-iteration 3-target adversarial & differential fuzzing suite
+      - name: Run 50,000-iteration 4-target adversarial & differential fuzzing suite
         run: ./target/release/rul-bench --fuzz --iterations 50000 --seed 1381321777
+
+  verify-windows-x64:
+    name: Native Windows x64 Format, Clippy, PE32+ & WSAPoll Test Suite
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Provision sqlite3.dll and OpenSSL 3 libcrypto-3-x64.dll on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dllDir = Join-Path $env:RUNNER_TEMP "rul-win-dlls"
+          New-Item -ItemType Directory -Force -Path $dllDir | Out-Null
+
+          function Test-Pe64Dll([string]$Path) {
+            try {
+              $bytes = [System.IO.File]::ReadAllBytes($Path)
+              if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { return $false }
+              $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+              if ($peOff -lt 0 -or ($peOff + 6) -gt $bytes.Length) { return $false }
+              if ($bytes[$peOff] -ne 0x50 -or $bytes[$peOff + 1] -ne 0x45 -or $bytes[$peOff + 2] -ne 0 -or $bytes[$peOff + 3] -ne 0) { return $false }
+              $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+              return ($machine -eq 0x8664)
+            } catch {
+              return $false
+            }
+          }
+
+          $sqlite = Get-ChildItem -Path "C:\hostedtoolcache\windows\Python", "C:\Program Files", "C:\msys64\mingw64\bin", "C:\tools" -Filter "sqlite3.dll" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { Test-Pe64Dll $_.FullName } | Select-Object -First 1
+          if (-not $sqlite) {
+            choco install -y sqlite
+            $sqlite = Get-ChildItem -Path "C:\ProgramData\chocolatey", "C:\tools" -Filter "sqlite3.dll" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { Test-Pe64Dll $_.FullName } | Select-Object -First 1
+          }
+          if (-not $sqlite) {
+            throw "Failed to locate an x64 (0x8664) sqlite3.dll on the Windows runner"
+          }
+          Copy-Item $sqlite.FullName (Join-Path $dllDir "sqlite3.dll") -Force
+
+          $crypto = Get-ChildItem -Path "C:\Program Files\OpenSSL-Win64\bin", "C:\Program Files\Git\mingw64\bin", "C:\msys64\mingw64\bin", "C:\Program Files" -Filter "libcrypto-3-x64.dll" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { Test-Pe64Dll $_.FullName } | Select-Object -First 1
+          if (-not $crypto) {
+            choco install -y openssl
+            $crypto = Get-ChildItem -Path "C:\Program Files\OpenSSL-Win64\bin", "C:\ProgramData\chocolatey" -Filter "libcrypto-3-x64.dll" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { Test-Pe64Dll $_.FullName } | Select-Object -First 1
+          }
+          if (-not $crypto) {
+            throw "Failed to locate an x64 (0x8664) libcrypto-3-x64.dll on the Windows runner"
+          }
+          Copy-Item $crypto.FullName (Join-Path $dllDir "libcrypto-3-x64.dll") -Force
+          if ($crypto.DirectoryName -match "mingw64") {
+            foreach ($dep in @("libgcc_s_seh-1.dll", "libwinpthread-1.dll", "libstdc++-6.dll")) {
+              $depPath = Join-Path $crypto.DirectoryName $dep
+              if (Test-Path $depPath) {
+                Copy-Item $depPath (Join-Path $dllDir $dep) -Force
+              }
+            }
+          }
+
+          $dllDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Get-ChildItem $dllDir
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy with warnings denied
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run full native Windows x64 test suite (PE32+, Win64 ABI, WSAPoll, WaitOnAddress, DLL & SQLite3 FFI)
+        run: cargo test --all-targets -- --test-threads=2
+
+      - name: Build release binaries on Windows x64
+        run: cargo build --release --bins
+
+      - name: Run 50,000-iteration 4-target adversarial & differential fuzzing suite
+        run: ./target/release/rul-bench.exe --fuzz --iterations 50000 --seed 1381321777
