@@ -137,7 +137,7 @@ Every milestone is defined by **concrete runnable programs passing `Tier 0 == EL
     - Added `ProofRuleKind::FuncProofBase = 14`, `RUL-E093` (`DIAGNOSTIC_CODE_COUNT = 93`), per-function `(proof_base, window_len)` lookup resolution across the verifier, `Tier 0`, `x86_64` AOT, and `AArch64` AOT, auto-windowed linking scaling cleanly beyond `> 1,000` proofs (`<= 1,000,000`) while keeping `<= 255`-proof outputs bit-for-bit `v1.0`, forward-only single-pass `.rls` `const` and `record` byte-offset schema lowering with zero `.rl` format changes, loop-free `CAP_NONE` `stdlib/slab.rls` (`GenHandle` 64-bit generational slab allocator, embedded as `rul://stdlib/slab` across 10 MCP resources), and Kani `kani_verify_func_proof_base_resolution` (9 symbolic `#[kani::proof]` harnesses total).
 - **Exit Deliverable**: Bidirectional `x86_64` + `AArch64` `ET_DYN` `.so` shared libraries (`dlopen`/`dlsym` + generated C headers), concurrent `pthread`-TLS `SQLite3` WAL + OpenSSL `SHA-256` worker FFI parity (`Tier 0 == ET_EXEC == ET_DYN .so`), `> 1,000`-proof auto-windowed multi-module linking, deterministic `.rls` `const`/`record` lowering, `stdlib/slab.rls`, and 9 Kani bounded model-checking proofs.
 
-### Milestone 8 (`v1.2` — Cross-OS Desktop & Client Protocol Architecture) — implemented
+### Milestone 8 (v1.2 — Shipped): Cross-OS Desktop & Client Protocol Architecture — implemented
 - **Scope**:
   - **`v1-2-macos-macho-kqueue-1` (`AotTarget::AArch64Macos` Mach-O 64 `.dylib`/Executable, `kqueue`/`kevent64` Readiness & Ad-Hoc Code Signing) — implemented**:
     - Added `AotTarget::AArch64Macos` (`CPU_TYPE_ARM64 = 0x0100000C`, 16 KiB `0x4000` alignment, `/usr/lib/libSystem.B.dylib`, zero raw XNU `svc`, zero `x18` writes) emitting both `MH_EXECUTE` standalone binaries and `MH_DYLIB` `.dylib` shared libraries with embedded pure-Rust ad-hoc SHA-256 `LC_CODE_SIGNATURE`, `kqueue`/`kevent64` lowering of `SysEpoll*`/`SysEventfd`/`ChanBindEventfd`, deterministic Darwin SONAME mapping (`@rpath/lib{ssl,crypto}.3.dylib`, `/usr/lib/libsqlite3.dylib`), and native Apple Silicon `verify-macos-arm64` CI (`src/aot_macos.rs`, `src/v12_macos_macho_kqueue_tests.rs`).
@@ -161,6 +161,7 @@ All changes to the `.rl` container land by `v0.9`; `v1.0` only freezes it.
 | `v0.9` | Foreign-function import table. |
 | `v1.0` | Format freeze. |
 | `v1.1` | Opt-in canonical `.rl` `minor = 1` extension (`RulHeader[52..56]` Section 5d `RLFX` v1 `export_meta`, Section 5c `RLFF` v2 `worker_safe` flags, and `ProofRuleKind::FuncProofBase = 14`); `v1.0` (`minor = 0`) remains 100% frozen and bit-for-bit compatible. |
+| `v1.2` | Zero `.rl` binary format changes (`minor = 0` and `minor = 1` unchanged); adds `AotTarget::AArch64Macos` (`Mach-O 64` + `kqueue`), `AotTarget::X86_64Windows` (`PE32+` + `WSAPoll` + `WaitOnAddress`), client protocol stdlib (`json_tape`, `http_client`, `ws_frame`, OpenSSL 3 Memory-BIO `tls`), and reference Rust desktop host. |
 
 ---
 
