@@ -1517,7 +1517,6 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
             nonblocking,
             ..
         } => {
-            let mut ev = if want_out { 4 } else { 0 };
             if !*nonblocking {
                 let _ = stream.set_nonblocking(true);
             }
@@ -1526,21 +1525,7 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
             if !*nonblocking {
                 let _ = stream.set_nonblocking(false);
             }
-            match res {
-                Ok(_) => {
-                    // Both available data (`Ok(n > 0)`) and peer TCP FIN (`Ok(0)` in TCP_CLOSE_WAIT)
-                    // assert EPOLLIN (1) on Linux `tcp_poll`.
-                    if want_in {
-                        ev |= 1;
-                    }
-                    ev
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => ev,
-                Err(e) if e.kind() == ErrorKind::ConnectionReset => {
-                    ev | (if want_in { 1 } else { 0 }) | 8 | 16
-                }
-                Err(_) => ev | 8, // EPOLLERR
-            }
+            tcp_stream_peek_epoll_events(&res, want_in, want_out)
         }
         Tier0Socket::Udp {
             socket,
@@ -1575,6 +1560,34 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
                 }
             }
         }
+    }
+}
+
+fn tcp_stream_peek_epoll_events(
+    res: &std::io::Result<usize>,
+    want_in: bool,
+    want_out: bool,
+) -> u32 {
+    let mut ev = if want_out { 4 } else { 0 };
+    match res {
+        Ok(_) => {
+            // Both available data (`Ok(n > 0)`) and peer TCP FIN (`Ok(0)` in TCP_CLOSE_WAIT)
+            // assert EPOLLIN (1) on Linux `tcp_poll`.
+            if want_in {
+                ev |= 1;
+            }
+            ev
+        }
+        Err(e) if e.kind() == ErrorKind::WouldBlock => ev,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            ev | (if want_in { 1 } else { 0 }) | 8 | 16
+        }
+        Err(_) => ev | 8, // EPOLLERR
     }
 }
 
@@ -11160,5 +11173,47 @@ mod tier0_ffi_bridge_tests {
             .map_err(|e| format!("conn2 call after conn1 drop failed: {e}"))?;
         assert_eq!(len2, 6);
         Ok(())
+    }
+
+    #[test]
+    fn test_tcp_stream_peek_epoll_events_connection_aborted_matches_reset() {
+        let reset: std::io::Result<usize> = Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "WSAECONNRESET",
+        ));
+        let aborted: std::io::Result<usize> = Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "WSAECONNABORTED",
+        ));
+        let would_block: std::io::Result<usize> = Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "EAGAIN",
+        ));
+        let other: std::io::Result<usize> = Err(std::io::Error::other("other"));
+
+        for (want_in, want_out) in [(true, true), (true, false), (false, true), (false, false)] {
+            let expected_hup =
+                (if want_out { 4 } else { 0 }) | (if want_in { 1 } else { 0 }) | 8 | 16;
+            assert_eq!(
+                tcp_stream_peek_epoll_events(&reset, want_in, want_out),
+                expected_hup
+            );
+            assert_eq!(
+                tcp_stream_peek_epoll_events(&aborted, want_in, want_out),
+                expected_hup
+            );
+            assert_eq!(
+                tcp_stream_peek_epoll_events(&would_block, want_in, want_out),
+                if want_out { 4 } else { 0 }
+            );
+            assert_eq!(
+                tcp_stream_peek_epoll_events(&other, want_in, want_out),
+                (if want_out { 4 } else { 0 }) | 8
+            );
+            assert_eq!(
+                tcp_stream_peek_epoll_events(&Ok(0), want_in, want_out),
+                (if want_out { 4 } else { 0 }) | (if want_in { 1 } else { 0 })
+            );
+        }
     }
 }

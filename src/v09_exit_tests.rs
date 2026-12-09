@@ -117,8 +117,30 @@ fn find_free_loopback_port() -> Result<u16, String> {
 }
 
 struct SpawnedServer {
-    child: Child,
+    child: Option<Child>,
     port: u16,
+}
+
+impl SpawnedServer {
+    fn take_child(&mut self) -> Option<Child> {
+        self.child.take()
+    }
+
+    fn pid(&self) -> Result<u32, String> {
+        self.child
+            .as_ref()
+            .map(Child::id)
+            .ok_or_else(|| "spawned server child already consumed".to_owned())
+    }
+}
+
+impl Drop for SpawnedServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn spawn_sqlite_server(exe: &Path, db_path: &Path, port_arg: u16) -> Result<SpawnedServer, String> {
@@ -192,10 +214,16 @@ fn spawn_sqlite_server(exe: &Path, db_path: &Path, port_arg: u16) -> Result<Spaw
         let _ = child.wait();
         return Err(format!("{} reported port 0", exe.display()));
     }
-    Ok(SpawnedServer { child, port })
+    Ok(SpawnedServer {
+        child: Some(child),
+        port,
+    })
 }
 
-fn wait_server_clean_exit(mut child: Child, label: &str) -> Result<(), String> {
+fn wait_server_clean_exit(mut srv: SpawnedServer, label: &str) -> Result<(), String> {
+    let mut child = srv
+        .take_child()
+        .ok_or_else(|| format!("{label} child process already consumed"))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match child.try_wait() {
@@ -221,7 +249,11 @@ fn wait_server_clean_exit(mut child: Child, label: &str) -> Result<(), String> {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            Err(e) => return Err(format!("{label} try_wait failed: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{label} try_wait failed: {e}"));
+            }
         }
     }
 }
@@ -849,7 +881,7 @@ fn run_binary_session(
 ) -> Result<Vec<Vec<u8>>, String> {
     let srv = spawn_sqlite_server(exe, db_path, 0)?;
     let transcript = workload(srv.port)?;
-    wait_server_clean_exit(srv.child, label)?;
+    wait_server_clean_exit(srv, label)?;
     Ok(transcript)
 }
 
@@ -1086,7 +1118,7 @@ try:
         if not d:
             break
         trailing += d
-except (ConnectionResetError, BrokenPipeError):
+except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
     pass
 s.close()
 
@@ -1171,7 +1203,7 @@ sys.stdout.buffer.write(term_resp)
             results.push(out.stdout);
 
             if kind == "shutdown" {
-                wait_server_clean_exit(srv.child, &format!("{impl_name}-cw-shutdown"))?;
+                wait_server_clean_exit(srv, &format!("{impl_name}-cw-shutdown"))?;
             } else {
                 // Verify both evil and in-band keys are absent immediately before restart
                 {
@@ -1211,7 +1243,7 @@ sys.stdout.buffer.write(term_resp)
                         3,
                     )?;
                 }
-                wait_server_clean_exit(srv.child, &format!("{impl_name}-cw-{kind}"))?;
+                wait_server_clean_exit(srv, &format!("{impl_name}-cw-{kind}"))?;
             }
 
             // Restart on the SAME DB file and confirm both evil and in-band keys remain absent
@@ -1252,7 +1284,7 @@ sys.stdout.buffer.write(term_resp)
                     3,
                 )?;
             }
-            wait_server_clean_exit(srv2.child, &format!("{impl_name}-cw-restart-{kind}"))?;
+            wait_server_clean_exit(srv2, &format!("{impl_name}-cw-restart-{kind}"))?;
         }
         assert_eq!(
             results.first(),
@@ -1408,9 +1440,9 @@ fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String>
         let _ = s.shutdown(Shutdown::Write);
 
         thread::sleep(Duration::from_millis(250));
-        let t0 = read_proc_cpu_ticks(srv.child.id())?;
+        let t0 = read_proc_cpu_ticks(srv.pid()?)?;
         thread::sleep(Duration::from_secs(2));
-        let t1 = read_proc_cpu_ticks(srv.child.id())?;
+        let t1 = read_proc_cpu_ticks(srv.pid()?)?;
         let ticks_per_sec = (t1.saturating_sub(t0) as f64) / 2.0;
         assert!(
             ticks_per_sec < 20.0,
@@ -1439,7 +1471,7 @@ fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String>
             "CPU-A-sd",
             0,
         )?;
-        wait_server_clean_exit(srv.child, "AOT-CPU-A")?;
+        wait_server_clean_exit(srv, "AOT-CPU-A")?;
     }
 
     // Case B: ~850 KiB of pipelined requests (120 padded GETs + /stats) filling 131,072 B RX
@@ -1493,9 +1525,9 @@ fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String>
         );
 
         thread::sleep(Duration::from_millis(250));
-        let t0 = read_proc_cpu_ticks(srv.child.id())?;
+        let t0 = read_proc_cpu_ticks(srv.pid()?)?;
         thread::sleep(Duration::from_secs(2));
-        let t1 = read_proc_cpu_ticks(srv.child.id())?;
+        let t1 = read_proc_cpu_ticks(srv.pid()?)?;
         let ticks_per_sec = (t1.saturating_sub(t0) as f64) / 2.0;
         assert!(
             ticks_per_sec < 20.0,
@@ -1536,7 +1568,7 @@ fn test_v09_sqlite_service_no_cpu_spin_on_stalled_client() -> Result<(), String>
             0,
         )?;
         drop(s);
-        wait_server_clean_exit(srv.child, "AOT-CPU-B")?;
+        wait_server_clean_exit(srv, "AOT-CPU-B")?;
     }
 
     Ok(())
@@ -1916,7 +1948,7 @@ fn test_v09_sqlite_service_lock_contention_tier0_vs_aot_vs_rust() -> Result<(), 
     let th_aot = thread::spawn(move || -> Result<TranscriptPair, String> {
         let srv1 = spawn_sqlite_server(&aot_c, &db_aot_c, 0)?;
         let p1 = run_lock_contention_phase1(srv1.port, &db_aot_c)?;
-        wait_server_clean_exit(srv1.child, "AOT-Lock-P1")?;
+        wait_server_clean_exit(srv1, "AOT-Lock-P1")?;
         let p2 = run_binary_session(&aot_c, &db_aot_c, run_lock_contention_phase2, "AOT-Lock-P2")?;
         Ok((p1, p2))
     });
@@ -1926,7 +1958,7 @@ fn test_v09_sqlite_service_lock_contention_tier0_vs_aot_vs_rust() -> Result<(), 
     let th_rs = thread::spawn(move || -> Result<TranscriptPair, String> {
         let srv1 = spawn_sqlite_server(&rs_c, &db_rs_c, 0)?;
         let p1 = run_lock_contention_phase1(srv1.port, &db_rs_c)?;
-        wait_server_clean_exit(srv1.child, "Rust-Lock-P1")?;
+        wait_server_clean_exit(srv1, "Rust-Lock-P1")?;
         let p2 = run_binary_session(&rs_c, &db_rs_c, run_lock_contention_phase2, "Rust-Lock-P2")?;
         Ok((p1, p2))
     });
