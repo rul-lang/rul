@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use crate::aot::AotError;
-use crate::bytecode::{FfiMetadata, FfiParamKind, FfiRetKind};
+use crate::bytecode::{FfiImport, FfiMetadata, FfiParamKind, FfiRetKind};
 
 /// `IMAGE_DOS_SIGNATURE` (`"MZ"` little-endian).
 pub(crate) const PE_DOS_MAGIC: u16 = 0x5A4D;
@@ -95,6 +95,8 @@ pub(crate) const WIN_AF_INET: u16 = 2;
 pub(crate) const WIN_AF_INET6: u16 = 23;
 pub(crate) const WIN_SOL_SOCKET: u32 = 0xFFFF;
 pub(crate) const WIN_SO_REUSEADDR: u32 = 0x0004;
+pub(crate) const WIN_SO_EXCLUSIVEADDRUSE: u32 = !WIN_SO_REUSEADDR; // -5i32 (0xFFFF_FFFB)
+pub(crate) const WIN_SO_RCVTIMEO: u32 = 0x1006;
 pub(crate) const WIN_SO_ERROR: u32 = 0x1007;
 pub(crate) const WIN_IPPROTO_TCP: u32 = 6;
 pub(crate) const WIN_TCP_NODELAY: u32 = 0x0001;
@@ -185,6 +187,8 @@ pub(crate) enum WinImportKind {
     Sendto,
     Recvfrom,
     WsaPoll,
+    // sqlite3.dll (only emitted when user FFI metadata imports from sqlite3.dll)
+    Sqlite3Initialize,
 }
 
 impl WinImportKind {
@@ -236,6 +240,7 @@ impl WinImportKind {
             | Self::Sendto
             | Self::Recvfrom
             | Self::WsaPoll => "ws2_32.dll",
+            Self::Sqlite3Initialize => "sqlite3.dll",
         }
     }
 
@@ -288,6 +293,7 @@ impl WinImportKind {
             Self::Sendto => "sendto",
             Self::Recvfrom => "recvfrom",
             Self::WsaPoll => "WSAPoll",
+            Self::Sqlite3Initialize => "sqlite3_initialize",
         }
     }
 }
@@ -299,6 +305,10 @@ pub(crate) enum WinDataKind {
     WsaInitState,
     /// 8-byte session authentication token for the Windows `Tier0FfiBridge` worker `.exe`.
     FfiBridgeSessionToken,
+    /// Atomic `u32` state (`0 = uninit, 1 = initializing, 2 = sqlite3_initialize completed`).
+    SqliteInitState,
+    /// Atomic `u32` active connection count for the Windows `Tier0FfiBridge` worker `.exe`.
+    FfiBridgeActiveConns,
 }
 
 #[inline]
@@ -376,6 +386,26 @@ pub(crate) fn map_symbol_to_windows(dll_name: &str, sym: &str) -> String {
         }
     }
     sym.to_owned()
+}
+
+/// Returns `true` when `imp` resolves via [`map_soname_to_windows_dll`] to `"sqlite3.dll"`
+/// (ASCII case-insensitive).
+#[must_use]
+pub(crate) fn ffi_import_targets_sqlite3_dll(ffi_meta: &FfiMetadata, imp: &FfiImport) -> bool {
+    let raw_lib = ffi_meta
+        .libs
+        .get(usize::from(imp.lib_idx))
+        .map_or("", String::as_str);
+    !raw_lib.is_empty() && map_soname_to_windows_dll(raw_lib).eq_ignore_ascii_case("sqlite3.dll")
+}
+
+/// Returns `true` when any import in `ffi_meta` targets `"sqlite3.dll"` on Windows.
+#[must_use]
+pub(crate) fn ffi_meta_targets_sqlite3_dll(ffi_meta: &FfiMetadata) -> bool {
+    ffi_meta
+        .imports
+        .iter()
+        .any(|imp| ffi_import_targets_sqlite3_dll(ffi_meta, imp))
 }
 
 // =========================================================================
@@ -638,6 +668,52 @@ pub(crate) fn emit_win_ensure_wsa_stub(
     code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + WSAStartup]
     win_iat_patches.push((code.len() - 4, WinImportKind::WsaStartup));
     code.extend_from_slice(&[0x48, 0x8B, 0x64, 0x24, 0x20]); // mov rsp, [rsp + 32]
+                                                             // Publish state = 2 with mfence.
+    code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
+    code.extend_from_slice(&[0xC7, 0x03, 0x02, 0x00, 0x00, 0x00]); // mov dword ptr [rbx], 2
+    code.extend_from_slice(&[0x5B, 0xC3]); // pop rbx; ret
+    Ok(())
+}
+
+/// Emits a thread-safe one-time `sqlite3_initialize()` subroutine using an atomic `u32` state slot
+/// in `.data` (`0 = uninit, 1 = initing, 2 = ready`). Preserves all callee-saved GPRs so Windows
+/// `sqlite3.dll` builds compiled with `-DSQLITE_OMIT_AUTOINIT` initialize allocator vtables before
+/// `sqlite3_open_v2` without `DllMain` loader-lock hazards.
+pub(crate) fn emit_win_ensure_sqlite_init_stub(
+    code: &mut Vec<u8>,
+    win_iat_patches: &mut Vec<(usize, WinImportKind)>,
+    win_data_patches: &mut Vec<(usize, WinDataKind)>,
+) -> Result<(), AotError> {
+    // lea r10, [rip + sqlite_init_state]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x15, 0, 0, 0, 0]);
+    win_data_patches.push((code.len() - 4, WinDataKind::SqliteInitState));
+    // Fast path: cmp dword ptr [r10], 2; jne slow; ret
+    code.extend_from_slice(&[0x41, 0x83, 0x3A, 0x02, 0x75, 0x01, 0xC3]);
+
+    // Slow path loop: try CAS 0 -> 1.
+    let retry_pos = code.len();
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (expected = 0)
+    code.extend_from_slice(&[0xBA, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
+    code.extend_from_slice(&[0xF0, 0x41, 0x0F, 0xB1, 0x12]); // lock cmpxchg dword ptr [r10], edx
+    code.extend_from_slice(&[0x74, 0x10]); // je won_init (skip 16 bytes below)
+                                           // Lost CAS: if eax == 2 -> ret; else pause; jmp retry
+    code.extend_from_slice(&[0x83, 0xF8, 0x02, 0x75, 0x01, 0xC3]); // cmp eax, 2; jne +1; ret (6B)
+    code.extend_from_slice(&[0xF3, 0x90]); // pause (2B)
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp retry (5B)
+    let retry_patch = code.len() - 4;
+    code.extend_from_slice(&[0x90, 0x90, 0x90]); // 3B pad -> total 16B!
+    patch_rel32_local(code, retry_patch, retry_pos)?;
+
+    // Won init: 16-byte-aligned Win64 call with 32-byte shadow space to `sqlite3_initialize()`.
+    code.extend_from_slice(&[0x53]); // push rbx
+    code.extend_from_slice(&[0x4C, 0x89, 0xD3]); // mov rbx, r10 (save &sqlite_init_state in callee-saved rbx)
+    code.extend_from_slice(&[0x49, 0x89, 0xE3]); // mov r11, rsp
+    code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x30]); // sub rsp, 48 (32B shadow + 8B pad + 8B saved r11)
+    code.extend_from_slice(&[0x4C, 0x89, 0x5C, 0x24, 0x28]); // mov [rsp + 40], r11
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]); // call [rip + sqlite3_initialize]
+    win_iat_patches.push((code.len() - 4, WinImportKind::Sqlite3Initialize));
+    code.extend_from_slice(&[0x48, 0x8B, 0x64, 0x24, 0x28]); // mov rsp, [rsp + 40]
                                                              // Publish state = 2 with mfence.
     code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
     code.extend_from_slice(&[0xC7, 0x03, 0x02, 0x00, 0x00, 0x00]); // mov dword ptr [rbx], 2
@@ -1025,11 +1101,17 @@ pub(crate) fn build_pe64_image(input: Pe64BuildInput<'_>) -> Result<Vec<u8>, Aot
         }
     }
 
-    // Append writable globals in `.data` right after the IAT (8-byte aligned).
+    // Append writable globals in `.data` right after the IAT (8-byte aligned, 32 bytes total):
+    //   [+0]  WsaInitState (u32)
+    //   [+8]  FfiBridgeSessionToken (u64)
+    //   [+16] SqliteInitState (u32)
+    //   [+24] FfiBridgeActiveConns (u32)
     let globals_off = align_up_usize(data.len(), 8);
     let wsa_state_data_off = globals_off;
     let bridge_token_data_off = globals_off + 8;
-    data.resize(globals_off + 16, 0);
+    let sqlite_state_data_off = globals_off + 16;
+    let bridge_conns_data_off = globals_off + 24;
+    data.resize(globals_off + 32, 0);
 
     // Build optional `.dll` `IMAGE_EXPORT_DIRECTORY` inside `.rdata` (lexicographically sorted!).
     let (export_dir_rva, export_dir_size) =
@@ -1207,6 +1289,8 @@ pub(crate) fn build_pe64_image(input: Pe64BuildInput<'_>) -> Result<Vec<u8>, Aot
         let off = match dkind {
             WinDataKind::WsaInitState => wsa_state_data_off,
             WinDataKind::FfiBridgeSessionToken => bridge_token_data_off,
+            WinDataKind::SqliteInitState => sqlite_state_data_off,
+            WinDataKind::FfiBridgeActiveConns => bridge_conns_data_off,
         };
         let target_rva = data_rva
             .checked_add(u32::try_from(off).unwrap_or(0))
@@ -1870,11 +1954,14 @@ pub(crate) fn list_pe64_exports(bytes: &[u8]) -> Result<Vec<String>, String> {
 /// Protocol:
 /// - Invoked with `argv[1]` = 16-character lowercase/uppercase hex encoding of an 8-byte session
 ///   token (`u64` big-endian bytes).
-/// - Calls `WSAStartup(0x0202)`, binds `127.0.0.1:0`, calls `getsockname` + `listen(128)`, writes
-///   3 ready bytes `[b'R', port_be_hi, port_be_lo]` to `stdout`, and loops on `accept()`.
-/// - Spawns one detached `CreateThread` (`CloseHandle` immediately) per accepted `SOCKET`.
-/// - Each connection thread reads the first 8 bytes and compares them against the 8-byte session
-///   token; mismatch closes the socket immediately.
+/// - Calls `WSAStartup(0x0202)` (and `sqlite3_initialize()` when `ffi_meta` imports from
+///   `sqlite3.dll`), sets `SO_EXCLUSIVEADDRUSE` on the listener, binds `127.0.0.1:0`, calls
+///   `getsockname` + `listen(128)`, writes 3 ready bytes `[b'R', port_be_hi, port_be_lo]` to
+///   `stdout`, and loops on `accept()`.
+/// - In `accept_loop`, enforces a 64-connection atomic cap (`FfiBridgeActiveConns`), sets
+///   `SO_RCVTIMEO = 2000ms`, synchronously reads and verifies the 8-byte session token BEFORE
+///   spawning a detached `CreateThread` or allocating any per-connection state page, then resets
+///   `SO_RCVTIMEO = 0` for authenticated long-lived worker threads.
 /// - Thereafter executes the exact same 64-byte framed binary RPC protocol as Linux/macOS
 ///   (`ffi_id == 0xFFFF` -> `ExitProcess(0)`), dispatching user FFI symbols via Win64 ABI!
 #[expect(
@@ -1950,6 +2037,15 @@ pub(crate) fn compile_windows_x86_64_ffi_bridge_worker_pe64(
     code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz err_exit
     err_exit_patches.push(code.len() - 4);
 
+    // 2b. Initialize SQLite once when `ffi_meta` references `sqlite3.dll` (required for
+    //     `-DSQLITE_OMIT_AUTOINIT` builds such as CPython's `sqlite3.dll`).
+    if ffi_meta_targets_sqlite3_dll(ffi_meta) {
+        code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+        win_iat_patches.push((code.len() - 4, WinImportKind::Sqlite3Initialize));
+        code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz err_exit
+        err_exit_patches.push(code.len() - 4);
+    }
+
     // 3. listen_sock = socket(AF_INET=2, SOCK_STREAM=1, IPPROTO_TCP=6) -> r13
     code.extend_from_slice(&[0xB9, 0x02, 0x00, 0x00, 0x00]); // mov ecx, 2
     code.extend_from_slice(&[0xBA, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
@@ -1959,6 +2055,20 @@ pub(crate) fn compile_windows_x86_64_ffi_bridge_worker_pe64(
     code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]); // cmp rax, -1; je err_exit
     err_exit_patches.push(code.len() - 4);
     code.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
+
+    // 3b. Prevent local port hijacking: setsockopt(r13, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, &1u32, 4).
+    code.extend_from_slice(&[0xC7, 0x84, 0x24, 0x48, 0x02, 0x00, 0x00, 1, 0, 0, 0]); // dword [rsp+584] = 1
+    code.extend_from_slice(&[0x4C, 0x89, 0xE9]); // mov rcx, r13
+    code.extend_from_slice(&[0xBA]); // mov edx, WIN_SOL_SOCKET
+    code.extend_from_slice(&WIN_SOL_SOCKET.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xB8]); // mov r8d, WIN_SO_EXCLUSIVEADDRUSE (-5i32)
+    code.extend_from_slice(&WIN_SO_EXCLUSIVEADDRUSE.to_le_bytes());
+    code.extend_from_slice(&[0x4C, 0x8D, 0x8C, 0x24, 0x48, 0x02, 0x00, 0x00]); // lea r9, [rsp+584]
+    code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x20, 4, 0, 0, 0]); // [rsp+32] = 4
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+    win_iat_patches.push((code.len() - 4, WinImportKind::Setsockopt));
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz err_exit
+    err_exit_patches.push(code.len() - 4);
 
     // 4. bind(r13, 127.0.0.1:0, 16) at [rsp + 512..528]
     code.extend_from_slice(&[0x48, 0xC7, 0x84, 0x24, 0x00, 0x02, 0x00, 0x00, 0, 0, 0, 0]);
@@ -2009,7 +2119,11 @@ pub(crate) fn compile_windows_x86_64_ffi_bridge_worker_pe64(
     code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]);
     err_exit_patches.push(code.len() - 4);
 
-    // 8. Accept loop: accept(r13, NULL, NULL) -> CreateThread(..., conn_thread_fn, conn_sock, 0, NULL) -> CloseHandle
+    // 8. Hardened accept loop:
+    //    - Atomically cap concurrent connections at 64 (`FfiBridgeActiveConns`).
+    //    - Set `SO_RCVTIMEO = 2000ms` and synchronously authenticate the 8-byte session token into
+    //      `[rsp + 576..584]` BEFORE calling `CreateThread` or `VirtualAlloc`.
+    //    - Reset `SO_RCVTIMEO = 0` on authenticated sockets, then spawn `conn_thread_fn`.
     let accept_loop = code.len();
     code.extend_from_slice(&[0x4C, 0x89, 0xE9]); // rcx = r13
     code.extend_from_slice(&[0x31, 0xD2, 0x45, 0x31, 0xC0]); // rdx=0, r8=0
@@ -2019,6 +2133,71 @@ pub(crate) fn compile_windows_x86_64_ffi_bridge_worker_pe64(
     err_exit_patches.push(code.len() - 4);
     code.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax (conn_sock)
 
+    let mut reject_conn_patches: Vec<usize> = Vec::new();
+
+    // 8a. Atomically reserve a connection slot (`old < 64`).
+    code.extend_from_slice(&[0xB8, 1, 0, 0, 0]); // mov eax, 1
+    code.extend_from_slice(&[0xF0, 0x0F, 0xC1, 0x05, 0, 0, 0, 0]); // lock xadd dword ptr [rip + FfiBridgeActiveConns], eax
+    win_data_patches.push((code.len() - 4, WinDataKind::FfiBridgeActiveConns));
+    code.extend_from_slice(&[0x83, 0xF8, 64, 0x0F, 0x83, 0, 0, 0, 0]); // cmp eax, 64; jae reject_conn
+    reject_conn_patches.push(code.len() - 4);
+
+    // 8b. Set SO_RCVTIMEO = 2000ms on `r14`.
+    code.extend_from_slice(&[0xC7, 0x84, 0x24, 0x48, 0x02, 0x00, 0x00]); // mov dword ptr [rsp+584], 2000
+    code.extend_from_slice(&2000u32.to_le_bytes());
+    code.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    code.extend_from_slice(&[0xBA]);
+    code.extend_from_slice(&WIN_SOL_SOCKET.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xB8]);
+    code.extend_from_slice(&WIN_SO_RCVTIMEO.to_le_bytes());
+    code.extend_from_slice(&[0x4C, 0x8D, 0x8C, 0x24, 0x48, 0x02, 0x00, 0x00]); // lea r9, [rsp+584]
+    code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x20, 4, 0, 0, 0]); // [rsp+32] = 4
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+    win_iat_patches.push((code.len() - 4, WinImportKind::Setsockopt));
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz reject_conn
+    reject_conn_patches.push(code.len() - 4);
+
+    // 8c. Synchronously read exact 8-byte session token into `[rsp + 576..584]` (`rbx = got`).
+    code.extend_from_slice(&[0x31, 0xDB]); // xor ebx, ebx
+    let auth_recv_loop = code.len();
+    code.extend_from_slice(&[0x83, 0xFB, 8, 0x0F, 0x83, 0, 0, 0, 0]); // cmp ebx, 8; jae auth_recv_done
+    let auth_recv_done_patch = code.len() - 4;
+    code.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    code.extend_from_slice(&[0x48, 0x8D, 0x94, 0x1C, 0x40, 0x02, 0x00, 0x00]); // lea rdx, [rsp + rbx + 576]
+    code.extend_from_slice(&[0x41, 0xB8, 8, 0, 0, 0]); // mov r8d, 8
+    code.extend_from_slice(&[0x41, 0x29, 0xD8]); // sub r8d, ebx
+    code.extend_from_slice(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+    win_iat_patches.push((code.len() - 4, WinImportKind::Recv));
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // test eax, eax; jle reject_conn
+    reject_conn_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x01, 0xC3, 0xE9, 0, 0, 0, 0]); // add ebx, eax; jmp auth_recv_loop
+    let auth_recv_back = code.len() - 4;
+    patch_rel32_local(&mut code, auth_recv_back, auth_recv_loop)?;
+
+    let auth_recv_done_pos = code.len();
+    patch_rel32_local(&mut code, auth_recv_done_patch, auth_recv_done_pos)?;
+    code.extend_from_slice(&[0x48, 0x8B, 0x84, 0x24, 0x40, 0x02, 0x00, 0x00]); // mov rax, [rsp + 576]
+    code.extend_from_slice(&[0x48, 0x3B, 0x05, 0, 0, 0, 0]); // cmp rax, [rip + FfiBridgeSessionToken]
+    win_data_patches.push((code.len() - 4, WinDataKind::FfiBridgeSessionToken));
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne reject_conn
+    reject_conn_patches.push(code.len() - 4);
+
+    // 8d. Reset SO_RCVTIMEO = 0 so authenticated idle worker threads do not time out.
+    code.extend_from_slice(&[0xC7, 0x84, 0x24, 0x48, 0x02, 0x00, 0x00, 0, 0, 0, 0]); // dword [rsp+584] = 0
+    code.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    code.extend_from_slice(&[0xBA]);
+    code.extend_from_slice(&WIN_SOL_SOCKET.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xB8]);
+    code.extend_from_slice(&WIN_SO_RCVTIMEO.to_le_bytes());
+    code.extend_from_slice(&[0x4C, 0x8D, 0x8C, 0x24, 0x48, 0x02, 0x00, 0x00]); // lea r9, [rsp+584]
+    code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x20, 4, 0, 0, 0]); // [rsp+32] = 4
+    code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
+    win_iat_patches.push((code.len() - 4, WinImportKind::Setsockopt));
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test eax, eax; jnz reject_conn
+    reject_conn_patches.push(code.len() - 4);
+
+    // 8e. Spawn authenticated per-connection worker thread.
     code.extend_from_slice(&[0x31, 0xC9, 0x31, 0xD2]); // rcx=NULL, rdx=0
     code.extend_from_slice(&[0x4C, 0x8D, 0x05, 0, 0, 0, 0]); // lea r8, [rip + conn_thread_fn]
     let conn_fn_lea_patch = code.len() - 4;
@@ -2027,8 +2206,8 @@ pub(crate) fn compile_windows_x86_64_ffi_bridge_worker_pe64(
     code.extend_from_slice(&[0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0]); // lpThreadId = NULL
     code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
     win_iat_patches.push((code.len() - 4, WinImportKind::CreateThread));
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // jz thread_fail
-    let thread_fail_patch = code.len() - 4;
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // jz reject_conn
+    reject_conn_patches.push(code.len() - 4);
     code.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
     code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
     win_iat_patches.push((code.len() - 4, WinImportKind::CloseHandle));
@@ -2036,8 +2215,13 @@ pub(crate) fn compile_windows_x86_64_ffi_bridge_worker_pe64(
     let acc_back1 = code.len() - 4;
     patch_rel32_local(&mut code, acc_back1, accept_loop)?;
 
-    let thread_fail_pos = code.len();
-    patch_rel32_local(&mut code, thread_fail_patch, thread_fail_pos)?;
+    // Reject path: release atomic slot, close socket, continue accepting.
+    let reject_conn_pos = code.len();
+    for p in reject_conn_patches {
+        patch_rel32_local(&mut code, p, reject_conn_pos)?;
+    }
+    code.extend_from_slice(&[0xF0, 0xFF, 0x0D, 0, 0, 0, 0]); // lock dec dword ptr [rip + FfiBridgeActiveConns]
+    win_data_patches.push((code.len() - 4, WinDataKind::FfiBridgeActiveConns));
     code.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
     code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0]);
     win_iat_patches.push((code.len() - 4, WinImportKind::Closesocket));
@@ -2090,20 +2274,8 @@ pub(crate) fn compile_windows_x86_64_ffi_bridge_worker_pe64(
     code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
     code.extend_from_slice(&[0x49, 0x89, 0x9F, 224, 0, 0, 0]); // mov [r15 + 224], rbx (conn_sock)
 
-    // Verify 8-byte session token at start of connection!
-    code.extend_from_slice(&[0x4C, 0x89, 0xFF]); // mov rdi, r15
-    code.extend_from_slice(&[0xBE, 8, 0, 0, 0]); // mov esi, 8
-    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call read_exact
-    read_exact_calls.push(code.len() - 4);
-    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]);
-    conn_cleanup_patches.push(code.len() - 4);
-    code.extend_from_slice(&[0x49, 0x8B, 0x07]); // mov rax, [r15]
-    code.extend_from_slice(&[0x48, 0x3B, 0x05, 0, 0, 0, 0]); // cmp rax, [rip + token_global]
-    win_data_patches.push((code.len() - 4, WinDataKind::FfiBridgeSessionToken));
-    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne conn_cleanup
-    conn_cleanup_patches.push(code.len() - 4);
-
-    // main_loop: read 64-byte request header into [r15 + 0..64].
+    // main_loop: session token was already authenticated synchronously in `accept_loop`.
+    // Read 64-byte request header into `[r15 + 0..64]`.
     let main_loop_pos = code.len();
     code.extend_from_slice(&[0x4C, 0x89, 0xFF]); // mov rdi, r15
     code.extend_from_slice(&[0xBE, 64, 0, 0, 0]); // mov esi, 64
@@ -2294,6 +2466,8 @@ pub(crate) fn compile_windows_x86_64_ffi_bridge_worker_pe64(
 
     let conn_ret_pos = code.len();
     patch_rel32_local(&mut code, conn_ret_patch, conn_ret_pos)?;
+    code.extend_from_slice(&[0xF0, 0xFF, 0x0D, 0, 0, 0, 0]); // lock dec dword ptr [rip + FfiBridgeActiveConns]
+    win_data_patches.push((code.len() - 4, WinDataKind::FfiBridgeActiveConns));
     code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
     code.extend_from_slice(&[
         0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5E, 0x5F, 0x5D, 0x5B, 0x31, 0xC0, 0xC3,

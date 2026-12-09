@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::aot::{
     compile_ffi_bridge_worker_elf64_for_target, compile_shared_lib_elf64_bytes_for_target,
-    compile_to_elf64_bytes_for_target, AotError, AotTarget,
+    compile_shared_lib_elf64_for_target, compile_to_elf64_bytes_for_target, AotError, AotTarget,
 };
 use crate::aot_windows::{
     list_pe64_exports, list_pe64_imports, map_soname_to_windows_dll, map_symbol_to_windows,
@@ -308,6 +308,178 @@ fn disassemble_pe64_with_llvm_objdump(pe: &[u8], tag: &str) -> Result<Option<Str
         ));
     }
     Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+fn disassemble_pe64_with_mingw_objdump_intel(
+    pe: &[u8],
+    tag: &str,
+    stop_text_bytes: Option<usize>,
+) -> Result<Option<String>, String> {
+    let has_mingw = Command::new("x86_64-w64-mingw32-objdump")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_mingw {
+        return Ok(None);
+    }
+    let dir = TempDirGuard::new("mingw_objdump")?;
+    let pe_path = dir.path().join(format!("{tag}.bin"));
+    fs::write(&pe_path, pe).map_err(|e| format!("write {tag}: {e}"))?;
+    let mut cmd = Command::new("x86_64-w64-mingw32-objdump");
+    cmd.args(["-d", "-M", "intel"]);
+    if let Some(limit) = stop_text_bytes {
+        let stop_va = crate::aot_windows::PE_EXE_IMAGE_BASE
+            .saturating_add(u64::from(crate::aot_windows::PE_TEXT_RVA))
+            .saturating_add(u64::try_from(limit).unwrap_or(0));
+        cmd.arg(format!("--stop-address={stop_va:#x}"));
+    }
+    let out = cmd
+        .arg(&pe_path)
+        .output()
+        .map_err(|e| format!("invoke x86_64-w64-mingw32-objdump for {tag}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "x86_64-w64-mingw32-objdump failed on {tag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+fn pe64_text_vsize(bytes: &[u8]) -> Result<usize, String> {
+    let rd_u32 = |off: usize| -> Option<u32> {
+        let arr: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(arr))
+    };
+    let rd_u16 = |off: usize| -> Option<u16> {
+        let arr: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(u16::from_le_bytes(arr))
+    };
+    let lfanew = rd_u32(60).ok_or("missing e_lfanew")? as usize;
+    let coff = lfanew + 4;
+    let opt_size = usize::from(rd_u16(coff + 16).ok_or("missing opt_size")?);
+    let first_sec = coff + 20 + opt_size;
+    let vsize = rd_u32(first_sec + 8).ok_or("missing .text vsize")?;
+    Ok(vsize as usize)
+}
+
+fn find_pe64_iat_call_offsets(
+    bytes: &[u8],
+    target_dll: &str,
+    target_sym: &str,
+) -> Result<Vec<usize>, String> {
+    let rd_u16 = |off: usize| -> Option<u16> {
+        let arr: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(u16::from_le_bytes(arr))
+    };
+    let rd_u32 = |off: usize| -> Option<u32> {
+        let arr: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(arr))
+    };
+    let rd_u64 = |off: usize| -> Option<u64> {
+        let arr: [u8; 8] = bytes.get(off..off + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(arr))
+    };
+
+    let lfanew = rd_u32(60).ok_or("missing e_lfanew")? as usize;
+    let coff = lfanew + 4;
+    let num_sections = usize::from(rd_u16(coff + 2).ok_or("missing num_sections")?);
+    let opt_size = usize::from(rd_u16(coff + 16).ok_or("missing opt_size")?);
+    let opt = coff + 20;
+    let imp_rva = rd_u32(opt + 112 + 8).ok_or("missing import dir rva")?;
+    let sec_table = opt + opt_size;
+
+    let mut sections: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(num_sections);
+    let mut text_sec: Option<(u32, usize, usize)> = None;
+    for i in 0..num_sections {
+        let off = sec_table + i * 40;
+        let name = bytes.get(off..off + 8).ok_or("truncated section name")?;
+        let vsize = rd_u32(off + 8).ok_or("missing vsize")?;
+        let rva = rd_u32(off + 12).ok_or("missing rva")?;
+        let raw_size = rd_u32(off + 16).ok_or("missing raw_size")?;
+        let raw_off = rd_u32(off + 20).ok_or("missing raw_off")?;
+        sections.push((rva, vsize.max(raw_size), raw_off, raw_size));
+        if name.starts_with(b".text\0") {
+            text_sec = Some((rva, raw_off as usize, vsize as usize));
+        }
+    }
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        for &(srva, span, raw_off, raw_size) in &sections {
+            if rva >= srva && rva < srva.saturating_add(span) {
+                let delta = rva - srva;
+                if delta < raw_size {
+                    return Some((raw_off + delta) as usize);
+                }
+            }
+        }
+        None
+    };
+    let read_cstr = |off: usize| -> Option<String> {
+        let tail = bytes.get(off..)?;
+        let nul = tail.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(tail.get(..nul)?)
+            .ok()
+            .map(str::to_owned)
+    };
+
+    let imp_off = rva_to_off(imp_rva).ok_or("import dir unmapped")?;
+    let mut target_iat_rva: Option<u32> = None;
+    let mut d = 0usize;
+    loop {
+        let off = imp_off + d * 20;
+        let ilt_rva = rd_u32(off).unwrap_or(0);
+        let name_rva = rd_u32(off + 12).unwrap_or(0);
+        let iat_rva = rd_u32(off + 16).unwrap_or(0);
+        if ilt_rva == 0 && name_rva == 0 {
+            break;
+        }
+        let dll = read_cstr(rva_to_off(name_rva).ok_or("dll name unmapped")?)
+            .ok_or("invalid dll name")?;
+        if dll.eq_ignore_ascii_case(target_dll) {
+            let ilt_off = rva_to_off(ilt_rva).ok_or("ilt unmapped")?;
+            let mut s = 0usize;
+            loop {
+                let v = rd_u64(ilt_off + s * 8).unwrap_or(0);
+                if v == 0 {
+                    break;
+                }
+                let hn_off = rva_to_off(u32::try_from(v).unwrap_or(0)).ok_or("hn unmapped")?;
+                let sym = read_cstr(hn_off + 2).ok_or("invalid sym")?;
+                if sym == target_sym {
+                    target_iat_rva = Some(iat_rva + u32::try_from(s * 8).unwrap_or(0));
+                    break;
+                }
+                s += 1;
+            }
+        }
+        if target_iat_rva.is_some() {
+            break;
+        }
+        d += 1;
+    }
+
+    let Some(iat_slot_rva) = target_iat_rva else {
+        return Ok(Vec::new());
+    };
+    let (text_rva, text_off, text_vsize) = text_sec.ok_or("missing .text section")?;
+    let text = bytes
+        .get(text_off..text_off + text_vsize)
+        .ok_or("truncated .text")?;
+    let mut calls = Vec::new();
+    for i in 0..text.len().saturating_sub(6) {
+        if text.get(i..i + 2) == Some(&[0xFF, 0x15]) {
+            if let Some(disp_bytes) = text.get(i + 2..i + 6) {
+                if let Ok(arr) = <[u8; 4]>::try_from(disp_bytes) {
+                    let disp = i64::from(i32::from_le_bytes(arr));
+                    let next_rva = i64::from(text_rva) + i64::try_from(i + 6).unwrap_or(0);
+                    if next_rva + disp == i64::from(iat_slot_rva) {
+                        calls.push(i);
+                    }
+                }
+            }
+        }
+    }
+    Ok(calls)
 }
 
 // =========================================================================
@@ -1299,10 +1471,18 @@ output $r
             "Windows Tier 0 openat edge parity must return 0x3FFF (16383), got {t0_openat_host_bits:#x}"
         );
     } else {
+        // On Unix, POSIX `O_RDONLY|O_APPEND` on a directory (bit 8 = 0x100) may succeed; on macOS
+        // (Darwin XNU), `O_RDONLY|O_CREAT` on an existing directory (bit 6 = 0x40) also ignores
+        // `O_CREAT` and opens the directory rather than returning `-EISDIR`.
+        let expected_unix_mask: u64 = if cfg!(target_os = "macos") {
+            0x3EBF
+        } else {
+            0x3EFF
+        };
         assert_eq!(
-            t0_openat_host_bits & 0x3EFF,
-            0x3EFF,
-            "Unix Tier 0 openat edge sanity checks (bits 0..7 & 9..13) must pass, got {t0_openat_host_bits:#x}"
+            t0_openat_host_bits & expected_unix_mask,
+            expected_unix_mask,
+            "Unix Tier 0 openat edge sanity checks (mask {expected_unix_mask:#x}) must pass, got {t0_openat_host_bits:#x}"
         );
     }
     // Execute `build_v12_tcp_reuseaddr_sibling_listener_program()` on host Tier 0 AND host AOT!
@@ -1406,6 +1586,304 @@ output $r
         linux_elf.windows(2).any(|w| w == [0x0F, 0x05]),
         "X86_64Linux ELF64 must still emit native Linux syscall"
     );
+
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies all PR #64 cross-OS CI & security findings: sqlite3_initialize imports, hardened bridge worker, SysRead/SysWrite cap-before-VFD order, and SysOpenAt GetFileAttributesExW-before-CreateFileW order"
+)]
+fn v12_windows_pr64_ci_and_security_regression_checks() -> Result<(), String> {
+    // 1. `compile_windows_x86_64_ffi_bridge_worker_pe64`:
+    //    - Imports `setsockopt` from `ws2_32.dll` (SO_EXCLUSIVEADDRUSE + SO_RCVTIMEO).
+    //    - Imports `sqlite3_initialize` from `sqlite3.dll` when `ffi_meta` references `libsqlite3.so.0`.
+    //    - Does NOT import `sqlite3.dll` when `ffi_meta` only references `libc.so.6`.
+    let sql_prog = link_sqlite_service()?;
+    let sql_ffi_meta = FfiMetadata::from_bytes(&sql_prog.ffi_meta)
+        .map_err(|e| format!("decode sqlite_service FfiMetadata: {e}"))?;
+    let sql_bridge_pe =
+        crate::aot_windows::compile_windows_x86_64_ffi_bridge_worker_pe64(&sql_ffi_meta)
+            .map_err(|e| format!("compile sqlite bridge PE: {e}"))?;
+    validate_pe64_image(&sql_bridge_pe, false, "sqlite_bridge_pe")?;
+    let sql_bridge_imps = list_pe64_imports(&sql_bridge_pe)?;
+    assert!(
+        sql_bridge_imps
+            .iter()
+            .any(|(d, s)| d.eq_ignore_ascii_case("ws2_32.dll") && s == "setsockopt"),
+        "hardened bridge worker must import ws2_32.dll!setsockopt: {sql_bridge_imps:?}"
+    );
+    assert!(
+        sql_bridge_imps
+            .iter()
+            .any(|(d, s)| d.eq_ignore_ascii_case("sqlite3.dll") && s == "sqlite3_initialize"),
+        "sqlite bridge worker must import sqlite3.dll!sqlite3_initialize: {sql_bridge_imps:?}"
+    );
+    // Verify hardened bridge machine-code invariants: SO_EXCLUSIVEADDRUSE (-5), SO_RCVTIMEO (0x1006, 2000ms),
+    // atomic slot cap (`lock xadd` + `cmp eax, 64`), and `lock dec` on both reject and thread-exit paths.
+    assert!(
+        sql_bridge_pe
+            .windows(6)
+            .any(|w| w == [0x41, 0xB8, 0xFB, 0xFF, 0xFF, 0xFF]),
+        "bridge worker must pass SO_EXCLUSIVEADDRUSE (-5) to setsockopt before bind"
+    );
+    assert!(
+        sql_bridge_pe
+            .windows(6)
+            .any(|w| w == [0x41, 0xB8, 0x06, 0x10, 0x00, 0x00])
+            && sql_bridge_pe.windows(4).any(|w| w == 2000u32.to_le_bytes()),
+        "bridge worker must set SO_RCVTIMEO = 2000ms on accepted sockets before auth"
+    );
+    assert!(
+        sql_bridge_pe
+            .windows(4)
+            .any(|w| w == [0xF0, 0x0F, 0xC1, 0x05])
+            && sql_bridge_pe.windows(3).any(|w| w == [0x83, 0xF8, 64]),
+        "bridge worker must enforce 64-connection cap via `lock xadd` + `cmp eax, 64`"
+    );
+    assert!(
+        sql_bridge_pe
+            .windows(3)
+            .filter(|w| *w == [0xF0, 0xFF, 0x0D])
+            .count()
+            >= 2,
+        "bridge worker must execute `lock dec` on both reject and worker-thread cleanup paths"
+    );
+
+    let libc_only_meta = FfiMetadata {
+        libs: vec!["libc.so.6".to_owned()],
+        imports: vec![FfiImport {
+            lib_idx: 0,
+            arity: 1,
+            params: [
+                FfiParamKind::PtrNul,
+                FfiParamKind::I64,
+                FfiParamKind::I64,
+                FfiParamKind::I64,
+                FfiParamKind::I64,
+                FfiParamKind::I64,
+            ],
+            ret: FfiRetKind::I64,
+            import_flags: 0,
+            sym: "strlen".to_owned(),
+        }],
+    };
+    let libc_bridge_pe =
+        crate::aot_windows::compile_windows_x86_64_ffi_bridge_worker_pe64(&libc_only_meta)
+            .map_err(|e| format!("compile libc-only bridge PE: {e}"))?;
+    validate_pe64_image(&libc_bridge_pe, false, "libc_bridge_pe")?;
+    let libc_bridge_imps = list_pe64_imports(&libc_bridge_pe)?;
+    assert!(
+        libc_bridge_imps
+            .iter()
+            .any(|(d, s)| d.eq_ignore_ascii_case("ws2_32.dll") && s == "setsockopt"),
+        "libc-only bridge worker must still import ws2_32.dll!setsockopt: {libc_bridge_imps:?}"
+    );
+    assert!(
+        !libc_bridge_imps
+            .iter()
+            .any(|(d, _)| d.eq_ignore_ascii_case("sqlite3.dll")),
+        "libc-only bridge worker must NOT import sqlite3.dll: {libc_bridge_imps:?}"
+    );
+
+    // 2. Standalone `.exe` (`compile_to_elf64_bytes_for_target`) and shared `.dll`
+    //    (`compile_shared_lib_elf64_for_target`) for `AotTarget::X86_64Windows`:
+    //    - Import `sqlite3_initialize` when `ffi_meta` references `libsqlite3.so.0` (including RUL50-49).
+    //    - Do NOT import `sqlite3.dll` when `ffi_meta` has no SQLite imports.
+    let rul50_49_path = repo_root().join("bench/rul50/ref/RUL50-49.rls");
+    let rul50_49_src = fs::read_to_string(&rul50_49_path)
+        .map_err(|e| format!("read {}: {e}", rul50_49_path.display()))?;
+    let rul50_49_prog =
+        assemble_rls(&rul50_49_src).map_err(|e| format!("assemble RUL50-49.rls: {e}"))?;
+    let (rul50_49_pe, _) =
+        compile_to_elf64_bytes_for_target(&rul50_49_prog, AotTarget::X86_64Windows)
+            .map_err(|e| format!("compile RUL50-49 Windows PE: {e}"))?;
+    validate_pe64_image(&rul50_49_pe, false, "rul50_49_pe")?;
+    let rul50_49_imps = list_pe64_imports(&rul50_49_pe)?;
+    assert!(
+        rul50_49_imps
+            .iter()
+            .any(|(d, s)| d.eq_ignore_ascii_case("sqlite3.dll") && s == "sqlite3_initialize"),
+        "RUL50-49 standalone PE32+ must import sqlite3.dll!sqlite3_initialize: {rul50_49_imps:?}"
+    );
+
+    let (sql_svc_pe, _) = compile_to_elf64_bytes_for_target(&sql_prog, AotTarget::X86_64Windows)
+        .map_err(|e| format!("compile sqlite_service Windows PE: {e}"))?;
+    let sql_svc_imps = list_pe64_imports(&sql_svc_pe)?;
+    assert!(
+        sql_svc_imps
+            .iter()
+            .any(|(d, s)| d.eq_ignore_ascii_case("sqlite3.dll") && s == "sqlite3_initialize"),
+        "sqlite_service standalone PE32+ must import sqlite3.dll!sqlite3_initialize: {sql_svc_imps:?}"
+    );
+
+    let non_sql_exe_prog = assemble_rls(
+        "\
+cap FFI
+ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64
+node $p = FfiCall i64x1 a=0 b=none c=none d=none
+output $p
+",
+    )
+    .map_err(|e| format!("assemble non_sql_exe_prog: {e}"))?;
+    let (non_sql_exe_pe, _) =
+        compile_to_elf64_bytes_for_target(&non_sql_exe_prog, AotTarget::X86_64Windows)
+            .map_err(|e| format!("compile non_sql_exe Windows PE: {e}"))?;
+    validate_pe64_image(&non_sql_exe_pe, false, "non_sql_exe_pe")?;
+    let non_sql_exe_imps = list_pe64_imports(&non_sql_exe_pe)?;
+    assert!(
+        !non_sql_exe_imps
+            .iter()
+            .any(|(d, _)| d.eq_ignore_ascii_case("sqlite3.dll")),
+        "non-SQLite standalone PE32+ must NOT import sqlite3.dll: {non_sql_exe_imps:?}"
+    );
+
+    let sql_dll_prog = assemble_rls(
+        "\
+cap FFI
+ffi 0 lib=\"libsqlite3.so.0\" sym=\"sqlite3_libversion_number\" params=none ret=i64
+c_export 0 func=0 sym=\"sql_ver\" params=none ret=i64
+proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned
+node $f0 = Func i64x1 a=0 b=0
+node $v = FfiCall i64x1 a=0 b=none c=none d=none
+node $e0 = End i64x1 a=$v b=1
+output $f0
+",
+    )
+    .map_err(|e| format!("assemble sql_dll_prog: {e}"))?;
+    let dll_dir = TempDirGuard::new("pr64_dll")?;
+    let sql_dll_path = dll_dir.path().join("sql_init_test.dll");
+    compile_shared_lib_elf64_for_target(&sql_dll_prog, &sql_dll_path, AotTarget::X86_64Windows)
+        .map_err(|e| format!("compile sql_init_test.dll: {e}"))?;
+    let sql_dll_bytes =
+        fs::read(&sql_dll_path).map_err(|e| format!("read sql_init_test.dll: {e}"))?;
+    validate_pe64_image(&sql_dll_bytes, true, "sql_init_test.dll")?;
+    let sql_dll_imps = list_pe64_imports(&sql_dll_bytes)?;
+    assert!(
+        sql_dll_imps
+            .iter()
+            .any(|(d, s)| d.eq_ignore_ascii_case("sqlite3.dll") && s == "sqlite3_initialize")
+            && sql_dll_imps.iter().any(|(d, s)| {
+                d.eq_ignore_ascii_case("sqlite3.dll") && s == "sqlite3_libversion_number"
+            }),
+        "SQLite PE32+ DLL must import both sqlite3_initialize and sqlite3_libversion_number: {sql_dll_imps:?}"
+    );
+
+    let non_sql_dll_prog = build_sample_rlfx_dll_program()?;
+    let non_sql_dll_path = dll_dir.path().join("non_sql_test.dll");
+    compile_shared_lib_elf64_for_target(
+        &non_sql_dll_prog,
+        &non_sql_dll_path,
+        AotTarget::X86_64Windows,
+    )
+    .map_err(|e| format!("compile non_sql_test.dll: {e}"))?;
+    let non_sql_dll_bytes =
+        fs::read(&non_sql_dll_path).map_err(|e| format!("read non_sql_test.dll: {e}"))?;
+    validate_pe64_image(&non_sql_dll_bytes, true, "non_sql_test.dll")?;
+    let non_sql_dll_imps = list_pe64_imports(&non_sql_dll_bytes)?;
+    assert!(
+        !non_sql_dll_imps
+            .iter()
+            .any(|(d, _)| d.eq_ignore_ascii_case("sqlite3.dll")),
+        "non-SQLite PE32+ DLL must NOT import sqlite3.dll: {non_sql_dll_imps:?}"
+    );
+
+    // 3. Verify `SysRead`/`SysWrite` check `(CAP_FS_READ | CAP_NET)` / `(CAP_FS_WRITE | CAP_NET)`
+    //    BEFORE VFD lookup and `SysOpenAt` calls `GetFileAttributesExW` BEFORE `CreateFileW`.
+    let openat_prog = build_v12_sys_openat_edge_parity_program()?;
+    let (openat_pe, _) = compile_to_elf64_bytes_for_target(&openat_prog, AotTarget::X86_64Windows)
+        .map_err(|e| format!("compile openat_pe: {e}"))?;
+    validate_pe64_image(&openat_pe, false, "pr64_openat_pe")?;
+
+    // Exact byte-sequence verification:
+    // - `test rbp, 0x50` (CAP_FS_READ | CAP_NET); `jz rel32`; `cmp r12, 3` (start of emit_win_vfd_lookup)
+    // - `test rbp, 0x60` (CAP_FS_WRITE | CAP_NET); `jz rel32`; `cmp r12, 3` (start of emit_win_vfd_lookup)
+    let has_read_cap_before_vfd = openat_pe.windows(17).any(|w| {
+        w.get(0..9) == Some(&[0x48, 0xF7, 0xC5, 0x50, 0x00, 0x00, 0x00, 0x0F, 0x84])
+            && w.get(13..17) == Some(&[0x49, 0x83, 0xFC, 0x03])
+    });
+    assert!(
+        has_read_cap_before_vfd,
+        "emit_stub_sys_read must test (CAP_FS_READ | CAP_NET) (0x50) immediately before VFD lookup (`cmp r12, 3`)"
+    );
+    let has_write_cap_before_vfd = openat_pe.windows(17).any(|w| {
+        w.get(0..9) == Some(&[0x48, 0xF7, 0xC5, 0x60, 0x00, 0x00, 0x00, 0x0F, 0x84])
+            && w.get(13..17) == Some(&[0x49, 0x83, 0xFC, 0x03])
+    });
+    assert!(
+        has_write_cap_before_vfd,
+        "emit_stub_sys_write must test (CAP_FS_WRITE | CAP_NET) (0x60) immediately before VFD lookup (`cmp r12, 3`)"
+    );
+
+    // IAT-resolved `.text` offset order: `GetFileAttributesExW` must be called before `CreateFileW`
+    // inside `emit_stub_sys_openat`.
+    let gfa_calls = find_pe64_iat_call_offsets(&openat_pe, "kernel32.dll", "GetFileAttributesExW")?;
+    let cf_calls = find_pe64_iat_call_offsets(&openat_pe, "kernel32.dll", "CreateFileW")?;
+    let first_gfa = gfa_calls
+        .first()
+        .copied()
+        .ok_or_else(|| "openat_pe missing GetFileAttributesExW call".to_owned())?;
+    let first_cf = cf_calls
+        .first()
+        .copied()
+        .ok_or_else(|| "openat_pe missing CreateFileW call".to_owned())?;
+    assert!(
+        first_gfa < first_cf,
+        "SysOpenAt must call GetFileAttributesExW ({first_gfa:#x}) before CreateFileW ({first_cf:#x})"
+    );
+
+    // When `x86_64-w64-mingw32-objdump -d -M intel` is available, verify clean Intel disassembly
+    // with zero `(bad)` or `syscall` instructions and confirm the expected instructions decode cleanly.
+    // Note: `compile_windows_x86_64_ffi_bridge_worker_pe64` appends a trailing `import_count * 4`
+    // PC-relative `i32` dispatch table at the tail of `.text`, so stop disassembly before that table.
+    let sql_bridge_code_end =
+        pe64_text_vsize(&sql_bridge_pe)?.saturating_sub(sql_ffi_meta.imports.len() * 4);
+    let libc_bridge_code_end =
+        pe64_text_vsize(&libc_bridge_pe)?.saturating_sub(libc_only_meta.imports.len() * 4);
+    for (tag, img, stop_limit) in [
+        ("pr64_openat_pe", openat_pe.as_slice(), None),
+        (
+            "pr64_sql_bridge_pe",
+            sql_bridge_pe.as_slice(),
+            Some(sql_bridge_code_end),
+        ),
+        (
+            "pr64_libc_bridge_pe",
+            libc_bridge_pe.as_slice(),
+            Some(libc_bridge_code_end),
+        ),
+        ("pr64_sql_dll", sql_dll_bytes.as_slice(), None),
+    ] {
+        if let Some(asm) = disassemble_pe64_with_mingw_objdump_intel(img, tag, stop_limit)? {
+            for line in asm.lines() {
+                let trimmed = line.trim();
+                assert!(
+                    !trimmed.contains("(bad)"),
+                    "{tag} mingw objdump reported undecodable instruction: {line}"
+                );
+                assert!(
+                    !trimmed.ends_with("\tsyscall")
+                        && !trimmed.contains("\tsyscall\t")
+                        && !trimmed.contains(" syscall"),
+                    "{tag} mingw objdump reported forbidden Linux syscall: {line}"
+                );
+            }
+            if tag == "pr64_openat_pe" {
+                assert!(
+                    asm.contains("rbp,0x50") && asm.contains("rbp,0x60"),
+                    "pr64_openat_pe Intel disassembly must include `test rbp,0x50` and `test rbp,0x60`"
+                );
+            }
+            if tag == "pr64_sql_bridge_pe" {
+                assert!(
+                    asm.contains("lock xadd") && asm.contains("lock dec"),
+                    "pr64_sql_bridge_pe Intel disassembly must include `lock xadd` and `lock dec`"
+                );
+            }
+        }
+    }
 
     Ok(())
 }

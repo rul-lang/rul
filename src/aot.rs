@@ -14414,7 +14414,15 @@ fn sc_emit_unit(
                     }
                     let ffi_id_u16 = u16::try_from(ffi_id_raw)
                         .map_err(|_e| AotError::UnsupportedGraph("FfiCall id exceeds u16"))?;
-                    emit_sc_ffi_call(out, ffi_id_u16, imp, &arg_homes, spill_base_slot, patches)?;
+                    emit_sc_ffi_call(
+                        out,
+                        ffi_id_u16,
+                        imp,
+                        &tables.ffi_meta,
+                        &arg_homes,
+                        spill_base_slot,
+                        patches,
+                    )?;
                     alloc.expire_at(idx, scratch);
                     if uc > 0 {
                         let ret_elem = match imp.ret {
@@ -21885,6 +21893,7 @@ fn emit_sc_ffi_call(
     out: &mut Vec<u8>,
     ffi_id: u16,
     imp: &crate::bytecode::FfiImport,
+    ffi_meta: &FfiMetadata,
     arg_homes: &[Option<ScHome>; 6],
     spill_base_slot: u32,
     patches: &mut AotPatchLists,
@@ -21911,6 +21920,12 @@ fn emit_sc_ffi_call(
 
     // 3. Populate platform C-ABI argument registers and align stack.
     if is_win64_target() {
+        if crate::aot_windows::ffi_import_targets_sqlite3_dll(ffi_meta, imp) {
+            win64_call_helper(
+                out,
+                crate::aot_windows_rt::WinHelperStubKind::EnsureSqliteInit,
+            );
+        }
         // Microsoft Win64 x64 ABI: 16-byte aligned RSP + 32-byte shadow space + stack slots [rsp+32], [rsp+40]
         // + saved orig_rsp at [rsp+48] (`sub rsp, 64`).
         emit_mov_gpr_gpr(out, REG_R11, REG_RSP);

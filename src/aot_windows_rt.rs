@@ -12,9 +12,9 @@ use crate::aot::{
     SC_VFD_BASE_OFF,
 };
 use crate::aot_windows::{
-    emit_win32_err_to_neg_errno_stub, emit_win64_iat_call, emit_win_ensure_wsa_stub,
-    emit_win_init_argv_stub, WinDataKind, WinImportKind, WIN_AF_INET, WIN_AF_INET6, WIN_CP_UTF8,
-    WIN_EPOLL_ENTRY_BYTES, WIN_EPOLL_MAX_ENTRIES, WIN_EPOLL_TABLE_BYTES,
+    emit_win32_err_to_neg_errno_stub, emit_win64_iat_call, emit_win_ensure_sqlite_init_stub,
+    emit_win_ensure_wsa_stub, emit_win_init_argv_stub, WinDataKind, WinImportKind, WIN_AF_INET,
+    WIN_AF_INET6, WIN_CP_UTF8, WIN_EPOLL_ENTRY_BYTES, WIN_EPOLL_MAX_ENTRIES, WIN_EPOLL_TABLE_BYTES,
     WIN_FILETIME_UNIX_EPOCH_TICKS, WIN_FILE_APPEND_DATA, WIN_FILE_ATTRIBUTE_DIRECTORY,
     WIN_FILE_ATTRIBUTE_NORMAL, WIN_FILE_ATTRIBUTE_REPARSE_POINT, WIN_FILE_FLAG_BACKUP_SEMANTICS,
     WIN_FILE_READ_ATTRIBUTES, WIN_FILE_SHARE_ALL, WIN_FIONBIO, WIN_GENERIC_READ, WIN_GENERIC_WRITE,
@@ -84,9 +84,10 @@ pub(crate) enum WinHelperStubKind {
     ChanWakeupEventfd = 30,
     ChanWaitOnAddress = 31,
     ChanWakeByAddressAll = 32,
+    EnsureSqliteInit = 33,
 }
 
-pub(crate) const WIN_HELPER_STUB_COUNT: usize = 33;
+pub(crate) const WIN_HELPER_STUB_COUNT: usize = 34;
 
 pub(crate) const ALL_WIN_HELPER_STUBS: [WinHelperStubKind; WIN_HELPER_STUB_COUNT] = [
     WinHelperStubKind::ExitProcess,
@@ -122,6 +123,7 @@ pub(crate) const ALL_WIN_HELPER_STUBS: [WinHelperStubKind; WIN_HELPER_STUB_COUNT
     WinHelperStubKind::ChanWakeupEventfd,
     WinHelperStubKind::ChanWaitOnAddress,
     WinHelperStubKind::ChanWakeByAddressAll,
+    WinHelperStubKind::EnsureSqliteInit,
 ];
 
 /// Patch lists accumulated while emitting Windows x64 runtime helpers.
@@ -524,6 +526,9 @@ pub(crate) fn emit_win_helper_stub(
             sink.call_iat(code, WinImportKind::WakeByAddressAll);
             code.push(0xC3);
             Ok(())
+        }
+        WinHelperStubKind::EnsureSqliteInit => {
+            emit_win_ensure_sqlite_init_stub(code, sink.iat, sink.data)
         }
     }
 }
@@ -959,54 +964,81 @@ fn emit_stub_sys_openat(
     mov_rr(code, RBP, R14);
     code.extend_from_slice(&[0x83, 0xE5, 0x03]); // and ebp, 3
 
-    // 3a. When `O_DIRECTORY` and `O_TRUNC` are both set (and `!(O_CREAT && O_EXCL)`), pre-check
-    //     `GetFileAttributesExW` before `CreateFileW` so an existing regular file is NOT truncated
-    //     before returning `-20 (-ENOTDIR)` (and a missing path returns `-2 (-ENOENT)`).
+    // 3a. Mirror Windows `Tier 0` (`src/engine.rs`): probe existing-path attributes via
+    //     `GetFileAttributesExW` before `CreateFileW` so existing directories with write flags
+    //     (including `O_WRONLY|O_CREAT|O_TRUNC|O_APPEND`) return `-EISDIR` (or `-EEXIST` when
+    //     `O_CREAT|O_EXCL`) and existing non-directories with `O_DIRECTORY` return `-ENOTDIR`
+    //     (or `-EEXIST` when `O_CREAT|O_EXCL`) without truncating or hitting Win32 error quirks.
     const WIN_OPEN_CREAT_EXCL: u32 = (SYS_O_CREAT | SYS_O_EXCL) as u32;
-    code.extend_from_slice(&[0x41, 0xF7, 0xC6]);
-    code.extend_from_slice(&(SYS_O_DIRECTORY as u32).to_le_bytes());
-    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
-    let skip_odir_pre_1 = code.len() - 4;
-    code.extend_from_slice(&[0x41, 0xF7, 0xC6]);
-    code.extend_from_slice(&(SYS_O_TRUNC as u32).to_le_bytes());
-    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
-    let skip_odir_pre_2 = code.len() - 4;
-    code.extend_from_slice(&[0x44, 0x89, 0xF0, 0x25]); // mov eax, r14d; and eax, CREAT|EXCL
-    code.extend_from_slice(&WIN_OPEN_CREAT_EXCL.to_le_bytes());
-    code.extend_from_slice(&[0x3D]); // cmp eax, CREAT|EXCL; je skip_odir_pre
-    code.extend_from_slice(&WIN_OPEN_CREAT_EXCL.to_le_bytes());
-    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
-    let skip_odir_pre_3 = code.len() - 4;
+    const WIN_OPEN_WRITE_FLAGS: u32 = (SYS_O_CREAT | SYS_O_TRUNC | SYS_O_APPEND) as u32;
     lea_r15(code, RCX, WIN_WPATH_SCRATCH_OFF);
     mov_r32_imm32(code, RDX, 0);
     lea_rsp(code, R8, 120);
     sink.call_iat_raw(code, WinImportKind::GetFileAttributesExW);
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // failed -> odir_pre_err
-    let odir_pre_err = code.len() - 4;
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // eax == 0 (missing) -> pre_attr_done
+    let pre_attr_done_1 = code.len() - 4;
+
     code.extend_from_slice(&[0xF7, 0x44, 0x24, 120]);
     code.extend_from_slice(&WIN_FILE_ATTRIBUTE_DIRECTORY.to_le_bytes());
-    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // is_dir -> continue to CreateFileW/EISDIR
-    let skip_odir_pre_4 = code.len() - 4;
-    // Existing non-directory with O_DIRECTORY | O_TRUNC: release VFD slot, return -20 (-ENOTDIR).
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // !is_dir -> pre_not_dir
+    let pre_not_dir = code.len() - 4;
+
+    // Target exists and is a directory:
+    code.extend_from_slice(&[0x44, 0x89, 0xF0, 0x25]); // mov eax, r14d; and eax, CREAT|EXCL
+    code.extend_from_slice(&WIN_OPEN_CREAT_EXCL.to_le_bytes());
+    code.extend_from_slice(&[0x3D]); // cmp eax, CREAT|EXCL; je pre_eexist
+    code.extend_from_slice(&WIN_OPEN_CREAT_EXCL.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+    let pre_eexist_1 = code.len() - 4;
+    code.extend_from_slice(&[0x85, 0xED, 0x0F, 0x85, 0, 0, 0, 0]); // ebp != 0 -> pre_eisdir
+    let pre_eisdir_1 = code.len() - 4;
+    code.extend_from_slice(&[0x41, 0xF7, 0xC6]);
+    code.extend_from_slice(&WIN_OPEN_WRITE_FLAGS.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // write flags -> pre_eisdir
+    let pre_eisdir_2 = code.len() - 4;
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // read-only open of existing dir -> pre_attr_done
+    let pre_attr_done_2 = code.len() - 4;
+
+    // Target exists and is NOT a directory:
+    let pre_not_dir_pos = code.len();
+    patch_rel32(code, pre_not_dir, pre_not_dir_pos)?;
+    code.extend_from_slice(&[0x41, 0xF7, 0xC6]);
+    code.extend_from_slice(&(SYS_O_DIRECTORY as u32).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // !O_DIRECTORY -> pre_attr_done
+    let pre_attr_done_3 = code.len() - 4;
+    code.extend_from_slice(&[0x44, 0x89, 0xF0, 0x25]); // mov eax, r14d; and eax, CREAT|EXCL
+    code.extend_from_slice(&WIN_OPEN_CREAT_EXCL.to_le_bytes());
+    code.extend_from_slice(&[0x3D]); // cmp eax, CREAT|EXCL; je pre_eexist
+    code.extend_from_slice(&WIN_OPEN_CREAT_EXCL.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+    let pre_eexist_2 = code.len() - 4;
+    // Release VFD slot and return -20 (-ENOTDIR).
     code.extend_from_slice(&[0x41, 0xC7, 0x45, 0x08, 0, 0, 0, 0]);
     mov_r64_sext32(code, RAX, -20);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
-    let odir_pre_err_pos = code.len();
-    patch_rel32(code, odir_pre_err, odir_pre_err_pos)?;
-    sink.call_iat_raw(code, WinImportKind::GetLastError);
-    code.extend_from_slice(&[0x41, 0xC7, 0x45, 0x08, 0, 0, 0, 0]); // release slot
-    sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
+
+    // Release VFD slot and return -17 (-EEXIST).
+    let pre_eexist_pos = code.len();
+    patch_rel32(code, pre_eexist_1, pre_eexist_pos)?;
+    patch_rel32(code, pre_eexist_2, pre_eexist_pos)?;
+    code.extend_from_slice(&[0x41, 0xC7, 0x45, 0x08, 0, 0, 0, 0]);
+    mov_r64_sext32(code, RAX, -17);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
-    let skip_odir_pre_pos = code.len();
-    for p in [
-        skip_odir_pre_1,
-        skip_odir_pre_2,
-        skip_odir_pre_3,
-        skip_odir_pre_4,
-    ] {
-        patch_rel32(code, p, skip_odir_pre_pos)?;
+
+    // Release VFD slot and return -21 (-EISDIR).
+    let pre_eisdir_pos = code.len();
+    patch_rel32(code, pre_eisdir_1, pre_eisdir_pos)?;
+    patch_rel32(code, pre_eisdir_2, pre_eisdir_pos)?;
+    code.extend_from_slice(&[0x41, 0xC7, 0x45, 0x08, 0, 0, 0, 0]);
+    mov_r64_sext32(code, RAX, -21);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    done_p.push(code.len() - 4);
+
+    let pre_attr_done_pos = code.len();
+    for p in [pre_attr_done_1, pre_attr_done_2, pre_attr_done_3] {
+        patch_rel32(code, p, pre_attr_done_pos)?;
     }
     // dwDesiredAccess in edx:
     // O_RDONLY(0) -> GENERIC_READ
@@ -1162,7 +1194,6 @@ fn emit_stub_sys_openat(
 
     // If is_dir && needs_write (`acc != O_RDONLY || (flags & (O_CREAT|O_TRUNC|O_APPEND)) != 0`)
     // -> CloseHandle, release slot, -21 (-EISDIR), matching Tier 0.
-    const WIN_OPEN_WRITE_FLAGS: u32 = (SYS_O_CREAT | SYS_O_TRUNC | SYS_O_APPEND) as u32;
     code.extend_from_slice(&[0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]);
     let skip_eisdir = code.len() - 4;
     code.extend_from_slice(&[0x85, 0xED, 0x0F, 0x85, 0, 0, 0, 0]);
@@ -1331,9 +1362,13 @@ fn emit_stub_sys_read(code: &mut Vec<u8>, sink: &mut WinStubPatchSink<'_>) -> Re
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     let do_readfile_from_stdin = code.len() - 4;
 
-    // vfd >= 3: lookup VFD slot -> rbx = slot_ptr, eax = tag_flags
+    // vfd >= 3: check (CAP_FS_READ | CAP_NET) BEFORE VFD lookup (matching Tier 0), then lookup VFD slot -> rbx = slot_ptr, eax = tag_flags
     let not_stdin_pos = code.len();
     patch_rel32(code, not_stdin, not_stdin_pos)?;
+    code.extend_from_slice(&[0x48, 0xF7, 0xC5]);
+    code.extend_from_slice(&((CAP_FS_READ | CAP_NET) as u32).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+    eperm_p.push(code.len() - 4);
     emit_win_vfd_lookup(code, R12, RBX, &mut ebadf_p);
     mov_rr(code, RSI, RAX); // esi = tag_flags
     code.extend_from_slice(&[0x83, 0xE0, VFD_KIND_MASK]); // eax = kind
@@ -1642,9 +1677,13 @@ fn emit_stub_sys_write(
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     let do_writefile_stdio = code.len() - 4;
 
-    // vfd >= 3: lookup VFD slot -> rbx, eax = tag_flags
+    // vfd >= 3: check (CAP_FS_WRITE | CAP_NET) BEFORE VFD lookup (matching Tier 0), then lookup VFD slot -> rbx, eax = tag_flags
     let not_stdio_pos = code.len();
     patch_rel32(code, not_stdio, not_stdio_pos)?;
+    code.extend_from_slice(&[0x48, 0xF7, 0xC5]);
+    code.extend_from_slice(&((CAP_FS_WRITE | CAP_NET) as u32).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+    eperm_p.push(code.len() - 4);
     emit_win_vfd_lookup(code, R12, RBX, &mut ebadf_p);
     mov_rr(code, RSI, RAX);
     code.extend_from_slice(&[0x83, 0xE0, VFD_KIND_MASK]);
