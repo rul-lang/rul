@@ -834,6 +834,7 @@ enum Tier0Socket {
         local_addr: SocketAddr,
         domain: i64,
         nonblocking: bool,
+        shared_reuseport: bool,
         nodelay: bool,
         listening: bool,
         pending_accepted: VecDeque<(TcpStream, SocketAddr)>,
@@ -849,6 +850,7 @@ enum Tier0Socket {
         local_addr: SocketAddr,
         domain: i64,
         nonblocking: bool,
+        shared_reuseport: bool,
         connected: bool,
     },
 }
@@ -1480,6 +1482,7 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
             probe_lock,
             listening,
             nonblocking,
+            shared_reuseport,
             pending_accepted,
             ..
         } => {
@@ -1492,7 +1495,12 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
             if !pending_accepted.is_empty() {
                 return 1; // EPOLLIN
             }
-            let res = if *nonblocking {
+            let res = if *shared_reuseport {
+                let _guard = probe_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                listener.accept()
+            } else if *nonblocking {
                 listener.accept()
             } else {
                 let _guard = probe_lock
@@ -1531,6 +1539,7 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
             socket,
             probe_lock,
             nonblocking,
+            shared_reuseport,
             ..
         } => {
             let mut ev = if want_out { 4 } else { 0 };
@@ -1538,7 +1547,12 @@ fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 
                 return ev;
             }
             let mut byte = [0u8; 1];
-            let res = if *nonblocking {
+            let res = if *shared_reuseport {
+                let _guard = probe_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                socket.peek_from(&mut byte)
+            } else if *nonblocking {
                 socket.peek_from(&mut byte)
             } else {
                 let _guard = probe_lock
@@ -2140,7 +2154,7 @@ fn eval_sys_op_tier0<'a>(
                     }
                     enum ReadTarget {
                         Tcp(Arc<TcpStream>),
-                        Udp(Arc<UdpSocket>),
+                        Udp(Arc<UdpSocket>, bool),
                         Err(i64),
                     }
                     let target = {
@@ -2151,7 +2165,15 @@ fn eval_sys_op_tier0<'a>(
                             Tier0Socket::TcpStream { stream, .. } => {
                                 ReadTarget::Tcp(Arc::clone(stream))
                             }
-                            Tier0Socket::Udp { socket, .. } => ReadTarget::Udp(Arc::clone(socket)),
+                            Tier0Socket::Udp {
+                                socket,
+                                nonblocking,
+                                shared_reuseport,
+                                ..
+                            } => ReadTarget::Udp(
+                                Arc::clone(socket),
+                                *shared_reuseport && !*nonblocking,
+                            ),
                             Tier0Socket::Unbound {
                                 is_dgram: true,
                                 nonblocking: true,
@@ -2169,11 +2191,26 @@ fn eval_sys_op_tier0<'a>(
                             }
                             Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         },
-                        ReadTarget::Udp(socket) => match socket.recv(dst) {
-                            Ok(n) => {
-                                Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)))
+                        ReadTarget::Udp(socket, emulate_blocking) => loop {
+                            match socket.recv(dst) {
+                                Ok(n) => {
+                                    break Ok(SysEvalOutcome::Value(
+                                        i64::try_from(n).unwrap_or(i64::MAX),
+                                    ));
+                                }
+                                Err(e) if emulate_blocking && e.kind() == ErrorKind::WouldBlock => {
+                                    if shared.is_terminated() {
+                                        break Ok(SysEvalOutcome::Terminated);
+                                    }
+                                    if fd_table.resolve_socket(fd).is_err() {
+                                        break Ok(SysEvalOutcome::Value(-9));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(e) => {
+                                    break Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                                }
                             }
-                            Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         },
                         ReadTarget::Err(errno) => Ok(SysEvalOutcome::Value(errno)),
                     }
@@ -2278,7 +2315,7 @@ fn eval_sys_op_tier0<'a>(
                     }
                     enum WriteTarget {
                         Tcp(Arc<TcpStream>),
-                        Udp(Arc<UdpSocket>),
+                        Udp(Arc<UdpSocket>, bool),
                         Err(i64),
                     }
                     let target = {
@@ -2291,9 +2328,14 @@ fn eval_sys_op_tier0<'a>(
                             }
                             Tier0Socket::Udp {
                                 socket,
+                                nonblocking,
+                                shared_reuseport,
                                 connected: true,
                                 ..
-                            } => WriteTarget::Udp(Arc::clone(socket)),
+                            } => WriteTarget::Udp(
+                                Arc::clone(socket),
+                                *shared_reuseport && !*nonblocking,
+                            ),
                             Tier0Socket::Udp {
                                 connected: false, ..
                             }
@@ -2310,11 +2352,26 @@ fn eval_sys_op_tier0<'a>(
                             }
                             Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         },
-                        WriteTarget::Udp(socket) => match socket.send(src) {
-                            Ok(n) => {
-                                Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)))
+                        WriteTarget::Udp(socket, emulate_blocking) => loop {
+                            match socket.send(src) {
+                                Ok(n) => {
+                                    break Ok(SysEvalOutcome::Value(
+                                        i64::try_from(n).unwrap_or(i64::MAX),
+                                    ));
+                                }
+                                Err(e) if emulate_blocking && e.kind() == ErrorKind::WouldBlock => {
+                                    if shared.is_terminated() {
+                                        break Ok(SysEvalOutcome::Terminated);
+                                    }
+                                    if fd_table.resolve_socket(fd).is_err() {
+                                        break Ok(SysEvalOutcome::Value(-9));
+                                    }
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(e) => {
+                                    break Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
+                                }
                             }
-                            Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         },
                         WriteTarget::Err(errno) => Ok(SysEvalOutcome::Value(errno)),
                     }
@@ -2630,7 +2687,7 @@ fn eval_sys_op_tier0<'a>(
                             Ok(c) => c,
                             Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         };
-                        if let Err(e) = cloned.set_nonblocking(nonblocking) {
+                        if let Err(e) = cloned.set_nonblocking(true) {
                             return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
                         }
                         let la = match cloned.local_addr() {
@@ -2647,7 +2704,7 @@ fn eval_sys_op_tier0<'a>(
                             Ok(u) => u,
                             Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         };
-                        if let Err(e) = udp.set_nonblocking(nonblocking) {
+                        if let Err(e) = udp.set_nonblocking(true) {
                             return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
                         }
                         let la = match udp.local_addr() {
@@ -2681,6 +2738,7 @@ fn eval_sys_op_tier0<'a>(
                     local_addr,
                     domain,
                     nonblocking,
+                    shared_reuseport: reuseport,
                     connected: false,
                 };
             } else {
@@ -2703,7 +2761,7 @@ fn eval_sys_op_tier0<'a>(
                             Ok(c) => c,
                             Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         };
-                        if let Err(e) = cloned.set_nonblocking(nonblocking) {
+                        if let Err(e) = cloned.set_nonblocking(true) {
                             return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
                         }
                         let la = match cloned.local_addr() {
@@ -2720,7 +2778,7 @@ fn eval_sys_op_tier0<'a>(
                             Ok(l) => l,
                             Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                         };
-                        if let Err(e) = listener.set_nonblocking(nonblocking) {
+                        if let Err(e) = listener.set_nonblocking(true) {
                             return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e)));
                         }
                         let la = match listener.local_addr() {
@@ -2754,6 +2812,7 @@ fn eval_sys_op_tier0<'a>(
                     local_addr,
                     domain,
                     nonblocking,
+                    shared_reuseport: reuseport,
                     nodelay,
                     listening: false,
                     pending_accepted: VecDeque::new(),
@@ -2805,6 +2864,7 @@ fn eval_sys_op_tier0<'a>(
                         local_addr,
                         domain: *domain,
                         nonblocking: *nonblocking,
+                        shared_reuseport: false,
                         nodelay: *nodelay,
                         listening: true,
                         pending_accepted: VecDeque::new(),
@@ -2857,7 +2917,7 @@ fn eval_sys_op_tier0<'a>(
                 };
                 enum AcceptAction {
                     Immediate(TcpStream, SocketAddr, i64, bool),
-                    Blocking(Arc<TcpListener>, i64, bool),
+                    Blocking(Arc<TcpListener>, i64, bool, bool),
                     Err(i64),
                 }
                 let action = {
@@ -2868,6 +2928,8 @@ fn eval_sys_op_tier0<'a>(
                         Tier0Socket::TcpListener {
                             listener,
                             domain,
+                            nonblocking,
+                            shared_reuseport,
                             nodelay,
                             listening: true,
                             pending_accepted,
@@ -2878,7 +2940,12 @@ fn eval_sys_op_tier0<'a>(
                             } else if let Some((st, pa)) = pending_accepted.pop_front() {
                                 AcceptAction::Immediate(st, pa, *domain, *nodelay)
                             } else {
-                                AcceptAction::Blocking(Arc::clone(listener), *domain, *nodelay)
+                                AcceptAction::Blocking(
+                                    Arc::clone(listener),
+                                    *domain,
+                                    *nodelay,
+                                    *shared_reuseport && !*nonblocking,
+                                )
                             }
                         }
                         Tier0Socket::Unbound { is_dgram: true, .. } | Tier0Socket::Udp { .. } => {
@@ -2893,9 +2960,33 @@ fn eval_sys_op_tier0<'a>(
                 };
                 match action {
                     AcceptAction::Immediate(st, pa, dom, nd) => (st, pa, dom, nd),
-                    AcceptAction::Blocking(listener, dom, nd) => match listener.accept() {
-                        Ok((st, pa)) => (st, pa, dom, nd),
-                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    AcceptAction::Blocking(listener, dom, nd, emulate_blocking) => loop {
+                        match listener.accept() {
+                            Ok((st, pa)) => break (st, pa, dom, nd),
+                            Err(e) if emulate_blocking && e.kind() == ErrorKind::WouldBlock => {
+                                if shared.is_terminated() {
+                                    return Ok(SysEvalOutcome::Terminated);
+                                }
+                                if fd_table.resolve_socket(fd).is_err() {
+                                    return Ok(SysEvalOutcome::Value(-9));
+                                }
+                                {
+                                    let mut sock = sock_arc
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if let Tier0Socket::TcpListener {
+                                        pending_accepted, ..
+                                    } = &mut *sock
+                                    {
+                                        if let Some((st, pa)) = pending_accepted.pop_front() {
+                                            break (st, pa, dom, nd);
+                                        }
+                                    }
+                                }
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                        }
                     },
                     AcceptAction::Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
                 }
@@ -3049,6 +3140,7 @@ fn eval_sys_op_tier0<'a>(
                         local_addr,
                         domain: *domain,
                         nonblocking: *nonblocking,
+                        shared_reuseport: false,
                         connected: true,
                     };
                     Ok(SysEvalOutcome::Value(0))
@@ -3201,8 +3293,8 @@ fn eval_sys_op_tier0<'a>(
                 Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
             };
             enum SendAction {
-                UdpTo(Arc<UdpSocket>, SocketAddr),
-                UdpConn(Arc<UdpSocket>),
+                UdpTo(Arc<UdpSocket>, SocketAddr, bool),
+                UdpConn(Arc<UdpSocket>, bool),
                 Tcp(Arc<TcpStream>),
                 Err(i64),
             }
@@ -3252,21 +3344,36 @@ fn eval_sys_op_tier0<'a>(
                             local_addr,
                             domain,
                             nonblocking,
+                            shared_reuseport: false,
                             connected: false,
                         };
-                        SendAction::UdpTo(udp_arc, target)
-                    }
-                    (Tier0Socket::Udp { socket, .. }, Some(target)) => {
-                        SendAction::UdpTo(Arc::clone(socket), target)
+                        SendAction::UdpTo(udp_arc, target, false)
                     }
                     (
                         Tier0Socket::Udp {
                             socket,
+                            nonblocking,
+                            shared_reuseport,
+                            ..
+                        },
+                        Some(target),
+                    ) => SendAction::UdpTo(
+                        Arc::clone(socket),
+                        target,
+                        *shared_reuseport && !*nonblocking,
+                    ),
+                    (
+                        Tier0Socket::Udp {
+                            socket,
+                            nonblocking,
+                            shared_reuseport,
                             connected: true,
                             ..
                         },
                         None,
-                    ) => SendAction::UdpConn(Arc::clone(socket)),
+                    ) => {
+                        SendAction::UdpConn(Arc::clone(socket), *shared_reuseport && !*nonblocking)
+                    }
                     (
                         Tier0Socket::Udp {
                             connected: false, ..
@@ -3283,13 +3390,39 @@ fn eval_sys_op_tier0<'a>(
                 }
             };
             match action {
-                SendAction::UdpTo(udp, target) => match udp.send_to(&payload, target) {
-                    Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
-                    Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                SendAction::UdpTo(udp, target, emulate_blocking) => loop {
+                    match udp.send_to(&payload, target) {
+                        Ok(n) => {
+                            break Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)));
+                        }
+                        Err(e) if emulate_blocking && e.kind() == ErrorKind::WouldBlock => {
+                            if shared.is_terminated() {
+                                break Ok(SysEvalOutcome::Terminated);
+                            }
+                            if fd_table.resolve_socket(fd).is_err() {
+                                break Ok(SysEvalOutcome::Value(-9));
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => break Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    }
                 },
-                SendAction::UdpConn(udp) => match udp.send(&payload) {
-                    Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
-                    Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                SendAction::UdpConn(udp, emulate_blocking) => loop {
+                    match udp.send(&payload) {
+                        Ok(n) => {
+                            break Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX)));
+                        }
+                        Err(e) if emulate_blocking && e.kind() == ErrorKind::WouldBlock => {
+                            if shared.is_terminated() {
+                                break Ok(SysEvalOutcome::Terminated);
+                            }
+                            if fd_table.resolve_socket(fd).is_err() {
+                                break Ok(SysEvalOutcome::Value(-9));
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => break Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    }
                 },
                 SendAction::Tcp(stream) => match (&*stream).write(&payload) {
                     Ok(n) => Ok(SysEvalOutcome::Value(i64::try_from(n).unwrap_or(i64::MAX))),
@@ -3355,7 +3488,7 @@ fn eval_sys_op_tier0<'a>(
                     Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
                 };
                 enum RecvAction {
-                    Udp(Arc<UdpSocket>, usize),
+                    Udp(Arc<UdpSocket>, usize, bool),
                     Tcp(Arc<TcpStream>, usize),
                     Err(i64),
                 }
@@ -3370,9 +3503,16 @@ fn eval_sys_op_tier0<'a>(
                         }
                     }
                     match &*sock {
-                        Tier0Socket::Udp { socket, .. } => {
-                            RecvAction::Udp(Arc::clone(socket), exp_len)
-                        }
+                        Tier0Socket::Udp {
+                            socket,
+                            nonblocking,
+                            shared_reuseport,
+                            ..
+                        } => RecvAction::Udp(
+                            Arc::clone(socket),
+                            exp_len,
+                            *shared_reuseport && !*nonblocking,
+                        ),
                         Tier0Socket::TcpStream { stream, .. } => {
                             RecvAction::Tcp(Arc::clone(stream), exp_len)
                         }
@@ -3387,9 +3527,20 @@ fn eval_sys_op_tier0<'a>(
                     }
                 };
                 match action {
-                    RecvAction::Udp(socket, exp_len) => match socket.recv_from(&mut recv_buf) {
-                        Ok((n, peer)) => (n, Some(peer), exp_len),
-                        Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                    RecvAction::Udp(socket, exp_len, emulate_blocking) => loop {
+                        match socket.recv_from(&mut recv_buf) {
+                            Ok((n, peer)) => break (n, Some(peer), exp_len),
+                            Err(e) if emulate_blocking && e.kind() == ErrorKind::WouldBlock => {
+                                if shared.is_terminated() {
+                                    return Ok(SysEvalOutcome::Terminated);
+                                }
+                                if fd_table.resolve_socket(fd).is_err() {
+                                    return Ok(SysEvalOutcome::Value(-9));
+                                }
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
+                        }
                     },
                     RecvAction::Tcp(stream, exp_len) => match (&*stream).read(&mut recv_buf) {
                         Ok(n) => (n, stream.peer_addr().ok(), exp_len),

@@ -101,9 +101,6 @@ pub(crate) const WIN_SO_ERROR: u32 = 0x1007;
 pub(crate) const WIN_IPPROTO_TCP: u32 = 6;
 pub(crate) const WIN_TCP_NODELAY: u32 = 0x0001;
 pub(crate) const WIN_FIONBIO: u32 = 0x8004_667E;
-pub(crate) const WIN_FROM_PROTOCOL_INFO: i32 = -1;
-pub(crate) const WIN_WSA_FLAG_OVERLAPPED: u32 = 0x01;
-pub(crate) const WIN_WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
 
 pub(crate) const WIN_POLLRDNORM: u16 = 0x0100;
 pub(crate) const WIN_POLLRDBAND: u16 = 0x0200;
@@ -116,14 +113,20 @@ pub(crate) const WIN_POLLNVAL: u16 = 0x0004;
 /// - `[+0..+8]`  `os_handle: u64` (`HANDLE` / `SOCKET` / `epoll_table_ptr`)
 /// - `[+8..+12]` `tag_flags: u32`
 /// - `[+12..+16]` `bound_af_port: u32` (`(af << 16) | port_be`)
-/// - `[+16..+24]` `aux64_a: u64` (atomic `eventfd` counter)
-/// - `[+24..+32]` `aux64_b: u64` (low `u32` spinlock for `eventfd`)
+/// - `[+16..+24]` `aux64_a: u64` (atomic `eventfd` counter OR `ReusePortGroup` pointer for `SOCKET`)
+/// - `[+24..+32]` `aux64_b: u64` (low `u32` `[+24]` spinlock for `eventfd`; high `u32` `[+28]` per-slot `WSAPoll` `poll_lock`)
 pub(crate) const WIN_VFD_SLOT_BYTES: i32 = 32;
 pub(crate) const WIN_WPATH_SCRATCH_OFF: i32 = 8192;
 pub(crate) const WIN_VFD_TABLE_OFF: i32 = 16384;
+/// Offset from `vfd_base` to the 64-entry `ReusePortGroup` table (`1024 * 32 = 32768`).
+pub(crate) const WIN_REUSEPORT_GROUPS_OFF: i32 = 32768;
+pub(crate) const WIN_REUSEPORT_MAX_GROUPS: u32 = 64;
+pub(crate) const WIN_REUSEPORT_GROUP_BYTES: i32 = 64;
 pub(crate) const WIN_META_BYTES_BASE: u32 = 4096;
 pub(crate) const WIN_META_BYTES_PATH: u32 = 16384;
-pub(crate) const WIN_META_BYTES_VFD: u32 = 49152; // 16384 + 1024 * 32
+pub(crate) const WIN_META_BYTES_VFD: u32 = 53248; // 16384 + 1024 * 32 + 64 * 64 (4 KiB aligned)
+pub(crate) const WIN_RP_GRP_LISTENING: u32 = 0x01;
+pub(crate) const WIN_RP_GRP_NONBLOCK: u32 = 0x02;
 
 pub(crate) const WIN_VFD_NONBLOCK: u32 = 0x0100;
 pub(crate) const WIN_VFD_IS_DIR: u32 = 0x0200;
@@ -168,7 +171,6 @@ pub(crate) enum WinImportKind {
     WaitForSingleObject,
     Sleep,
     GetTickCount64,
-    GetCurrentProcessId,
     // shell32.dll
     CommandLineToArgvW,
     // api-ms-win-core-synch-l1-2-0.dll
@@ -192,8 +194,6 @@ pub(crate) enum WinImportKind {
     Sendto,
     Recvfrom,
     WsaPoll,
-    WsaDuplicateSocketW,
-    WsaSocketW,
     // sqlite3.dll (only emitted when user FFI metadata imports from sqlite3.dll)
     Sqlite3Initialize,
 }
@@ -227,8 +227,7 @@ impl WinImportKind {
             | Self::CreateThread
             | Self::WaitForSingleObject
             | Self::Sleep
-            | Self::GetTickCount64
-            | Self::GetCurrentProcessId => "kernel32.dll",
+            | Self::GetTickCount64 => "kernel32.dll",
             Self::CommandLineToArgvW => "shell32.dll",
             Self::WaitOnAddress | Self::WakeByAddressAll => "api-ms-win-core-synch-l1-2-0.dll",
             Self::WsaStartup
@@ -247,9 +246,7 @@ impl WinImportKind {
             | Self::Recv
             | Self::Sendto
             | Self::Recvfrom
-            | Self::WsaPoll
-            | Self::WsaDuplicateSocketW
-            | Self::WsaSocketW => "ws2_32.dll",
+            | Self::WsaPoll => "ws2_32.dll",
             Self::Sqlite3Initialize => "sqlite3.dll",
         }
     }
@@ -283,7 +280,6 @@ impl WinImportKind {
             Self::WaitForSingleObject => "WaitForSingleObject",
             Self::Sleep => "Sleep",
             Self::GetTickCount64 => "GetTickCount64",
-            Self::GetCurrentProcessId => "GetCurrentProcessId",
             Self::CommandLineToArgvW => "CommandLineToArgvW",
             Self::WaitOnAddress => "WaitOnAddress",
             Self::WakeByAddressAll => "WakeByAddressAll",
@@ -304,8 +300,6 @@ impl WinImportKind {
             Self::Sendto => "sendto",
             Self::Recvfrom => "recvfrom",
             Self::WsaPoll => "WSAPoll",
-            Self::WsaDuplicateSocketW => "WSADuplicateSocketW",
-            Self::WsaSocketW => "WSASocketW",
             Self::Sqlite3Initialize => "sqlite3_initialize",
         }
     }
