@@ -1700,6 +1700,24 @@ output $r
             .any(|w| w == [0x0F, 0xB7, 0x54, 0x24, 74]),
         "Windows SysRead(eventfd) must inspect WSAPoll revents after wakeup to exit -EBADF on concurrent close"
     );
+    assert!(
+        wsa_pe
+            .windows(6)
+            .any(|w| w == [0x41, 0xB8, 0x05, 0x00, 0x00, 0x00]),
+        "Windows SysRead(eventfd) must bound blocking WSAPoll to 5 ms slices (`mov r8d, 5`)"
+    );
+    assert!(
+        wsa_pe
+            .windows(12)
+            .any(|w| w == [0xB8, 0x05, 0x00, 0x00, 0x00, 0x48, 0x39, 0xC2, 0x48, 0x0F, 0x47, 0xD0]),
+        "Windows SysEpollWait must bound positive timeout WSAPoll slices to min(remaining, 5 ms)"
+    );
+    assert!(
+        !wsa_pe
+            .windows(6)
+            .any(|w| w == [0x41, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF]),
+        "Windows SysEpollWait and SysRead(eventfd) must never pass INFINITE (-1) to WSAPoll"
+    );
     // Regression checks for iteration-4 convergence fixes:
     // - `emit_win_vfd_alloc` must NOT write `[r9 + 24] = 0` (`49 C7 41 18 00 00 00 00`) without holding the spinlock.
     // - `emit_stub_sys_close` must release `[rbx + 24] = 0` ONLY on `VFD_KIND_EVENTFD` (`41 83 FD 04 75 07 C7 43 18 00 00 00 00`).
@@ -2017,19 +2035,23 @@ fn v12_windows_reuseport_tcp_udp_pe64_structure_imports_and_host_parity() -> Res
     ));
     crate::aot::compile_rl_to_executable_for_target(&rp_prog, &exe, AotTarget::host())
         .map_err(|e| format!("compile reuseport TCP+UDP host exe: {e}"))?;
-    let aot = crate::aot::run_compiled_executable_with_io(&exe, &[], &[], None)
-        .map_err(|e| format!("run reuseport TCP+UDP host exe: {e}"))?;
-    assert_eq!(aot.exit_code, 0);
-    let aot_bytes: [u8; 8] = aot
-        .stdout
-        .as_slice()
-        .try_into()
-        .map_err(|_e| "expected 8-byte reuseport TCP+UDP stdout".to_owned())?;
-    assert_eq!(
-        u64::from_le_bytes(aot_bytes),
-        t0_bits,
-        "host AOT reuseport TCP+UDP handoff must equal Tier 0 (117)"
-    );
+    for round in 0..8 {
+        let aot = crate::aot::run_compiled_executable_with_io(&exe, &[], &[], None)
+            .map_err(|e| format!("run reuseport TCP+UDP host exe (round {round}): {e}"))?;
+        assert_eq!(
+            aot.exit_code, 0,
+            "host AOT reuseport TCP+UDP handoff round {round} exited non-zero"
+        );
+        let aot_bytes: [u8; 8] =
+            aot.stdout.as_slice().try_into().map_err(|_e| {
+                format!("expected 8-byte reuseport TCP+UDP stdout (round {round})")
+            })?;
+        assert_eq!(
+            u64::from_le_bytes(aot_bytes),
+            t0_bits,
+            "host AOT reuseport TCP+UDP handoff round {round} must equal Tier 0 (117)"
+        );
+    }
 
     Ok(())
 }
@@ -2586,19 +2608,23 @@ fn v12_windows_native_pe64_avx2_traps_wsapoll_and_dll_xmm_preservation() -> Resu
     let rp_exe = dir.path().join("reuseport_tcp_udp.exe");
     compile_rl_to_executable_for_target(&rp_prog, &rp_exe, AotTarget::X86_64Windows)
         .map_err(|e| format!("compile reuseport_tcp_udp.exe: {e}"))?;
-    let aot_rp = run_compiled_executable_with_io(&rp_exe, &[], &[], None)
-        .map_err(|e| format!("run reuseport_tcp_udp.exe: {e}"))?;
-    assert_eq!(aot_rp.exit_code, 0);
-    let aot_rp_bytes: [u8; 8] = aot_rp
-        .stdout
-        .as_slice()
-        .try_into()
-        .map_err(|_e| "expected 8-byte reuseport TCP+UDP stdout".to_owned())?;
-    let aot_rp_bits = u64::from_le_bytes(aot_rp_bytes);
-    assert_eq!(
-        aot_rp_bits, t0_rp_bits,
-        "Windows PE32+ reuseport TCP+UDP handoff mismatch: Tier0={t0_rp_bits} vs PE32+={aot_rp_bits}"
-    );
+    for round in 0..8 {
+        let aot_rp = run_compiled_executable_with_io(&rp_exe, &[], &[], None)
+            .map_err(|e| format!("run reuseport_tcp_udp.exe (round {round}): {e}"))?;
+        assert_eq!(
+            aot_rp.exit_code, 0,
+            "Windows PE32+ reuseport TCP+UDP handoff round {round} exited non-zero"
+        );
+        let aot_rp_bytes: [u8; 8] =
+            aot_rp.stdout.as_slice().try_into().map_err(|_e| {
+                format!("expected 8-byte reuseport TCP+UDP stdout (round {round})")
+            })?;
+        let aot_rp_bits = u64::from_le_bytes(aot_rp_bytes);
+        assert_eq!(
+            aot_rp_bits, t0_rp_bits,
+            "Windows PE32+ reuseport TCP+UDP handoff mismatch (round {round}): Tier0={t0_rp_bits} vs PE32+={aot_rp_bits}"
+        );
+    }
 
     // 4. Native C host (`LoadLibraryA`/`GetProcAddress`) exercising Win64 ABI hidden `sret`,
     //    6-arg stack params, `ucrtbase.dll!_hypot` & `_getpid`, `CallerBuf`, trap 72 recovery,

@@ -465,10 +465,11 @@ fn emit_unlock_vfd_reuseport_rcx(code: &mut Vec<u8>) {
 
 /// When `eax == WSAEWOULDBLOCK (10035)` and `(tag_reg & WIN_VFD_NONBLOCK) == 0` (a blocking VFD
 /// operating on a duplicated `SO_REUSEPORT` socket whose shared kernel `FIONBIO` became `1`),
-/// waits via `WSAPoll(poll_events, -1)` using the 16-byte `WSAPOLLFD` at `[rsp + pollfd_disp]`,
-/// fails closed to `ebadf_p` on `WSAPoll <= 0`, `WIN_POLLNVAL`, or closed VFD slot `[rbx + 8] <= 0`,
-/// and otherwise executes `emit_retry_jump`. Falls through with `eax` preserved when not
-/// `WSAEWOULDBLOCK` or when `WIN_VFD_NONBLOCK != 0`.
+/// waits via `WSAPoll(poll_events, 5)` (bounded 5 ms slice to avoid Windows AFD multi-thread
+/// `IOCTL_AFD_POLL` lost-wakeup hangs) using the 16-byte `WSAPOLLFD` at `[rsp + pollfd_disp]`,
+/// fails closed to `ebadf_p` on `WSAPoll < 0`, `(WSAPoll > 0 && WIN_POLLNVAL)`, or closed VFD slot
+/// `[rbx + 8] <= 0`, and otherwise executes `emit_retry_jump`. Falls through with `eax` preserved
+/// when not `WSAEWOULDBLOCK` or when `WIN_VFD_NONBLOCK != 0`.
 fn emit_win_blocking_wouldblock_wait<F>(
     code: &mut Vec<u8>,
     sink: &mut WinStubPatchSink<'_>,
@@ -511,18 +512,22 @@ where
     store_rsp_d(code, pollfd_disp + 12, RAX);
     lea_rsp(code, RCX, pollfd_disp);
     mov_r32_imm32(code, RDX, 1);
-    mov_r32_imm32(code, R8, (-1_i32).cast_unsigned());
+    mov_r32_imm32(code, R8, 5);
     sink.call_iat_raw(code, WinImportKind::WsaPoll);
-    // WSAPoll <= 0 -> -EBADF
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]);
+    // WSAPoll < 0 -> -EBADF; WSAPoll == 0 -> re-check VFD slot & retry; WSAPoll > 0 -> check WIN_POLLNVAL.
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]);
     ebadf_p.push(code.len() - 4);
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+    let poll_timeout_p = code.len() - 4;
     // pollfd.revents & WIN_POLLNVAL != 0 -> -EBADF
     load_rsp_w_zx(code, RDX, pollfd_disp + 10);
     code.extend_from_slice(&[0xF7, 0xC2]);
     code.extend_from_slice(&u32::from(WIN_POLLNVAL).to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);
     ebadf_p.push(code.len() - 4);
-    // Re-check VFD slot is still open ([rbx + 8] > 0) after WSAPoll wakeup.
+    let recheck_slot_pos = code.len();
+    patch_rel32(code, poll_timeout_p, recheck_slot_pos)?;
+    // Re-check VFD slot is still open ([rbx + 8] > 0) after WSAPoll wakeup or 5 ms timeout.
     code.extend_from_slice(&[0x8B, 0x43, 0x08]);
     code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]);
     ebadf_p.push(code.len() - 4);
@@ -1681,15 +1686,20 @@ fn emit_stub_sys_read(code: &mut Vec<u8>, sink: &mut WinStubPatchSink<'_>) -> Re
     done_p.push(code.len() - 4);
     let efd_block_pos = code.len();
     patch_rel32(code, efd_block, efd_block_pos)?;
-    // WSAPoll({ fd: captured_sock, events: POLLRDNORM, revents: 0 }, 1, -1); exit -EBADF on error/POLLNVAL.
+    // WSAPoll({ fd: captured_sock, events: POLLRDNORM, revents: 0 }, 1, 5);
+    // fail closed to -EBADF on WSAPoll < 0 or (WSAPoll > 0 && POLLNVAL|POLLERR|POLLHUP);
+    // on WSAPoll >= 0 (5 ms timeout or readable), jump back to efd_retry to re-check slot & counter.
     mov_r32_imm32(code, RAX, u32::from(WIN_POLLRDNORM));
     store_rsp_d(code, 72, RAX);
     lea_rsp(code, RCX, 64);
     mov_r32_imm32(code, RDX, 1);
-    mov_r32_imm32(code, R8, (-1_i32).cast_unsigned());
+    mov_r32_imm32(code, R8, 5);
     sink.call_iat_raw(code, WinImportKind::WsaPoll);
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // <= 0 -> -EBADF
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]); // < 0 -> -EBADF
     ebadf_p.push(code.len() - 4);
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // == 0 -> efd_retry
+    let efd_timeout_back = code.len() - 4;
+    patch_rel32(code, efd_timeout_back, efd_retry)?;
     code.extend_from_slice(&[0x0F, 0xB7, 0x54, 0x24, 74]); // edx = pollfd.revents
     code.extend_from_slice(&[0xF7, 0xC2]);
     code.extend_from_slice(&u32::from(WIN_POLLNVAL | WIN_POLLERR | WIN_POLLHUP).to_le_bytes());
@@ -4746,14 +4756,14 @@ fn emit_stub_sys_epoll_wait(
     //   [0..48)           shadow + scratch
     //   [48]              out_i64_ptr
     //   [56]              max_events (capped to WIN_EPOLL_MAX_ENTRIES = 512)
-    //   [64]              timeout_ms (i64, clamped to [-1, i32::MAX])
+    //   [64]              orig_timeout_ms (i64, clamped to [-1, i32::MAX])
     //   [72]              nfds (u64)
     //   [80]              emitted (u64)
-    //   [88]              deadline_ms (u64, GetTickCount64() + timeout_ms when timeout_ms > 0)
-    //   [96]              cur_timeout_ms (i64, timeout for next WSAPoll iteration)
-    //   [104]             epfd_slot_ptr (saved VFD slot pointer for empty-set re-probes)
+    //   [88]              deadline_ms (u64, GetTickCount64() + orig_timeout_ms computed once at entry when > 0)
+    //   [96]              slice_ms (u64, bounded 0..=5 ms wait slice for current iteration)
+    //   [104]             epfd_slot_ptr (saved VFD slot pointer for snap_retry re-probes)
     //   [112]             saved_table_ptr (captured initial epoll table pointer to detect ABA slot reuse)
-    //   [120]             empty_deadline_ms (lazy GetTickCount64() + timeout_ms for nfds == 0 && timeout_ms > 0)
+    //   [120]             expired (u64: 1 if non-blocking or deadline elapsed, 0 otherwise)
     //   [128..8320)       WSAPOLLFD[512] (512 * 16 = 8192B)
     //   [8320..16512)     meta[512] (512 * 16 = 8192B: [+0] events_mask: u32, [+4] vfd: i32, [+8] token: i64)
     //   [16512..24704)    alt_pollfds[512] (512 * 16 = 8192B, secondary wait set excluding masked-out WIN_POLLHUP entries)
@@ -4802,10 +4812,22 @@ fn emit_stub_sys_epoll_wait(
     ]);
     einval_p.push(code.len() - 4);
 
-    store_rsp_q(code, 104, RBX); // save epfd_slot_ptr across empty-set re-probes
+    store_rsp_q(code, 104, RBX); // save epfd_slot_ptr across snap_retry re-probes
     mov_r32_imm32(code, RAX, 0);
     store_rsp_q(code, 112, RAX); // saved_table_ptr = 0 (captured on first locked snapshot)
-    store_rsp_q(code, 120, RAX); // empty_deadline_ms = 0 (lazily initialized on timeout_ms > 0)
+    store_rsp_q(code, 88, RAX); // deadline_ms = 0
+
+    // If orig_timeout_ms > 0, compute a single monotonic deadline_ms = GetTickCount64() + orig_timeout_ms
+    // once at entry (shared across both nfds == 0 and nfds > 0).
+    load_rsp_q(code, RCX, 64); // orig_timeout_ms
+    code.extend_from_slice(&[0x48, 0x85, 0xC9, 0x0F, 0x8E, 0, 0, 0, 0]); // test rcx, rcx; jle skip_init_dl
+    let skip_init_dl = code.len() - 4;
+    sink.call_iat_raw(code, WinImportKind::GetTickCount64);
+    load_rsp_q(code, RDX, 64); // orig_timeout_ms (> 0)
+    code.extend_from_slice(&[0x48, 0x01, 0xD0]); // add rax, rdx
+    store_rsp_q(code, 88, RAX); // deadline_ms
+    let skip_init_dl_pos = code.len();
+    patch_rel32(code, skip_init_dl, skip_init_dl_pos)?;
 
     let snap_retry = code.len();
     load_rsp_q(code, RBX, 104); // reload epfd_slot_ptr
@@ -5023,99 +5045,106 @@ fn emit_stub_sys_epoll_wait(
     code.extend_from_slice(&[0xC7, 0x03, 0, 0, 0, 0]);
     emit_unlock_vfd_epoll_rax(code);
 
-    // Check nfds and emitted:
+    // Load snapshot counts: r12 = nfds, r13 = emitted.
     load_rsp_q(code, R12, 72); // nfds
     load_rsp_q(code, R13, 80); // emitted
+
+    // Determine (slice_ms -> [rsp + 96], expired -> [rsp + 120]):
+    // - If emitted > 0: slice_ms = 0, expired = 1 (nfds == 0 returns emitted immediately;
+    //   nfds > 0 performs one non-blocking 0 ms WSAPoll then returns emitted).
+    // - Else if orig_timeout_ms == 0: slice_ms = 0, expired = 1.
+    // - Else if orig_timeout_ms < 0 (infinite): slice_ms = 5, expired = 0.
+    // - Else (orig_timeout_ms > 0): now = GetTickCount64();
+    //     if now >= deadline_ms: slice_ms = 0, expired = 1 (nfds > 0 runs one final 0 ms probe);
+    //     else: slice_ms = min(deadline_ms - now, 5), expired = 0.
+    code.extend_from_slice(&[0x4D, 0x85, 0xED, 0x0F, 0x85, 0, 0, 0, 0]); // emitted != 0 -> set_exp_zero
+    let set_exp_zero_1 = code.len() - 4;
+    load_rsp_q(code, RCX, 64); // orig_timeout_ms
+    code.extend_from_slice(&[0x48, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // == 0 -> set_exp_zero
+    let set_exp_zero_2 = code.len() - 4;
+    code.extend_from_slice(&[0x0F, 0x88, 0, 0, 0, 0]); // < 0 (infinite) -> set_slice_5
+    let set_slice_5_p = code.len() - 4;
+
+    // orig_timeout_ms > 0: compare GetTickCount64() against deadline_ms ([rsp + 88]).
+    sink.call_iat_raw(code, WinImportKind::GetTickCount64);
+    load_rsp_q(code, RDX, 88); // deadline_ms
+    code.extend_from_slice(&[0x48, 0x39, 0xD0, 0x0F, 0x83, 0, 0, 0, 0]); // now >= deadline -> set_exp_zero
+    let set_exp_zero_3 = code.len() - 4;
+    code.extend_from_slice(&[0x48, 0x29, 0xC2]); // rdx = deadline_ms - now (>= 1)
+    mov_r32_imm32(code, RAX, 5);
+    code.extend_from_slice(&[0x48, 0x39, 0xC2, 0x48, 0x0F, 0x47, 0xD0]); // cmp rdx, rax; cmova rdx, rax -> min(rem, 5)
+    store_rsp_q(code, 96, RDX); // slice_ms (1..=5)
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_q(code, 120, RAX); // expired = 0
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    let slice_ready_1 = code.len() - 4;
+
+    let set_slice_5_pos = code.len();
+    patch_rel32(code, set_slice_5_p, set_slice_5_pos)?;
+    mov_r32_imm32(code, RAX, 5);
+    store_rsp_q(code, 96, RAX); // slice_ms = 5
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_q(code, 120, RAX); // expired = 0
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    let slice_ready_2 = code.len() - 4;
+
+    let set_exp_zero_pos = code.len();
+    patch_rel32(code, set_exp_zero_1, set_exp_zero_pos)?;
+    patch_rel32(code, set_exp_zero_2, set_exp_zero_pos)?;
+    patch_rel32(code, set_exp_zero_3, set_exp_zero_pos)?;
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_q(code, 96, RAX); // slice_ms = 0
+    mov_r32_imm32(code, RAX, 1);
+    store_rsp_q(code, 120, RAX); // expired = 1
+
+    let slice_ready_pos = code.len();
+    patch_rel32(code, slice_ready_1, slice_ready_pos)?;
+    patch_rel32(code, slice_ready_2, slice_ready_pos)?;
+
+    // Dispatch on nfds (`r12`):
     code.extend_from_slice(&[0x4D, 0x85, 0xE4, 0x0F, 0x85, 0, 0, 0, 0]); // nfds != 0 -> do_wsapoll
     let do_wsapoll = code.len() - 4;
 
-    // nfds == 0:
-    // - emitted > 0 -> return emitted
-    // - timeout_ms == 0 -> return 0
-    // - timeout_ms > 0 -> lazily record `empty_deadline_ms` at `[rsp + 120]`, sleep in bounded
-    //   `min(remaining, 10) ms` slices, and re-probe under lock so concurrent `SysEpollCtl(ADD)`
-    //   or `SysClose(epfd)` wakes cleanly before the full timeout expires.
-    // - timeout_ms < 0 (infinite) -> Sleep(10 ms) and re-probe under lock so a concurrent worker
-    //   `SysEpollCtl(ADD)` wakes cleanly (or `SysClose(epfd)` exits with `-EBADF`).
-    code.extend_from_slice(&[0x4D, 0x85, 0xED, 0x0F, 0x85, 0, 0, 0, 0]);
+    // nfds == 0: if expired != 0 return emitted (r13: emitted or 0); else Sleep(slice_ms) and jump to snap_retry.
+    load_rsp_q(code, RAX, 120); // expired
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // expired != 0 -> ret_emitted
     let ret_emitted_1 = code.len() - 4;
-    load_rsp_q(code, RCX, 64); // timeout_ms
-    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // == 0 -> return 0
-    let ret_emitted_2 = code.len() - 4;
-    code.extend_from_slice(&[0x0F, 0x88, 0, 0, 0, 0]); // < 0 (infinite) -> empty_inf_retry
-    let empty_inf_p = code.len() - 4;
-
-    // timeout_ms > 0: periodic re-probe bounded by `empty_deadline_ms` at `[rsp + 120]`.
-    load_rsp_q(code, RAX, 120);
-    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // jnz has_empty_dl
-    let has_empty_dl = code.len() - 4;
-    sink.call_iat_raw(code, WinImportKind::GetTickCount64);
-    load_rsp_q(code, RDX, 64);
-    code.extend_from_slice(&[0x48, 0x01, 0xD0]); // add rax, rdx
-    store_rsp_q(code, 120, RAX);
-    let has_empty_dl_pos = code.len();
-    patch_rel32(code, has_empty_dl, has_empty_dl_pos)?;
-    sink.call_iat_raw(code, WinImportKind::GetTickCount64);
-    load_rsp_q(code, RCX, 120);
-    code.extend_from_slice(&[0x48, 0x29, 0xC1]); // sub rcx, rax -> remaining_ms
-    code.extend_from_slice(&[0x0F, 0x8E, 0, 0, 0, 0]); // jle empty_timed_out
-    let empty_timed_out = code.len() - 4;
-    store_rsp_q(code, 64, RCX); // preserve remaining_ms for subsequent snap_retry / WSAPoll
-    mov_r32_imm32(code, RAX, 10);
-    code.extend_from_slice(&[0x48, 0x39, 0xC1, 0x48, 0x0F, 0x4F, 0xC8]); // min(remaining, 10)
+    load_rsp_q(code, RCX, 96); // slice_ms (1..=5)
     sink.call_iat_raw(code, WinImportKind::Sleep);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    let snap_retry_pos_back = code.len() - 4;
-    patch_rel32(code, snap_retry_pos_back, snap_retry)?;
-    let empty_timed_out_pos = code.len();
-    patch_rel32(code, empty_timed_out, empty_timed_out_pos)?;
-    mov_r32_imm32(code, RAX, 0);
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    done_p.push(code.len() - 4);
+    let snap_retry_empty_back = code.len() - 4;
+    patch_rel32(code, snap_retry_empty_back, snap_retry)?;
 
-    let empty_inf_pos = code.len();
-    patch_rel32(code, empty_inf_p, empty_inf_pos)?;
-    mov_r32_imm32(code, RCX, 10);
-    sink.call_iat_raw(code, WinImportKind::Sleep);
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    let snap_retry_back = code.len() - 4;
-    patch_rel32(code, snap_retry_back, snap_retry)?;
-
-    // nfds > 0: if emitted > 0, poll with timeout = 0 (non-blocking) else timeout_ms.
-    // When timeout_ms > 0 and emitted == 0, record `deadline_ms = GetTickCount64() + timeout_ms`
-    // so masked-out clean `WIN_POLLHUP` entries cannot trigger a premature 0 return or busy-spin.
+    // nfds > 0: call WSAPoll(pollfds, nfds, slice_ms) with bounded slice_ms <= 5 ms so concurrent
+    // multi-thread IOCTL_AFD_POLL requests, EVENTFD counter writes, SysEpollCtl updates, and
+    // SysClose(epfd) are always re-evaluated via snap_retry.
     let do_wsapoll_pos = code.len();
     patch_rel32(code, do_wsapoll, do_wsapoll_pos)?;
-    load_rsp_q(code, R8, 64); // timeout_ms
-    code.extend_from_slice(&[0x4D, 0x85, 0xED, 0x74, 0x03, 0x45, 0x31, 0xC0]); // if emitted > 0 { r8d = 0 }
-    store_rsp_q(code, 96, R8); // cur_timeout_ms
-    code.extend_from_slice(&[0x45, 0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // test r8d, r8d; jle skip_deadline
-    let skip_deadline = code.len() - 4;
-    sink.call_iat_raw(code, WinImportKind::GetTickCount64);
-    load_rsp_q(code, RDX, 96); // positive timeout_ms (u64)
-    code.extend_from_slice(&[0x48, 0x01, 0xD0]); // add rax, rdx -> deadline_ms
-    store_rsp_q(code, 88, RAX);
-    let skip_deadline_pos = code.len();
-    patch_rel32(code, skip_deadline, skip_deadline_pos)?;
-
-    let poll_loop = code.len();
-    load_rsp_q(code, R12, 72); // reload nfds
-    load_rsp_q(code, R13, 80); // reload emitted
     lea_rsp(code, RCX, POLLFDS_OFF); // &pollfds[0]
     mov_rr(code, RDX, R12); // nfds
-    load_rsp_q(code, R8, 96); // cur_timeout_ms
+    load_rsp_q(code, R8, 96); // slice_ms (0..=5)
     sink.call_iat_raw(code, WinImportKind::WsaPoll);
     code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8F, 0, 0, 0, 0]); // > 0 -> collect
     let collect_pos_p = code.len() - 4;
-    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // == 0 -> return emitted
-    let ret_emitted_3 = code.len() - 4;
-    // WSAPoll < 0: if emitted > 0 return emitted else map WSAGetLastError
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // == 0 -> wsapoll_zero
+    let wsapoll_zero_p = code.len() - 4;
+    // WSAPoll < 0: if emitted > 0 return emitted, else map WSAGetLastError -> ErrToNegErrno.
     code.extend_from_slice(&[0x4D, 0x85, 0xED, 0x0F, 0x85, 0, 0, 0, 0]);
-    let ret_emitted_4 = code.len() - 4;
+    let ret_emitted_2 = code.len() - 4;
     sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
     sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
+
+    // WSAPoll == 0: if expired != 0 return emitted (r13: emitted or 0); else re-snapshot at snap_retry.
+    let wsapoll_zero_pos = code.len();
+    patch_rel32(code, wsapoll_zero_p, wsapoll_zero_pos)?;
+    load_rsp_q(code, RAX, 120); // expired
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // expired != 0 -> ret_emitted
+    let ret_emitted_3 = code.len() - 4;
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    let snap_retry_poll_back = code.len() - 4;
+    patch_rel32(code, snap_retry_poll_back, snap_retry)?;
 
     // Collect revents from pollfds[0..nfds] into out_i64_ptr[emitted..max_events].
     let collect_pos = code.len();
@@ -5126,7 +5155,7 @@ fn emit_stub_sys_epoll_wait(
     load_rsp_q(code, RBP, 48); // out_i64_ptr
     let col_lp = code.len();
     code.extend_from_slice(&[0x4D, 0x39, 0xF5, 0x0F, 0x83, 0, 0, 0, 0]); // emitted >= max_events -> done
-    let ret_emitted_5 = code.len() - 4;
+    let ret_emitted_4 = code.len() - 4;
     code.extend_from_slice(&[0x0F, 0xB7, 0x57, 10]); // edx = pollfd.revents (u16)
     code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x84, 0, 0, 0, 0]);
     let col_next_1 = code.len() - 4;
@@ -5181,43 +5210,21 @@ fn emit_stub_sys_epoll_wait(
 
     // If any event was emitted, return immediately.
     code.extend_from_slice(&[0x4D, 0x85, 0xED, 0x0F, 0x85, 0, 0, 0, 0]); // test r13, r13; jnz ret_emitted
-    let ret_emitted_6 = code.len() - 4;
+    let ret_emitted_5 = code.len() - 4;
 
     // WSAPoll returned > 0 but emitted == 0 (all signaled descriptors had masked-out clean WIN_POLLHUP).
-    // If orig timeout_ms == 0, return 0 immediately; otherwise wait on non-suppressed descriptors
-    // (or Sleep) up to the remaining deadline so we never busy-spin or return 0 prematurely.
-    load_rsp_q(code, RCX, 64); // orig timeout_ms
-    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // == 0 -> ret_emitted (0)
-    let ret_emitted_7 = code.len() - 4;
-    code.extend_from_slice(&[0x0F, 0x88, 0, 0, 0, 0]); // < 0 (infinite) -> rem_inf
-    let rem_inf = code.len() - 4;
+    // If expired != 0, return 0 immediately; otherwise wait on non-suppressed descriptors in
+    // `alt_pollfds` (or `Sleep(slice_ms)` when `alt_nfds == 0`) for `slice_ms` (<= 5 ms) and
+    // jump back to `snap_retry`.
+    load_rsp_q(code, RAX, 120); // expired
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // expired != 0 -> ret_emitted (0)
+    let ret_emitted_6 = code.len() - 4;
 
-    // Positive timeout_ms: check GetTickCount64() against deadline_ms.
-    sink.call_iat_raw(code, WinImportKind::GetTickCount64);
-    load_rsp_q(code, RDX, 88); // deadline_ms
-    code.extend_from_slice(&[0x48, 0x39, 0xD0, 0x0F, 0x83, 0, 0, 0, 0]); // now >= deadline -> ret_emitted (0)
-    let ret_emitted_8 = code.len() - 4;
-    code.extend_from_slice(&[0x48, 0x29, 0xC2]); // rdx = deadline_ms - now (>= 1)
-    mov_r32_imm32(code, RAX, 0x7FFF_FFFF);
-    code.extend_from_slice(&[0x48, 0x39, 0xC2, 0x48, 0x0F, 0x4F, 0xD0]); // clamp rdx <= i32::MAX
-    mov_rr(code, RBX, RDX); // rbx = remaining_ms (>= 1)
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    let rem_ready_p = code.len() - 4;
-
-    let rem_inf_pos = code.len();
-    patch_rel32(code, rem_inf, rem_inf_pos)?;
-    mov_r64_sext32(code, RBX, -1); // rbx = -1 (infinite)
-
-    let rem_ready_pos = code.len();
-    patch_rel32(code, rem_ready_p, rem_ready_pos)?;
-    // Build `alt_pollfds[0..r9]` excluding entries that fired with masked-out `revents != 0`,
-    // and set `r14d = 1` if any suppressed entry requested `EPOLLOUT` (`POLLWRNORM`).
+    // Build `alt_pollfds[0..r9]` excluding entries that fired with masked-out `revents != 0`.
     lea_rsp(code, RDI, POLLFDS_OFF);
-    lea_rsp(code, RSI, META_OFF);
     lea_rsp(code, R8, ALT_POLLFDS_OFF);
-    load_rsp_q(code, RCX, 72); // nfds
+    load_rsp_q(code, RCX, 72); // nfds (> 0)
     code.extend_from_slice(&[0x45, 0x31, 0xC9]); // xor r9d, r9d (alt_nfds = 0)
-    code.extend_from_slice(&[0x45, 0x31, 0xF6]); // xor r14d, r14d (any_suppressed_wants_out = 0)
     let alt_lp = code.len();
     code.extend_from_slice(&[0x0F, 0xB7, 0x57, 10]); // edx = pollfd.revents
     code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x85, 0, 0, 0, 0]); // revents != 0 -> suppressed
@@ -5227,105 +5234,37 @@ fn emit_stub_sys_epoll_wait(
     code.extend_from_slice(&[0x0F, 0xB7, 0x47, 8, 0x41, 0x89, 0x40, 8]); // [r8+8] = events | (0 << 16)
     code.extend_from_slice(&[0x41, 0xC7, 0x40, 12, 0, 0, 0, 0]); // [r8+12] = 0
     code.extend_from_slice(&[0x49, 0x83, 0xC0, 16, 0x49, 0xFF, 0xC1]); // r8 += 16; alt_nfds++
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    let alt_next_1 = code.len() - 4;
-
-    let alt_suppressed_pos = code.len();
-    patch_rel32(code, alt_suppressed, alt_suppressed_pos)?;
-    code.extend_from_slice(&[0xF7, 0x06, SYS_EPOLLOUT as u8, 0, 0, 0]); // test dword [rsi], EPOLLOUT
-    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz alt_next
-    let alt_next_2 = code.len() - 4;
-    mov_r32_imm32(code, R14, 1); // any_suppressed_wants_out = 1
-
     let alt_next_pos = code.len();
-    patch_rel32(code, alt_next_1, alt_next_pos)?;
-    patch_rel32(code, alt_next_2, alt_next_pos)?;
-    code.extend_from_slice(&[0x48, 0x83, 0xC7, 16, 0x48, 0x83, 0xC6, 16, 0x48, 0xFF, 0xC9]); // rdi+=16; rsi+=16; rcx--
+    patch_rel32(code, alt_suppressed, alt_next_pos)?;
+    code.extend_from_slice(&[0x48, 0x83, 0xC7, 16, 0x48, 0xFF, 0xC9]); // rdi += 16; rcx--
     code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);
     let alt_back = code.len() - 4;
     patch_rel32(code, alt_back, alt_lp)?;
 
-    // Compute slice_ms in r8:
-    // - If any_suppressed_wants_out != 0: min(remaining_ms, 10) so TX-buffer drain is re-probed.
-    // - Else: full remaining_ms (clamped to 10 only if alt_nfds == 0 && remaining_ms < 0 so Sleep
-    //   does not block INFINITE and can still catch a subsequent POLLERR).
-    mov_rr(code, R8, RBX);
-    code.extend_from_slice(&[0x45, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // any_suppressed_wants_out == 0 -> check_no_out
-    let check_no_out = code.len() - 4;
-    code.extend_from_slice(&[0x45, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]); // r8d < 0 -> cap_10
-    let cap_10_1 = code.len() - 4;
-    code.extend_from_slice(&[0x49, 0x83, 0xF8, 10, 0x0F, 0x8E, 0, 0, 0, 0]); // r8 <= 10 -> slice_ready
-    let slice_ready_1 = code.len() - 4;
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    let cap_10_2 = code.len() - 4;
-
-    let check_no_out_pos = code.len();
-    patch_rel32(code, check_no_out, check_no_out_pos)?;
-    code.extend_from_slice(&[0x4D, 0x85, 0xC9, 0x0F, 0x85, 0, 0, 0, 0]); // alt_nfds != 0 -> slice_ready (keep full remaining_ms)
-    let slice_ready_2 = code.len() - 4;
-    code.extend_from_slice(&[0x45, 0x85, 0xC0, 0x0F, 0x89, 0, 0, 0, 0]); // r8d >= 0 -> slice_ready (Sleep full remaining_ms)
-    let slice_ready_3 = code.len() - 4;
-
-    let cap_10_pos = code.len();
-    patch_rel32(code, cap_10_1, cap_10_pos)?;
-    patch_rel32(code, cap_10_2, cap_10_pos)?;
-    mov_r32_imm32(code, R8, 10);
-
-    let slice_ready_pos = code.len();
-    for p in [slice_ready_1, slice_ready_2, slice_ready_3] {
-        patch_rel32(code, p, slice_ready_pos)?;
-    }
-    // Wait: if alt_nfds > 0, poll remaining non-suppressed sockets with WSAPoll(alt_pollfds, alt_nfds, slice_ms)
-    // so other sockets wake with 0 ms latency; otherwise Sleep(slice_ms).
+    // Wait for `slice_ms` (<= 5 ms): if alt_nfds > 0, poll remaining non-suppressed sockets with
+    // WSAPoll(alt_pollfds, alt_nfds, slice_ms); otherwise Sleep(slice_ms). Then jump to snap_retry.
     code.extend_from_slice(&[0x4D, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // alt_nfds == 0 -> do_sleep
     let do_sleep = code.len() - 4;
     lea_rsp(code, RCX, ALT_POLLFDS_OFF);
     mov_rr(code, RDX, R9);
-    // r8 already holds slice_ms
+    load_rsp_q(code, R8, 96); // slice_ms (1..=5)
     sink.call_iat_raw(code, WinImportKind::WsaPoll);
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x89, 0, 0, 0, 0]); // >= 0 -> wait_done
-    let wait_done_1 = code.len() - 4;
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x89, 0, 0, 0, 0]); // >= 0 -> snap_retry
+    let snap_retry_alt_1 = code.len() - 4;
+    patch_rel32(code, snap_retry_alt_1, snap_retry)?;
     mov_r32_imm32(code, RCX, 1); // safety guard if alt WSAPoll returned an immediate error
     sink.call_iat_raw(code, WinImportKind::Sleep);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    let wait_done_2 = code.len() - 4;
+    let snap_retry_alt_2 = code.len() - 4;
+    patch_rel32(code, snap_retry_alt_2, snap_retry)?;
 
     let do_sleep_pos = code.len();
     patch_rel32(code, do_sleep, do_sleep_pos)?;
-    mov_rr(code, RCX, R8);
+    load_rsp_q(code, RCX, 96); // slice_ms (1..=5)
     sink.call_iat_raw(code, WinImportKind::Sleep);
-
-    let wait_done_pos = code.len();
-    patch_rel32(code, wait_done_1, wait_done_pos)?;
-    patch_rel32(code, wait_done_2, wait_done_pos)?;
-    // Recompute cur_timeout_ms for the next full poll_loop probe (0 if deadline elapsed so one
-    // final non-blocking probe runs before returning 0).
-    load_rsp_q(code, RCX, 64); // orig timeout_ms
-    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x89, 0, 0, 0, 0]); // >= 0 -> recompute_finite
-    let recompute_finite = code.len() - 4;
-    mov_r64_sext32(code, RCX, -1);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    let store_cur_to_1 = code.len() - 4;
-
-    let recompute_finite_pos = code.len();
-    patch_rel32(code, recompute_finite, recompute_finite_pos)?;
-    sink.call_iat_raw(code, WinImportKind::GetTickCount64);
-    load_rsp_q(code, RDX, 88); // deadline_ms
-    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx (0 if expired)
-    code.extend_from_slice(&[0x48, 0x39, 0xD0, 0x0F, 0x83, 0, 0, 0, 0]); // now >= deadline -> store_cur_to
-    let store_cur_to_2 = code.len() - 4;
-    code.extend_from_slice(&[0x48, 0x29, 0xC2]); // rdx = deadline_ms - now
-    mov_r32_imm32(code, RAX, 0x7FFF_FFFF);
-    code.extend_from_slice(&[0x48, 0x39, 0xC2, 0x48, 0x0F, 0x4F, 0xD0]); // clamp <= i32::MAX
-    mov_rr(code, RCX, RDX);
-
-    let store_cur_to_pos = code.len();
-    patch_rel32(code, store_cur_to_1, store_cur_to_pos)?;
-    patch_rel32(code, store_cur_to_2, store_cur_to_pos)?;
-    store_rsp_q(code, 96, RCX);
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    let poll_loop_back = code.len() - 4;
-    patch_rel32(code, poll_loop_back, poll_loop)?;
+    let snap_retry_alt_3 = code.len() - 4;
+    patch_rel32(code, snap_retry_alt_3, snap_retry)?;
 
     let ret_emitted_pos = code.len();
     for p in [
@@ -5335,8 +5274,6 @@ fn emit_stub_sys_epoll_wait(
         ret_emitted_4,
         ret_emitted_5,
         ret_emitted_6,
-        ret_emitted_7,
-        ret_emitted_8,
     ] {
         patch_rel32(code, p, ret_emitted_pos)?;
     }
