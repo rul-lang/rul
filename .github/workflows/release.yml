@@ -49,10 +49,11 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/x86_64-unknown-linux-musl/release:$PATH"
-          rul --version | grep -Fq "1.1.0"
-          rul-bench --version | grep -Fq "1.1.0"
+          rul --version | grep -Fq "1.2.0"
+          rul-bench --version | grep -Fq "1.2.0"
+          ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
           rul new demo
           cd demo
@@ -80,8 +81,9 @@ jobs:
         run: |
           set -eu
           RUL_MCP="$PWD/target/x86_64-unknown-linux-musl/release/rul-mcp"
+          ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
           RL_OUT="$SMOKE_DIR/smoke_vec.rl"
           ELF_OUT="$SMOKE_DIR/smoke_vec.elf"
@@ -103,11 +105,13 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.1.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.2.0"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/json_tape' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/tls' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
@@ -176,10 +180,11 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/aarch64-unknown-linux-musl/release:$PATH"
-          rul --version | grep -Fq "1.1.0"
-          rul-bench --version | grep -Fq "1.1.0"
+          rul --version | grep -Fq "1.2.0"
+          rul-bench --version | grep -Fq "1.2.0"
+          ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
           rul new demo
           cd demo
@@ -207,8 +212,9 @@ jobs:
         run: |
           set -eu
           RUL_MCP="$PWD/target/aarch64-unknown-linux-musl/release/rul-mcp"
+          ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
           cd "$SMOKE_DIR"
           RL_OUT="$SMOKE_DIR/smoke_vec.rl"
           ELF_OUT="$SMOKE_DIR/smoke_vec.elf"
@@ -230,11 +236,13 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.1.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.2.0"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/json_tape' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/tls' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
@@ -268,10 +276,251 @@ jobs:
             dist/rul-linux-aarch64.tar.gz.sha256
           if-no-files-found: error
 
+  build-macos-aarch64:
+    name: Build & Smoke-Test macOS AArch64 Release Tarball
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust stable toolchain (macOS ARM64)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Build & strip release binaries (macOS AArch64)
+        run: |
+          set -eu
+          cargo build --release --bins
+          strip -x \
+            target/release/rul \
+            target/release/rul-mcp \
+            target/release/rul-bench
+
+      - name: Smoke-test release rul CLI & Mach-O dylib codesign (macOS AArch64)
+        run: |
+          set -eu
+          export PATH="$PWD/target/release:$PATH"
+          rul --version | grep -Fq "1.2.0"
+          rul-bench --version | grep -Fq "1.2.0"
+          ORIG_DIR="$PWD"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
+          cd "$SMOKE_DIR"
+          rul new demo
+          cd demo
+          rul check
+          rul build
+          rul run
+          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rls"
+          cap NONE
+          c_export 0 func=0 sym="rul_smoke_add" params=i64,i64 ret=i64
+          proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+          proof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned
+          node $f0 = Func i64x1 a=0 b=0
+          node $a = LocalGet i64x1 a=0 b=0
+          node $b = LocalGet i64x1 a=1 b=0
+          node $s = Add i64x1 a=$a b=$b
+          node $e0 = End i64x1 a=$s b=1
+          output $f0
+          EOF
+          rul check --shared "$SMOKE_DIR/smoke_shared.rls"
+          rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.dylib" "$SMOKE_DIR/smoke_shared.rls"
+          test -f "$SMOKE_DIR/libsmoke_shared.dylib" && test -f "$SMOKE_DIR/smoke_shared.h"
+          grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
+          codesign --verify --strict "$SMOKE_DIR/libsmoke_shared.dylib"
+
+      - name: Smoke-test release rul-mcp cold-start & .rl handoff (macOS AArch64)
+        run: |
+          set -eu
+          RUL_MCP="$PWD/target/release/rul-mcp"
+          ORIG_DIR="$PWD"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
+          cd "$SMOKE_DIR"
+          RL_OUT="$SMOKE_DIR/smoke_vec.rl"
+          BIN_OUT="$SMOKE_DIR/smoke_vec.bin"
+          USER_MOD='cap NONE\nimport region vec.meta 0\nimport region vec.i64_data 1\nimport func vec::new_i64 0\nimport func vec::push_i64 1\nimport func vec::get_i64 2\nexport func app::entry 3\nproof 1 rule=region_decl target=0 lo=4096 hi=4096 witness=i64:plain\nproof 2 rule=region_decl target=1 lo=0 hi=4194304 witness=i64:plain\nproof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64\nproof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64\nproof 5 rule=func_sig target=2 lo=2 hi=i64,i64 witness=i64\nproof 6 rule=func_sig target=3 lo=0 hi=0 witness=i64\nproof 7 rule=func_region_effect func=0 slot=0 pre=owned post=owned\nproof 8 rule=func_region_effect func=0 slot=1 pre=owned post=owned\nproof 9 rule=func_region_effect func=1 slot=0 pre=owned post=owned\nproof 10 rule=func_region_effect func=1 slot=1 pre=owned post=owned\nproof 11 rule=func_region_effect func=2 slot=0 pre=owned post=owned\nproof 12 rule=func_region_effect func=2 slot=1 pre=owned post=owned\nproof 13 rule=func_region_effect func=3 slot=0 pre=owned post=owned\nproof 14 rule=func_region_effect func=3 slot=1 pre=owned post=owned\nnode $f3 = Func i64x1 a=3 b=0\nnode $cap = ConstI64 i64x1 const_i64=4\nnode $vid = Call i64x1 a=0 b=$cap c=none\nnode $v = ConstI64 i64x1 const_i64=42\nnode $p = Call i64x1 a=1 b=$vid c=$v\nnode $z = ConstI64 i64x1 const_i64=0\nnode $g = Call i64x1 a=2 b=$vid c=$z\nnode $e3 = End i64x1 a=$g b=1\noutput $f3\n'
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"resources/list"}' \
+            '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"rul://spec/isa-card"}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"prompts/list"}' \
+            '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
+            '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"topic":"overview"}}}' \
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rls\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_test_differential\",\"arguments\":{\"rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_compile_standalone\",\"arguments\":{\"rl_path\":\"${RL_OUT}\",\"output_path\":\"${BIN_OUT}\"}}}" \
+            | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"
+          if grep -Fq '"isError":true' "$SMOKE_DIR/out.jsonl"; then
+            echo "ERROR: rul-mcp smoke test returned isError:true:"
+            cat "$SMOKE_DIR/out.jsonl"
+            exit 1
+          fi
+          grep -Fq '"version":"1.2.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/json_tape' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/tls' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'LINKED_OK' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'DIFFERENTIAL_EQUIVALENCE_PASS' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'AOT_ELF64_COMPILED' "$SMOKE_DIR/out.jsonl"
+          test -x "$BIN_OUT"
+
+      - name: Package rul-macos-aarch64.tar.gz and SHA-256 checksum
+        run: |
+          set -eu
+          mkdir -p dist/stage
+          cp target/release/rul \
+            target/release/rul-mcp \
+            target/release/rul-bench \
+            dist/stage/
+          chmod 0755 dist/stage/rul dist/stage/rul-mcp dist/stage/rul-bench
+          cp LICENSE-MIT LICENSE-APACHE NOTICE README.md dist/stage/
+          tar -C dist/stage -czf dist/rul-macos-aarch64.tar.gz \
+            rul rul-mcp rul-bench LICENSE-MIT LICENSE-APACHE NOTICE README.md
+          (cd dist && shasum -a 256 rul-macos-aarch64.tar.gz > rul-macos-aarch64.tar.gz.sha256)
+          cat dist/rul-macos-aarch64.tar.gz.sha256
+
+      - name: Upload macOS AArch64 release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rul-macos-aarch64
+          path: |
+            dist/rul-macos-aarch64.tar.gz
+            dist/rul-macos-aarch64.tar.gz.sha256
+          if-no-files-found: error
+
+  build-windows-x86_64:
+    name: Build & Smoke-Test Windows x86_64 Release Zip
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust stable toolchain (Windows x86_64)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Build release binaries (Windows x86_64)
+        shell: bash
+        run: |
+          set -eu
+          cargo build --release --bins
+
+      - name: Smoke-test release rul CLI & PE32+ DLL (Windows x86_64)
+        shell: bash
+        run: |
+          set -eu
+          export PATH="$PWD/target/release:$PATH"
+          rul.exe --version | grep -Fq "1.2.0"
+          rul-bench.exe --version | grep -Fq "1.2.0"
+          ORIG_DIR="$PWD"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
+          cd "$SMOKE_DIR"
+          rul.exe new demo
+          cd demo
+          rul.exe check
+          rul.exe build
+          rul.exe run
+          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rls"
+          cap NONE
+          c_export 0 func=0 sym="rul_smoke_add" params=i64,i64 ret=i64
+          proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+          proof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned
+          node $f0 = Func i64x1 a=0 b=0
+          node $a = LocalGet i64x1 a=0 b=0
+          node $b = LocalGet i64x1 a=1 b=0
+          node $s = Add i64x1 a=$a b=$b
+          node $e0 = End i64x1 a=$s b=1
+          output $f0
+          EOF
+          rul.exe check --shared "$SMOKE_DIR/smoke_shared.rls"
+          rul.exe build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/smoke_shared.dll" "$SMOKE_DIR/smoke_shared.rls"
+          test -f "$SMOKE_DIR/smoke_shared.dll" && test -f "$SMOKE_DIR/smoke_shared.h"
+          grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
+
+      - name: Smoke-test release rul-mcp cold-start & .rl handoff (Windows x86_64)
+        shell: bash
+        run: |
+          set -eu
+          RUL_MCP="$PWD/target/release/rul-mcp.exe"
+          ORIG_DIR="$PWD"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
+          cd "$SMOKE_DIR"
+          RL_OUT="$(cygpath -m "$SMOKE_DIR/smoke_vec.rl")"
+          EXE_OUT="$(cygpath -m "$SMOKE_DIR/smoke_vec.exe")"
+          USER_MOD='cap NONE\nimport region vec.meta 0\nimport region vec.i64_data 1\nimport func vec::new_i64 0\nimport func vec::push_i64 1\nimport func vec::get_i64 2\nexport func app::entry 3\nproof 1 rule=region_decl target=0 lo=4096 hi=4096 witness=i64:plain\nproof 2 rule=region_decl target=1 lo=0 hi=4194304 witness=i64:plain\nproof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64\nproof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64\nproof 5 rule=func_sig target=2 lo=2 hi=i64,i64 witness=i64\nproof 6 rule=func_sig target=3 lo=0 hi=0 witness=i64\nproof 7 rule=func_region_effect func=0 slot=0 pre=owned post=owned\nproof 8 rule=func_region_effect func=0 slot=1 pre=owned post=owned\nproof 9 rule=func_region_effect func=1 slot=0 pre=owned post=owned\nproof 10 rule=func_region_effect func=1 slot=1 pre=owned post=owned\nproof 11 rule=func_region_effect func=2 slot=0 pre=owned post=owned\nproof 12 rule=func_region_effect func=2 slot=1 pre=owned post=owned\nproof 13 rule=func_region_effect func=3 slot=0 pre=owned post=owned\nproof 14 rule=func_region_effect func=3 slot=1 pre=owned post=owned\nnode $f3 = Func i64x1 a=3 b=0\nnode $cap = ConstI64 i64x1 const_i64=4\nnode $vid = Call i64x1 a=0 b=$cap c=none\nnode $v = ConstI64 i64x1 const_i64=42\nnode $p = Call i64x1 a=1 b=$vid c=$v\nnode $z = ConstI64 i64x1 const_i64=0\nnode $g = Call i64x1 a=2 b=$vid c=$z\nnode $e3 = End i64x1 a=$g b=1\noutput $f3\n'
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"resources/list"}' \
+            '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"rul://spec/isa-card"}}' \
+            '{"jsonrpc":"2.0","id":4,"method":"prompts/list"}' \
+            '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
+            '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
+            '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"topic":"overview"}}}' \
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rls\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_test_differential\",\"arguments\":{\"rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_compile_standalone\",\"arguments\":{\"rl_path\":\"${RL_OUT}\",\"output_path\":\"${EXE_OUT}\"}}}" \
+            | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"
+          if grep -Fq '"isError":true' "$SMOKE_DIR/out.jsonl"; then
+            echo "ERROR: rul-mcp smoke test returned isError:true:"
+            cat "$SMOKE_DIR/out.jsonl"
+            exit 1
+          fi
+          grep -Fq '"version":"1.2.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/json_tape' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/tls' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'LINKED_OK' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'DIFFERENTIAL_EQUIVALENCE_PASS' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'AOT_ELF64_COMPILED' "$SMOKE_DIR/out.jsonl"
+          test -f "$SMOKE_DIR/smoke_vec.exe"
+
+      - name: Package rul-windows-x86_64.zip and SHA-256 checksum
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p dist/stage
+          cp target/release/rul.exe \
+            target/release/rul-mcp.exe \
+            target/release/rul-bench.exe \
+            dist/stage/
+          cp LICENSE-MIT LICENSE-APACHE NOTICE README.md dist/stage/
+          (cd dist/stage && 7z a -tzip ../rul-windows-x86_64.zip rul.exe rul-mcp.exe rul-bench.exe LICENSE-MIT LICENSE-APACHE NOTICE README.md)
+          (cd dist && sha256sum rul-windows-x86_64.zip > rul-windows-x86_64.zip.sha256)
+          cat dist/rul-windows-x86_64.zip.sha256
+
+      - name: Upload Windows x86_64 release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rul-windows-x86_64
+          path: |
+            dist/rul-windows-x86_64.zip
+            dist/rul-windows-x86_64.zip.sha256
+          if-no-files-found: error
+
   publish-release:
-    name: Publish GitHub Release Assets (x86_64 + AArch64)
+    name: Publish GitHub Release Assets (Linux + macOS + Windows)
     runs-on: ubuntu-latest
-    needs: [build-x86_64, build-aarch64]
+    needs: [build-x86_64, build-aarch64, build-macos-aarch64, build-windows-x86_64]
     permissions:
       contents: write
     steps:
@@ -290,6 +539,18 @@ jobs:
           name: rul-linux-aarch64
           path: dist
 
+      - name: Download macOS AArch64 release artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rul-macos-aarch64
+          path: dist
+
+      - name: Download Windows x86_64 release artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rul-windows-x86_64
+          path: dist
+
       - name: Verify SHA-256 checksums and attach assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -300,6 +561,8 @@ jobs:
             cd dist
             sha256sum -c rul-linux-x86_64.tar.gz.sha256
             sha256sum -c rul-linux-aarch64.tar.gz.sha256
+            sha256sum -c rul-macos-aarch64.tar.gz.sha256
+            sha256sum -c rul-windows-x86_64.zip.sha256
           )
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" \
@@ -307,6 +570,10 @@ jobs:
               dist/rul-linux-x86_64.tar.gz.sha256 \
               dist/rul-linux-aarch64.tar.gz \
               dist/rul-linux-aarch64.tar.gz.sha256 \
+              dist/rul-macos-aarch64.tar.gz \
+              dist/rul-macos-aarch64.tar.gz.sha256 \
+              dist/rul-windows-x86_64.zip \
+              dist/rul-windows-x86_64.zip.sha256 \
               --clobber
           else
             PRERELEASE_FLAG=""
@@ -319,6 +586,10 @@ jobs:
               dist/rul-linux-x86_64.tar.gz.sha256 \
               dist/rul-linux-aarch64.tar.gz \
               dist/rul-linux-aarch64.tar.gz.sha256 \
+              dist/rul-macos-aarch64.tar.gz \
+              dist/rul-macos-aarch64.tar.gz.sha256 \
+              dist/rul-windows-x86_64.zip \
+              dist/rul-windows-x86_64.zip.sha256 \
               --title "Rul $TAG_NAME" \
               --generate-notes \
               $PRERELEASE_FLAG

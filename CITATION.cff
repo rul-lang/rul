@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 title: "Rul (.rl): A 128-Bit Schedule- and Proof-Carrying Binary SSA-DAG Programming Language and Execution Engine for Autonomous AI Agents"
-message: "If you use Rul (.rl), its frozen v1.0 binary specification, O(N) linear verifier, Kani proofs, or dual-architecture x86_64/AArch64 ELF64 AOT compiler in your research or software, please cite it using the metadata below."
+message: "If you use Rul (.rl), its frozen v1.0/v1.1 binary specification, O(N) linear verifier, Kani proofs, or 4-target cross-OS native AOT compiler (Linux ELF64 x86_64/AArch64, macOS Mach-O 64 ARM64, Windows PE32+ x86_64) and C-ABI shared libraries (.so/.dylib/.dll) in your research or software, please cite it using the metadata below."
 type: software
 authors:
   - family-names: "Tran"
@@ -12,9 +12,9 @@ url: "https://github.com/rul-lang/rul"
 license:
   - MIT
   - Apache-2.0
-version: "1.1.0"
+version: "1.2.0"
 doi: "10.5281/zenodo.23722094"
-date-released: "2026-12-08"
+date-released: "2026-12-09"
 keywords:
   - "AI Agents"
   - "Programming Language"
@@ -25,18 +25,23 @@ keywords:
   - "SIMD Kernel Fusion"
   - "Columnar Execution Engine"
   - "AArch64"
+  - "Mach-O"
+  - "PE32+"
+  - "C-ABI Shared Libraries"
   - "Formal Verification"
 abstract: >-
   Traditional programming languages (C, Go, Rust, Python) are designed around human biological constraints:
   low-bandwidth keyboard input and visual ASCII source reading, which impose a massive serialization,
-  parsing, type-inference, and LLVM optimization tax on autonomous AI Agents. Rul (.rl) v1.0 eliminates textual
-  source code as the primary representation, replacing it with a frozen memory-mapped flat binary topological
-  SSA-DAG where every instruction is a fixed 128-bit (16-byte) NodeFrame encoding Algorithm + ScheduleHint +
-  ProofIdx + AffineToken/ReadLease across a 105-opcode ISA supporting columnar SIMD, structured control flow,
-  typestate-tracked growable regions, verified module linking, capability-gated Linux OS I/O, share-nothing
-  thread-per-core MPMC concurrency, and C ABI FFI. Because the AI Agent emits explicit schedule hints and safety
-  witnesses alongside the algorithm, the zero-dependency, zero-unsafe Rul compiler performs zero type inference
-  and zero backtracking: a Kani-verified single-pass O(N) linear verifier guarantees absence of aliasing,
-  use-after-consume, buffer overflows, and capability violations in microseconds, while dual zero-LLVM Linux
-  x86_64 (AVX2/SSE2) and AArch64 (NEON/ARM64) static and dynamic ELF64 AOT backends compile verified programs
-  directly to compact native executables.
+  parsing, type-inference, and LLVM optimization tax on autonomous AI Agents. Rul (.rl) v1.2.0 builds on the
+  frozen v1.0/v1.1 memory-mapped flat binary topological SSA-DAG representation where every instruction is a
+  fixed 128-bit (16-byte) NodeFrame encoding Algorithm + ScheduleHint + ProofIdx + AffineToken/ReadLease
+  across a 105-opcode ISA supporting columnar SIMD, structured control flow, typestate-tracked growable
+  regions, verified module linking, capability-gated OS I/O, share-nothing thread-per-core MPMC concurrency,
+  bidirectional C-ABI shared libraries (.so/.dylib/.dll), and C ABI FFI. Because the AI Agent emits explicit
+  schedule hints and safety witnesses alongside the algorithm, the zero-dependency, zero-unsafe Rul compiler
+  performs zero type inference and zero backtracking: a Kani-verified single-pass O(N) linear verifier
+  guarantees absence of aliasing, use-after-consume, buffer overflows, and capability violations in
+  microseconds, while four zero-LLVM cross-OS native AOT backends—Linux ELF64 x86_64 (AVX2/SSE2), Linux ELF64
+  AArch64 (NEON/ARM64), macOS Mach-O 64 ARM64 (kqueue + ad-hoc SHA-256 code signing), and Windows PE32+
+  x86_64 (Win64 ABI, WSAPoll, WaitOnAddress)—compile verified programs directly to compact native executables
+  and trap-isolated C-ABI shared libraries (.so/.dylib/.dll).

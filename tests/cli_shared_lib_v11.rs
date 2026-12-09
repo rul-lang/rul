@@ -439,7 +439,7 @@ fn test_mcp_v11_shared_link_and_compile_end_to_end() -> Result<(), String> {
 #[test]
 fn test_cli_v11_toolchain_version_binaries_match_crate_version() -> Result<(), String> {
     let expected = env!("CARGO_PKG_VERSION");
-    assert_eq!(expected, "1.1.0");
+    assert_eq!(expected, "1.2.0");
 
     for (label, bin) in [
         ("rul", env!("CARGO_BIN_EXE_rul")),
