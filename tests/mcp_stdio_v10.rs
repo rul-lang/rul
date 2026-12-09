@@ -256,3 +256,172 @@ output $f3
     );
     Ok(())
 }
+
+fn build_child_path_with_prefix(
+    prefix_dir: &std::path::Path,
+) -> Result<std::ffi::OsString, String> {
+    let mut paths = vec![prefix_dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(paths).map_err(|e| format!("join PATH: {e}"))
+}
+
+#[cfg(unix)]
+fn install_mock_gh(
+    bin_dir: &std::path::Path,
+    args_file: &std::path::Path,
+    stdin_file: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"list\" ]; then\n  printf '[]\\n'\n  exit 0\nfi\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"create\" ]; then\n  printf '%s\\n' \"$@\" > '{}'\n  cat > '{}'\n  printf 'https://github.com/acme/mcp-demo/issues/42\\n'\n  exit 0\nfi\nexit 2\n",
+        args_file.display(),
+        stdin_file.display()
+    );
+    let gh_path = bin_dir.join("gh");
+    fs::write(&gh_path, script).map_err(|e| format!("write mock gh: {e}"))?;
+    let mut perms = fs::metadata(&gh_path)
+        .map_err(|e| format!("stat mock gh: {e}"))?
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&gh_path, perms).map_err(|e| format!("chmod mock gh: {e}"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn install_mock_gh(
+    bin_dir: &std::path::Path,
+    args_file: &std::path::Path,
+    stdin_file: &std::path::Path,
+) -> Result<(), String> {
+    let script = format!(
+        "@echo off\r\nif \"%~1\"==\"issue\" if \"%~2\"==\"list\" goto do_list\r\nif \"%~1\"==\"issue\" if \"%~2\"==\"create\" goto do_create\r\nexit /b 2\r\n:do_list\r\necho []\r\nexit /b 0\r\n:do_create\r\necho %* > \"{}\"\r\nset \"RUL_MOCK_STDIN={}\"\r\npowershell -NoProfile -NonInteractive -Command \"$i=[Console]::OpenStandardInput();$o=[IO.File]::Create($env:RUL_MOCK_STDIN);$i.CopyTo($o);$o.Dispose()\"\r\necho https://github.com/acme/mcp-demo/issues/42\r\nexit /b 0\r\n",
+        args_file.display(),
+        stdin_file.display()
+    );
+    let gh_path = bin_dir.join("gh.cmd");
+    fs::write(&gh_path, script).map_err(|e| format!("write mock gh.cmd: {e}"))?;
+    Ok(())
+}
+
+fn extract_confirm_token_from_resp(resp: &str) -> Result<String, String> {
+    let marker = "rul-confirm-";
+    let start = resp
+        .find(marker)
+        .ok_or_else(|| format!("missing confirm_token in response: {resp}"))?;
+    let tail = resp
+        .get(start..start + marker.len() + 16)
+        .ok_or_else(|| format!("truncated confirm_token in response: {resp}"))?;
+    Ok(tail.to_owned())
+}
+
+#[test]
+fn test_rul_mcp_stdio_report_issue_preview_and_submit() -> Result<(), String> {
+    let bin = env!("CARGO_BIN_EXE_rul-mcp");
+    let work = empty_work_dir();
+    let mock_bin_dir = work.join("mock_bin");
+    fs::create_dir_all(&mock_bin_dir).map_err(|e| format!("create mock bin dir: {e}"))?;
+
+    let args_file = work.join("gh_create_args.txt");
+    let stdin_file = work.join("gh_create_stdin.txt");
+    install_mock_gh(&mock_bin_dir, &args_file, &stdin_file)?;
+    let child_path = build_child_path_with_prefix(&mock_bin_dir)?;
+
+    let mut child = Command::new(bin)
+        .current_dir(&work)
+        .env("PATH", child_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn rul-mcp: {e}"))?;
+
+    let mut child_in = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to open rul-mcp stdin".to_owned())?;
+    let child_out = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to open rul-mcp stdout".to_owned())?;
+    let mut reader = BufReader::new(child_out);
+
+    // 1. `initialize` mentions confirmation-gated `rul_report_issue`.
+    let init_resp = send_and_recv(
+        &mut child_in,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+    )?;
+    assert!(init_resp.contains("rul_report_issue"));
+    assert!(init_resp.contains("confirm_token"));
+
+    // 2. `tools/list` advertises `rul_report_issue` without exposing `gh_bin` or `git_bin`.
+    let list_resp = send_and_recv(
+        &mut child_in,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    )?;
+    assert!(list_resp.contains(r#""name":"rul_report_issue""#));
+    assert!(!list_resp.contains(r#""gh_bin""#));
+    assert!(!list_resp.contains(r#""git_bin""#));
+
+    // 3. `rul_report_issue` preview (default when `action` is omitted): redacts secrets, never calls `gh issue create`.
+    let preview_resp = send_and_recv(
+        &mut child_in,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rul_report_issue","arguments":{"target":"current_project","repo":"acme/mcp-demo","category":"project_runtime_error","title":"Crash on /home/alice/app","summary":"Leaked ghp_McpSecret123 in runtime"}}}"#,
+    )?;
+    assert!(
+        preview_resp.contains(r#""isError":false"#),
+        "preview_resp={preview_resp}"
+    );
+    assert!(preview_resp.contains("PREVIEW_READY"));
+    assert!(preview_resp.contains("rul-fp:"));
+    assert!(preview_resp.contains("<HOME>/app"));
+    assert!(!preview_resp.contains("ghp_McpSecret123"));
+    assert!(
+        !args_file.exists(),
+        "preview must never invoke gh issue create"
+    );
+
+    let confirm_token = extract_confirm_token_from_resp(&preview_resp)?;
+
+    // 4. `rul_report_issue` submit without `user_confirmed: true` fails closed.
+    let unconfirmed_req = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"rul_report_issue","arguments":{{"action":"submit","target":"current_project","repo":"acme/mcp-demo","category":"project_runtime_error","title":"Crash on /home/alice/app","summary":"Leaked ghp_McpSecret123 in runtime","confirm_token":"{confirm_token}","user_confirmed":false}}}}}}"#
+    );
+    let unconfirmed_resp = send_and_recv(&mut child_in, &mut reader, &unconfirmed_req)?;
+    assert!(unconfirmed_resp.contains(r#""isError":true"#));
+    assert!(unconfirmed_resp.contains("CONFIRMATION_REQUIRED"));
+    assert!(!args_file.exists());
+
+    // 5. `rul_report_issue` submit with `user_confirmed: true` and exact `confirm_token` creates issue via piped stdin.
+    let submit_req = format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"rul_report_issue","arguments":{{"action":"submit","target":"current_project","repo":"acme/mcp-demo","category":"project_runtime_error","title":"Crash on /home/alice/app","summary":"Leaked ghp_McpSecret123 in runtime","confirm_token":"{confirm_token}","user_confirmed":true}}}}}}"#
+    );
+    let submit_resp = send_and_recv(&mut child_in, &mut reader, &submit_req)?;
+    assert!(
+        submit_resp.contains(r#""isError":false"#),
+        "submit_resp={submit_resp}"
+    );
+    assert!(submit_resp.contains("ISSUE_CREATED"));
+    assert!(submit_resp.contains("https://github.com/acme/mcp-demo/issues/42"));
+
+    let captured_args = fs::read_to_string(&args_file).map_err(|e| format!("read args: {e}"))?;
+    assert!(captured_args.contains("--repo=acme/mcp-demo"));
+    assert!(captured_args.contains("--body-file=-"));
+    let captured_stdin = fs::read_to_string(&stdin_file).map_err(|e| format!("read stdin: {e}"))?;
+    assert!(captured_stdin.contains("rul-fp:"));
+    assert!(captured_stdin.contains("[REDACTED_SECRET]"));
+    assert!(!captured_stdin.contains("ghp_McpSecret123"));
+
+    drop(child_in);
+    let status = child.wait().map_err(|e| format!("wait rul-mcp: {e}"))?;
+    let _ = fs::remove_dir_all(&work);
+    assert!(
+        status.success(),
+        "rul-mcp exited with non-zero status: {status}"
+    );
+    Ok(())
+}

@@ -7,7 +7,7 @@
 //! `RUL-E001..RUL-E093` structured repair diagnostics.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -31,6 +31,10 @@ use crate::engine::{
     autotune_schedule, execute_tier0_interpreter, execute_tier0_with_io, execute_tier1_stencil,
     execute_tier2_with_zonemap, format_trace_table, trace_program, ArenaZoneMap, RuntimeValue,
     Tier0IoEnv,
+};
+use crate::issue_report::{
+    execute_issue_report, IssueAction, IssueCategory, IssueReportEnv, IssueReportError,
+    IssueReportRequest, IssueTarget,
 };
 use crate::linker::{link_modules, link_shared_modules, LinkError, LinkOptions, LinkReport};
 use crate::mcp_catalog::{
@@ -389,6 +393,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             tool_trace(program, sample_size)
         }
         "rul_cas_intrinsics" => Ok(tool_cas_intrinsics()),
+        "rul_report_issue" => tool_report_issue(args_slice),
         _ => Err(format!("Unknown Rul MCP tool: {tool_name}")),
     }
 }
@@ -1726,6 +1731,74 @@ fn tool_cas_intrinsics() -> String {
     out
 }
 
+fn tool_report_issue(args_slice: &str) -> Result<String, String> {
+    let action_raw = extract_json_string_field(args_slice, "action");
+    let action = IssueAction::parse(action_raw.as_deref())
+        .map_err(|e| IssueReportError::simple("INVALID_REQUEST", e).to_json())?;
+
+    let target_raw = extract_json_string_field(args_slice, "target");
+    let target = IssueTarget::parse(target_raw.as_deref())
+        .map_err(|e| IssueReportError::simple("INVALID_REQUEST", e).to_json())?;
+
+    let category_raw = extract_json_string_field(args_slice, "category").ok_or_else(|| {
+        IssueReportError::simple(
+            "INVALID_REQUEST",
+            "Missing required string argument 'category'",
+        )
+        .to_json()
+    })?;
+    let category = IssueCategory::parse(&category_raw)
+        .map_err(|e| IssueReportError::simple("INVALID_REQUEST", e).to_json())?;
+
+    let title = extract_json_string_field(args_slice, "title").ok_or_else(|| {
+        IssueReportError::simple(
+            "INVALID_REQUEST",
+            "Missing required string argument 'title'",
+        )
+        .to_json()
+    })?;
+    let summary = extract_json_string_field(args_slice, "summary").ok_or_else(|| {
+        IssueReportError::simple(
+            "INVALID_REQUEST",
+            "Missing required string argument 'summary'",
+        )
+        .to_json()
+    })?;
+
+    let user_confirmed = extract_json_bool_field(args_slice, "user_confirmed")
+        .map_err(|e| IssueReportError::simple("INVALID_REQUEST", e).to_json())?
+        .unwrap_or(false);
+    let allow_duplicate = extract_json_bool_field(args_slice, "allow_duplicate")
+        .map_err(|e| IssueReportError::simple("INVALID_REQUEST", e).to_json())?
+        .unwrap_or(false);
+
+    let project_dir = extract_json_string_field(args_slice, "project_dir")
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let env = IssueReportEnv::for_project_dir(project_dir);
+
+    let request = IssueReportRequest {
+        action,
+        target,
+        repo: extract_json_string_field(args_slice, "repo"),
+        category,
+        title,
+        summary,
+        expected: extract_json_string_field(args_slice, "expected"),
+        actual: extract_json_string_field(args_slice, "actual"),
+        diagnostic_or_log: extract_json_string_field(args_slice, "diagnostic_or_log"),
+        rls_source: extract_json_string_field(args_slice, "rls_source"),
+        rl_path: extract_json_string_field(args_slice, "rl_path"),
+        rl_hex: extract_json_string_field(args_slice, "rl_hex"),
+        confirm_token: extract_json_string_field(args_slice, "confirm_token"),
+        user_confirmed,
+        allow_duplicate,
+    };
+
+    execute_issue_report(&request, &env)
+        .map(|outcome| outcome.to_json())
+        .map_err(|err| err.to_json())
+}
+
 fn tools_list_json() -> &'static str {
     concat!(
         r#"{"tools":["#,
@@ -1738,7 +1811,8 @@ fn tools_list_json() -> &'static str {
         r#"{"name":"rul_autotune_schedule","description":"Sweep ScheduleHint policies (AutoL1Tile, SimdStream, MultiCore) on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), pick the highest hardware reward score, and return the tuned .rls program. Accepts exactly one of rls_source, rl_path, or rl_hex (<= 512 KiB).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for autotuning"}}}},"#,
         r#"{"name":"rul_compile_standalone","description":"Compile a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) directly into a zero-runtime standalone native executable (Linux ELF64, Apple Silicon Mach-O 64, or Windows x64 PE32+ .exe) or position-independent C-ABI shared library (.so / .dylib / .dll with optional C header when shared: true) for x86_64, aarch64, aarch64-macos, or x86_64-windows in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"output_path":{"type":"string","description":"Output filesystem path for the standalone binary or shared library (.so / .dylib / .dll)"},"shared":{"type":"boolean","description":"When true, emits a position-independent shared library (.so / .dylib / .dll) exporting Section 5d RLFX v1 symbols"},"header_path":{"type":"string","description":"Optional output path for the generated C99/C++ header (.h); requires shared: true"},"target":{"type":"string","enum":["host","x86_64","aarch64","aarch64-macos","x86_64-windows"],"description":"Optional target architecture/OS ('host' | 'x86_64' | 'amd64' | 'aarch64' | 'arm64' | 'aarch64-macos' | 'arm64-macos' | 'aarch64-apple-darwin' | 'macos-arm64' | 'x86_64-windows' | 'win64' | 'windows-x86_64' | 'x86_64-pc-windows-msvc' | 'x86_64-pc-windows-gnu'; defaults to host OS/CPU)"}}}},"#,
         r#"{"name":"rul_trace","description":"Execute a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) in White-Box Trace mode on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), returning deterministic per-node statistics (min, max, sum/trues, NaN/Inf count, sample values) for every SSA node.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for sample arenas"}}}},"#,
-        r#"{"name":"rul_cas_intrinsics","description":"List content-addressed 64-bit verified intrinsics (I64 Sort, HashJoin, GroupBy, U8 SIMD Scan) in rul-cas.","inputSchema":{"type":"object","properties":{}}}"#,
+        r#"{"name":"rul_cas_intrinsics","description":"List content-addressed 64-bit verified intrinsics (I64 Sort, HashJoin, GroupBy, U8 SIMD Scan) in rul-cas.","inputSchema":{"type":"object","properties":{}}},"#,
+        r#"{"name":"rul_report_issue","description":"Confirmation-gated dual-target GitHub issue reporter routing Rul toolchain/stdlib bugs to 'rul-lang/rul' and application bugs to 'current_project'. Defaults to action='preview' (redacts secrets and home paths, computes deterministic rul-fp:<16-hex> fingerprint, checks duplicates via gh issue list, and returns a payload-bound confirm_token without writing to GitHub); action='submit' fails closed unless user_confirmed=true and confirm_token matches exactly.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["preview","submit"],"description":"Workflow step: 'preview' (default; never writes to GitHub) or 'submit' (requires user_confirmed=true and matching confirm_token from preview)"},"target":{"type":"string","enum":["auto","rul_upstream","current_project"],"description":"Issue destination: 'auto' (default; routes toolchain categories to rul-lang/rul and project categories to current_project), 'rul_upstream', or 'current_project'"},"repo":{"type":"string","description":"Optional explicit GitHub 'owner/name' repository override when targeting current_project"},"project_dir":{"type":"string","description":"Optional path to the active git checkout used to resolve the origin remote for current_project (defaults to '.')"},"category":{"type":"string","enum":["differential_mismatch","aot_codegen_error","linker_internal_error","roundtrip_mismatch","stdlib_bug","project_runtime_error","project_test_failure","project_logic_bug"],"description":"Issue category controlling auto-routing and upstream unverified-program triage"},"title":{"type":"string","description":"Concise issue title (<= 200 characters)"},"summary":{"type":"string","description":"Problem description and context (<= 8192 bytes)"},"expected":{"type":"string","description":"Optional expected behavior (<= 8192 bytes)"},"actual":{"type":"string","description":"Optional observed behavior (<= 8192 bytes)"},"diagnostic_or_log":{"type":"string","description":"Optional diagnostic, stdout/stderr, or log excerpt (<= 8192 bytes)"},"rls_source":{"type":"string","description":"Optional flat symbolic .rls reproducer (<= 32768 bytes; mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Optional filesystem path to a .rl binary reproducer (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Optional even-length hexadecimal .rl binary reproducer (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"confirm_token":{"type":"string","description":"Payload-bound confirmation token returned by action='preview' (required when action='submit')"},"user_confirmed":{"type":"boolean","description":"Must be true when action='submit' after the user explicitly reviewed and approved the preview"},"allow_duplicate":{"type":"boolean","description":"Optional override allowing action='submit' when an issue with the same fingerprint already exists (default false)"}},"required":["category","title","summary"]}}"#,
         r#"]}"#
     )
 }

@@ -10,6 +10,7 @@
 //! - `rul trace [path]`   : Run white-box node-by-node execution trace (`min`, `max`, `sum`, `NaN/Inf`, samples)
 //! - `rul inspect <path>` : Disassemble a `.rl` or `.rls` program into a 128-bit `NodeFrame` table
 //! - `rul decompile <rl>` : Decompile a `.rl` binary into lossless flat symbolic `.rls` text
+//! - `rul report-issue`   : Draft, sanitize, deduplicate, and confirmation-gate GitHub issue reports
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
@@ -47,6 +48,10 @@ use rul::engine::{
     autotune_schedule, execute_tier0_interpreter, execute_tier0_interpreter_with_input,
     execute_tier0_with_io, execute_tier2_fused, format_trace_table, scalars_equivalent_f64,
     trace_program, RuntimeValue, Tier0IoEnv,
+};
+use rul::issue_report::{
+    execute_issue_report, IssueAction, IssueCategory, IssueReportEnv, IssueReportError,
+    IssueReportOutcome, IssueReportRequest, IssueTarget, MAX_ISSUE_RLS_SOURCE_BYTES,
 };
 use rul::linker::{link_modules, link_shared_modules, LinkError, LinkOptions, LinkReport};
 use rul::suite10::{load_rl_file, save_rl_file, SuiteError, MAX_RL_FILE_BYTES};
@@ -97,6 +102,7 @@ COMMANDS:
     trace [file]        Execute in white-box trace mode (inspect per-node min/max/sum/NaN/samples)
     inspect <file>      Disassemble a .rl or .rls file into a 128-bit NodeFrame table
     decompile <file.rl> Decompile a binary .rl graph into lossless .rls symbolic text
+    report-issue [OPTS] Draft, deduplicate, sanitize, and confirmation-gate GitHub issue reports (preview by default; requires --submit --confirm-token <tok> --yes to create)
     version             Print the Rul toolchain version"
     );
 }
@@ -1578,6 +1584,311 @@ fn cmd_trace(arg: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+fn print_report_issue_help() {
+    println!(
+        "\
+USAGE:
+    rul report-issue --category <cat> --title <text> --summary <text> [OPTIONS]
+
+OPTIONS:
+    --target <auto|rul|project>  Destination repository routing (default: auto)
+    --repo <owner/repo>          Explicit GitHub repository override for project target
+    --project-dir <dir>          Git checkout directory for resolving origin (default: .)
+    --category <cat>             differential_mismatch | aot_codegen_error | linker_internal_error |
+                                 roundtrip_mismatch | stdlib_bug | project_runtime_error |
+                                 project_test_failure | project_logic_bug
+    --title <text>               Concise issue title (<= 200 chars)
+    --summary <text>             Problem summary (<= 8192 bytes)
+    --expected <text>            Optional expected behavior (<= 8192 bytes)
+    --actual <text>              Optional observed behavior (<= 8192 bytes)
+    --log <text>                 Optional diagnostic or log excerpt (<= 8192 bytes)
+    --file <path.rls|path.rl>    Optional .rls or .rl reproducer file
+    --submit                     Submit to GitHub (defaults to safe preview when omitted)
+    --confirm-token <token>      Exact confirm_token from preview (required with --submit)
+    --yes                        Confirm explicit user approval (required with --submit)
+    --allow-duplicate            Allow submitting even when a matching fingerprint issue exists
+    --json                       Emit machine-readable JSON output
+    -h, --help                   Show this help message"
+    );
+}
+
+fn read_bounded_rls_file(path: &Path) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    let max_limit = MAX_ISSUE_RLS_SOURCE_BYTES as u64;
+    file.take(max_limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if buf.len() > MAX_ISSUE_RLS_SOURCE_BYTES {
+        return Err(format!(
+            "reproducer file {} exceeds {MAX_ISSUE_RLS_SOURCE_BYTES}-byte limit",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8 in {}: {e}", path.display()))
+}
+
+struct ParsedReportIssueArgs {
+    show_help: bool,
+    json_mode: bool,
+    request: Option<IssueReportRequest>,
+    project_dir: PathBuf,
+}
+
+fn take_flag_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+    inline_val: Option<&'a str>,
+) -> Result<&'a str, String> {
+    if let Some(v) = inline_val {
+        return Ok(v);
+    }
+    *idx += 1;
+    args.get(*idx)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for `{flag}` in `rul report-issue`"))
+}
+
+fn parse_report_issue_args(args: &[String]) -> Result<ParsedReportIssueArgs, String> {
+    let mut target = IssueTarget::Auto;
+    let mut repo: Option<String> = None;
+    let mut project_dir = PathBuf::from(".");
+    let mut category_raw: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut expected: Option<String> = None;
+    let mut actual: Option<String> = None;
+    let mut diagnostic_or_log: Option<String> = None;
+    let mut file_path: Option<String> = None;
+    let mut submit = false;
+    let mut confirm_token: Option<String> = None;
+    let mut yes = false;
+    let mut allow_duplicate = false;
+    let mut json_mode = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw = args.get(idx).map(String::as_str).unwrap_or("");
+        if raw == "-h" || raw == "--help" {
+            return Ok(ParsedReportIssueArgs {
+                show_help: true,
+                json_mode: false,
+                request: None,
+                project_dir,
+            });
+        }
+        let (flag, inline_val) = match raw.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (raw, None),
+        };
+        match flag {
+            "--target" => {
+                let v = take_flag_value(args, &mut idx, flag, inline_val)?;
+                target = IssueTarget::parse_cli(v)?;
+            }
+            "--repo" => {
+                repo = Some(take_flag_value(args, &mut idx, flag, inline_val)?.to_owned());
+            }
+            "--project-dir" => {
+                project_dir = PathBuf::from(take_flag_value(args, &mut idx, flag, inline_val)?);
+            }
+            "--category" => {
+                category_raw = Some(take_flag_value(args, &mut idx, flag, inline_val)?.to_owned());
+            }
+            "--title" => {
+                title = Some(take_flag_value(args, &mut idx, flag, inline_val)?.to_owned());
+            }
+            "--summary" => {
+                summary = Some(take_flag_value(args, &mut idx, flag, inline_val)?.to_owned());
+            }
+            "--expected" => {
+                expected = Some(take_flag_value(args, &mut idx, flag, inline_val)?.to_owned());
+            }
+            "--actual" => {
+                actual = Some(take_flag_value(args, &mut idx, flag, inline_val)?.to_owned());
+            }
+            "--log" => {
+                diagnostic_or_log =
+                    Some(take_flag_value(args, &mut idx, flag, inline_val)?.to_owned());
+            }
+            "--file" => {
+                file_path = Some(take_flag_value(args, &mut idx, flag, inline_val)?.to_owned());
+            }
+            "--confirm-token" => {
+                confirm_token = Some(take_flag_value(args, &mut idx, flag, inline_val)?.to_owned());
+            }
+            "--submit" if inline_val.is_none() => submit = true,
+            "--yes" if inline_val.is_none() => yes = true,
+            "--allow-duplicate" if inline_val.is_none() => allow_duplicate = true,
+            "--json" if inline_val.is_none() => json_mode = true,
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}` for `rul report-issue` (run `rul report-issue --help`)"
+                ));
+            }
+        }
+        idx += 1;
+    }
+
+    let category_str = category_raw
+        .ok_or_else(|| "missing required `--category <cat>` for `rul report-issue`".to_owned())?;
+    let category = IssueCategory::parse(&category_str)?;
+    let title = title
+        .ok_or_else(|| "missing required `--title <text>` for `rul report-issue`".to_owned())?;
+    let summary = summary
+        .ok_or_else(|| "missing required `--summary <text>` for `rul report-issue`".to_owned())?;
+
+    let (rls_source, rl_path) = match file_path {
+        Some(path_str) => {
+            let p = Path::new(&path_str);
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rl")) {
+                (None, Some(path_str))
+            } else {
+                (Some(read_bounded_rls_file(p)?), None)
+            }
+        }
+        None => (None, None),
+    };
+
+    let action = if submit {
+        IssueAction::Submit
+    } else {
+        IssueAction::Preview
+    };
+
+    Ok(ParsedReportIssueArgs {
+        show_help: false,
+        json_mode,
+        request: Some(IssueReportRequest {
+            action,
+            target,
+            repo,
+            category,
+            title,
+            summary,
+            expected,
+            actual,
+            diagnostic_or_log,
+            rls_source,
+            rl_path,
+            rl_hex: None,
+            confirm_token,
+            user_confirmed: yes,
+            allow_duplicate,
+        }),
+        project_dir,
+    })
+}
+
+fn cmd_report_issue(args: &[String]) -> Result<ExitCode, String> {
+    let json_hint = args.iter().any(|a| a == "--json");
+    let parsed = match parse_report_issue_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            if json_hint {
+                println!(
+                    "{}",
+                    IssueReportError::simple("INVALID_REQUEST", &e).to_json()
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            return Err(e);
+        }
+    };
+
+    if parsed.show_help {
+        print_report_issue_help();
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let Some(request) = parsed.request else {
+        return Err("internal error: missing parsed report-issue request".to_owned());
+    };
+    let env = IssueReportEnv::for_project_dir(parsed.project_dir);
+
+    match execute_issue_report(&request, &env) {
+        Ok(outcome) => {
+            if parsed.json_mode {
+                println!("{}", outcome.to_json());
+            } else {
+                match outcome {
+                    IssueReportOutcome::PreviewReady {
+                        target_repo,
+                        category,
+                        fingerprint,
+                        confirm_token,
+                        gh_ready,
+                        gh_warning,
+                        duplicate_issues,
+                        title,
+                        markdown_body,
+                        ..
+                    } => {
+                        println!("[RUL REPORT-ISSUE PREVIEW] (no GitHub issue was created)");
+                        println!("Target Repository : {target_repo}");
+                        println!("Category          : {}", category.as_str());
+                        println!("Title             : {title}");
+                        println!("Fingerprint       : {fingerprint}");
+                        println!("Confirm Token     : {confirm_token}");
+                        println!("GitHub CLI Ready  : {gh_ready}");
+                        if let Some(warn) = gh_warning {
+                            println!("GitHub CLI Warning: {warn}");
+                        }
+                        if duplicate_issues.is_empty() {
+                            println!("Duplicate Issues  : none");
+                        } else {
+                            println!("Duplicate Issues  :");
+                            for dup in &duplicate_issues {
+                                println!(
+                                    "  - #{} [{}] {} ({})",
+                                    dup.number, dup.state, dup.title, dup.url
+                                );
+                            }
+                        }
+                        println!("\n--- MARKDOWN BODY ---\n{markdown_body}--- END BODY ---");
+                        println!(
+                            "\nTo submit after reviewing, re-run with: --submit --confirm-token {confirm_token} --yes"
+                        );
+                    }
+                    IssueReportOutcome::IssueCreated {
+                        target_repo,
+                        category,
+                        fingerprint,
+                        issue_url,
+                    } => {
+                        println!(
+                            "[RUL REPORT-ISSUE CREATED] {issue_url} (repo={target_repo}, category={}, fingerprint={fingerprint})",
+                            category.as_str()
+                        );
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => {
+            if parsed.json_mode {
+                println!("{}", err.to_json());
+                return Ok(ExitCode::FAILURE);
+            }
+            let mut msg = format!("[{}] {}", err.status, err.message);
+            if let Some(ref diag) = err.diagnostic {
+                msg.push_str(&format!(
+                    "\n  [{}] hint: {}\n  fix: {}",
+                    diag.code, diag.repair_hint, diag.example_fix
+                ));
+            }
+            for dup in &err.duplicate_issues {
+                msg.push_str(&format!(
+                    "\n  duplicate: #{} [{}] {} ({})",
+                    dup.number, dup.state, dup.title, dup.url
+                ));
+            }
+            Err(msg)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
@@ -1614,6 +1925,7 @@ fn main() -> ExitCode {
                 print!("{}", program_to_rls(&prog));
                 ExitCode::SUCCESS
             }),
+        "report-issue" => cmd_report_issue(args.get(2..).unwrap_or(&[])),
         "version" | "--version" | "-V" => {
             println!("rul {RUL_VERSION} (128-bit schedule- and proof-carrying binary toolchain)");
             Ok(ExitCode::SUCCESS)

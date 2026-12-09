@@ -388,15 +388,18 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
             && instructions.contains("rul_diagnose_and_repair_hint")
             && instructions.contains("rul_link_modules")
             && instructions.contains("rul_test_differential")
-            && instructions.contains("rul_compile_standalone"),
+            && instructions.contains("rul_compile_standalone")
+            && instructions.contains("rul_report_issue")
+            && instructions.contains("confirm_token")
+            && instructions.contains("user_confirmed"),
         "initialize instructions missing core workflow guidance: {instructions}"
     );
 
-    // 2. `tools/list` advertises all 10 tools with valid RFC 8259 JSON schemas.
+    // 2. `tools/list` advertises all 11 tools with valid RFC 8259 JSON schemas.
     let tools_raw = server.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     let tools_val = parse_json(&tools_raw)?;
     let tools = tools_val.field("result")?.field("tools")?.as_arr()?;
-    assert_eq!(tools.len(), 10, "expected 10 MCP tools");
+    assert_eq!(tools.len(), 11, "expected 11 MCP tools");
     let tool_names: Vec<&str> = tools
         .iter()
         .map(|t| t.field("name").and_then(JsonVal::as_str))
@@ -412,12 +415,42 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "rul_compile_standalone",
         "rul_trace",
         "rul_cas_intrinsics",
+        "rul_report_issue",
     ] {
         assert!(
             tool_names.contains(&expected),
             "missing tool '{expected}' in tools/list: {tool_names:?}"
         );
     }
+
+    // Verify `rul_report_issue` JSON Schema properties and ensure `gh_bin`/`git_bin` are NOT exposed.
+    let report_tool = tools
+        .iter()
+        .find(|t| t.field("name").and_then(JsonVal::as_str).ok() == Some("rul_report_issue"))
+        .ok_or_else(|| "missing rul_report_issue in tools/list".to_owned())?;
+    let report_props = report_tool.field("inputSchema")?.field("properties")?;
+    for required_prop in [
+        "action",
+        "target",
+        "repo",
+        "project_dir",
+        "category",
+        "title",
+        "summary",
+        "confirm_token",
+        "user_confirmed",
+        "allow_duplicate",
+    ] {
+        let _ = report_props.field(required_prop)?;
+    }
+    assert!(
+        report_props.field("gh_bin").is_err(),
+        "public MCP schema must not expose gh_bin"
+    );
+    assert!(
+        report_props.field("git_bin").is_err(),
+        "public MCP schema must not expose git_bin"
+    );
 
     // Verify strict JSON Schema `enum`s in `tools/list` advertise all 11 stdlib modules.
     let expected_stdlib_enum = [
@@ -663,6 +696,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     assert!(msg_text.contains("Build a UTF-8 validator"));
     assert!(msg_text.contains("ArenaMutate"));
     assert!(msg_text.contains("rul_test_differential"));
+    assert!(msg_text.contains("rul_report_issue"));
 
     let bad_prompt = parse_json(&server.handle_line(
         r#"{"jsonrpc":"2.0","id":11,"method":"prompts/get","params":{"name":"unknown_prompt"}}"#,
