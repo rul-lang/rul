@@ -17,13 +17,15 @@ use crate::aot_windows::{
     WIN_AF_INET6, WIN_CP_UTF8, WIN_EPOLL_ENTRY_BYTES, WIN_EPOLL_MAX_ENTRIES, WIN_EPOLL_TABLE_BYTES,
     WIN_FILETIME_UNIX_EPOCH_TICKS, WIN_FILE_APPEND_DATA, WIN_FILE_ATTRIBUTE_DIRECTORY,
     WIN_FILE_ATTRIBUTE_NORMAL, WIN_FILE_ATTRIBUTE_REPARSE_POINT, WIN_FILE_FLAG_BACKUP_SEMANTICS,
-    WIN_FILE_READ_ATTRIBUTES, WIN_FILE_SHARE_ALL, WIN_FIONBIO, WIN_GENERIC_READ, WIN_GENERIC_WRITE,
-    WIN_IPPROTO_TCP, WIN_MB_ERR_INVALID_CHARS, WIN_MEM_COMMIT_RESERVE, WIN_MEM_RELEASE,
-    WIN_PAGE_NOACCESS, WIN_PAGE_READWRITE, WIN_POLLERR, WIN_POLLHUP, WIN_POLLNVAL, WIN_POLLRDBAND,
-    WIN_POLLRDNORM, WIN_POLLWRNORM, WIN_SOL_SOCKET, WIN_SO_ERROR, WIN_SO_REUSEADDR,
-    WIN_STD_ERROR_HANDLE, WIN_STD_INPUT_HANDLE, WIN_STD_OUTPUT_HANDLE, WIN_SYNCHRONIZE,
-    WIN_TCP_NODELAY, WIN_VFD_IS_DIR, WIN_VFD_NONBLOCK, WIN_VFD_SLOT_BYTES, WIN_VFD_TCP_BOUND,
-    WIN_VFD_TCP_CONNECTED, WIN_VFD_TCP_CONNECTING, WIN_VFD_TCP_LISTENING, WIN_WPATH_SCRATCH_OFF,
+    WIN_FILE_READ_ATTRIBUTES, WIN_FILE_SHARE_ALL, WIN_FIONBIO, WIN_FROM_PROTOCOL_INFO,
+    WIN_GENERIC_READ, WIN_GENERIC_WRITE, WIN_IPPROTO_TCP, WIN_MB_ERR_INVALID_CHARS,
+    WIN_MEM_COMMIT_RESERVE, WIN_MEM_RELEASE, WIN_PAGE_NOACCESS, WIN_PAGE_READWRITE, WIN_POLLERR,
+    WIN_POLLHUP, WIN_POLLNVAL, WIN_POLLRDBAND, WIN_POLLRDNORM, WIN_POLLWRNORM, WIN_SOL_SOCKET,
+    WIN_SO_ERROR, WIN_STD_ERROR_HANDLE, WIN_STD_INPUT_HANDLE, WIN_STD_OUTPUT_HANDLE,
+    WIN_SYNCHRONIZE, WIN_TCP_NODELAY, WIN_VFD_IS_DIR, WIN_VFD_NONBLOCK, WIN_VFD_REUSEPORT,
+    WIN_VFD_SLOT_BYTES, WIN_VFD_TCP_BOUND, WIN_VFD_TCP_CONNECTED, WIN_VFD_TCP_CONNECTING,
+    WIN_VFD_TCP_LISTENING, WIN_WPATH_SCRATCH_OFF, WIN_WSA_FLAG_NO_HANDLE_INHERIT,
+    WIN_WSA_FLAG_OVERLAPPED,
 };
 use crate::bytecode::{
     ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_SOCK_FLAGS,
@@ -438,6 +440,99 @@ fn emit_unlock_vfd_epoll_rax(code: &mut Vec<u8>) {
     load_r15_q(code, RAX, SC_VFD_BASE_OFF);
     // mov dword ptr [rax], 0
     code.extend_from_slice(&[0xC7, 0x00, 0, 0, 0, 0]);
+}
+
+/// Acquires the process-wide VFD reuseport spinlock stored in unused VFD slot 1 (`[vfd_base + 32]`).
+/// Distinct from `[vfd_base + 0]` (epoll spinlock) and never nested with it. Clobbers `rcx`.
+fn emit_lock_vfd_reuseport_rcx(code: &mut Vec<u8>) -> Result<(), AotError> {
+    load_r15_q(code, RCX, SC_VFD_BASE_OFF);
+    let lp = code.len();
+    // lock bts dword ptr [rcx + 32], 0; jnc +7; pause; jmp lp
+    code.extend_from_slice(&[
+        0xF0, 0x0F, 0xBA, 0x69, 32, 0x00, 0x73, 0x07, 0xF3, 0x90, 0xE9, 0, 0, 0, 0,
+    ]);
+    let back = code.len() - 4;
+    patch_rel32(code, back, lp)?;
+    Ok(())
+}
+
+/// Releases `[vfd_base + 32]`, preserving `rax`. Clobbers `rcx`.
+fn emit_unlock_vfd_reuseport_rcx(code: &mut Vec<u8>) {
+    load_r15_q(code, RCX, SC_VFD_BASE_OFF);
+    // mov dword ptr [rcx + 32], 0
+    code.extend_from_slice(&[0xC7, 0x41, 32, 0, 0, 0, 0]);
+}
+
+/// When `eax == WSAEWOULDBLOCK (10035)` and `(tag_reg & WIN_VFD_NONBLOCK) == 0` (a blocking VFD
+/// operating on a duplicated `SO_REUSEPORT` socket whose shared kernel `FIONBIO` became `1`),
+/// waits via `WSAPoll(poll_events, -1)` using the 16-byte `WSAPOLLFD` at `[rsp + pollfd_disp]`,
+/// fails closed to `ebadf_p` on `WSAPoll <= 0`, `WIN_POLLNVAL`, or closed VFD slot `[rbx + 8] <= 0`,
+/// and otherwise executes `emit_retry_jump`. Falls through with `eax` preserved when not
+/// `WSAEWOULDBLOCK` or when `WIN_VFD_NONBLOCK != 0`.
+fn emit_win_blocking_wouldblock_wait<F>(
+    code: &mut Vec<u8>,
+    sink: &mut WinStubPatchSink<'_>,
+    tag_reg: u8,
+    pollfd_disp: i32,
+    poll_events: u16,
+    ebadf_p: &mut Vec<usize>,
+    emit_retry_jump: F,
+) -> Result<(), AotError>
+where
+    F: FnOnce(&mut Vec<u8>) -> Result<(), AotError>,
+{
+    // cmp eax, 10035 (WSAEWOULDBLOCK); jne fallthrough
+    code.extend_from_slice(&[0x3D]);
+    code.extend_from_slice(&10_035u32.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);
+    let not_wb_1 = code.len() - 4;
+    // test tag_reg_32, WIN_VFD_NONBLOCK; jnz fallthrough (preserves eax = 10035)
+    if tag_reg >= 8 {
+        code.push(0x41);
+    }
+    code.extend_from_slice(&[0xF7, 0xC0 | (tag_reg & 7)]);
+    code.extend_from_slice(&WIN_VFD_NONBLOCK.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);
+    let not_wb_2 = code.len() - 4;
+
+    // Validate VFD slot is still open before blocking in WSAPoll.
+    code.extend_from_slice(&[0x8B, 0x43, 0x08]); // mov eax, dword ptr [rbx + 8]
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // <= 0 -> -EBADF
+    ebadf_p.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x8B, 0x0B]); // mov rcx, qword ptr [rbx + 0]
+    code.extend_from_slice(&[0x48, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // == 0 -> -EBADF
+    ebadf_p.push(code.len() - 4);
+
+    // WSAPOLLFD { fd: rcx, events: poll_events, revents: 0 } at [rsp + pollfd_disp]
+    store_rsp_q(code, pollfd_disp, RCX);
+    mov_r32_imm32(code, RAX, u32::from(poll_events));
+    store_rsp_d(code, pollfd_disp + 8, RAX);
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_d(code, pollfd_disp + 12, RAX);
+    lea_rsp(code, RCX, pollfd_disp);
+    mov_r32_imm32(code, RDX, 1);
+    mov_r32_imm32(code, R8, (-1_i32).cast_unsigned());
+    sink.call_iat_raw(code, WinImportKind::WsaPoll);
+    // WSAPoll <= 0 -> -EBADF
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]);
+    ebadf_p.push(code.len() - 4);
+    // pollfd.revents & WIN_POLLNVAL != 0 -> -EBADF
+    load_rsp_w_zx(code, RDX, pollfd_disp + 10);
+    code.extend_from_slice(&[0xF7, 0xC2]);
+    code.extend_from_slice(&u32::from(WIN_POLLNVAL).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);
+    ebadf_p.push(code.len() - 4);
+    // Re-check VFD slot is still open ([rbx + 8] > 0) after WSAPoll wakeup.
+    code.extend_from_slice(&[0x8B, 0x43, 0x08]);
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]);
+    ebadf_p.push(code.len() - 4);
+
+    emit_retry_jump(code)?;
+
+    let fallthrough_pos = code.len();
+    patch_rel32(code, not_wb_1, fallthrough_pos)?;
+    patch_rel32(code, not_wb_2, fallthrough_pos)?;
+    Ok(())
 }
 
 /// Emits the body of one out-of-line [`WinHelperStubKind`] subroutine.
@@ -1443,7 +1538,8 @@ fn emit_stub_sys_read(code: &mut Vec<u8>, sink: &mut WinStubPatchSink<'_>) -> Re
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // 5B
     done_p.push(code.len() - 4);
     code.extend_from_slice(&[0x90, 0x90]); // 2B -> 14B; 6+2+14 = 22B!
-                                           // recv(sock, buf, clamped_len, 0)
+                                           // recv(sock, buf, clamped_len, 0); retry via WSAPoll on WSAEWOULDBLOCK for blocking VFDs
+    let recv_retry = code.len();
     code.extend_from_slice(&[0x48, 0x8B, 0x0B]); // rcx = sock
     mov_rr(code, RDX, R13);
     mov_rr(code, R8, R14);
@@ -1459,6 +1555,11 @@ fn emit_stub_sys_read(code: &mut Vec<u8>, sink: &mut WinStubPatchSink<'_>) -> Re
     let recv_err_pos = code.len();
     patch_rel32(code, recv_err, recv_err_pos)?;
     sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
+    emit_win_blocking_wouldblock_wait(code, sink, RSI, 64, WIN_POLLRDNORM, &mut ebadf_p, |code| {
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        let back = code.len() - 4;
+        patch_rel32(code, back, recv_retry)
+    })?;
     // Unbound nonblocking UDP recv on Windows returns WSAEINVAL (10022); map to -11 (-EAGAIN) only when BOTH DGRAM and NONBLOCK are set!
     code.extend_from_slice(&[0x3D]);
     code.extend_from_slice(&10022u32.to_le_bytes());
@@ -1646,7 +1747,7 @@ fn emit_stub_sys_write(
     code: &mut Vec<u8>,
     sink: &mut WinStubPatchSink<'_>,
 ) -> Result<(), AotError> {
-    let frame = 96i32; // [0..40) shadow+overlapped, [48] nwritten, [56] 1-byte wake
+    let frame = 112i32; // [0..40) shadow+overlapped, [48] nwritten, [56] 1-byte wake, [64] saved_sock, [80..96) WSAPOLLFD
     emit_stub_prologue(code, frame);
     mov_rr(code, R12, RDI); // vfd
     mov_rr(code, R13, RSI); // buf
@@ -1751,6 +1852,7 @@ fn emit_stub_sys_write(
 
     let sock_conn_pos = code.len();
     patch_rel32(code, sock_connected, sock_conn_pos)?;
+    let send_retry = code.len();
     code.extend_from_slice(&[0x48, 0x8B, 0x0B]); // rcx = sock
     mov_rr(code, RDX, R13);
     mov_rr(code, R8, R14);
@@ -1766,6 +1868,11 @@ fn emit_stub_sys_write(
     let send_err_pos = code.len();
     patch_rel32(code, send_err, send_err_pos)?;
     sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
+    emit_win_blocking_wouldblock_wait(code, sink, RSI, 80, WIN_POLLWRNORM, &mut ebadf_p, |code| {
+        code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        let back = code.len() - 4;
+        patch_rel32(code, back, send_retry)
+    })?;
     sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
@@ -1973,6 +2080,17 @@ fn emit_stub_sys_close(
     patch_rel32(code, efd_lk_back, efd_lk)?;
     let not_efd_drain_pos = code.len();
     patch_rel32(code, not_efd_drain, not_efd_drain_pos)?;
+
+    // If closing a SOCKET, briefly acquire and immediately release `[vfd_base + 32]` BEFORE
+    // zeroing `[rbx + 0]` and BEFORE acquiring `[vfd_base + 0]`, so any concurrent `SysBind`
+    // holding `[vfd_base + 32]` that observed `[cand_slot + 8] > 0` completes `getsockname` +
+    // `WSADuplicateSocketW` + `WSASocketW` before `closesocket` runs.
+    code.extend_from_slice(&[0x41, 0x83, 0xFD, VFD_KIND_SOCKET, 0x0F, 0x85, 0, 0, 0, 0]);
+    let not_sock_rp_drain = code.len() - 4;
+    emit_lock_vfd_reuseport_rcx(code)?;
+    emit_unlock_vfd_reuseport_rcx(code);
+    let not_sock_rp_drain_pos = code.len();
+    patch_rel32(code, not_sock_rp_drain, not_sock_rp_drain_pos)?;
 
     code.extend_from_slice(&[0x48, 0x8B, 0x33]); // rsi = os_handle / table_ptr
     code.extend_from_slice(&[0x48, 0xC7, 0x03, 0, 0, 0, 0]); // [rbx+0] = 0
@@ -2618,7 +2736,9 @@ fn emit_stub_sys_setsockopt(
     code.extend_from_slice(&[0x31, 0xC0, 0x4D, 0x85, 0xF6, 0x0F, 0x95, 0xC0]); // setne al
     store_rsp_d(code, 48, RAX);
 
-    // REUSEADDR (1) or REUSEPORT (3) -> (SOL_SOCKET, SO_REUSEADDR)
+    // REUSEADDR (1) -> no-op success after VFD socket validation (matching Tier 0 on Windows;
+    // avoid passing Winsock SO_REUSEADDR so active-port hijacking still returns -EADDRINUSE).
+    let mut ret_zero_p = Vec::new();
     code.extend_from_slice(&[
         0x49,
         0x83,
@@ -2631,7 +2751,8 @@ fn emit_stub_sys_setsockopt(
         0,
         0,
     ]);
-    let is_reuse_1 = code.len() - 4;
+    ret_zero_p.push(code.len() - 4);
+    // REUSEPORT (3) -> atomically toggle WIN_VFD_REUSEPORT on unbound socket slots.
     code.extend_from_slice(&[
         0x49,
         0x83,
@@ -2644,7 +2765,7 @@ fn emit_stub_sys_setsockopt(
         0,
         0,
     ]);
-    let is_reuse_2 = code.len() - 4;
+    let is_reuseport = code.len() - 4;
     // TCP_NODELAY (2) -> reject DGRAM with -EOPNOTSUPP (-95)
     code.extend_from_slice(&[
         0x49,
@@ -2663,17 +2784,6 @@ fn emit_stub_sys_setsockopt(
     eopnotsupp_p.push(code.len() - 4);
     mov_r32_imm32(code, RDX, WIN_IPPROTO_TCP);
     mov_r32_imm32(code, R8, WIN_TCP_NODELAY);
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    let do_call = code.len() - 4;
-
-    let reuse_pos = code.len();
-    patch_rel32(code, is_reuse_1, reuse_pos)?;
-    patch_rel32(code, is_reuse_2, reuse_pos)?;
-    mov_r32_imm32(code, RDX, WIN_SOL_SOCKET);
-    mov_r32_imm32(code, R8, WIN_SO_REUSEADDR);
-
-    let do_call_pos = code.len();
-    patch_rel32(code, do_call, do_call_pos)?;
     code.extend_from_slice(&[0x48, 0x8B, 0x0B]); // rcx = sock
     lea_rsp(code, R9, 48);
     mov_r32_imm32(code, RAX, 4);
@@ -2681,6 +2791,38 @@ fn emit_stub_sys_setsockopt(
     sink.call_iat_raw(code, WinImportKind::Setsockopt);
     code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]);
     let err_p = code.len() - 4;
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    ret_zero_p.push(code.len() - 4);
+
+    // REUSEPORT (3): if unbound (`!(BOUND | CONNECTED | LISTENING)`), atomically set/clear
+    // `WIN_VFD_REUSEPORT` (`0x4000`) while `old_tag > 0` via `lock cmpxchg`, then return 0.
+    let reuseport_pos = code.len();
+    patch_rel32(code, is_reuseport, reuseport_pos)?;
+    let bound_or_active = WIN_VFD_TCP_BOUND | WIN_VFD_TCP_CONNECTED | WIN_VFD_TCP_LISTENING;
+    code.extend_from_slice(&[0x8B, 0x43, 0x08]); // mov eax, dword ptr [rbx + 8]
+    let rp_cas_lp = code.len();
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // <= 0 -> ret_zero
+    ret_zero_p.push(code.len() - 4);
+    code.extend_from_slice(&[0xA9]); // test eax, bound_or_active
+    code.extend_from_slice(&bound_or_active.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // already bound/active -> ret_zero
+    ret_zero_p.push(code.len() - 4);
+    code.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
+    code.extend_from_slice(&[0x4D, 0x85, 0xF6, 0x74, 0x08]); // test r14, r14; jz +8 (6B or + 2B jmp)
+    code.extend_from_slice(&[0x81, 0xCA]); // 6B: or edx, WIN_VFD_REUSEPORT
+    code.extend_from_slice(&WIN_VFD_REUSEPORT.to_le_bytes());
+    code.extend_from_slice(&[0xEB, 0x06]); // 2B: jmp +6 (skip 6B and)
+    code.extend_from_slice(&[0x81, 0xE2]); // 6B: and edx, !WIN_VFD_REUSEPORT
+    code.extend_from_slice(&(!WIN_VFD_REUSEPORT).to_le_bytes());
+    code.extend_from_slice(&[0xF0, 0x0F, 0xB1, 0x53, 0x08]); // lock cmpxchg dword ptr [rbx + 8], edx
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne rp_cas_lp
+    let rp_cas_back = code.len() - 4;
+    patch_rel32(code, rp_cas_back, rp_cas_lp)?;
+
+    let ret_zero_pos = code.len();
+    for p in ret_zero_p {
+        patch_rel32(code, p, ret_zero_pos)?;
+    }
     mov_r32_imm32(code, RAX, 0);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
@@ -2794,15 +2936,31 @@ fn emit_win_copy_translate_sockaddr(
 }
 
 /// `SysBind(rdi=vfd, rsi=addr_ptr, rdx=addr_len) -> rax`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles unbound validation, SO_REUSEPORT peer socket duplication via WSADuplicateSocketW/WSASocketW under [vfd_base + 32], and native Winsock bind"
+)]
 fn emit_stub_sys_bind(code: &mut Vec<u8>, sink: &mut WinStubPatchSink<'_>) -> Result<(), AotError> {
-    let frame = 128i32; // [48..80) sockaddr, [80..112) bound_addr, [112] namelen
+    // Frame 800B (16B aligned):
+    //   [0..48)    shadow + stack args 4..5 (`g = 0`, `dwFlags`)
+    //   [48..80)   translated target sockaddr (`af` u16 +48, `port_be` u16 +50, ipv4 +52, ipv6 +56..72)
+    //   [80..112)  getsockname buffer (`af` u16 +80, `port_be` u16 +82, ipv4 +84, ipv6 +88..104)
+    //   [112]      namelen (u32)
+    //   [116]      nonblock_one (u32)
+    //   [120]      addr_len (u64: 16 or 28)
+    //   [128]      lock_held (u64: 0 or 1 for [vfd_base + 32])
+    //   [144..800) WSAPROTOCOL_INFOW scratch buffer (656B >= 628B Win64 struct size)
+    let frame = 800i32;
     emit_stub_prologue(code, frame);
     mov_rr(code, R12, RDI);
     mov_rr(code, R13, RSI);
     mov_rr(code, R14, RDX);
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_q(code, 128, RAX); // lock_held = 0
     let mut ebadf_p = Vec::new();
     let mut enotsock_p = Vec::new();
     let mut einval_p = Vec::new();
+    let mut wsa_err_p = Vec::new();
     let mut done_p = Vec::new();
 
     code.extend_from_slice(&[0x4D, 0x85, 0xE4, 0x0F, 0x88, 0, 0, 0, 0]);
@@ -2827,39 +2985,283 @@ fn emit_stub_sys_bind(code: &mut Vec<u8>, sink: &mut WinStubPatchSink<'_>) -> Re
     ]);
     enotsock_p.push(code.len() - 4);
 
+    // Reject already-bound, connected, or listening sockets with -22 (-EINVAL), matching Tier 0.
+    let bound_or_active = WIN_VFD_TCP_BOUND | WIN_VFD_TCP_CONNECTED | WIN_VFD_TCP_LISTENING;
+    code.extend_from_slice(&[0xF7, 0xC5]); // test ebp, bound_or_active
+    code.extend_from_slice(&bound_or_active.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);
+    einval_p.push(code.len() - 4);
+
     mov_rr(code, RSI, R13);
     mov_rr(code, RDX, R14);
     emit_win_copy_translate_sockaddr(code, 48, &mut einval_p)?;
+    store_rsp_q(code, 120, R8); // save addr_len (16 or 28)
 
+    // Non-REUSEPORT sockets skip the peer-duplication lock/scan and call Winsock bind() directly.
+    let mut do_native_bind_p = Vec::new();
+    code.extend_from_slice(&[0xF7, 0xC5]); // test ebp, WIN_VFD_REUSEPORT
+    code.extend_from_slice(&WIN_VFD_REUSEPORT.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+    do_native_bind_p.push(code.len() - 4);
+
+    // Acquire [vfd_base + 32] (reuseport spinlock); unified `done` path guarantees release.
+    emit_lock_vfd_reuseport_rcx(code)?;
+    mov_r32_imm32(code, RAX, 1);
+    store_rsp_q(code, 128, RAX); // lock_held = 1
+
+    // Re-validate self slot under [vfd_base + 32] against concurrent close/bind/setsockopt.
+    code.extend_from_slice(&[0x8B, 0x43, 0x08]); // eax = [rbx + 8]
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // <= 0 -> -EBADF
+    ebadf_p.push(code.len() - 4);
+    mov_rr(code, RBP, RAX); // refresh tag_flags
+    code.extend_from_slice(&[0xF7, 0xC5]); // test ebp, bound_or_active
+    code.extend_from_slice(&bound_or_active.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // already bound/active -> -EINVAL
+    einval_p.push(code.len() - 4);
+    code.extend_from_slice(&[0xF7, 0xC5]); // test ebp, WIN_VFD_REUSEPORT
+    code.extend_from_slice(&WIN_VFD_REUSEPORT.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // cleared concurrently -> native bind
+    do_native_bind_p.push(code.len() - 4);
+
+    // Ephemeral port 0 always binds a fresh OS socket.
+    load_rsp_w_zx(code, RAX, 50); // target sin_port / sin6_port
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // port == 0 -> native bind
+    do_native_bind_p.push(code.len() - 4);
+
+    // Scan VFD slots 3..1024 (r12 = cand_slot, r13 = end_slot) for a live matching SO_REUSEPORT
+    // sibling socket bound to the exact same (sa_family, port, ip_bytes).
+    load_r15_q(code, R12, SC_VFD_BASE_OFF);
+    mov_rr(code, R13, R12);
+    code.extend_from_slice(&[0x49, 0x81, 0xC5]); // add r13, VFD_MAX_FDS * WIN_VFD_SLOT_BYTES
+    code.extend_from_slice(&(VFD_MAX_FDS * WIN_VFD_SLOT_BYTES).to_le_bytes());
+    code.extend_from_slice(&[0x49, 0x83, 0xC4, (3 * WIN_VFD_SLOT_BYTES) as u8]); // r12 = &vfd[3]
+    let rp_want_mask = WIN_VFD_REUSEPORT | WIN_VFD_TCP_BOUND;
+    let rp_type_fam_mask = u32::from(VFD_SOCK_DGRAM | VFD_SOCK_IPV6);
+    let mut scan_next_p = Vec::new();
+    let mut found_sibling_p = Vec::new();
+
+    let scan_lp = code.len();
+    code.extend_from_slice(&[0x4D, 0x39, 0xEC, 0x0F, 0x83, 0, 0, 0, 0]); // cmp r12, r13; jae do_native_bind
+    do_native_bind_p.push(code.len() - 4);
+    code.extend_from_slice(&[0x49, 0x39, 0xDC, 0x0F, 0x84, 0, 0, 0, 0]); // cmp r12, rbx; je scan_next
+    scan_next_p.push(code.len() - 4);
+    code.extend_from_slice(&[0x41, 0x8B, 0x54, 0x24, 0x08]); // mov edx, dword ptr [r12 + 8]
+    code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0, 0, 0, 0]); // <= 0 -> scan_next
+    scan_next_p.push(code.len() - 4);
+    code.extend_from_slice(&[
+        0x89,
+        0xD0,
+        0x83,
+        0xE0,
+        VFD_KIND_MASK,
+        0x83,
+        0xF8,
+        VFD_KIND_SOCKET,
+        0x0F,
+        0x85,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    scan_next_p.push(code.len() - 4);
+    code.extend_from_slice(&[0x89, 0xD0, 0x25]); // mov eax, edx; and eax, rp_want_mask
+    code.extend_from_slice(&rp_want_mask.to_le_bytes());
+    code.extend_from_slice(&[0x3D]); // cmp eax, rp_want_mask
+    code.extend_from_slice(&rp_want_mask.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne scan_next
+    scan_next_p.push(code.len() - 4);
+    code.extend_from_slice(&[0x89, 0xD0, 0x31, 0xE8, 0xA9]); // ((edx ^ ebp) & (DGRAM|IPV6)) == 0
+    code.extend_from_slice(&rp_type_fam_mask.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz scan_next
+    scan_next_p.push(code.len() - 4);
+    code.extend_from_slice(&[0x4D, 0x8B, 0x34, 0x24]); // mov r14, qword ptr [r12 + 0] (cand_sock)
+    code.extend_from_slice(&[0x4D, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // == 0 -> scan_next
+    scan_next_p.push(code.len() - 4);
+
+    // Query getsockname(cand_sock, &[rsp + 80], &[rsp + 112] = 28)
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_q(code, 80, RAX);
+    store_rsp_q(code, 88, RAX);
+    store_rsp_q(code, 96, RAX);
+    store_rsp_q(code, 104, RAX);
+    mov_r32_imm32(code, RAX, 28);
+    store_rsp_d(code, 112, RAX);
+    mov_rr(code, RCX, R14);
+    lea_rsp(code, RDX, 80);
+    lea_rsp(code, R8, 112);
+    sink.call_iat_raw(code, WinImportKind::Getsockname);
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // != 0 -> scan_next
+    scan_next_p.push(code.len() - 4);
+
+    // Exact match on (sa_family, port_be, ip_bytes)
+    load_rsp_w_zx(code, RAX, 80);
+    load_rsp_w_zx(code, RDX, 48);
+    code.extend_from_slice(&[0x39, 0xD0, 0x0F, 0x85, 0, 0, 0, 0]);
+    scan_next_p.push(code.len() - 4);
+    load_rsp_w_zx(code, RAX, 82);
+    load_rsp_w_zx(code, RDX, 50);
+    code.extend_from_slice(&[0x39, 0xD0, 0x0F, 0x85, 0, 0, 0, 0]);
+    scan_next_p.push(code.len() - 4);
+    code.extend_from_slice(&[0xF7, 0xC5]); // test ebp, VFD_SOCK_IPV6
+    code.extend_from_slice(&u32::from(VFD_SOCK_IPV6).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz cmp_v6
+    let cmp_v6_p = code.len() - 4;
+    // IPv4: exact 4-byte match at +4 ([rsp + 84] vs [rsp + 52])
+    load_rsp_d(code, RAX, 84);
+    load_rsp_d(code, RDX, 52);
+    code.extend_from_slice(&[0x39, 0xD0, 0x0F, 0x85, 0, 0, 0, 0]);
+    scan_next_p.push(code.len() - 4);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    found_sibling_p.push(code.len() - 4);
+
+    // IPv6: exact 16-byte match at +8 ([rsp + 88..104) vs [rsp + 56..72))
+    let cmp_v6_pos = code.len();
+    patch_rel32(code, cmp_v6_p, cmp_v6_pos)?;
+    load_rsp_q(code, RAX, 88);
+    load_rsp_q(code, RDX, 56);
+    code.extend_from_slice(&[0x48, 0x39, 0xD0, 0x0F, 0x85, 0, 0, 0, 0]);
+    scan_next_p.push(code.len() - 4);
+    load_rsp_q(code, RAX, 96);
+    load_rsp_q(code, RDX, 64);
+    code.extend_from_slice(&[0x48, 0x39, 0xD0, 0x0F, 0x85, 0, 0, 0, 0]);
+    scan_next_p.push(code.len() - 4);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    found_sibling_p.push(code.len() - 4);
+
+    let scan_next_pos = code.len();
+    for p in scan_next_p {
+        patch_rel32(code, p, scan_next_pos)?;
+    }
+    code.extend_from_slice(&[0x49, 0x83, 0xC4, WIN_VFD_SLOT_BYTES as u8, 0xE9, 0, 0, 0, 0]);
+    let scan_back = code.len() - 4;
+    patch_rel32(code, scan_back, scan_lp)?;
+
+    // Sibling found (`r14 = cand_sock`): duplicate underlying kernel socket via
+    // WSADuplicateSocketW(cand_sock, GetCurrentProcessId(), &proto_info) + WSASocketW.
+    let found_sibling_pos = code.len();
+    for p in found_sibling_p {
+        patch_rel32(code, p, found_sibling_pos)?;
+    }
+    // Zero 656-byte WSAPROTOCOL_INFOW scratch buffer at [rsp + 144..800) (`82 * 8 = 656`).
+    lea_rsp(code, RDI, 144);
+    mov_r32_imm32(code, RCX, 82);
+    mov_r32_imm32(code, RAX, 0);
+    code.extend_from_slice(&[0xFC, 0xF3, 0x48, 0xAB]); // cld; rep stosq
+    sink.call_iat_raw(code, WinImportKind::GetCurrentProcessId);
+    code.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax (pid)
+    mov_rr(code, RCX, R14); // cand_sock
+    lea_rsp(code, R8, 144); // &proto_info
+    sink.call_iat_raw(code, WinImportKind::WsaDuplicateSocketW);
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // != 0 -> wsa_err
+    wsa_err_p.push(code.len() - 4);
+
+    // WSASocketW(-1, -1, -1, &proto_info, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT)
+    mov_r32_imm32(code, RCX, WIN_FROM_PROTOCOL_INFO.cast_unsigned());
+    mov_r32_imm32(code, RDX, WIN_FROM_PROTOCOL_INFO.cast_unsigned());
+    mov_r32_imm32(code, R8, WIN_FROM_PROTOCOL_INFO.cast_unsigned());
+    lea_rsp(code, R9, 144);
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_q(code, 32, RAX); // g = 0
+    mov_r32_imm32(
+        code,
+        RAX,
+        WIN_WSA_FLAG_OVERLAPPED | WIN_WSA_FLAG_NO_HANDLE_INHERIT,
+    );
+    store_rsp_q(code, 40, RAX); // dwFlags = 0x81
+    sink.call_iat_raw(code, WinImportKind::WsaSocketW);
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFF, 0x0F, 0x85, 0, 0, 0, 0]); // != INVALID_SOCKET -> dup_ok
+    let dup_ok_p = code.len() - 4;
+    // Retry once without WSA_FLAG_NO_HANDLE_INHERIT (dwFlags = WSA_FLAG_OVERLAPPED = 0x01).
+    mov_r32_imm32(code, RCX, WIN_FROM_PROTOCOL_INFO.cast_unsigned());
+    mov_r32_imm32(code, RDX, WIN_FROM_PROTOCOL_INFO.cast_unsigned());
+    mov_r32_imm32(code, R8, WIN_FROM_PROTOCOL_INFO.cast_unsigned());
+    lea_rsp(code, R9, 144);
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_q(code, 32, RAX);
+    mov_r32_imm32(code, RAX, WIN_WSA_FLAG_OVERLAPPED);
+    store_rsp_q(code, 40, RAX);
+    sink.call_iat_raw(code, WinImportKind::WsaSocketW);
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]); // == INVALID_SOCKET -> wsa_err
+    wsa_err_p.push(code.len() - 4);
+
+    let dup_ok_pos = code.len();
+    patch_rel32(code, dup_ok_p, dup_ok_pos)?;
+    mov_rr(code, R14, RAX); // r14 = dup_sock
+
+    // If this VFD is non-blocking (`([rbx + 8] & WIN_VFD_NONBLOCK) != 0`), apply FIONBIO = 1.
+    code.extend_from_slice(&[0xF7, 0x43, 0x08]); // test dword ptr [rbx + 8], WIN_VFD_NONBLOCK
+    code.extend_from_slice(&WIN_VFD_NONBLOCK.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
+    let skip_dup_nb = code.len() - 4;
+    mov_r32_imm32(code, RAX, 1);
+    store_rsp_d(code, 116, RAX);
+    mov_rr(code, RCX, R14);
+    mov_r32_imm32(code, RDX, WIN_FIONBIO);
+    lea_rsp(code, R8, 116);
+    sink.call_iat_raw(code, WinImportKind::Ioctlsocket);
+    let skip_dup_nb_pos = code.len();
+    patch_rel32(code, skip_dup_nb, skip_dup_nb_pos)?;
+
+    // Swap `old_sock = [rbx + 0]` (`rsi`) with `[rbx + 0] = dup_sock` (`r14`), store bound
+    // `(af << 16) | port_be` into `[rbx + 12]`, atomically OR `WIN_VFD_TCP_BOUND`, release
+    // `[vfd_base + 32]`, and close `old_sock` outside the spinlock.
+    code.extend_from_slice(&[0x48, 0x8B, 0x33]); // mov rsi, qword ptr [rbx + 0] (old_sock)
+    code.extend_from_slice(&[0x4C, 0x89, 0x33]); // mov qword ptr [rbx + 0], r14 (dup_sock)
+    load_rsp_w_zx(code, RAX, 48); // af
+    code.extend_from_slice(&[0xC1, 0xE0, 16]); // shl eax, 16
+    load_rsp_w_zx(code, RCX, 50); // port_be
+    code.extend_from_slice(&[0x09, 0xC8, 0x89, 0x43, 12]); // or eax, ecx; mov [rbx + 12], eax
+    emit_win_vfd_or_flag_rbx(code, WIN_VFD_TCP_BOUND)?;
+    emit_unlock_vfd_reuseport_rcx(code);
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_q(code, 128, RAX); // lock_held = 0
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // old_sock == 0 -> skip close
+    let skip_old_close = code.len() - 4;
+    mov_rr(code, RCX, RSI);
+    sink.call_iat_raw(code, WinImportKind::Closesocket);
+    let skip_old_close_pos = code.len();
+    patch_rel32(code, skip_old_close, skip_old_close_pos)?;
+    mov_r32_imm32(code, RAX, 0);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    done_p.push(code.len() - 4);
+
+    // Native Winsock bind (non-REUSEPORT, port == 0, or first REUSEPORT listener on this address).
+    let do_native_bind_pos = code.len();
+    for p in do_native_bind_p {
+        patch_rel32(code, p, do_native_bind_pos)?;
+    }
     code.extend_from_slice(&[0x48, 0x8B, 0x0B]); // rcx = sock
     lea_rsp(code, RDX, 48);
-    // r8 already 16 or 28
+    load_rsp_q(code, R8, 120); // addr_len (16 or 28)
     sink.call_iat_raw(code, WinImportKind::Bind);
     code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]);
-    let err_p = code.len() - 4;
+    wsa_err_p.push(code.len() - 4);
 
     // Record WIN_VFD_TCP_BOUND and bound (af << 16) | port_be via getsockname.
-    code.extend_from_slice(&[0xC7, 0x44, 0x24, 112, 28, 0, 0, 0]);
+    mov_r32_imm32(code, RAX, 28);
+    store_rsp_d(code, 112, RAX);
     code.extend_from_slice(&[0x48, 0x8B, 0x0B]);
     lea_rsp(code, RDX, 80);
     lea_rsp(code, R8, 112);
     sink.call_iat_raw(code, WinImportKind::Getsockname);
-    code.extend_from_slice(&[0x85, 0xC0, 0x75, 0x11]); // skip 17B if getsockname failed
-    code.extend_from_slice(&[0x0F, 0xB7, 0x44, 0x24, 80]); // 5B: eax = af
-    code.extend_from_slice(&[0xC1, 0xE0, 16]); // 3B
-    code.extend_from_slice(&[0x0F, 0xB7, 0x4C, 0x24, 82]); // 5B: ecx = port_be
-    code.extend_from_slice(&[0x09, 0xC8, 0x89, 0x43, 12]); // 5B -> total 18B! Let's fix skip byte to 0x12!
-    let fix_pos = code.len() - 19;
-    if let Some(b) = code.get_mut(fix_pos) {
-        *b = 18;
-    }
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]);
+    let skip_rec_gsn = code.len() - 4;
+    load_rsp_w_zx(code, RAX, 80); // af
+    code.extend_from_slice(&[0xC1, 0xE0, 16]);
+    load_rsp_w_zx(code, RCX, 82); // port_be
+    code.extend_from_slice(&[0x09, 0xC8, 0x89, 0x43, 12]);
+    let skip_rec_gsn_pos = code.len();
+    patch_rel32(code, skip_rec_gsn, skip_rec_gsn_pos)?;
     emit_win_vfd_or_flag_rbx(code, WIN_VFD_TCP_BOUND)?;
     mov_r32_imm32(code, RAX, 0);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
 
     let err_pos = code.len();
-    patch_rel32(code, err_p, err_pos)?;
+    for p in wsa_err_p {
+        patch_rel32(code, p, err_pos)?;
+    }
     sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
     sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
@@ -2880,6 +3282,13 @@ fn emit_stub_sys_bind(code: &mut Vec<u8>, sink: &mut WinStubPatchSink<'_>) -> Re
     for p in done_p {
         patch_rel32(code, p, done_pos)?;
     }
+    // Release [vfd_base + 32] if still held (preserves return value in rax).
+    load_rsp_q(code, RCX, 128);
+    code.extend_from_slice(&[0x48, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]);
+    let skip_final_ulk = code.len() - 4;
+    emit_unlock_vfd_reuseport_rcx(code);
+    let skip_final_ulk_pos = code.len();
+    patch_rel32(code, skip_final_ulk, skip_final_ulk_pos)?;
     emit_stub_epilogue(code, frame);
     Ok(())
 }
@@ -3347,8 +3756,8 @@ fn emit_stub_sys_accept(
     code: &mut Vec<u8>,
     sink: &mut WinStubPatchSink<'_>,
 ) -> Result<(), AotError> {
-    // Frame 112B: [48..80) peer_addr (32B), [80] peer_len_i32, [84] nonblock_u32, [88] new_vfd, [96] new_slot_ptr
-    let frame = 112i32;
+    // Frame 128B: [48..80) peer_addr (32B), [80] peer_len_i32, [84] nonblock_u32, [88] new_vfd, [96] new_slot_ptr, [112..128) WSAPOLLFD
+    let frame = 128i32;
     emit_stub_prologue(code, frame);
     mov_rr(code, R12, RDI); // listen_vfd
     mov_rr(code, R13, RSI); // addr_ptr (or 0)
@@ -3403,6 +3812,7 @@ fn emit_stub_sys_accept(
     store_rsp_q(code, 96, R9);
 
     // Zero [rsp+48..80) before accept so IPv4 peers zero-pad trailing bytes [16..28), then call accept(listen_sock, &[rsp+48], &[rsp+80]=28).
+    let accept_retry = code.len();
     mov_r32_imm32(code, RAX, 0);
     store_rsp_q(code, 48, RAX);
     store_rsp_q(code, 56, RAX);
@@ -3474,12 +3884,35 @@ fn emit_stub_sys_accept(
 
     let acc_err_pos = code.len();
     patch_rel32(code, acc_err, acc_err_pos)?;
+    sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
+    let mut acc_wb_ebadf_p = Vec::new();
+    emit_win_blocking_wouldblock_wait(
+        code,
+        sink,
+        RSI,
+        112,
+        WIN_POLLRDNORM,
+        &mut acc_wb_ebadf_p,
+        |code| {
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+            let back = code.len() - 4;
+            patch_rel32(code, back, accept_retry)
+        },
+    )?;
     load_rsp_q(code, R9, 96);
     code.extend_from_slice(&[0x41, 0xC7, 0x41, 0x08, 0, 0, 0, 0]);
-    sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
     sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
+
+    let acc_wb_ebadf_pos = code.len();
+    for p in acc_wb_ebadf_p {
+        patch_rel32(code, p, acc_wb_ebadf_pos)?;
+    }
+    load_rsp_q(code, R9, 96);
+    code.extend_from_slice(&[0x41, 0xC7, 0x41, 0x08, 0, 0, 0, 0]);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    ebadf_p.push(code.len() - 4);
 
     for (patches, err) in [
         (&ebadf_p, -9),
@@ -3600,7 +4033,7 @@ fn emit_stub_sys_sendto(
     code: &mut Vec<u8>,
     sink: &mut WinStubPatchSink<'_>,
 ) -> Result<(), AotError> {
-    let frame = 96i32; // [0..48) shadow+args4..5, [48..80) sockaddr
+    let frame = 128i32; // [0..48) shadow+args4..5, [48..80) sockaddr, [80] addr_ptr, [88] addr_len, [96] tolen_or_0, [112..128) WSAPOLLFD
     emit_stub_prologue(code, frame);
     mov_rr(code, R12, RDI); // vfd
     mov_rr(code, R13, RSI); // buf
@@ -3650,8 +4083,11 @@ fn emit_stub_sys_sendto(
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
     enotconn_p.push(code.len() - 4);
 
-    // sendto(sock, buf, clamped_len, 0, &[rsp+48], r8)
-    store_rsp_q(code, 40, R8); // arg5 = tolen
+    // sendto(sock, buf, clamped_len, 0, &[rsp+48], tolen); retry on WSAEWOULDBLOCK for blocking VFDs
+    store_rsp_q(code, 96, R8); // save tolen (16 or 28; non-zero selects sendto_retry)
+    let sendto_retry = code.len();
+    load_rsp_q(code, RAX, 96);
+    store_rsp_q(code, 40, RAX); // arg5 = tolen
     lea_rsp(code, RAX, 48);
     store_rsp_q(code, 32, RAX); // arg4 = to
     code.extend_from_slice(&[0x48, 0x8B, 0x0B]); // rcx = sock
@@ -3681,6 +4117,9 @@ fn emit_stub_sys_sendto(
 
     let do_send_pos = code.len();
     patch_rel32(code, do_send_p, do_send_pos)?;
+    mov_r32_imm32(code, RAX, 0);
+    store_rsp_q(code, 96, RAX); // 0 selects send_retry
+    let send_retry = code.len();
     code.extend_from_slice(&[0x48, 0x8B, 0x0B]); // rcx = sock
     mov_rr(code, RDX, R13); // buf
     mov_rr(code, R8, R14); // len
@@ -3698,6 +4137,23 @@ fn emit_stub_sys_sendto(
     patch_rel32(code, err_p1, err_pos)?;
     patch_rel32(code, err_p2, err_pos)?;
     sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
+    emit_win_blocking_wouldblock_wait(
+        code,
+        sink,
+        RBP,
+        112,
+        WIN_POLLWRNORM,
+        &mut ebadf_p,
+        |code| {
+            load_rsp_q(code, RAX, 96);
+            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]);
+            let back_sendto = code.len() - 4;
+            patch_rel32(code, back_sendto, sendto_retry)?;
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+            let back_send = code.len() - 4;
+            patch_rel32(code, back_send, send_retry)
+        },
+    )?;
     sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
@@ -3732,7 +4188,7 @@ fn emit_stub_sys_recvfrom(
     code: &mut Vec<u8>,
     sink: &mut WinStubPatchSink<'_>,
 ) -> Result<(), AotError> {
-    let frame = 112i32; // [48..80) from_addr, [80] from_len, [88] addr_ptr, [96] addr_len
+    let frame = 128i32; // [48..80) from_addr, [80] from_len, [88] addr_ptr, [96] addr_len, [112..128) WSAPOLLFD
     emit_stub_prologue(code, frame);
     mov_rr(code, R12, RDI);
     mov_rr(code, R13, RSI);
@@ -3786,6 +4242,7 @@ fn emit_stub_sys_recvfrom(
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
     enotconn_p.push(code.len() - 4);
 
+    let recvfrom_retry = code.len();
     mov_r32_imm32(code, RAX, 0);
     store_rsp_q(code, 48, RAX);
     store_rsp_q(code, 56, RAX);
@@ -3827,6 +4284,19 @@ fn emit_stub_sys_recvfrom(
     let err_pos = code.len();
     patch_rel32(code, err_p, err_pos)?;
     sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
+    emit_win_blocking_wouldblock_wait(
+        code,
+        sink,
+        RBP,
+        112,
+        WIN_POLLRDNORM,
+        &mut ebadf_p,
+        |code| {
+            code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+            let back = code.len() - 4;
+            patch_rel32(code, back, recvfrom_retry)
+        },
+    )?;
     // Unbound nonblocking UDP recvfrom returns WSAEINVAL (10022); map to -11 (-EAGAIN) when BOTH DGRAM and NONBLOCK are set!
     code.extend_from_slice(&[0x3D]);
     code.extend_from_slice(&10022u32.to_le_bytes());
@@ -4454,10 +4924,42 @@ fn emit_stub_sys_epoll_wait(
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     let sn_next_4 = code.len() - 4;
 
+    // Check VFD_KIND_EVENTFD (4): inspect the authoritative 64-bit counter `[rax + 16]` directly
+    // during the locked snapshot so `timeout = 0` probes never race loopback-UDP packet delivery.
+    // Ready mask: `((counter != 0) ? EPOLLIN : 0) | ((counter < u64::MAX - 1) ? EPOLLOUT : 0)`,
+    // masked by `entry.events` (`[r13 + 8]`). Emit `[masked_ready, token]` immediately when non-zero;
+    // only add `[rax + 0]` (`self_udp_sock`) to `pollfds` when `masked_ready == 0`.
+    let check_efd_pos = code.len();
+    patch_rel32(code, not_synth_1, check_efd_pos)?;
+    code.extend_from_slice(&[0x83, 0xF9, VFD_KIND_EVENTFD, 0x0F, 0x85, 0, 0, 0, 0]);
+    let not_efd = code.len() - 4;
+    code.extend_from_slice(&[0x48, 0x8B, 0x70, 16]); // mov rsi, qword ptr [rax + 16] (counter)
+    mov_r32_imm32(code, RCX, 0); // ready = 0
+    code.extend_from_slice(&[0x48, 0x85, 0xF6, 0x74, 0x03, 0x83, 0xC9, SYS_EPOLLIN as u8]);
+    mov_r64_sext32(code, RDI, -2); // rdi = 0xFFFF_FFFF_FFFF_FFFE (u64::MAX - 1)
+    code.extend_from_slice(&[0x48, 0x39, 0xFE, 0x73, 0x03, 0x83, 0xC9, SYS_EPOLLOUT as u8]);
+    code.extend_from_slice(&[0x41, 0x23, 0x4D, 8]); // and ecx, dword ptr [r13 + 8] (entry.events)
+    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // masked_ready == 0 -> add_to_pollfds (rax intact)
+    let efd_not_ready = code.len() - 4;
+    code.extend_from_slice(&[0x41, 0x89, 0xC8]); // mov r8d, ecx (zero-extended masked_ready)
+    load_rsp_q(code, RCX, 80); // emitted
+    load_rsp_q(code, RSI, 56); // max_events
+    code.extend_from_slice(&[0x48, 0x39, 0xF1, 0x0F, 0x83, 0, 0, 0, 0]); // emitted >= max_events -> sn_next
+    let sn_next_efd_full = code.len() - 4;
+    load_rsp_q(code, RDI, 48); // out_i64_ptr
+    code.extend_from_slice(&[0x48, 0x89, 0xCE, 0x48, 0xC1, 0xE6, 0x04, 0x48, 0x01, 0xF7]); // rdi += emitted * 16
+    code.extend_from_slice(&[0x4C, 0x89, 0x07]); // mov qword ptr [rdi], r8
+    code.extend_from_slice(&[0x49, 0x8B, 0x75, 16, 0x48, 0x89, 0x77, 8]); // [rdi + 8] = token
+    code.extend_from_slice(&[0x48, 0xFF, 0xC1]); // emitted++
+    store_rsp_q(code, 80, RCX);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    let sn_next_efd_done = code.len() - 4;
+
     // Otherwise add to WSAPOLLFD array (if nfds < WIN_EPOLL_MAX_ENTRIES).
     let not_synth_pos = code.len();
-    patch_rel32(code, not_synth_1, not_synth_pos)?;
     patch_rel32(code, not_synth_2, not_synth_pos)?;
+    patch_rel32(code, not_efd, not_synth_pos)?;
+    patch_rel32(code, efd_not_ready, not_synth_pos)?;
     load_rsp_q(code, RCX, 72); // nfds
     code.extend_from_slice(&[0x48, 0x81, 0xF9]); // cmp rcx, 512
     code.extend_from_slice(&WIN_EPOLL_MAX_ENTRIES.to_le_bytes());
@@ -4488,7 +4990,15 @@ fn emit_stub_sys_epoll_wait(
     store_rsp_q(code, 72, RCX);
 
     let sn_next_pos = code.len();
-    for p in [sn_next_1, sn_next_2, sn_next_3, sn_next_4, sn_next_5] {
+    for p in [
+        sn_next_1,
+        sn_next_2,
+        sn_next_3,
+        sn_next_4,
+        sn_next_efd_full,
+        sn_next_efd_done,
+        sn_next_5,
+    ] {
         patch_rel32(code, p, sn_next_pos)?;
     }
     code.extend_from_slice(&[

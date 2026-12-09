@@ -101,6 +101,9 @@ pub(crate) const WIN_SO_ERROR: u32 = 0x1007;
 pub(crate) const WIN_IPPROTO_TCP: u32 = 6;
 pub(crate) const WIN_TCP_NODELAY: u32 = 0x0001;
 pub(crate) const WIN_FIONBIO: u32 = 0x8004_667E;
+pub(crate) const WIN_FROM_PROTOCOL_INFO: i32 = -1;
+pub(crate) const WIN_WSA_FLAG_OVERLAPPED: u32 = 0x01;
+pub(crate) const WIN_WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
 
 pub(crate) const WIN_POLLRDNORM: u16 = 0x0100;
 pub(crate) const WIN_POLLRDBAND: u16 = 0x0200;
@@ -128,6 +131,7 @@ pub(crate) const WIN_VFD_TCP_CONNECTED: u32 = 0x0400;
 pub(crate) const WIN_VFD_TCP_LISTENING: u32 = 0x0800;
 pub(crate) const WIN_VFD_TCP_BOUND: u32 = 0x1000;
 pub(crate) const WIN_VFD_TCP_CONNECTING: u32 = 0x2000;
+pub(crate) const WIN_VFD_REUSEPORT: u32 = 0x4000;
 
 /// Per-epoll-VFD registration table capacity (`512` entries * `24` bytes + `16` header = `12304 <= 16384`).
 pub(crate) const WIN_EPOLL_TABLE_BYTES: u32 = 16384;
@@ -164,6 +168,7 @@ pub(crate) enum WinImportKind {
     WaitForSingleObject,
     Sleep,
     GetTickCount64,
+    GetCurrentProcessId,
     // shell32.dll
     CommandLineToArgvW,
     // api-ms-win-core-synch-l1-2-0.dll
@@ -187,6 +192,8 @@ pub(crate) enum WinImportKind {
     Sendto,
     Recvfrom,
     WsaPoll,
+    WsaDuplicateSocketW,
+    WsaSocketW,
     // sqlite3.dll (only emitted when user FFI metadata imports from sqlite3.dll)
     Sqlite3Initialize,
 }
@@ -220,7 +227,8 @@ impl WinImportKind {
             | Self::CreateThread
             | Self::WaitForSingleObject
             | Self::Sleep
-            | Self::GetTickCount64 => "kernel32.dll",
+            | Self::GetTickCount64
+            | Self::GetCurrentProcessId => "kernel32.dll",
             Self::CommandLineToArgvW => "shell32.dll",
             Self::WaitOnAddress | Self::WakeByAddressAll => "api-ms-win-core-synch-l1-2-0.dll",
             Self::WsaStartup
@@ -239,7 +247,9 @@ impl WinImportKind {
             | Self::Recv
             | Self::Sendto
             | Self::Recvfrom
-            | Self::WsaPoll => "ws2_32.dll",
+            | Self::WsaPoll
+            | Self::WsaDuplicateSocketW
+            | Self::WsaSocketW => "ws2_32.dll",
             Self::Sqlite3Initialize => "sqlite3.dll",
         }
     }
@@ -273,6 +283,7 @@ impl WinImportKind {
             Self::WaitForSingleObject => "WaitForSingleObject",
             Self::Sleep => "Sleep",
             Self::GetTickCount64 => "GetTickCount64",
+            Self::GetCurrentProcessId => "GetCurrentProcessId",
             Self::CommandLineToArgvW => "CommandLineToArgvW",
             Self::WaitOnAddress => "WaitOnAddress",
             Self::WakeByAddressAll => "WakeByAddressAll",
@@ -293,6 +304,8 @@ impl WinImportKind {
             Self::Sendto => "sendto",
             Self::Recvfrom => "recvfrom",
             Self::WsaPoll => "WSAPoll",
+            Self::WsaDuplicateSocketW => "WSADuplicateSocketW",
+            Self::WsaSocketW => "WSASocketW",
             Self::Sqlite3Initialize => "sqlite3_initialize",
         }
     }
