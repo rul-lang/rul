@@ -89,6 +89,8 @@ mod v11_rlfx_shared_lib_tests;
 #[cfg(test)]
 mod v11_worker_ffi_pthread_tests;
 #[cfg(test)]
+mod v12_client_protocols_tls_tests;
+#[cfg(test)]
 mod v12_macos_macho_kqueue_tests;
 #[cfg(test)]
 mod v12_windows_pe64_wsapoll_tests;

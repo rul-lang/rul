@@ -40,6 +40,12 @@ jobs:
       - name: Run unit, verifier, differential, and AOT tests
         run: cargo test --all-targets
 
+      - name: Check, lint, and test reference Rust desktop host workspace
+        run: |
+          cargo fmt --manifest-path examples/desktop_host/Cargo.toml --all -- --check
+          cargo clippy --manifest-path examples/desktop_host/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path examples/desktop_host/Cargo.toml --all-targets
+
       - name: Build release binaries
         run: cargo build --release --bins
 
@@ -89,6 +95,12 @@ jobs:
       - name: Run full native AArch64 test suite (all 105 opcodes, exit programs & FFI)
         run: cargo test --all-targets -- --test-threads=2
 
+      - name: Check, lint, and test reference Rust desktop host workspace on AArch64
+        run: |
+          cargo fmt --manifest-path examples/desktop_host/Cargo.toml --all -- --check
+          cargo clippy --manifest-path examples/desktop_host/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path examples/desktop_host/Cargo.toml --all-targets
+
       - name: Build release binaries on AArch64
         run: cargo build --release --bins
 
@@ -112,14 +124,21 @@ jobs:
       - name: Run Clippy with warnings denied
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Ensure OpenSSL 3 (libcrypto.3.dylib) is installed for FFI tests
+      - name: Ensure OpenSSL 3 (libcrypto.3.dylib & libssl.3.dylib) is installed for FFI/TLS tests
         run: |
-          if [ ! -f /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib ]; then
+          if [ ! -f /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib ] || [ ! -f /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib ]; then
             brew install openssl@3
           fi
+          ls -la /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib
 
-      - name: Run full native macOS ARM64 test suite (Mach-O 64, codesign, kqueue, dylib & SQLite3 FFI)
+      - name: Run full native macOS ARM64 test suite (Mach-O 64, codesign, kqueue, dylib, TLS & SQLite3 FFI)
         run: cargo test --all-targets -- --test-threads=2
+
+      - name: Check, lint, and test reference Rust desktop host workspace on macOS ARM64
+        run: |
+          cargo fmt --manifest-path examples/desktop_host/Cargo.toml --all -- --check
+          cargo clippy --manifest-path examples/desktop_host/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path examples/desktop_host/Cargo.toml --all-targets
 
       - name: Build release binaries on macOS ARM64
         run: cargo build --release --bins
@@ -141,7 +160,7 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Provision sqlite3.dll and OpenSSL 3 libcrypto-3-x64.dll on PATH
+      - name: Provision sqlite3.dll and OpenSSL 3 (libcrypto-3-x64.dll + libssl-3-x64.dll) on PATH
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -174,20 +193,30 @@ jobs:
           }
           Copy-Item $sqlite.FullName (Join-Path $dllDir "sqlite3.dll") -Force
 
-          $crypto = Get-ChildItem -Path "C:\Program Files\OpenSSL-Win64\bin", "C:\Program Files\Git\mingw64\bin", "C:\msys64\mingw64\bin", "C:\Program Files" -Filter "libcrypto-3-x64.dll" -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { Test-Pe64Dll $_.FullName } | Select-Object -First 1
-          if (-not $crypto) {
+          function Find-OpenSslPair([string[]]$Roots) {
+            $candidates = Get-ChildItem -Path $Roots -Filter "libcrypto-3-x64.dll" -Recurse -ErrorAction SilentlyContinue
+            foreach ($cand in $candidates) {
+              $sslPath = Join-Path $cand.DirectoryName "libssl-3-x64.dll"
+              if ((Test-Path $sslPath) -and (Test-Pe64Dll $cand.FullName) -and (Test-Pe64Dll $sslPath)) {
+                return @{ Crypto = $cand; Ssl = (Get-Item $sslPath) }
+              }
+            }
+            return $null
+          }
+
+          $ossl = Find-OpenSslPair @("C:\Program Files\OpenSSL-Win64\bin", "C:\Program Files\Git\mingw64\bin", "C:\msys64\mingw64\bin", "C:\Program Files")
+          if (-not $ossl) {
             choco install -y openssl
-            $crypto = Get-ChildItem -Path "C:\Program Files\OpenSSL-Win64\bin", "C:\ProgramData\chocolatey" -Filter "libcrypto-3-x64.dll" -Recurse -ErrorAction SilentlyContinue |
-              Where-Object { Test-Pe64Dll $_.FullName } | Select-Object -First 1
+            $ossl = Find-OpenSslPair @("C:\Program Files\OpenSSL-Win64\bin", "C:\ProgramData\chocolatey")
           }
-          if (-not $crypto) {
-            throw "Failed to locate an x64 (0x8664) libcrypto-3-x64.dll on the Windows runner"
+          if (-not $ossl) {
+            throw "Failed to locate a matching x64 (0x8664) pair of libcrypto-3-x64.dll and libssl-3-x64.dll on the Windows runner"
           }
-          Copy-Item $crypto.FullName (Join-Path $dllDir "libcrypto-3-x64.dll") -Force
-          if ($crypto.DirectoryName -match "mingw64") {
+          Copy-Item $ossl.Crypto.FullName (Join-Path $dllDir "libcrypto-3-x64.dll") -Force
+          Copy-Item $ossl.Ssl.FullName (Join-Path $dllDir "libssl-3-x64.dll") -Force
+          if ($ossl.Crypto.DirectoryName -match "mingw64") {
             foreach ($dep in @("libgcc_s_seh-1.dll", "libwinpthread-1.dll", "libstdc++-6.dll")) {
-              $depPath = Join-Path $crypto.DirectoryName $dep
+              $depPath = Join-Path $ossl.Crypto.DirectoryName $dep
               if (Test-Path $depPath) {
                 Copy-Item $depPath (Join-Path $dllDir $dep) -Force
               }
@@ -203,8 +232,14 @@ jobs:
       - name: Run Clippy with warnings denied
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run full native Windows x64 test suite (PE32+, Win64 ABI, WSAPoll, WaitOnAddress, DLL & SQLite3 FFI)
+      - name: Run full native Windows x64 test suite (PE32+, Win64 ABI, WSAPoll, WaitOnAddress, DLL, TLS & SQLite3 FFI)
         run: cargo test --all-targets -- --test-threads=2
+
+      - name: Check, lint, and test reference Rust desktop host workspace on Windows x64
+        run: |
+          cargo fmt --manifest-path examples/desktop_host/Cargo.toml --all -- --check
+          cargo clippy --manifest-path examples/desktop_host/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path examples/desktop_host/Cargo.toml --all-targets
 
       - name: Build release binaries on Windows x64
         run: cargo build --release --bins

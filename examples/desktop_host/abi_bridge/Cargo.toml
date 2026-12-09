@@ -1,0 +1,8 @@
+[package]
+name = "abi_bridge"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Zero-dependency cross-OS C-ABI dynamic loader for Rul Section 5d (RLFX v1) shared libraries"
+
+[dependencies]
