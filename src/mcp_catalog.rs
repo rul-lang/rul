@@ -51,7 +51,8 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "via `rul_link_modules` using zero-token-copy `.rl` binary handoff (`include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
     "(4) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path` (or `rl_hex` / `rls_source`) to `rul_test_differential` ",
     "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`; ",
-    "(5) Emit standalone native binaries (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rl_hex` / `rls_source`) via `rul_compile_standalone`."
+    "(5) Emit standalone native binaries (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rl_hex` / `rls_source`) via `rul_compile_standalone`; ",
+    "(6) If you encounter a genuine Rul toolchain/stdlib defect (on a verified program, `RUL-E088`, or `stdlib_bug`) or an application bug in the active project, call `rul_report_issue` in `action: \"preview\"` mode first, show `target_repo`, `title`, `duplicate_issues`, and `markdown_body` to the user, and ONLY call `action: \"submit\"` with `user_confirmed: true` and the exact `confirm_token` after explicit user approval."
 );
 
 /// Structured diagnostics & repair loop guide served by `rul://spec/diagnostics` and `rul_isa_reference`.
@@ -887,7 +888,8 @@ pub fn get_prompt_json(name: &str, goal: Option<&str>) -> Result<String, String>
 2. Verify your `.rls` with `rul_diagnose_and_repair_hint` (`mode: \"executable\"` for single-file programs or `mode: \"module\"` for linkable libraries). If an error occurs, apply the returned `RUL-E*` `repair_hint` and `example_fix`.\n\
 3. If using built-in `stdlib` (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`) or multiple modules, copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link in memory with `rul_link_modules` using zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
 4. Prove semantic equivalence (`Tier 0 == native ELF64 AOT`) by passing `rl_path: \"/tmp/app.rl\"` (or `rl_hex` / `rls_source`) to `rul_test_differential` with realistic `stdin_utf8`/`stdin_hex`/`args` (or `sample_size` for columnar pipelines).\n\
-5. Emit a standalone native binary (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rl_hex` / `rls_source`) using `rul_compile_standalone`, and optionally inspect/trace/autotune `.rl` output with `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`.\n\n",
+5. Emit a standalone native binary (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rl_hex` / `rls_source`) using `rul_compile_standalone`, and optionally inspect/trace/autotune `.rl` output with `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`.\n\
+6. If you discover a genuine Rul toolchain/stdlib defect or an application bug in the active project, draft a sanitized report with `rul_report_issue` (`action: \"preview\"`), present `target_repo`, `title`, `duplicate_issues`, and `markdown_body` to the user, and ONLY call `action: \"submit\"` with `user_confirmed: true` and the returned `confirm_token` after explicit user confirmation.\n\n",
     );
     prompt_text.push_str("---\n\n");
     prompt_text.push_str(RUL_ISA_CARD_V1);
