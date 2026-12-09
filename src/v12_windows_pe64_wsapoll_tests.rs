@@ -22,8 +22,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::aot::{
     compile_ffi_bridge_worker_elf64_for_target, compile_shared_lib_elf64_bytes_for_target,
@@ -1118,6 +1119,573 @@ output $out
     assemble_rls(rls).map_err(|e| format!("assemble v12 tcp reuseaddr sibling listener: {e}"))
 }
 
+/// Builds a multi-worker `SO_REUSEPORT` TCP + UDP + `EVENTFD` parity program exercising:
+/// 1. Already-bound `SysBind` returning `-22` (`-EINVAL`) and mixed blocking/non-blocking
+///    `SO_REUSEPORT` TCP sockets (verifying non-blocking duplicate returns `-11` `-EAGAIN`
+///    and blocking sibling accepts + echoes cleanly after non-blocking duplicate closes).
+/// 2. Multi-worker non-blocking `SO_REUSEPORT` TCP listener handoff after closing the bootstrap
+///    listener, plus authoritative `EVENTFD` counter snapshot on `SysEpollWait(timeout = 0)`.
+/// 3. UDP `SO_REUSEPORT` mixed blocking/non-blocking `SysBind` (non-blocking duplicate returns
+///    `-11` `-EAGAIN`, blocking sibling receives datagram via `SysRecvFrom` after `SysSendTo`).
+///
+/// Deterministic output across Linux, macOS, Windows `Tier 0`, and `PE32+ AOT`: `117`.
+fn build_v12_reuseport_tcp_udp_handoff_program() -> Result<RulProgram, String> {
+    let rls = r#"
+cap TASK|NET|DIVERGE
+chan 0 cap=4 kind=i64
+chan 1 cap=4 kind=i64
+proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=64 witness=i64:plain
+proof 3 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof 4 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 5 rule=func_region_effect func=0 slot=0 pre=owned post=owned
+proof 6 rule=func_region_effect func=0 slot=1 pre=owned post=owned
+proof 7 rule=func_region_effect func=1 slot=0 pre=owned post=owned
+proof 8 rule=func_region_effect func=1 slot=1 pre=owned post=owned
+
+# fn 0: non-blocking SO_REUSEPORT TCP worker(port, stop_ev)
+node $f0 = Func i64x1 a=0 b=0
+node $port = LocalGet i64x1 a=0 b=0
+node $stop_ev = LocalGet i64x1 a=1 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $c2 = ConstI64 i64x1 const_i64=2
+node $c3 = ConstI64 i64x1 const_i64=3
+node $c4 = ConstI64 i64x1 const_i64=4
+node $c5 = ConstI64 i64x1 const_i64=5
+node $c6 = ConstI64 i64x1 const_i64=6
+node $c7 = ConstI64 i64x1 const_i64=7
+node $c8 = ConstI64 i64x1 const_i64=8
+node $c16 = ConstI64 i64x1 const_i64=16
+node $c17 = ConstI64 i64x1 const_i64=17
+node $c32 = ConstI64 i64x1 const_i64=32
+node $c127 = ConstI64 i64x1 const_i64=127
+node $neg1 = ConstI64 i64x1 const_i64=-1
+node $sock_nb = ConstI64 i64x1 const_i64=2049
+node $rn0 = RegionNew u8x1 a=0 b=$c32
+node $rn1 = RegionNew i64x1 a=1 b=$c16
+node $u2 = Cast u8x1 a=$c2 b=0
+node $u0 = Cast u8x1 a=$z b=0
+node $u127 = Cast u8x1 a=$c127 b=0
+node $u1 = Cast u8x1 a=$c1 b=0
+node $phi = ShrU i64x1 a=$port b=$c8
+node $u_phi = Cast u8x1 a=$phi b=0
+node $u_plo = Cast u8x1 a=$port b=0
+node $a0 = RegionStore u8x1 a=0 b=$z c=$u2
+node $a1 = RegionStore u8x1 a=0 b=$c1 c=$u0
+node $a2 = RegionStore u8x1 a=0 b=$c2 c=$u_phi
+node $a3 = RegionStore u8x1 a=0 b=$c3 c=$u_plo
+node $a4 = RegionStore u8x1 a=0 b=$c4 c=$u127
+node $a5 = RegionStore u8x1 a=0 b=$c5 c=$u0
+node $a6 = RegionStore u8x1 a=0 b=$c6 c=$u0
+node $a7 = RegionStore u8x1 a=0 b=$c7 c=$u1
+node $sk = SysSocket i64x1 a=$c2 b=$sock_nb c=$z
+node $so1 = SysSetsockopt i64x1 a=$sk b=$c1 c=$c1
+node $so3 = SysSetsockopt i64x1 a=$sk b=$c3 c=$c1
+node $bd = SysBind i64x1 a=$sk b=0 c=$z d=$c16
+node $ls = SysListen i64x1 a=$sk b=$c16
+node $ok_bd = CmpEq maskx1 a=$bd b=$z
+node $ok_ls = CmpEq maskx1 a=$ls b=$z
+node $ok_all = MaskAnd maskx1 a=$ok_bd b=$ok_ls
+node $if_ok = If i64x1 a=$ok_all b=0
+node $k1 = ConstI64 i64x1 const_i64=1
+node $sok1 = LocalSet i64x1 a=3 b=$k1
+node $el_ok = Else i64x1 a=0 b=0
+node $kerr = ConstI64 i64x1 const_i64=-100
+node $sok0 = LocalSet i64x1 a=3 b=$kerr
+node $end_ok = End i64x1 a=0 b=0
+node $rdy_val = LocalGet i64x1 a=3 b=0
+node $epw = SysEpollCreate i64x1 a=$z b=0
+node $ca_sk = CallArg i64x1 a=$c1 b=$c1
+node $ctl_sk = SysEpollCtl i64x1 a=$epw b=$c1 c=$sk
+node $ca_st = CallArg i64x1 a=$c1 b=$c2
+node $ctl_st = SysEpollCtl i64x1 a=$epw b=$c1 c=$stop_ev
+node $sn = ChanSend i64x1 a=1 b=$rdy_val
+node $bw = Block i64x1 a=0 b=0
+node $lw = Loop i64x1 a=0 b=0
+node $ca_ww = CallArg i64x1 a=$c2 b=$neg1
+node $nw = SysEpollWait i64x1 a=$epw b=1 c=$z
+node $li_w = LocalSet i64x1 a=2 b=$z
+node $b_ev = Block i64x1 a=0 b=0
+node $l_ev = Loop i64x1 a=0 b=0
+node $iw = LocalGet i64x1 a=2 b=0
+node $dw = CmpLt maskx1 a=$iw b=$nw
+node $if_done = If i64x1 a=$dw b=0
+node $e_pass = Else i64x1 a=0 b=0
+node $br_evd = Br i64x1 a=2 b=0
+node $end_ifd = End i64x1 a=0 b=0
+node $iw2 = Shl i64x1 a=$iw b=$c1
+node $tag_idx = Add i64x1 a=$iw2 b=$c1
+node $ev_tag = RegionLoad i64x1 a=1 b=$tag_idx
+node $is_stop = CmpEq maskx1 a=$ev_tag b=$c2
+node $br_stop = BrIf i64x1 a=$is_stop b=3
+node $cfd = SysAccept i64x1 a=$sk b=none c=none d=$z
+node $bad_cfd = CmpLt maskx1 a=$cfd b=$z
+node $if_cfd = If i64x1 a=$bad_cfd b=0
+node $el_cfd = Else i64x1 a=0 b=0
+node $nrd = SysRead i64x1 a=$cfd b=0 c=$c16 d=$c2
+node $rb0u = RegionLoad u8x1 a=0 b=$c16
+node $rb1u = RegionLoad u8x1 a=0 b=$c17
+node $rb0 = Cast i64x1 a=$rb0u b=0
+node $rb1 = Cast i64x1 a=$rb1u b=0
+node $rsum = Add i64x1 a=$rb0 b=$rb1
+node $wb0 = Add i64x1 a=$rb0 b=$c1
+node $wb1 = Add i64x1 a=$rb1 b=$c1
+node $wb0u = Cast u8x1 a=$wb0 b=0
+node $wb1u = Cast u8x1 a=$wb1 b=0
+node $st_w0 = RegionStore u8x1 a=0 b=$c16 c=$wb0u
+node $st_w1 = RegionStore u8x1 a=0 b=$c17 c=$wb1u
+node $nwr = SysWrite i64x1 a=$cfd b=0 c=$c16 d=$c2
+node $cl_cfd = SysClose i64x1 a=$cfd b=0
+node $fwd_sum = ChanSend i64x1 a=0 b=$rsum
+node $end_cfd = End i64x1 a=0 b=0
+node $niw = Add i64x1 a=$iw b=$c1
+node $siw = LocalSet i64x1 a=2 b=$niw
+node $bk_ev = Br i64x1 a=0 b=0
+node $el_ev = End i64x1 a=0 b=0
+node $eb_ev = End i64x1 a=0 b=0
+node $bk_w = Br i64x1 a=0 b=0
+node $el_w = End i64x1 a=0 b=0
+node $eb_w = End i64x1 a=0 b=0
+node $cl_epw = SysClose i64x1 a=$epw b=0
+node $cl_sk = SysClose i64x1 a=$sk b=0
+node $ret0 = Return i64x1 a=$rdy_val b=0
+node $end0 = End i64x1 a=0 b=0
+
+# fn 1: main
+node $f1 = Func i64x1 a=1 b=0
+node $zm = ConstI64 i64x1 const_i64=0
+node $m1 = ConstI64 i64x1 const_i64=1
+node $m2 = ConstI64 i64x1 const_i64=2
+node $m3 = ConstI64 i64x1 const_i64=3
+node $m4 = ConstI64 i64x1 const_i64=4
+node $m5 = ConstI64 i64x1 const_i64=5
+node $m6 = ConstI64 i64x1 const_i64=6
+node $m7 = ConstI64 i64x1 const_i64=7
+node $m8 = ConstI64 i64x1 const_i64=8
+node $m10 = ConstI64 i64x1 const_i64=10
+node $m16 = ConstI64 i64x1 const_i64=16
+node $m17 = ConstI64 i64x1 const_i64=17
+node $m18 = ConstI64 i64x1 const_i64=18
+node $m19 = ConstI64 i64x1 const_i64=19
+node $m20 = ConstI64 i64x1 const_i64=20
+node $m21 = ConstI64 i64x1 const_i64=21
+node $m22 = ConstI64 i64x1 const_i64=22
+node $m23 = ConstI64 i64x1 const_i64=23
+node $m32 = ConstI64 i64x1 const_i64=32
+node $m33 = ConstI64 i64x1 const_i64=33
+node $m44 = ConstI64 i64x1 const_i64=44
+node $m127 = ConstI64 i64x1 const_i64=127
+node $m1000 = ConstI64 i64x1 const_i64=1000
+node $tcp_nb = ConstI64 i64x1 const_i64=2049
+node $udp_nb = ConstI64 i64x1 const_i64=2050
+node $rnm0 = RegionNew u8x1 a=0 b=$m32
+node $rnm1 = RegionNew i64x1 a=1 b=$m16
+node $um2 = Cast u8x1 a=$m2 b=0
+node $um0 = Cast u8x1 a=$zm b=0
+node $um127 = Cast u8x1 a=$m127 b=0
+node $um1 = Cast u8x1 a=$m1 b=0
+node $sa0 = RegionStore u8x1 a=0 b=$zm c=$um2
+node $sa1 = RegionStore u8x1 a=0 b=$m1 c=$um0
+node $sa2 = RegionStore u8x1 a=0 b=$m2 c=$um0
+node $sa3 = RegionStore u8x1 a=0 b=$m3 c=$um0
+node $sa4 = RegionStore u8x1 a=0 b=$m4 c=$um127
+node $sa5 = RegionStore u8x1 a=0 b=$m5 c=$um0
+node $sa6 = RegionStore u8x1 a=0 b=$m6 c=$um0
+node $sa7 = RegionStore u8x1 a=0 b=$m7 c=$um1
+
+# Part 1: Mixed blocking + non-blocking SO_REUSEPORT TCP + already-bound -EINVAL (-22)
+node $blk_ls = SysSocket i64x1 a=$m2 b=$m1 c=$zm
+node $bo1 = SysSetsockopt i64x1 a=$blk_ls b=$m3 c=$m1
+node $bbd1 = SysBind i64x1 a=$blk_ls b=0 c=$zm d=$m16
+node $bls1 = SysListen i64x1 a=$blk_ls b=$m16
+node $gsn1 = SysGetsockname i64x1 a=$blk_ls b=0 c=$zm d=$m16
+node $rebind_err = SysBind i64x1 a=$blk_ls b=0 c=$zm d=$m16
+node $nb_ls = SysSocket i64x1 a=$m2 b=$tcp_nb c=$zm
+node $nbo1 = SysSetsockopt i64x1 a=$nb_ls b=$m3 c=$m1
+node $nb_bd = SysBind i64x1 a=$nb_ls b=0 c=$zm d=$m16
+node $nb_ls_rc = SysListen i64x1 a=$nb_ls b=$m16
+# Non-blocking duplicate with no pending connection must return -11 (-EAGAIN)
+node $nb_acc_err = SysAccept i64x1 a=$nb_ls b=none c=none d=$zm
+node $cl_nbls = SysClose i64x1 a=$nb_ls b=0
+# Connect client synchronously so blocking sibling accepts and echoes [5, 7] -> [6, 8]
+node $cli1 = SysSocket i64x1 a=$m2 b=$m1 c=$zm
+node $cn1 = SysConnect i64x1 a=$cli1 b=0 c=$zm d=$m16
+node $u5 = Cast u8x1 a=$m5 b=0
+node $u7 = Cast u8x1 a=$m7 b=0
+node $c1w0 = RegionStore u8x1 a=0 b=$m16 c=$u5
+node $c1w1 = RegionStore u8x1 a=0 b=$m17 c=$u7
+node $c1wr = SysWrite i64x1 a=$cli1 b=0 c=$m16 d=$m2
+node $ep_b1 = SysEpollCreate i64x1 a=$zm b=0
+node $ca_b1 = CallArg i64x1 a=$m1 b=$m1
+node $ctl_b1 = SysEpollCtl i64x1 a=$ep_b1 b=$m1 c=$blk_ls
+node $ca_wb1 = CallArg i64x1 a=$m1 b=$m1000
+node $nw_b1 = SysEpollWait i64x1 a=$ep_b1 b=1 c=$zm
+node $cl_epb1 = SysClose i64x1 a=$ep_b1 b=0
+node $acc1 = SysAccept i64x1 a=$blk_ls b=none c=none d=$zm
+node $m_rd1 = SysRead i64x1 a=$acc1 b=0 c=$m18 d=$m2
+node $mb0u = RegionLoad u8x1 a=0 b=$m18
+node $mb1u = RegionLoad u8x1 a=0 b=$m19
+node $mb0 = Cast i64x1 a=$mb0u b=0
+node $mb1 = Cast i64x1 a=$mb1u b=0
+node $mw0 = Add i64x1 a=$mb0 b=$m1
+node $mw1 = Add i64x1 a=$mb1 b=$m1
+node $mw0u = Cast u8x1 a=$mw0 b=0
+node $mw1u = Cast u8x1 a=$mw1 b=0
+node $mst0 = RegionStore u8x1 a=0 b=$m18 c=$mw0u
+node $mst1 = RegionStore u8x1 a=0 b=$m19 c=$mw1u
+node $m_wr1 = SysWrite i64x1 a=$acc1 b=0 c=$m18 d=$m2
+node $c1rd = SysRead i64x1 a=$cli1 b=0 c=$m16 d=$m2
+node $ce0u = RegionLoad u8x1 a=0 b=$m16
+node $ce1u = RegionLoad u8x1 a=0 b=$m17
+node $ce0 = Cast i64x1 a=$ce0u b=0
+node $ce1 = Cast i64x1 a=$ce1u b=0
+node $mix_sum = Add i64x1 a=$ce0 b=$ce1
+node $cl_acc1 = SysClose i64x1 a=$acc1 b=0
+node $cl_cli1 = SysClose i64x1 a=$cli1 b=0
+node $cl_blkls = SysClose i64x1 a=$blk_ls b=0
+
+# Part 2: Multi-worker SO_REUSEPORT TCP handoff + bootstrap close + EVENTFD timeout=0 snapshot
+node $rst2 = RegionStore u8x1 a=0 b=$m2 c=$um0
+node $rst3 = RegionStore u8x1 a=0 b=$m3 c=$um0
+node $lsock = SysSocket i64x1 a=$m2 b=$m1 c=$zm
+node $lo1 = SysSetsockopt i64x1 a=$lsock b=$m1 c=$m1
+node $lo3 = SysSetsockopt i64x1 a=$lsock b=$m3 c=$m1
+node $lbd = SysBind i64x1 a=$lsock b=0 c=$zm d=$m16
+node $lls = SysListen i64x1 a=$lsock b=$m16
+node $gsn2 = SysGetsockname i64x1 a=$lsock b=0 c=$zm d=$m16
+node $p2hi_u = RegionLoad u8x1 a=0 b=$m2
+node $p2lo_u = RegionLoad u8x1 a=0 b=$m3
+node $p2hi = Cast i64x1 a=$p2hi_u b=0
+node $p2lo = Cast i64x1 a=$p2lo_u b=0
+node $p2hi_s = Shl i64x1 a=$p2hi b=$m8
+node $port2 = BitOr i64x1 a=$p2hi_s b=$p2lo
+node $stop_ev = SysEventfd i64x1 a=$zm b=$zm
+node $rw0 = TaskSpawn i64x1 a=0 b=$port2 c=$stop_ev
+node $rw1 = TaskSpawn i64x1 a=0 b=$port2 c=$stop_ev
+node $rdy0_rc = ChanRecv i64x1 a=1 b=0
+node $rdy0 = ChanRecvVal i64x1 a=0 b=0
+node $rdy1_rc = ChanRecv i64x1 a=1 b=0
+node $rdy1 = ChanRecvVal i64x1 a=0 b=0
+node $cl_lsock = SysClose i64x1 a=$lsock b=0
+node $cli2 = SysSocket i64x1 a=$m2 b=$m1 c=$zm
+node $cn2 = SysConnect i64x1 a=$cli2 b=0 c=$zm d=$m16
+node $u10 = Cast u8x1 a=$m10 b=0
+node $u20 = Cast u8x1 a=$m20 b=0
+node $w20 = RegionStore u8x1 a=0 b=$m16 c=$u10
+node $w21 = RegionStore u8x1 a=0 b=$m17 c=$u20
+node $cw2 = SysWrite i64x1 a=$cli2 b=0 c=$m16 d=$m2
+node $cr2 = SysRead i64x1 a=$cli2 b=0 c=$m16 d=$m2
+node $e20u = RegionLoad u8x1 a=0 b=$m16
+node $e21u = RegionLoad u8x1 a=0 b=$m17
+node $e20 = Cast i64x1 a=$e20u b=0
+node $e21 = Cast i64x1 a=$e21u b=0
+node $echo_sum = Add i64x1 a=$e20 b=$e21
+node $cl_cli2 = SysClose i64x1 a=$cli2 b=0
+node $wsum_rc = ChanRecv i64x1 a=0 b=0
+node $w_sum = ChanRecvVal i64x1 a=0 b=0
+# Signal stop_ev (write 8-byte u64 = 1) and immediately probe with SysEpollWait(timeout = 0)
+node $z16 = RegionStore u8x1 a=0 b=$m16 c=$um1
+node $z17 = RegionStore u8x1 a=0 b=$m17 c=$um0
+node $z18 = RegionStore u8x1 a=0 b=$m18 c=$um0
+node $z19 = RegionStore u8x1 a=0 b=$m19 c=$um0
+node $z20 = RegionStore u8x1 a=0 b=$m20 c=$um0
+node $z21 = RegionStore u8x1 a=0 b=$m21 c=$um0
+node $z22 = RegionStore u8x1 a=0 b=$m22 c=$um0
+node $z23 = RegionStore u8x1 a=0 b=$m23 c=$um0
+node $wr_stop = SysWrite i64x1 a=$stop_ev b=0 c=$m16 d=$m8
+node $ep_p = SysEpollCreate i64x1 a=$zm b=0
+node $ca_p = CallArg i64x1 a=$m1 b=$m7
+node $ctl_p = SysEpollCtl i64x1 a=$ep_p b=$m1 c=$stop_ev
+node $ca_pw = CallArg i64x1 a=$m1 b=$zm
+node $efd_n = SysEpollWait i64x1 a=$ep_p b=1 c=$zm
+node $efd_ev = RegionLoad i64x1 a=1 b=$zm
+node $cl_epp = SysClose i64x1 a=$ep_p b=0
+node $rw0_r = TaskJoin i64x1 a=$rw0 b=0
+node $rw1_r = TaskJoin i64x1 a=$rw1 b=0
+node $cl_sev = SysClose i64x1 a=$stop_ev b=0
+
+# Part 3: UDP SO_REUSEPORT mixed blocking/non-blocking bind + SysSendTo/SysRecvFrom
+node $urst2 = RegionStore u8x1 a=0 b=$m2 c=$um0
+node $urst3 = RegionStore u8x1 a=0 b=$m3 c=$um0
+node $u0 = SysSocket i64x1 a=$m2 b=$m2 c=$zm
+node $u0o = SysSetsockopt i64x1 a=$u0 b=$m3 c=$m1
+node $ub0 = SysBind i64x1 a=$u0 b=0 c=$zm d=$m16
+node $ugsn = SysGetsockname i64x1 a=$u0 b=0 c=$zm d=$m16
+node $u1 = SysSocket i64x1 a=$m2 b=$udp_nb c=$zm
+node $u1o = SysSetsockopt i64x1 a=$u1 b=$m3 c=$m1
+node $ub1 = SysBind i64x1 a=$u1 b=0 c=$zm d=$m16
+# Non-blocking duplicate UDP socket with no datagram must return -11 (-EAGAIN)
+node $ca_rf_nb = CallArg i64x1 a=none b=none c=none
+node $u1_err = SysRecvFrom i64x1 a=$u1 b=0 c=$m16 d=$m2
+node $cl_u1 = SysClose i64x1 a=$u1 b=0
+node $u33 = Cast u8x1 a=$m33 b=0
+node $u44 = Cast u8x1 a=$m44 b=0
+node $uw0 = RegionStore u8x1 a=0 b=$m16 c=$u33
+node $uw1 = RegionStore u8x1 a=0 b=$m17 c=$u44
+node $usnd = SysSocket i64x1 a=$m2 b=$m2 c=$zm
+node $ca_st = CallArg i64x1 a=0 b=$zm c=$m16
+node $udp_sent = SysSendTo i64x1 a=$usnd b=0 c=$m16 d=$m2
+node $ep_u0 = SysEpollCreate i64x1 a=$zm b=0
+node $ca_u0 = CallArg i64x1 a=$m1 b=$m1
+node $ctl_u0 = SysEpollCtl i64x1 a=$ep_u0 b=$m1 c=$u0
+node $ca_wu0 = CallArg i64x1 a=$m1 b=$m1000
+node $nw_u0 = SysEpollWait i64x1 a=$ep_u0 b=1 c=$zm
+node $cl_epu0 = SysClose i64x1 a=$ep_u0 b=0
+node $ca_rf = CallArg i64x1 a=none b=none c=none
+node $urf = SysRecvFrom i64x1 a=$u0 b=0 c=$m18 d=$m2
+node $ub0r = RegionLoad u8x1 a=0 b=$m18
+node $ub1r = RegionLoad u8x1 a=0 b=$m19
+node $uv0 = Cast i64x1 a=$ub0r b=0
+node $uv1 = Cast i64x1 a=$ub1r b=0
+node $udp_sum = Add i64x1 a=$uv0 b=$uv1
+node $cl_usnd = SysClose i64x1 a=$usnd b=0
+node $cl_u0 = SysClose i64x1 a=$u0 b=0
+
+# Total = -22 + 0 + (-11) + 14 + 1 + 1 + 32 + 30 + 1 + 1 + 1 + 1 + 0 + 0 + (-11) + 77 + 2 = 117
+node $s0 = Add i64x1 a=$rebind_err b=$nb_bd
+node $s0b = Add i64x1 a=$s0 b=$nb_acc_err
+node $s1 = Add i64x1 a=$s0b b=$mix_sum
+node $s2 = Add i64x1 a=$s1 b=$rdy0
+node $s3 = Add i64x1 a=$s2 b=$rdy1
+node $s4 = Add i64x1 a=$s3 b=$echo_sum
+node $s5 = Add i64x1 a=$s4 b=$w_sum
+node $s6 = Add i64x1 a=$s5 b=$efd_n
+node $s7 = Add i64x1 a=$s6 b=$efd_ev
+node $s8 = Add i64x1 a=$s7 b=$rw0_r
+node $s9 = Add i64x1 a=$s8 b=$rw1_r
+node $s10 = Add i64x1 a=$s9 b=$ub0
+node $s11 = Add i64x1 a=$s10 b=$ub1
+node $s11b = Add i64x1 a=$s11 b=$u1_err
+node $s12 = Add i64x1 a=$s11b b=$udp_sum
+node $tot = Add i64x1 a=$s12 b=$udp_sent
+node $ret1 = Return i64x1 a=$tot b=0
+node $end1 = End i64x1 a=0 b=0
+output $f1
+"#;
+    assemble_rls(rls).map_err(|e| format!("assemble reuseport tcp+udp handoff: {e}"))
+}
+
+/// Companion `SO_REUSEPORT` regression program testing the reverse bind ordering
+/// (`non-blocking first -> blocking second`) for both TCP and UDP:
+/// - TCP: binds non-blocking `$nb_ls` first, listens, binds blocking `$blk_ls` second, listens
+///   (verifying duplicate `SysListen` succeeds on shared `ReusePortGroup`), probes `$blk_ls` with
+///   `SysEpollWait(timeout = 0)`, verifies `$nb_ls` still returns `-11` (`-EAGAIN`), closes the
+///   first-bound `$nb_ls` (verifying `ReusePortGroup` refcount handoff), connects synchronously,
+///   accepts on `$blk_ls`, and echoes `[9, 11] -> [10, 12]` (`22`).
+/// - UDP: binds non-blocking `$u_nb` first, binds blocking `$u_blk` second, probes `$u_blk` with
+///   `SysEpollWait(timeout = 0)`, verifies `$u_nb` still returns `-11` (`-EAGAIN`), closes `$u_nb`,
+///   sends `[21, 23]` (`2`), and receives on `$u_blk` (`44`).
+///
+/// Deterministic output across Linux, macOS, Windows `Tier 0`, and `PE32+ AOT`: `46`.
+fn build_v12_reuseport_nonblocking_first_program() -> Result<RulProgram, String> {
+    let rls = r#"
+cap NET
+proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=64 witness=i64:plain
+proof 3 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 4 rule=func_region_effect func=0 slot=0 pre=owned post=owned
+proof 5 rule=func_region_effect func=0 slot=1 pre=owned post=owned
+
+node $f0 = Func i64x1 a=0 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $c2 = ConstI64 i64x1 const_i64=2
+node $c3 = ConstI64 i64x1 const_i64=3
+node $c4 = ConstI64 i64x1 const_i64=4
+node $c5 = ConstI64 i64x1 const_i64=5
+node $c6 = ConstI64 i64x1 const_i64=6
+node $c7 = ConstI64 i64x1 const_i64=7
+node $c9 = ConstI64 i64x1 const_i64=9
+node $c11 = ConstI64 i64x1 const_i64=11
+node $c16 = ConstI64 i64x1 const_i64=16
+node $c17 = ConstI64 i64x1 const_i64=17
+node $c18 = ConstI64 i64x1 const_i64=18
+node $c19 = ConstI64 i64x1 const_i64=19
+node $c21 = ConstI64 i64x1 const_i64=21
+node $c23 = ConstI64 i64x1 const_i64=23
+node $c32 = ConstI64 i64x1 const_i64=32
+node $c127 = ConstI64 i64x1 const_i64=127
+node $c1000 = ConstI64 i64x1 const_i64=1000
+node $tcp_nb = ConstI64 i64x1 const_i64=2049
+node $udp_nb = ConstI64 i64x1 const_i64=2050
+node $rn0 = RegionNew u8x1 a=0 b=$c32
+node $rn1 = RegionNew i64x1 a=1 b=$c16
+node $u0 = Cast u8x1 a=$z b=0
+node $u1 = Cast u8x1 a=$c1 b=0
+node $u2 = Cast u8x1 a=$c2 b=0
+node $u127 = Cast u8x1 a=$c127 b=0
+node $sa0 = RegionStore u8x1 a=0 b=$z c=$u2
+node $sa1 = RegionStore u8x1 a=0 b=$c1 c=$u0
+node $sa2 = RegionStore u8x1 a=0 b=$c2 c=$u0
+node $sa3 = RegionStore u8x1 a=0 b=$c3 c=$u0
+node $sa4 = RegionStore u8x1 a=0 b=$c4 c=$u127
+node $sa5 = RegionStore u8x1 a=0 b=$c5 c=$u0
+node $sa6 = RegionStore u8x1 a=0 b=$c6 c=$u0
+node $sa7 = RegionStore u8x1 a=0 b=$c7 c=$u1
+
+# TCP: non-blocking first -> blocking second
+node $nb_ls = SysSocket i64x1 a=$c2 b=$tcp_nb c=$z
+node $nbo = SysSetsockopt i64x1 a=$nb_ls b=$c3 c=$c1
+node $nb_bd = SysBind i64x1 a=$nb_ls b=0 c=$z d=$c16
+node $nb_l = SysListen i64x1 a=$nb_ls b=$c16
+node $gsn1 = SysGetsockname i64x1 a=$nb_ls b=0 c=$z d=$c16
+node $blk_ls = SysSocket i64x1 a=$c2 b=$c1 c=$z
+node $blko = SysSetsockopt i64x1 a=$blk_ls b=$c3 c=$c1
+node $blk_bd = SysBind i64x1 a=$blk_ls b=0 c=$z d=$c16
+node $blk_l = SysListen i64x1 a=$blk_ls b=$c16
+node $ep_t = SysEpollCreate i64x1 a=$z b=0
+node $ca_t = CallArg i64x1 a=$c1 b=$c1
+node $ctl_t = SysEpollCtl i64x1 a=$ep_t b=$c1 c=$blk_ls
+node $ca_wt = CallArg i64x1 a=$c1 b=$z
+node $ep_t_n = SysEpollWait i64x1 a=$ep_t b=1 c=$z
+node $cl_ept = SysClose i64x1 a=$ep_t b=0
+node $nb_acc_err = SysAccept i64x1 a=$nb_ls b=none c=none d=$z
+node $cl_nbls = SysClose i64x1 a=$nb_ls b=0
+node $cli = SysSocket i64x1 a=$c2 b=$c1 c=$z
+node $cn = SysConnect i64x1 a=$cli b=0 c=$z d=$c16
+node $u9 = Cast u8x1 a=$c9 b=0
+node $u11 = Cast u8x1 a=$c11 b=0
+node $cw0 = RegionStore u8x1 a=0 b=$c16 c=$u9
+node $cw1 = RegionStore u8x1 a=0 b=$c17 c=$u11
+node $cwr = SysWrite i64x1 a=$cli b=0 c=$c16 d=$c2
+node $acc = SysAccept i64x1 a=$blk_ls b=none c=none d=$z
+node $ard = SysRead i64x1 a=$acc b=0 c=$c18 d=$c2
+node $ab0u = RegionLoad u8x1 a=0 b=$c18
+node $ab1u = RegionLoad u8x1 a=0 b=$c19
+node $ab0 = Cast i64x1 a=$ab0u b=0
+node $ab1 = Cast i64x1 a=$ab1u b=0
+node $aw0 = Add i64x1 a=$ab0 b=$c1
+node $aw1 = Add i64x1 a=$ab1 b=$c1
+node $aw0u = Cast u8x1 a=$aw0 b=0
+node $aw1u = Cast u8x1 a=$aw1 b=0
+node $as0 = RegionStore u8x1 a=0 b=$c18 c=$aw0u
+node $as1 = RegionStore u8x1 a=0 b=$c19 c=$aw1u
+node $awr = SysWrite i64x1 a=$acc b=0 c=$c18 d=$c2
+node $crd = SysRead i64x1 a=$cli b=0 c=$c16 d=$c2
+node $ce0u = RegionLoad u8x1 a=0 b=$c16
+node $ce1u = RegionLoad u8x1 a=0 b=$c17
+node $ce0 = Cast i64x1 a=$ce0u b=0
+node $ce1 = Cast i64x1 a=$ce1u b=0
+node $tcp_sum = Add i64x1 a=$ce0 b=$ce1
+node $cl_acc = SysClose i64x1 a=$acc b=0
+node $cl_cli = SysClose i64x1 a=$cli b=0
+node $cl_blkls = SysClose i64x1 a=$blk_ls b=0
+
+# UDP: non-blocking first -> blocking second
+node $rst2 = RegionStore u8x1 a=0 b=$c2 c=$u0
+node $rst3 = RegionStore u8x1 a=0 b=$c3 c=$u0
+node $unb = SysSocket i64x1 a=$c2 b=$udp_nb c=$z
+node $unbo = SysSetsockopt i64x1 a=$unb b=$c3 c=$c1
+node $unb_bd = SysBind i64x1 a=$unb b=0 c=$z d=$c16
+node $ugsn = SysGetsockname i64x1 a=$unb b=0 c=$z d=$c16
+node $ublk = SysSocket i64x1 a=$c2 b=$c2 c=$z
+node $ublko = SysSetsockopt i64x1 a=$ublk b=$c3 c=$c1
+node $ublk_bd = SysBind i64x1 a=$ublk b=0 c=$z d=$c16
+node $ep_u = SysEpollCreate i64x1 a=$z b=0
+node $ca_u = CallArg i64x1 a=$c1 b=$c1
+node $ctl_u = SysEpollCtl i64x1 a=$ep_u b=$c1 c=$ublk
+node $ca_wu = CallArg i64x1 a=$c1 b=$z
+node $ep_u_n = SysEpollWait i64x1 a=$ep_u b=1 c=$z
+node $cl_epu = SysClose i64x1 a=$ep_u b=0
+node $ca_rnb = CallArg i64x1 a=none b=none c=none
+node $unb_err = SysRecvFrom i64x1 a=$unb b=0 c=$c16 d=$c2
+node $cl_unb = SysClose i64x1 a=$unb b=0
+node $u21 = Cast u8x1 a=$c21 b=0
+node $u23 = Cast u8x1 a=$c23 b=0
+node $uw0 = RegionStore u8x1 a=0 b=$c16 c=$u21
+node $uw1 = RegionStore u8x1 a=0 b=$c17 c=$u23
+node $usnd = SysSocket i64x1 a=$c2 b=$c2 c=$z
+node $ca_st = CallArg i64x1 a=0 b=$z c=$c16
+node $udp_sent = SysSendTo i64x1 a=$usnd b=0 c=$c16 d=$c2
+node $ep_u2 = SysEpollCreate i64x1 a=$z b=0
+node $ca_u2 = CallArg i64x1 a=$c1 b=$c1
+node $ctl_u2 = SysEpollCtl i64x1 a=$ep_u2 b=$c1 c=$ublk
+node $ca_wu2 = CallArg i64x1 a=$c1 b=$c1000
+node $nw_u2 = SysEpollWait i64x1 a=$ep_u2 b=1 c=$z
+node $cl_epu2 = SysClose i64x1 a=$ep_u2 b=0
+node $ca_rf = CallArg i64x1 a=none b=none c=none
+node $urf = SysRecvFrom i64x1 a=$ublk b=0 c=$c18 d=$c2
+node $ub0r = RegionLoad u8x1 a=0 b=$c18
+node $ub1r = RegionLoad u8x1 a=0 b=$c19
+node $uv0 = Cast i64x1 a=$ub0r b=0
+node $uv1 = Cast i64x1 a=$ub1r b=0
+node $udp_sum = Add i64x1 a=$uv0 b=$uv1
+node $cl_usnd = SysClose i64x1 a=$usnd b=0
+node $cl_ublk = SysClose i64x1 a=$ublk b=0
+
+# Total = 0 + 0 + 0 + 0 + 0 + (-11) + 22 + 0 + 0 + 0 + (-11) + 2 + 44 = 46
+node $s0 = Add i64x1 a=$nb_bd b=$nb_l
+node $s1 = Add i64x1 a=$s0 b=$blk_bd
+node $s2 = Add i64x1 a=$s1 b=$blk_l
+node $s3 = Add i64x1 a=$s2 b=$ep_t_n
+node $s4 = Add i64x1 a=$s3 b=$nb_acc_err
+node $s5 = Add i64x1 a=$s4 b=$tcp_sum
+node $s6 = Add i64x1 a=$s5 b=$unb_bd
+node $s7 = Add i64x1 a=$s6 b=$ublk_bd
+node $s8 = Add i64x1 a=$s7 b=$ep_u_n
+node $s9 = Add i64x1 a=$s8 b=$unb_err
+node $s10 = Add i64x1 a=$s9 b=$udp_sent
+node $tot = Add i64x1 a=$s10 b=$udp_sum
+node $ret = Return i64x1 a=$tot b=0
+node $end = End i64x1 a=0 b=0
+output $f0
+"#;
+    assemble_rls(rls).map_err(|e| format!("assemble reuseport nonblocking-first: {e}"))
+}
+
+/// Executes a compiled binary under a bounded wall-clock watchdog (`try_wait` loop killing the
+/// child process on timeout) so socket/epoll regressions never hang CI indefinitely.
+fn run_exe_with_watchdog(
+    exe: &Path,
+    timeout_secs: u64,
+    label: &str,
+) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    let mut attempt = 0u32;
+    let mut child = loop {
+        let mut cmd = Command::new(exe);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        match cmd.spawn() {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_micros(250));
+            }
+            Err(e) => return Err(format!("spawn {label} ({}): {e}", exe.display())),
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let output = child
+                    .wait_with_output()
+                    .map_err(|e| format!("collect output for {label}: {e}"))?;
+                let code = output.status.code().unwrap_or(-1);
+                return Ok((code, output.stdout, output.stderr));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "watchdog timeout ({timeout_secs}s) running {label} ({})",
+                        exe.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("try_wait {label}: {e}"));
+            }
+        }
+    }
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1353,6 +1921,24 @@ output $r
             .any(|w| w == [0x0F, 0xB7, 0x54, 0x24, 74]),
         "Windows SysRead(eventfd) must inspect WSAPoll revents after wakeup to exit -EBADF on concurrent close"
     );
+    assert!(
+        wsa_pe
+            .windows(6)
+            .any(|w| w == [0x41, 0xB8, 0x05, 0x00, 0x00, 0x00]),
+        "Windows SysRead(eventfd) must bound blocking WSAPoll to 5 ms slices (`mov r8d, 5`)"
+    );
+    assert!(
+        wsa_pe
+            .windows(12)
+            .any(|w| w == [0xB8, 0x05, 0x00, 0x00, 0x00, 0x48, 0x39, 0xC2, 0x48, 0x0F, 0x47, 0xD0]),
+        "Windows SysEpollWait must bound positive timeout WSAPoll slices to min(remaining, 5 ms)"
+    );
+    assert!(
+        !wsa_pe
+            .windows(6)
+            .any(|w| w == [0x41, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF]),
+        "Windows SysEpollWait and SysRead(eventfd) must never pass INFINITE (-1) to WSAPoll"
+    );
     // Regression checks for iteration-4 convergence fixes:
     // - `emit_win_vfd_alloc` must NOT write `[r9 + 24] = 0` (`49 C7 41 18 00 00 00 00`) without holding the spinlock.
     // - `emit_stub_sys_close` must release `[rbx + 24] = 0` ONLY on `VFD_KIND_EVENTFD` (`41 83 FD 04 75 07 C7 43 18 00 00 00 00`).
@@ -1586,6 +2172,163 @@ output $r
         linux_elf.windows(2).any(|w| w == [0x0F, 0x05]),
         "X86_64Linux ELF64 must still emit native Linux syscall"
     );
+
+    Ok(())
+}
+
+#[test]
+fn v12_windows_reuseport_tcp_udp_pe64_structure_imports_and_host_parity() -> Result<(), String> {
+    let rp_prog = build_v12_reuseport_tcp_udp_handoff_program()?;
+    let (rp_pe, rp_rep) = compile_to_elf64_bytes_for_target(&rp_prog, AotTarget::X86_64Windows)
+        .map_err(|e| format!("compile reuseport TCP+UDP PE32+: {e}"))?;
+    assert_eq!(rp_rep.target, AotTarget::X86_64Windows);
+    validate_pe64_image(&rp_pe, false, "reuseport_tcp_udp_handoff")?;
+
+    let imps = list_pe64_imports(&rp_pe)?;
+    for (dll, sym) in [
+        ("ws2_32.dll", "WSAPoll"),
+        ("ws2_32.dll", "ioctlsocket"),
+        ("ws2_32.dll", "bind"),
+        ("ws2_32.dll", "listen"),
+        ("api-ms-win-core-synch-l1-2-0.dll", "WaitOnAddress"),
+        ("kernel32.dll", "CreateThread"),
+    ] {
+        assert!(
+            imps.iter()
+                .any(|(d, s)| d.eq_ignore_ascii_case(dll) && s == sym),
+            "expected ({dll}, {sym}) in reuseport TCP+UDP PE32+ imports, got {imps:?}"
+        );
+    }
+
+    if let Some(asm) = disassemble_pe64_with_llvm_objdump(&rp_pe, "reuseport_tcp_udp")? {
+        for line in asm.lines() {
+            let trimmed = line.trim();
+            assert!(
+                !trimmed.ends_with("\tsyscall")
+                    && !trimmed.contains("\tsyscall\t")
+                    && !trimmed.contains(" syscall"),
+                "reuseport_tcp_udp emitted forbidden Linux `syscall` instruction: {line}"
+            );
+            assert!(
+                !trimmed.contains("<unknown>"),
+                "reuseport_tcp_udp emitted undecodable x86_64 instruction: {line}"
+            );
+        }
+    }
+    if let Some(asm) =
+        disassemble_pe64_with_mingw_objdump_intel(&rp_pe, "reuseport_tcp_udp_mingw", None)?
+    {
+        for line in asm.lines() {
+            let trimmed = line.trim();
+            assert!(
+                !trimmed.contains("(bad)"),
+                "reuseport_tcp_udp mingw objdump reported undecodable instruction: {line}"
+            );
+            assert!(
+                !trimmed.ends_with("\tsyscall")
+                    && !trimmed.contains("\tsyscall\t")
+                    && !trimmed.contains(" syscall"),
+                "reuseport_tcp_udp mingw objdump reported forbidden Linux syscall: {line}"
+            );
+        }
+    }
+
+    // Verify deterministic execution parity on host Tier 0 == host AOT (`117`).
+    let t0 =
+        crate::engine::execute_tier0_with_io(&rp_prog, &[], &crate::engine::Tier0IoEnv::default())
+            .map_err(|e| format!("host Tier 0 reuseport TCP+UDP: {e}"))?;
+    let t0_bits = t0
+        .report
+        .as_ref()
+        .and_then(|r| r.output.as_typed_scalar())
+        .ok_or_else(|| "missing host Tier 0 reuseport TCP+UDP scalar".to_owned())?
+        .bits;
+    assert_eq!(
+        t0_bits, 117,
+        "host Tier 0 reuseport TCP+UDP handoff must return 117, got {t0_bits}"
+    );
+    let dir = TempDirGuard::new("rp_host")?;
+    let exe = dir.path().join(format!(
+        "rp_host{}",
+        if AotTarget::host().is_pe() {
+            ".exe"
+        } else {
+            ""
+        }
+    ));
+    crate::aot::compile_rl_to_executable_for_target(&rp_prog, &exe, AotTarget::host())
+        .map_err(|e| format!("compile reuseport TCP+UDP host exe: {e}"))?;
+    for round in 0..8 {
+        let (exit_code, stdout, stderr) =
+            run_exe_with_watchdog(&exe, 20, &format!("rp_host round {round}"))?;
+        assert_eq!(
+            exit_code,
+            0,
+            "host AOT reuseport TCP+UDP handoff round {round} exited non-zero ({exit_code}): stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let aot_bytes: [u8; 8] = stdout
+            .as_slice()
+            .try_into()
+            .map_err(|_e| format!("expected 8-byte reuseport TCP+UDP stdout (round {round})"))?;
+        assert_eq!(
+            u64::from_le_bytes(aot_bytes),
+            t0_bits,
+            "host AOT reuseport TCP+UDP handoff round {round} must equal Tier 0 (117)"
+        );
+    }
+
+    // Companion check: reverse bind ordering (non-blocking first -> blocking second) for TCP + UDP (`46`).
+    let nb_first_prog = build_v12_reuseport_nonblocking_first_program()?;
+    let (nbf_pe, nbf_rep) =
+        compile_to_elf64_bytes_for_target(&nb_first_prog, AotTarget::X86_64Windows)
+            .map_err(|e| format!("compile reuseport nonblocking-first PE32+: {e}"))?;
+    assert_eq!(nbf_rep.target, AotTarget::X86_64Windows);
+    validate_pe64_image(&nbf_pe, false, "reuseport_nonblocking_first")?;
+    let t0_nbf = crate::engine::execute_tier0_with_io(
+        &nb_first_prog,
+        &[],
+        &crate::engine::Tier0IoEnv::default(),
+    )
+    .map_err(|e| format!("host Tier 0 reuseport nonblocking-first: {e}"))?;
+    let t0_nbf_bits = t0_nbf
+        .report
+        .as_ref()
+        .and_then(|r| r.output.as_typed_scalar())
+        .ok_or_else(|| "missing host Tier 0 reuseport nonblocking-first scalar".to_owned())?
+        .bits;
+    assert_eq!(
+        t0_nbf_bits, 46,
+        "host Tier 0 reuseport nonblocking-first must return 46, got {t0_nbf_bits}"
+    );
+    let nbf_exe = dir.path().join(format!(
+        "rp_nbf_host{}",
+        if AotTarget::host().is_pe() {
+            ".exe"
+        } else {
+            ""
+        }
+    ));
+    crate::aot::compile_rl_to_executable_for_target(&nb_first_prog, &nbf_exe, AotTarget::host())
+        .map_err(|e| format!("compile reuseport nonblocking-first host exe: {e}"))?;
+    for round in 0..4 {
+        let (exit_code, stdout, stderr) =
+            run_exe_with_watchdog(&nbf_exe, 20, &format!("rp_nbf_host round {round}"))?;
+        assert_eq!(
+            exit_code,
+            0,
+            "host AOT reuseport nonblocking-first round {round} exited non-zero ({exit_code}): stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let aot_bytes: [u8; 8] = stdout.as_slice().try_into().map_err(|_e| {
+            format!("expected 8-byte reuseport nonblocking-first stdout (round {round})")
+        })?;
+        assert_eq!(
+            u64::from_le_bytes(aot_bytes),
+            t0_nbf_bits,
+            "host AOT reuseport nonblocking-first round {round} must equal Tier 0 (46)"
+        );
+    }
 
     Ok(())
 }
@@ -1983,6 +2726,312 @@ fn v12_windows_cli_mcp_and_fuzz() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Tier 0 multicore SO_REUSEPORT keep-alive + RegionGrow + pipelining regression test"
+)]
+fn v12_tier0_http_kv_server_multicore_keepalive_and_region_grow() -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use crate::engine::{execute_tier0_with_io, Tier0IoEnv, Tier0IoReport};
+
+    fn build_req(method: &str, path: &str, body: &[u8], keep_alive: bool) -> Vec<u8> {
+        let conn = if keep_alive { "keep-alive" } else { "close" };
+        let mut out = Vec::with_capacity(128 + body.len());
+        let _ = write!(
+            out,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: {conn}\r\n"
+        );
+        if !body.is_empty() || method == "PUT" {
+            let _ = write!(out, "Content-Length: {}\r\n", body.len());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn read_resp(stream: &mut TcpStream, stash: &mut Vec<u8>) -> Result<Vec<u8>, String> {
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = stash.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = loop {
+                match stream.read(&mut tmp) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            }
+            .map_err(|e| format!("read http headers: {e}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "unexpected EOF reading HTTP headers (buffered={} B)",
+                    stash.len()
+                ));
+            }
+            if let Some(slice) = tmp.get(..n) {
+                stash.extend_from_slice(slice);
+            }
+        };
+
+        let header_bytes = stash
+            .get(..header_end)
+            .ok_or_else(|| "header_end out of range".to_owned())?;
+        let mut content_len = 0usize;
+        for line in String::from_utf8_lossy(header_bytes).split("\r\n").skip(1) {
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = val
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid Content-Length {:?}: {e}", val))?;
+                    break;
+                }
+            }
+        }
+        let total_needed = header_end + content_len;
+        while stash.len() < total_needed {
+            let n = loop {
+                match stream.read(&mut tmp) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            }
+            .map_err(|e| format!("read http body: {e}"))?;
+            if n == 0 {
+                return Err(format!(
+                    "unexpected EOF reading HTTP body ({}/{} B)",
+                    stash.len(),
+                    total_needed
+                ));
+            }
+            if let Some(slice) = tmp.get(..n) {
+                stash.extend_from_slice(slice);
+            }
+        }
+        let rest = stash.split_off(total_needed);
+        Ok(std::mem::replace(stash, rest))
+    }
+
+    fn send_req(
+        stream: &mut TcpStream,
+        stash: &mut Vec<u8>,
+        req: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        stream
+            .write_all(req)
+            .map_err(|e| format!("write request: {e}"))?;
+        read_resp(stream, stash)
+    }
+
+    fn connect_ka(port: u16) -> Result<TcpStream, String> {
+        let s = TcpStream::connect(("127.0.0.1", port))
+            .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
+        let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+        Ok(s)
+    }
+
+    let listener =
+        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind ephemeral port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?
+        .port();
+    drop(listener);
+
+    let prog = link_http_kv_server()?;
+    let t0_handle = thread::spawn(move || -> Result<Tier0IoReport, String> {
+        let args = vec![port.to_string().into_bytes(), b"4".to_vec()];
+        let env = Tier0IoEnv {
+            args: &args,
+            stdin: &[],
+            cwd: None,
+        };
+        execute_tier0_with_io(&prog, &[], &env).map_err(|e| format!("Tier 0 exec error: {e}"))
+    });
+
+    // Wait for server readiness on 127.0.0.1:<port>.
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_nodelay(true);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s
+                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            if buf.starts_with(b"HTTP/1.1 200 OK\r\n") {
+                break;
+            }
+        }
+        if Instant::now() >= ready_deadline {
+            return Err(format!(
+                "timed out waiting for Tier 0 HTTP KV server readiness on 127.0.0.1:{port}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // 1. Open 20 simultaneous persistent keep-alive connections (> 16 initial capacity -> RegionGrow).
+    const NUM_CONNS: usize = 20;
+    const NUM_KEYS: usize = 24;
+    let mut conns: Vec<(TcpStream, Vec<u8>)> = Vec::with_capacity(NUM_CONNS);
+    for cid in 0..NUM_CONNS {
+        let s = connect_ka(port).map_err(|e| format!("open keep-alive conn {cid}: {e}"))?;
+        conns.push((s, Vec::new()));
+    }
+
+    // Verify GET /health across all 20 simultaneous persistent connections.
+    for (cid, (s, st)) in conns.iter_mut().enumerate() {
+        let r = send_req(s, st, &build_req("GET", "/health", b"", true))
+            .map_err(|e| format!("conn {cid} GET /health: {e}"))?;
+        assert!(
+            r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(b"\r\n\r\nok"),
+            "conn {cid} unexpected /health response: {:?}",
+            String::from_utf8_lossy(&r)
+        );
+    }
+
+    // 2. Cross-worker PUT / GET / overwrite PUT / GET / DELETE / 404 rounds across all 20 connections.
+    for k in 0..NUM_KEYS {
+        let path = format!("/kv/t0_grow_{k:02}");
+        let v1 = format!("v1-payload-{k:02}-across-20-conns");
+        let c_put = k % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_put) {
+            let r = send_req(s, st, &build_req("PUT", &path, v1.as_bytes(), true))
+                .map_err(|e| format!("PUT {path} on conn {c_put}: {e}"))?;
+            assert!(r.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        }
+        let c_get = (k + 7) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_get) {
+            let r = send_req(s, st, &build_req("GET", &path, b"", true))
+                .map_err(|e| format!("GET {path} on conn {c_get}: {e}"))?;
+            assert!(
+                r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(v1.as_bytes()),
+                "cross-worker GET {path} mismatch: {:?}",
+                String::from_utf8_lossy(&r)
+            );
+        }
+    }
+
+    for k in 0..NUM_KEYS {
+        let path = format!("/kv/t0_grow_{k:02}");
+        let v2 = format!("v2-updated-{k:02}-linearizable");
+        let c_put2 = (k + 11) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_put2) {
+            let r = send_req(s, st, &build_req("PUT", &path, v2.as_bytes(), true))
+                .map_err(|e| format!("overwrite PUT {path} on conn {c_put2}: {e}"))?;
+            assert!(r.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        }
+        let c_get2 = (k + 17) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_get2) {
+            let r = send_req(s, st, &build_req("GET", &path, b"", true))
+                .map_err(|e| format!("overwrite GET {path} on conn {c_get2}: {e}"))?;
+            assert!(
+                r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(v2.as_bytes()),
+                "overwrite GET {path} mismatch: {:?}",
+                String::from_utf8_lossy(&r)
+            );
+        }
+        let c_del = (k + 3) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_del) {
+            let r = send_req(s, st, &build_req("DELETE", &path, b"", true))
+                .map_err(|e| format!("DELETE {path} on conn {c_del}: {e}"))?;
+            assert!(r.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        }
+        let c_miss = (k + 13) % NUM_CONNS;
+        if let Some((s, st)) = conns.get_mut(c_miss) {
+            let r = send_req(s, st, &build_req("GET", &path, b"", true))
+                .map_err(|e| format!("post-DELETE GET {path} on conn {c_miss}: {e}"))?;
+            assert!(
+                r.starts_with(b"HTTP/1.1 404 Not Found\r\n"),
+                "expected 404 after DELETE {path}, got {:?}",
+                String::from_utf8_lossy(&r)
+            );
+        }
+    }
+
+    // 3. Pipelined keep-alive batch on an active persistent connection (strict FIFO order).
+    if let Some((s, st)) = conns.get_mut(NUM_CONNS - 1) {
+        let reqs = [
+            build_req("GET", "/health", b"", true),
+            build_req("PUT", "/kv/t0_pipe_a", b"pipe-alpha", true),
+            build_req("PUT", "/kv/t0_pipe_b", b"pipe-beta", true),
+            build_req("GET", "/kv/t0_pipe_a", b"", true),
+            build_req("DELETE", "/kv/t0_pipe_a", b"", true),
+            build_req("GET", "/kv/t0_pipe_a", b"", true),
+            build_req("GET", "/kv/t0_pipe_b", b"", true),
+        ];
+        let mut batch = Vec::new();
+        for req in &reqs {
+            batch.extend_from_slice(req);
+        }
+        s.write_all(&batch)
+            .map_err(|e| format!("write pipelined batch: {e}"))?;
+        let mut resps = Vec::with_capacity(reqs.len());
+        for idx in 0..reqs.len() {
+            let resp = read_resp(s, st).map_err(|e| format!("read pipelined resp #{idx}: {e}"))?;
+            resps.push(resp);
+        }
+        assert!(resps
+            .first()
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(b"\r\n\r\nok")));
+        assert!(resps
+            .get(1)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n")));
+        assert!(resps
+            .get(2)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n")));
+        assert!(resps
+            .get(3)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(b"pipe-alpha")));
+        assert!(resps
+            .get(4)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n")));
+        assert!(resps
+            .get(5)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 404 Not Found\r\n")));
+        assert!(resps
+            .get(6)
+            .is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK\r\n") && r.ends_with(b"pipe-beta")));
+    }
+
+    // 4. Clean POST /shutdown and verify exit_code == 0 + READY stdout.
+    {
+        let mut sd_conn = connect_ka(port).map_err(|e| format!("connect for shutdown: {e}"))?;
+        let mut sd_st = Vec::new();
+        let r_sd = send_req(
+            &mut sd_conn,
+            &mut sd_st,
+            &build_req("POST", "/shutdown", b"", false),
+        )
+        .map_err(|e| format!("POST /shutdown: {e}"))?;
+        assert!(
+            r_sd.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "unexpected /shutdown response: {:?}",
+            String::from_utf8_lossy(&r_sd)
+        );
+    }
+    drop(conns);
+
+    let rep = t0_handle
+        .join()
+        .map_err(|_err| "Tier 0 server thread panicked".to_owned())??;
+    assert_eq!(rep.exit_code, 0, "Tier 0 server must exit cleanly with 0");
+    assert_eq!(
+        rep.stdout,
+        format!("READY {port}\n").into_bytes(),
+        "Tier 0 server stdout mismatch"
+    );
+
+    Ok(())
+}
+
 // =========================================================================
 // Native Windows x64 Execution Tests (`windows-latest` CI)
 // =========================================================================
@@ -2122,6 +3171,84 @@ fn v12_windows_native_pe64_avx2_traps_wsapoll_and_dll_xmm_preservation() -> Resu
         aot_openat_bits, t0_openat_bits,
         "Windows PE32+ SysOpenAt edge parity mismatch: Tier0={t0_openat_bits} vs PE32+={aot_openat_bits}"
     );
+
+    // 3c. Native Windows multi-worker SO_REUSEPORT TCP listener handoff (bootstrap listener close,
+    //     mixed blocking/non-blocking shared FIONBIO sockets, authoritative EVENTFD timeout=0
+    //     snapshot) and UDP SO_REUSEPORT parity (`Tier 0 == PE32+ == 117`).
+    let rp_prog = build_v12_reuseport_tcp_udp_handoff_program()?;
+    let t0_rp = execute_tier0_with_io(&rp_prog, &[], &Tier0IoEnv::default())
+        .map_err(|e| format!("Tier 0 reuseport TCP+UDP handoff: {e}"))?;
+    let t0_rp_bits = t0_rp
+        .report
+        .as_ref()
+        .and_then(|r| r.output.as_typed_scalar())
+        .ok_or_else(|| "missing Tier 0 reuseport TCP+UDP scalar".to_owned())?
+        .bits;
+    assert_eq!(
+        t0_rp_bits, 117,
+        "Windows Tier 0 reuseport TCP+UDP handoff must return 117, got {t0_rp_bits}"
+    );
+    let rp_exe = dir.path().join("reuseport_tcp_udp.exe");
+    compile_rl_to_executable_for_target(&rp_prog, &rp_exe, AotTarget::X86_64Windows)
+        .map_err(|e| format!("compile reuseport_tcp_udp.exe: {e}"))?;
+    for round in 0..8 {
+        let (exit_code, stdout, stderr) =
+            run_exe_with_watchdog(&rp_exe, 20, &format!("reuseport_tcp_udp.exe round {round}"))?;
+        assert_eq!(
+            exit_code,
+            0,
+            "Windows PE32+ reuseport TCP+UDP handoff round {round} exited non-zero ({exit_code}): stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let aot_rp_bytes: [u8; 8] = stdout
+            .as_slice()
+            .try_into()
+            .map_err(|_e| format!("expected 8-byte reuseport TCP+UDP stdout (round {round})"))?;
+        let aot_rp_bits = u64::from_le_bytes(aot_rp_bytes);
+        assert_eq!(
+            aot_rp_bits, t0_rp_bits,
+            "Windows PE32+ reuseport TCP+UDP handoff mismatch (round {round}): Tier0={t0_rp_bits} vs PE32+={aot_rp_bits}"
+        );
+    }
+
+    // 3d. Native Windows reverse bind ordering (`non-blocking first -> blocking second`) for TCP+UDP (`46`).
+    let nbf_prog = build_v12_reuseport_nonblocking_first_program()?;
+    let t0_nbf = execute_tier0_with_io(&nbf_prog, &[], &Tier0IoEnv::default())
+        .map_err(|e| format!("Tier 0 reuseport nonblocking-first: {e}"))?;
+    let t0_nbf_bits = t0_nbf
+        .report
+        .as_ref()
+        .and_then(|r| r.output.as_typed_scalar())
+        .ok_or_else(|| "missing Tier 0 reuseport nonblocking-first scalar".to_owned())?
+        .bits;
+    assert_eq!(
+        t0_nbf_bits, 46,
+        "Windows Tier 0 reuseport nonblocking-first must return 46, got {t0_nbf_bits}"
+    );
+    let nbf_exe = dir.path().join("reuseport_nb_first.exe");
+    compile_rl_to_executable_for_target(&nbf_prog, &nbf_exe, AotTarget::X86_64Windows)
+        .map_err(|e| format!("compile reuseport_nb_first.exe: {e}"))?;
+    for round in 0..4 {
+        let (exit_code, stdout, stderr) = run_exe_with_watchdog(
+            &nbf_exe,
+            20,
+            &format!("reuseport_nb_first.exe round {round}"),
+        )?;
+        assert_eq!(
+            exit_code,
+            0,
+            "Windows PE32+ reuseport nonblocking-first round {round} exited non-zero ({exit_code}): stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let aot_nbf_bytes: [u8; 8] = stdout.as_slice().try_into().map_err(|_e| {
+            format!("expected 8-byte reuseport nonblocking-first stdout (round {round})")
+        })?;
+        let aot_nbf_bits = u64::from_le_bytes(aot_nbf_bytes);
+        assert_eq!(
+            aot_nbf_bits, t0_nbf_bits,
+            "Windows PE32+ reuseport nonblocking-first mismatch (round {round}): Tier0={t0_nbf_bits} vs PE32+={aot_nbf_bits}"
+        );
+    }
 
     // 4. Native C host (`LoadLibraryA`/`GetProcAddress`) exercising Win64 ABI hidden `sret`,
     //    6-arg stack params, `ucrtbase.dll!_hypot` & `_getpid`, `CallerBuf`, trap 72 recovery,

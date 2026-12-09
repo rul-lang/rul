@@ -1,0 +1,50 @@
+# Hot-compiled Customer AI Rule Plugin (CAP_NONE = 0x0, zero loops, guaranteed termination)
+# Exported via Section 5d (RLFX v1) C-ABI shared library (.so / .dylib / .dll).
+cap NONE
+
+const BONUS_TIER_HIGH = 15000
+const BONUS_TIER_MED = 5000
+
+c_export 0 func=0 sym="rul_ai_eval_rule" params=i64,i64 ret=i64
+
+proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned
+
+# rul_ai_eval_rule(amount_cents: i64, priority: i64) -> weighted_score: i64
+#   score = amount_cents * clamp(priority, 1..=5) + tier_bonus
+node $fn_0 = Func i64x1 a=0 b=0
+node $amt = LocalGet i64x1 a=0 b=0
+node $prio = LocalGet i64x1 a=1 b=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $c3 = ConstI64 i64x1 const_i64=3
+node $c5 = ConstI64 i64x1 const_i64=5
+node $bhi = ConstI64 i64x1 const_i64=BONUS_TIER_HIGH
+node $bmd = ConstI64 i64x1 const_i64=BONUS_TIER_MED
+node $c0 = ConstI64 i64x1 const_i64=0
+node $set_p = LocalSet i64x1 a=2 b=$prio
+node $lt1 = CmpLt maskx1 a=$prio b=$c1
+node $if1 = If i64x1 a=$lt1 b=0
+node $sp1 = LocalSet i64x1 a=2 b=$c1
+node $e1 = End i64x1 a=0 b=0
+node $p2 = LocalGet i64x1 a=2 b=0
+node $gt5 = CmpGt maskx1 a=$p2 b=$c5
+node $if2 = If i64x1 a=$gt5 b=0
+node $sp5 = LocalSet i64x1 a=2 b=$c5
+node $e2 = End i64x1 a=0 b=0
+node $p_clamped = LocalGet i64x1 a=2 b=0
+node $base = Mul i64x1 a=$amt b=$p_clamped
+node $set_bonus = LocalSet i64x1 a=3 b=$c0
+node $ge3 = CmpLt maskx1 a=$p_clamped b=$c3
+node $is_hi = MaskNot maskx1 a=$ge3 b=0
+node $if3 = If i64x1 a=$is_hi b=0
+node $sb1 = LocalSet i64x1 a=3 b=$bhi
+node $el3 = Else i64x1 a=0 b=0
+node $gt1 = CmpGt maskx1 a=$p_clamped b=$c1
+node $if4 = If i64x1 a=$gt1 b=0
+node $sb2 = LocalSet i64x1 a=3 b=$bmd
+node $e4 = End i64x1 a=0 b=0
+node $e3 = End i64x1 a=0 b=0
+node $bonus = LocalGet i64x1 a=3 b=0
+node $score = Add i64x1 a=$base b=$bonus
+node $fn_end = End i64x1 a=$score b=1
+output $fn_0

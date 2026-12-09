@@ -1,0 +1,3278 @@
+# Rul v1.2 Standard Library: Flat 64-Bit Structural JSON Tape Indexer (CAP_NONE, Bounded LoopBound)
+#
+# Zero-pointer-tree RFC 8259 JSON parser and query engine over Plain lo=0 regions
+# (TaskSpawn worker-safe and Section 5d RLFX .so/.dylib/.dll shared-library-safe).
+#
+# Regions (all Plain, lo=0):
+#   - json.src   (slot 0, u8:plain,  0..4194304): raw UTF-8 JSON input bytes
+#   - json.tape  (slot 1, i64:plain, 0..4194304): header [0..8) + 2 i64 words per node
+#       Header: [0]=node_count, [1]=src_len, [2]=last_status (0=OK, <0=error)
+#       Node i at w = 8 + (i << 1):
+#         tape[w+0] = (kind & 0xF) | ((next_idx & 0x3FFFFFFF) << 4) | ((size & 0x3FFFFFFF) << 34)
+#         tape[w+1] = (byte_off & 0xFFFFFFFF) | ((byte_len & 0xFFFFFFFF) << 32)
+#   - json.stack (slot 2, i64:plain, 0..256): explicit nesting stack (MAX_DEPTH=64, 4 words/frame)
+#   - json.out   (slot 3, u8:plain,  0..4194304): key query buffer and unescaped UTF-8 string output
+#
+# Node kinds: 1=NULL, 2=FALSE, 3=TRUE, 4=NUMBER, 5=STRING, 6=ARRAY, 7=OBJECT.
+# For STRING nodes, (byte_off, byte_len) spans the inner bytes between quotes.
+cap 0x0
+
+const SRC_MAX_BYTES = 4194304
+const TAPE_MAX_WORDS = 4194304
+const STACK_MAX_WORDS = 256
+const OUT_MAX_BYTES = 4194304
+const HDR_WORDS = 8
+const HDR_COUNT = 0
+const HDR_SRC_LEN = 1
+const HDR_STATUS = 2
+const MAX_DEPTH = 64
+const MAX_SRC_PARSE = 524288
+const KIND_NULL = 1
+const KIND_FALSE = 2
+const KIND_TRUE = 3
+const KIND_NUMBER = 4
+const KIND_STRING = 5
+const KIND_ARRAY = 6
+const KIND_OBJECT = 7
+const MASK_4 = 0xf
+const MASK_30 = 0x3fffffff
+const MASK_32 = 0xffffffff
+
+export region json.src 0
+export region json.tape 1
+export region json.stack 2
+export region json.out 3
+export func json::init 5
+export func json::parse 6
+export func json::node_count 7
+export func json::node_kind 8
+export func json::node_off 9
+export func json::node_len 10
+export func json::node_size 11
+export func json::node_next 12
+export func json::last_status 13
+export func json::obj_find_key 15
+export func json::arr_get 16
+export func json::read_i64 17
+export func json::unescape_str 18
+
+proof 1 rule=loop_bound target=0 lo=0 hi=64 witness=0
+proof 2 rule=loop_bound target=0 lo=0 hi=524288 witness=0
+proof 3 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
+proof 4 rule=region_decl target=0 lo=0 hi=SRC_MAX_BYTES witness=u8:plain
+proof 5 rule=region_decl target=1 lo=0 hi=TAPE_MAX_WORDS witness=i64:plain
+proof 6 rule=region_decl target=2 lo=0 hi=STACK_MAX_WORDS witness=i64:plain
+proof 7 rule=region_decl target=3 lo=0 hi=OUT_MAX_BYTES witness=u8:plain
+proof 8 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 9 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64
+proof 10 rule=func_sig target=2 lo=2 hi=i64,i64 witness=i64
+proof 11 rule=func_sig target=3 lo=2 hi=i64,i64 witness=i64
+proof 12 rule=func_sig target=4 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 13 rule=func_sig target=5 lo=0 hi=0 witness=i64
+proof 14 rule=func_sig target=6 lo=1 hi=i64 witness=i64
+proof 15 rule=func_sig target=7 lo=0 hi=0 witness=i64
+proof 16 rule=func_sig target=8 lo=1 hi=i64 witness=i64
+proof 17 rule=func_sig target=9 lo=1 hi=i64 witness=i64
+proof 18 rule=func_sig target=10 lo=1 hi=i64 witness=i64
+proof 19 rule=func_sig target=11 lo=1 hi=i64 witness=i64
+proof 20 rule=func_sig target=12 lo=1 hi=i64 witness=i64
+proof 21 rule=func_sig target=13 lo=0 hi=0 witness=i64
+proof 22 rule=func_sig target=14 lo=4 hi=i64,i64,i64,i64 witness=i64
+proof 23 rule=func_sig target=15 lo=3 hi=i64,i64,i64 witness=i64
+proof 24 rule=func_sig target=16 lo=2 hi=i64,i64 witness=i64
+proof 25 rule=func_sig target=17 lo=1 hi=i64 witness=i64
+proof 26 rule=func_sig target=18 lo=2 hi=i64,i64 witness=i64
+proof 27 rule=func_region_effect func=0 slot=none pre=owned post=owned
+proof 28 rule=func_region_effect func=1 slot=0 pre=owned post=owned
+proof 29 rule=func_region_effect func=2 slot=0 pre=owned post=owned
+proof 30 rule=func_region_effect func=3 slot=0 pre=owned post=owned
+proof 31 rule=func_region_effect func=4 slot=1 pre=owned post=owned
+proof 32 rule=func_region_effect func=5 slot=0 pre=owned post=owned
+proof 33 rule=func_region_effect func=5 slot=1 pre=owned post=owned
+proof 34 rule=func_region_effect func=5 slot=2 pre=owned post=owned
+proof 35 rule=func_region_effect func=5 slot=3 pre=owned post=owned
+proof 36 rule=func_region_effect func=6 slot=0 pre=owned post=owned
+proof 37 rule=func_region_effect func=6 slot=1 pre=owned post=owned
+proof 38 rule=func_region_effect func=6 slot=2 pre=owned post=owned
+proof 39 rule=func_region_effect func=7 slot=1 pre=owned post=owned
+proof 40 rule=func_region_effect func=8 slot=1 pre=owned post=owned
+proof 41 rule=func_region_effect func=9 slot=1 pre=owned post=owned
+proof 42 rule=func_region_effect func=10 slot=1 pre=owned post=owned
+proof 43 rule=func_region_effect func=11 slot=1 pre=owned post=owned
+proof 44 rule=func_region_effect func=12 slot=1 pre=owned post=owned
+proof 45 rule=func_region_effect func=13 slot=1 pre=owned post=owned
+proof 46 rule=func_region_effect func=14 slot=0 pre=owned post=owned
+proof 47 rule=func_region_effect func=14 slot=3 pre=owned post=owned
+proof 48 rule=func_region_effect func=15 slot=0 pre=owned post=owned
+proof 49 rule=func_region_effect func=15 slot=1 pre=owned post=owned
+proof 50 rule=func_region_effect func=15 slot=3 pre=owned post=owned
+proof 51 rule=func_region_effect func=16 slot=1 pre=owned post=owned
+proof 52 rule=func_region_effect func=17 slot=0 pre=owned post=owned
+proof 53 rule=func_region_effect func=17 slot=1 pre=owned post=owned
+proof 54 rule=func_region_effect func=18 slot=0 pre=owned post=owned
+proof 55 rule=func_region_effect func=18 slot=1 pre=owned post=owned
+proof 56 rule=func_region_effect func=18 slot=3 pre=owned post=owned
+
+# func 0: internal hex_digit(byte) -> 0..15 or -1
+node $fn_0 = Func i64x1 a=0 b=0
+node $f0_b_1 = LocalGet i64x1 a=0 b=0
+node $f0_c_2 = ConstI64 i64x1 const_i64=48
+node $f0_c_3 = ConstI64 i64x1 const_i64=57
+node $f0_lt_4 = CmpLt maskx1 a=$f0_b_1 b=$f0_c_2
+node $f0_not_5 = MaskNot maskx1 a=$f0_lt_4 b=0
+node $f0_gt_6 = CmpGt maskx1 a=$f0_b_1 b=$f0_c_3
+node $f0_not_7 = MaskNot maskx1 a=$f0_gt_6 b=0
+node $f0_mand_8 = MaskAnd maskx1 a=$f0_not_5 b=$f0_not_7
+node $f0_if_9 = If i64x1 a=$f0_mand_8 b=0
+node $f0_sub_10 = Sub i64x1 a=$f0_b_1 b=$f0_c_2
+node $f0_ret_11 = Return i64x1 a=$f0_sub_10 b=0
+node $f0_end_12 = End i64x1 a=0 b=0
+node $f0_c_13 = ConstI64 i64x1 const_i64=97
+node $f0_c_14 = ConstI64 i64x1 const_i64=102
+node $f0_lt_15 = CmpLt maskx1 a=$f0_b_1 b=$f0_c_13
+node $f0_not_16 = MaskNot maskx1 a=$f0_lt_15 b=0
+node $f0_gt_17 = CmpGt maskx1 a=$f0_b_1 b=$f0_c_14
+node $f0_not_18 = MaskNot maskx1 a=$f0_gt_17 b=0
+node $f0_mand_19 = MaskAnd maskx1 a=$f0_not_16 b=$f0_not_18
+node $f0_if_20 = If i64x1 a=$f0_mand_19 b=0
+node $f0_sub_21 = Sub i64x1 a=$f0_b_1 b=$f0_c_13
+node $f0_c_22 = ConstI64 i64x1 const_i64=10
+node $f0_add_23 = Add i64x1 a=$f0_sub_21 b=$f0_c_22
+node $f0_ret_24 = Return i64x1 a=$f0_add_23 b=0
+node $f0_end_25 = End i64x1 a=0 b=0
+node $f0_c_26 = ConstI64 i64x1 const_i64=65
+node $f0_c_27 = ConstI64 i64x1 const_i64=70
+node $f0_lt_28 = CmpLt maskx1 a=$f0_b_1 b=$f0_c_26
+node $f0_not_29 = MaskNot maskx1 a=$f0_lt_28 b=0
+node $f0_gt_30 = CmpGt maskx1 a=$f0_b_1 b=$f0_c_27
+node $f0_not_31 = MaskNot maskx1 a=$f0_gt_30 b=0
+node $f0_mand_32 = MaskAnd maskx1 a=$f0_not_29 b=$f0_not_31
+node $f0_if_33 = If i64x1 a=$f0_mand_32 b=0
+node $f0_sub_34 = Sub i64x1 a=$f0_b_1 b=$f0_c_26
+node $f0_c_35 = ConstI64 i64x1 const_i64=10
+node $f0_add_36 = Add i64x1 a=$f0_sub_34 b=$f0_c_35
+node $f0_ret_37 = Return i64x1 a=$f0_add_36 b=0
+node $f0_end_38 = End i64x1 a=0 b=0
+node $f0_c_39 = ConstI64 i64x1 const_i64=-1
+node $f0_fnend_40 = End i64x1 a=$f0_c_39 b=1
+
+# func 1: internal parse_hex4(off, end_off) -> 0..0xFFFF or -1
+node $fn_1 = Func i64x1 a=1 b=0
+node $f1_off_1 = LocalGet i64x1 a=0 b=0
+node $f1_end_2 = LocalGet i64x1 a=1 b=0
+node $f1_c_3 = ConstI64 i64x1 const_i64=4
+node $f1_add_4 = Add i64x1 a=$f1_off_1 b=$f1_c_3
+node $f1_gt_5 = CmpGt maskx1 a=$f1_add_4 b=$f1_end_2
+node $f1_if_6 = If i64x1 a=$f1_gt_5 b=0
+node $f1_c_7 = ConstI64 i64x1 const_i64=-1
+node $f1_ret_8 = Return i64x1 a=$f1_c_7 b=0
+node $f1_end_9 = End i64x1 a=0 b=0
+node $f1_c_10 = ConstI64 i64x1 const_i64=0
+node $f1_ls_11 = LocalSet i64x1 a=2 b=$f1_c_10
+node $f1_c_12 = ConstI64 i64x1 const_i64=0
+node $f1_ls_13 = LocalSet i64x1 a=3 b=$f1_c_12
+node $f1_blk_14 = Block i64x1 a=0 b=0
+node $f1_lp_15 = Loop i64x1 proof=1 a=0 b=0
+node $f1_lg_16 = LocalGet i64x1 a=3 b=0
+node $f1_c_17 = ConstI64 i64x1 const_i64=4
+node $f1_lt_18 = CmpLt maskx1 a=$f1_lg_16 b=$f1_c_17
+node $f1_not_19 = MaskNot maskx1 a=$f1_lt_18 b=0
+node $f1_brif_20 = BrIf i64x1 a=$f1_not_19 b=1
+node $f1_add_21 = Add i64x1 a=$f1_off_1 b=$f1_lg_16
+node $f1_ld8_22 = RegionLoad u8x1 a=0 b=$f1_add_21
+node $f1_ci64_23 = Cast i64x1 a=$f1_ld8_22 b=0
+node $f1_call_24 = Call i64x1 a=0 b=$f1_ci64_23 c=none
+node $f1_c_25 = ConstI64 i64x1 const_i64=0
+node $f1_lt_26 = CmpLt maskx1 a=$f1_call_24 b=$f1_c_25
+node $f1_if_27 = If i64x1 a=$f1_lt_26 b=0
+node $f1_c_28 = ConstI64 i64x1 const_i64=-1
+node $f1_ret_29 = Return i64x1 a=$f1_c_28 b=0
+node $f1_end_30 = End i64x1 a=0 b=0
+node $f1_lg_31 = LocalGet i64x1 a=2 b=0
+node $f1_c_32 = ConstI64 i64x1 const_i64=4
+node $f1_shl_33 = Shl i64x1 a=$f1_lg_31 b=$f1_c_32
+node $f1_or_34 = BitOr i64x1 a=$f1_shl_33 b=$f1_call_24
+node $f1_ls_35 = LocalSet i64x1 a=2 b=$f1_or_34
+node $f1_c_36 = ConstI64 i64x1 const_i64=1
+node $f1_add_37 = Add i64x1 a=$f1_lg_16 b=$f1_c_36
+node $f1_ls_38 = LocalSet i64x1 a=3 b=$f1_add_37
+node $f1_br_39 = Br i64x1 a=0 b=0
+node $f1_end_40 = End i64x1 a=0 b=0
+node $f1_end_41 = End i64x1 a=0 b=0
+node $f1_lg_42 = LocalGet i64x1 a=2 b=0
+node $f1_fnend_43 = End i64x1 a=$f1_lg_42 b=1
+
+# func 2: internal scan_string(quote_off, src_len) -> end_quote_off or -1
+node $fn_2 = Func i64x1 a=2 b=0
+node $f2_sq_1 = LocalGet i64x1 a=0 b=0
+node $f2_slen_2 = LocalGet i64x1 a=1 b=0
+node $f2_c_3 = ConstI64 i64x1 const_i64=1
+node $f2_add_4 = Add i64x1 a=$f2_sq_1 b=$f2_c_3
+node $f2_ls_5 = LocalSet i64x1 a=2 b=$f2_add_4
+node $f2_blk_6 = Block i64x1 a=0 b=0
+node $f2_lp_7 = Loop i64x1 proof=2 a=0 b=0
+node $f2_lg_8 = LocalGet i64x1 a=2 b=0
+node $f2_lt_9 = CmpLt maskx1 a=$f2_lg_8 b=$f2_slen_2
+node $f2_not_10 = MaskNot maskx1 a=$f2_lt_9 b=0
+node $f2_brif_11 = BrIf i64x1 a=$f2_not_10 b=1
+node $f2_ld8_12 = RegionLoad u8x1 a=0 b=$f2_lg_8
+node $f2_ci64_13 = Cast i64x1 a=$f2_ld8_12 b=0
+node $f2_c_14 = ConstI64 i64x1 const_i64=34
+node $f2_eq_15 = CmpEq maskx1 a=$f2_ci64_13 b=$f2_c_14
+node $f2_if_16 = If i64x1 a=$f2_eq_15 b=0
+node $f2_ret_17 = Return i64x1 a=$f2_lg_8 b=0
+node $f2_end_18 = End i64x1 a=0 b=0
+node $f2_c_19 = ConstI64 i64x1 const_i64=32
+node $f2_lt_20 = CmpLt maskx1 a=$f2_ci64_13 b=$f2_c_19
+node $f2_if_21 = If i64x1 a=$f2_lt_20 b=0
+node $f2_c_22 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_23 = Return i64x1 a=$f2_c_22 b=0
+node $f2_end_24 = End i64x1 a=0 b=0
+node $f2_c_25 = ConstI64 i64x1 const_i64=92
+node $f2_eq_26 = CmpEq maskx1 a=$f2_ci64_13 b=$f2_c_25
+node $f2_if_27 = If i64x1 a=$f2_eq_26 b=0
+node $f2_c_28 = ConstI64 i64x1 const_i64=1
+node $f2_add_29 = Add i64x1 a=$f2_lg_8 b=$f2_c_28
+node $f2_lt_30 = CmpLt maskx1 a=$f2_add_29 b=$f2_slen_2
+node $f2_not_31 = MaskNot maskx1 a=$f2_lt_30 b=0
+node $f2_if_32 = If i64x1 a=$f2_not_31 b=0
+node $f2_c_33 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_34 = Return i64x1 a=$f2_c_33 b=0
+node $f2_end_35 = End i64x1 a=0 b=0
+node $f2_ld8_36 = RegionLoad u8x1 a=0 b=$f2_add_29
+node $f2_ci64_37 = Cast i64x1 a=$f2_ld8_36 b=0
+node $f2_c_38 = ConstI64 i64x1 const_i64=34
+node $f2_eq_39 = CmpEq maskx1 a=$f2_ci64_37 b=$f2_c_38
+node $f2_c_40 = ConstI64 i64x1 const_i64=92
+node $f2_eq_41 = CmpEq maskx1 a=$f2_ci64_37 b=$f2_c_40
+node $f2_mor_42 = MaskOr maskx1 a=$f2_eq_39 b=$f2_eq_41
+node $f2_c_43 = ConstI64 i64x1 const_i64=47
+node $f2_eq_44 = CmpEq maskx1 a=$f2_ci64_37 b=$f2_c_43
+node $f2_c_45 = ConstI64 i64x1 const_i64=98
+node $f2_eq_46 = CmpEq maskx1 a=$f2_ci64_37 b=$f2_c_45
+node $f2_mor_47 = MaskOr maskx1 a=$f2_eq_44 b=$f2_eq_46
+node $f2_mor_48 = MaskOr maskx1 a=$f2_mor_42 b=$f2_mor_47
+node $f2_c_49 = ConstI64 i64x1 const_i64=102
+node $f2_eq_50 = CmpEq maskx1 a=$f2_ci64_37 b=$f2_c_49
+node $f2_c_51 = ConstI64 i64x1 const_i64=110
+node $f2_eq_52 = CmpEq maskx1 a=$f2_ci64_37 b=$f2_c_51
+node $f2_mor_53 = MaskOr maskx1 a=$f2_eq_50 b=$f2_eq_52
+node $f2_c_54 = ConstI64 i64x1 const_i64=114
+node $f2_eq_55 = CmpEq maskx1 a=$f2_ci64_37 b=$f2_c_54
+node $f2_c_56 = ConstI64 i64x1 const_i64=116
+node $f2_eq_57 = CmpEq maskx1 a=$f2_ci64_37 b=$f2_c_56
+node $f2_mor_58 = MaskOr maskx1 a=$f2_eq_55 b=$f2_eq_57
+node $f2_mor_59 = MaskOr maskx1 a=$f2_mor_53 b=$f2_mor_58
+node $f2_mor_60 = MaskOr maskx1 a=$f2_mor_48 b=$f2_mor_59
+node $f2_if_61 = If i64x1 a=$f2_mor_60 b=0
+node $f2_c_62 = ConstI64 i64x1 const_i64=2
+node $f2_add_63 = Add i64x1 a=$f2_lg_8 b=$f2_c_62
+node $f2_ls_64 = LocalSet i64x1 a=2 b=$f2_add_63
+node $f2_br_65 = Br i64x1 a=2 b=0
+node $f2_end_66 = End i64x1 a=0 b=0
+node $f2_c_67 = ConstI64 i64x1 const_i64=117
+node $f2_eq_68 = CmpEq maskx1 a=$f2_ci64_37 b=$f2_c_67
+node $f2_if_69 = If i64x1 a=$f2_eq_68 b=0
+node $f2_c_70 = ConstI64 i64x1 const_i64=2
+node $f2_add_71 = Add i64x1 a=$f2_lg_8 b=$f2_c_70
+node $f2_call_72 = Call i64x1 a=1 b=$f2_add_71 c=$f2_slen_2
+node $f2_c_73 = ConstI64 i64x1 const_i64=0
+node $f2_lt_74 = CmpLt maskx1 a=$f2_call_72 b=$f2_c_73
+node $f2_if_75 = If i64x1 a=$f2_lt_74 b=0
+node $f2_c_76 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_77 = Return i64x1 a=$f2_c_76 b=0
+node $f2_end_78 = End i64x1 a=0 b=0
+node $f2_c_79 = ConstI64 i64x1 const_i64=6
+node $f2_add_80 = Add i64x1 a=$f2_lg_8 b=$f2_c_79
+node $f2_ls_81 = LocalSet i64x1 a=2 b=$f2_add_80
+node $f2_br_82 = Br i64x1 a=2 b=0
+node $f2_end_83 = End i64x1 a=0 b=0
+node $f2_c_84 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_85 = Return i64x1 a=$f2_c_84 b=0
+node $f2_end_86 = End i64x1 a=0 b=0
+node $f2_c_87 = ConstI64 i64x1 const_i64=128
+node $f2_lt_88 = CmpLt maskx1 a=$f2_ci64_13 b=$f2_c_87
+node $f2_if_89 = If i64x1 a=$f2_lt_88 b=0
+node $f2_c_90 = ConstI64 i64x1 const_i64=1
+node $f2_add_91 = Add i64x1 a=$f2_lg_8 b=$f2_c_90
+node $f2_ls_92 = LocalSet i64x1 a=2 b=$f2_add_91
+node $f2_br_93 = Br i64x1 a=1 b=0
+node $f2_end_94 = End i64x1 a=0 b=0
+node $f2_c_95 = ConstI64 i64x1 const_i64=194
+node $f2_lt_96 = CmpLt maskx1 a=$f2_ci64_13 b=$f2_c_95
+node $f2_not_97 = MaskNot maskx1 a=$f2_lt_96 b=0
+node $f2_c_98 = ConstI64 i64x1 const_i64=223
+node $f2_gt_99 = CmpGt maskx1 a=$f2_ci64_13 b=$f2_c_98
+node $f2_not_100 = MaskNot maskx1 a=$f2_gt_99 b=0
+node $f2_mand_101 = MaskAnd maskx1 a=$f2_not_97 b=$f2_not_100
+node $f2_if_102 = If i64x1 a=$f2_mand_101 b=0
+node $f2_c_103 = ConstI64 i64x1 const_i64=1
+node $f2_add_104 = Add i64x1 a=$f2_lg_8 b=$f2_c_103
+node $f2_lt_105 = CmpLt maskx1 a=$f2_add_104 b=$f2_slen_2
+node $f2_not_106 = MaskNot maskx1 a=$f2_lt_105 b=0
+node $f2_if_107 = If i64x1 a=$f2_not_106 b=0
+node $f2_c_108 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_109 = Return i64x1 a=$f2_c_108 b=0
+node $f2_end_110 = End i64x1 a=0 b=0
+node $f2_ld8_111 = RegionLoad u8x1 a=0 b=$f2_add_104
+node $f2_ci64_112 = Cast i64x1 a=$f2_ld8_111 b=0
+node $f2_c_113 = ConstI64 i64x1 const_i64=192
+node $f2_and_114 = BitAnd i64x1 a=$f2_ci64_112 b=$f2_c_113
+node $f2_c_115 = ConstI64 i64x1 const_i64=128
+node $f2_eq_116 = CmpEq maskx1 a=$f2_and_114 b=$f2_c_115
+node $f2_not_117 = MaskNot maskx1 a=$f2_eq_116 b=0
+node $f2_if_118 = If i64x1 a=$f2_not_117 b=0
+node $f2_c_119 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_120 = Return i64x1 a=$f2_c_119 b=0
+node $f2_end_121 = End i64x1 a=0 b=0
+node $f2_c_122 = ConstI64 i64x1 const_i64=2
+node $f2_add_123 = Add i64x1 a=$f2_lg_8 b=$f2_c_122
+node $f2_ls_124 = LocalSet i64x1 a=2 b=$f2_add_123
+node $f2_br_125 = Br i64x1 a=1 b=0
+node $f2_end_126 = End i64x1 a=0 b=0
+node $f2_c_127 = ConstI64 i64x1 const_i64=224
+node $f2_lt_128 = CmpLt maskx1 a=$f2_ci64_13 b=$f2_c_127
+node $f2_not_129 = MaskNot maskx1 a=$f2_lt_128 b=0
+node $f2_c_130 = ConstI64 i64x1 const_i64=239
+node $f2_gt_131 = CmpGt maskx1 a=$f2_ci64_13 b=$f2_c_130
+node $f2_not_132 = MaskNot maskx1 a=$f2_gt_131 b=0
+node $f2_mand_133 = MaskAnd maskx1 a=$f2_not_129 b=$f2_not_132
+node $f2_if_134 = If i64x1 a=$f2_mand_133 b=0
+node $f2_c_135 = ConstI64 i64x1 const_i64=2
+node $f2_add_136 = Add i64x1 a=$f2_lg_8 b=$f2_c_135
+node $f2_lt_137 = CmpLt maskx1 a=$f2_add_136 b=$f2_slen_2
+node $f2_not_138 = MaskNot maskx1 a=$f2_lt_137 b=0
+node $f2_if_139 = If i64x1 a=$f2_not_138 b=0
+node $f2_c_140 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_141 = Return i64x1 a=$f2_c_140 b=0
+node $f2_end_142 = End i64x1 a=0 b=0
+node $f2_c_143 = ConstI64 i64x1 const_i64=1
+node $f2_add_144 = Add i64x1 a=$f2_lg_8 b=$f2_c_143
+node $f2_ld8_145 = RegionLoad u8x1 a=0 b=$f2_add_144
+node $f2_ci64_146 = Cast i64x1 a=$f2_ld8_145 b=0
+node $f2_ld8_147 = RegionLoad u8x1 a=0 b=$f2_add_136
+node $f2_ci64_148 = Cast i64x1 a=$f2_ld8_147 b=0
+node $f2_c_149 = ConstI64 i64x1 const_i64=192
+node $f2_and_150 = BitAnd i64x1 a=$f2_ci64_148 b=$f2_c_149
+node $f2_c_151 = ConstI64 i64x1 const_i64=128
+node $f2_eq_152 = CmpEq maskx1 a=$f2_and_150 b=$f2_c_151
+node $f2_not_153 = MaskNot maskx1 a=$f2_eq_152 b=0
+node $f2_if_154 = If i64x1 a=$f2_not_153 b=0
+node $f2_c_155 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_156 = Return i64x1 a=$f2_c_155 b=0
+node $f2_end_157 = End i64x1 a=0 b=0
+node $f2_c_158 = ConstI64 i64x1 const_i64=224
+node $f2_eq_159 = CmpEq maskx1 a=$f2_ci64_13 b=$f2_c_158
+node $f2_if_160 = If i64x1 a=$f2_eq_159 b=0
+node $f2_c_161 = ConstI64 i64x1 const_i64=160
+node $f2_lt_162 = CmpLt maskx1 a=$f2_ci64_146 b=$f2_c_161
+node $f2_not_163 = MaskNot maskx1 a=$f2_lt_162 b=0
+node $f2_c_164 = ConstI64 i64x1 const_i64=191
+node $f2_gt_165 = CmpGt maskx1 a=$f2_ci64_146 b=$f2_c_164
+node $f2_not_166 = MaskNot maskx1 a=$f2_gt_165 b=0
+node $f2_mand_167 = MaskAnd maskx1 a=$f2_not_163 b=$f2_not_166
+node $f2_not_168 = MaskNot maskx1 a=$f2_mand_167 b=0
+node $f2_if_169 = If i64x1 a=$f2_not_168 b=0
+node $f2_c_170 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_171 = Return i64x1 a=$f2_c_170 b=0
+node $f2_end_172 = End i64x1 a=0 b=0
+node $f2_el_173 = Else i64x1 a=0 b=0
+node $f2_c_174 = ConstI64 i64x1 const_i64=237
+node $f2_eq_175 = CmpEq maskx1 a=$f2_ci64_13 b=$f2_c_174
+node $f2_if_176 = If i64x1 a=$f2_eq_175 b=0
+node $f2_c_177 = ConstI64 i64x1 const_i64=128
+node $f2_lt_178 = CmpLt maskx1 a=$f2_ci64_146 b=$f2_c_177
+node $f2_not_179 = MaskNot maskx1 a=$f2_lt_178 b=0
+node $f2_c_180 = ConstI64 i64x1 const_i64=159
+node $f2_gt_181 = CmpGt maskx1 a=$f2_ci64_146 b=$f2_c_180
+node $f2_not_182 = MaskNot maskx1 a=$f2_gt_181 b=0
+node $f2_mand_183 = MaskAnd maskx1 a=$f2_not_179 b=$f2_not_182
+node $f2_not_184 = MaskNot maskx1 a=$f2_mand_183 b=0
+node $f2_if_185 = If i64x1 a=$f2_not_184 b=0
+node $f2_c_186 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_187 = Return i64x1 a=$f2_c_186 b=0
+node $f2_end_188 = End i64x1 a=0 b=0
+node $f2_el_189 = Else i64x1 a=0 b=0
+node $f2_c_190 = ConstI64 i64x1 const_i64=192
+node $f2_and_191 = BitAnd i64x1 a=$f2_ci64_146 b=$f2_c_190
+node $f2_c_192 = ConstI64 i64x1 const_i64=128
+node $f2_eq_193 = CmpEq maskx1 a=$f2_and_191 b=$f2_c_192
+node $f2_not_194 = MaskNot maskx1 a=$f2_eq_193 b=0
+node $f2_if_195 = If i64x1 a=$f2_not_194 b=0
+node $f2_c_196 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_197 = Return i64x1 a=$f2_c_196 b=0
+node $f2_end_198 = End i64x1 a=0 b=0
+node $f2_end_199 = End i64x1 a=0 b=0
+node $f2_end_200 = End i64x1 a=0 b=0
+node $f2_c_201 = ConstI64 i64x1 const_i64=3
+node $f2_add_202 = Add i64x1 a=$f2_lg_8 b=$f2_c_201
+node $f2_ls_203 = LocalSet i64x1 a=2 b=$f2_add_202
+node $f2_br_204 = Br i64x1 a=1 b=0
+node $f2_end_205 = End i64x1 a=0 b=0
+node $f2_c_206 = ConstI64 i64x1 const_i64=240
+node $f2_lt_207 = CmpLt maskx1 a=$f2_ci64_13 b=$f2_c_206
+node $f2_not_208 = MaskNot maskx1 a=$f2_lt_207 b=0
+node $f2_c_209 = ConstI64 i64x1 const_i64=244
+node $f2_gt_210 = CmpGt maskx1 a=$f2_ci64_13 b=$f2_c_209
+node $f2_not_211 = MaskNot maskx1 a=$f2_gt_210 b=0
+node $f2_mand_212 = MaskAnd maskx1 a=$f2_not_208 b=$f2_not_211
+node $f2_if_213 = If i64x1 a=$f2_mand_212 b=0
+node $f2_c_214 = ConstI64 i64x1 const_i64=3
+node $f2_add_215 = Add i64x1 a=$f2_lg_8 b=$f2_c_214
+node $f2_lt_216 = CmpLt maskx1 a=$f2_add_215 b=$f2_slen_2
+node $f2_not_217 = MaskNot maskx1 a=$f2_lt_216 b=0
+node $f2_if_218 = If i64x1 a=$f2_not_217 b=0
+node $f2_c_219 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_220 = Return i64x1 a=$f2_c_219 b=0
+node $f2_end_221 = End i64x1 a=0 b=0
+node $f2_c_222 = ConstI64 i64x1 const_i64=1
+node $f2_add_223 = Add i64x1 a=$f2_lg_8 b=$f2_c_222
+node $f2_ld8_224 = RegionLoad u8x1 a=0 b=$f2_add_223
+node $f2_ci64_225 = Cast i64x1 a=$f2_ld8_224 b=0
+node $f2_c_226 = ConstI64 i64x1 const_i64=2
+node $f2_add_227 = Add i64x1 a=$f2_lg_8 b=$f2_c_226
+node $f2_ld8_228 = RegionLoad u8x1 a=0 b=$f2_add_227
+node $f2_ci64_229 = Cast i64x1 a=$f2_ld8_228 b=0
+node $f2_ld8_230 = RegionLoad u8x1 a=0 b=$f2_add_215
+node $f2_ci64_231 = Cast i64x1 a=$f2_ld8_230 b=0
+node $f2_c_232 = ConstI64 i64x1 const_i64=192
+node $f2_and_233 = BitAnd i64x1 a=$f2_ci64_229 b=$f2_c_232
+node $f2_c_234 = ConstI64 i64x1 const_i64=128
+node $f2_eq_235 = CmpEq maskx1 a=$f2_and_233 b=$f2_c_234
+node $f2_not_236 = MaskNot maskx1 a=$f2_eq_235 b=0
+node $f2_c_237 = ConstI64 i64x1 const_i64=192
+node $f2_and_238 = BitAnd i64x1 a=$f2_ci64_231 b=$f2_c_237
+node $f2_c_239 = ConstI64 i64x1 const_i64=128
+node $f2_eq_240 = CmpEq maskx1 a=$f2_and_238 b=$f2_c_239
+node $f2_not_241 = MaskNot maskx1 a=$f2_eq_240 b=0
+node $f2_mor_242 = MaskOr maskx1 a=$f2_not_236 b=$f2_not_241
+node $f2_if_243 = If i64x1 a=$f2_mor_242 b=0
+node $f2_c_244 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_245 = Return i64x1 a=$f2_c_244 b=0
+node $f2_end_246 = End i64x1 a=0 b=0
+node $f2_c_247 = ConstI64 i64x1 const_i64=240
+node $f2_eq_248 = CmpEq maskx1 a=$f2_ci64_13 b=$f2_c_247
+node $f2_if_249 = If i64x1 a=$f2_eq_248 b=0
+node $f2_c_250 = ConstI64 i64x1 const_i64=144
+node $f2_lt_251 = CmpLt maskx1 a=$f2_ci64_225 b=$f2_c_250
+node $f2_not_252 = MaskNot maskx1 a=$f2_lt_251 b=0
+node $f2_c_253 = ConstI64 i64x1 const_i64=191
+node $f2_gt_254 = CmpGt maskx1 a=$f2_ci64_225 b=$f2_c_253
+node $f2_not_255 = MaskNot maskx1 a=$f2_gt_254 b=0
+node $f2_mand_256 = MaskAnd maskx1 a=$f2_not_252 b=$f2_not_255
+node $f2_not_257 = MaskNot maskx1 a=$f2_mand_256 b=0
+node $f2_if_258 = If i64x1 a=$f2_not_257 b=0
+node $f2_c_259 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_260 = Return i64x1 a=$f2_c_259 b=0
+node $f2_end_261 = End i64x1 a=0 b=0
+node $f2_el_262 = Else i64x1 a=0 b=0
+node $f2_c_263 = ConstI64 i64x1 const_i64=244
+node $f2_eq_264 = CmpEq maskx1 a=$f2_ci64_13 b=$f2_c_263
+node $f2_if_265 = If i64x1 a=$f2_eq_264 b=0
+node $f2_c_266 = ConstI64 i64x1 const_i64=128
+node $f2_lt_267 = CmpLt maskx1 a=$f2_ci64_225 b=$f2_c_266
+node $f2_not_268 = MaskNot maskx1 a=$f2_lt_267 b=0
+node $f2_c_269 = ConstI64 i64x1 const_i64=143
+node $f2_gt_270 = CmpGt maskx1 a=$f2_ci64_225 b=$f2_c_269
+node $f2_not_271 = MaskNot maskx1 a=$f2_gt_270 b=0
+node $f2_mand_272 = MaskAnd maskx1 a=$f2_not_268 b=$f2_not_271
+node $f2_not_273 = MaskNot maskx1 a=$f2_mand_272 b=0
+node $f2_if_274 = If i64x1 a=$f2_not_273 b=0
+node $f2_c_275 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_276 = Return i64x1 a=$f2_c_275 b=0
+node $f2_end_277 = End i64x1 a=0 b=0
+node $f2_el_278 = Else i64x1 a=0 b=0
+node $f2_c_279 = ConstI64 i64x1 const_i64=192
+node $f2_and_280 = BitAnd i64x1 a=$f2_ci64_225 b=$f2_c_279
+node $f2_c_281 = ConstI64 i64x1 const_i64=128
+node $f2_eq_282 = CmpEq maskx1 a=$f2_and_280 b=$f2_c_281
+node $f2_not_283 = MaskNot maskx1 a=$f2_eq_282 b=0
+node $f2_if_284 = If i64x1 a=$f2_not_283 b=0
+node $f2_c_285 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_286 = Return i64x1 a=$f2_c_285 b=0
+node $f2_end_287 = End i64x1 a=0 b=0
+node $f2_end_288 = End i64x1 a=0 b=0
+node $f2_end_289 = End i64x1 a=0 b=0
+node $f2_c_290 = ConstI64 i64x1 const_i64=4
+node $f2_add_291 = Add i64x1 a=$f2_lg_8 b=$f2_c_290
+node $f2_ls_292 = LocalSet i64x1 a=2 b=$f2_add_291
+node $f2_br_293 = Br i64x1 a=1 b=0
+node $f2_end_294 = End i64x1 a=0 b=0
+node $f2_c_295 = ConstI64 i64x1 const_i64=-1
+node $f2_ret_296 = Return i64x1 a=$f2_c_295 b=0
+node $f2_end_297 = End i64x1 a=0 b=0
+node $f2_end_298 = End i64x1 a=0 b=0
+node $f2_c_299 = ConstI64 i64x1 const_i64=-1
+node $f2_fnend_300 = End i64x1 a=$f2_c_299 b=1
+
+# func 3: internal scan_number(pos, src_len) -> end_pos or -1
+node $fn_3 = Func i64x1 a=3 b=0
+node $f3_sp_1 = LocalGet i64x1 a=0 b=0
+node $f3_slen_2 = LocalGet i64x1 a=1 b=0
+node $f3_ls_3 = LocalSet i64x1 a=2 b=$f3_sp_1
+node $f3_lg_4 = LocalGet i64x1 a=2 b=0
+node $f3_lt_5 = CmpLt maskx1 a=$f3_lg_4 b=$f3_slen_2
+node $f3_if_6 = If i64x1 a=$f3_lt_5 b=0
+node $f3_ld8_7 = RegionLoad u8x1 a=0 b=$f3_lg_4
+node $f3_ci64_8 = Cast i64x1 a=$f3_ld8_7 b=0
+node $f3_c_9 = ConstI64 i64x1 const_i64=45
+node $f3_eq_10 = CmpEq maskx1 a=$f3_ci64_8 b=$f3_c_9
+node $f3_if_11 = If i64x1 a=$f3_eq_10 b=0
+node $f3_c_12 = ConstI64 i64x1 const_i64=1
+node $f3_add_13 = Add i64x1 a=$f3_lg_4 b=$f3_c_12
+node $f3_ls_14 = LocalSet i64x1 a=2 b=$f3_add_13
+node $f3_end_15 = End i64x1 a=0 b=0
+node $f3_end_16 = End i64x1 a=0 b=0
+node $f3_lg_17 = LocalGet i64x1 a=2 b=0
+node $f3_lt_18 = CmpLt maskx1 a=$f3_lg_17 b=$f3_slen_2
+node $f3_not_19 = MaskNot maskx1 a=$f3_lt_18 b=0
+node $f3_if_20 = If i64x1 a=$f3_not_19 b=0
+node $f3_c_21 = ConstI64 i64x1 const_i64=-1
+node $f3_ret_22 = Return i64x1 a=$f3_c_21 b=0
+node $f3_end_23 = End i64x1 a=0 b=0
+node $f3_ld8_24 = RegionLoad u8x1 a=0 b=$f3_lg_17
+node $f3_ci64_25 = Cast i64x1 a=$f3_ld8_24 b=0
+node $f3_c_26 = ConstI64 i64x1 const_i64=48
+node $f3_eq_27 = CmpEq maskx1 a=$f3_ci64_25 b=$f3_c_26
+node $f3_if_28 = If i64x1 a=$f3_eq_27 b=0
+node $f3_c_29 = ConstI64 i64x1 const_i64=1
+node $f3_add_30 = Add i64x1 a=$f3_lg_17 b=$f3_c_29
+node $f3_ls_31 = LocalSet i64x1 a=2 b=$f3_add_30
+node $f3_lg_32 = LocalGet i64x1 a=2 b=0
+node $f3_lt_33 = CmpLt maskx1 a=$f3_lg_32 b=$f3_slen_2
+node $f3_if_34 = If i64x1 a=$f3_lt_33 b=0
+node $f3_ld8_35 = RegionLoad u8x1 a=0 b=$f3_lg_32
+node $f3_ci64_36 = Cast i64x1 a=$f3_ld8_35 b=0
+node $f3_c_37 = ConstI64 i64x1 const_i64=48
+node $f3_lt_38 = CmpLt maskx1 a=$f3_ci64_36 b=$f3_c_37
+node $f3_not_39 = MaskNot maskx1 a=$f3_lt_38 b=0
+node $f3_c_40 = ConstI64 i64x1 const_i64=57
+node $f3_gt_41 = CmpGt maskx1 a=$f3_ci64_36 b=$f3_c_40
+node $f3_not_42 = MaskNot maskx1 a=$f3_gt_41 b=0
+node $f3_mand_43 = MaskAnd maskx1 a=$f3_not_39 b=$f3_not_42
+node $f3_if_44 = If i64x1 a=$f3_mand_43 b=0
+node $f3_c_45 = ConstI64 i64x1 const_i64=-1
+node $f3_ret_46 = Return i64x1 a=$f3_c_45 b=0
+node $f3_end_47 = End i64x1 a=0 b=0
+node $f3_end_48 = End i64x1 a=0 b=0
+node $f3_el_49 = Else i64x1 a=0 b=0
+node $f3_c_50 = ConstI64 i64x1 const_i64=49
+node $f3_lt_51 = CmpLt maskx1 a=$f3_ci64_25 b=$f3_c_50
+node $f3_not_52 = MaskNot maskx1 a=$f3_lt_51 b=0
+node $f3_c_53 = ConstI64 i64x1 const_i64=57
+node $f3_gt_54 = CmpGt maskx1 a=$f3_ci64_25 b=$f3_c_53
+node $f3_not_55 = MaskNot maskx1 a=$f3_gt_54 b=0
+node $f3_mand_56 = MaskAnd maskx1 a=$f3_not_52 b=$f3_not_55
+node $f3_not_57 = MaskNot maskx1 a=$f3_mand_56 b=0
+node $f3_if_58 = If i64x1 a=$f3_not_57 b=0
+node $f3_c_59 = ConstI64 i64x1 const_i64=-1
+node $f3_ret_60 = Return i64x1 a=$f3_c_59 b=0
+node $f3_end_61 = End i64x1 a=0 b=0
+node $f3_c_62 = ConstI64 i64x1 const_i64=1
+node $f3_add_63 = Add i64x1 a=$f3_lg_17 b=$f3_c_62
+node $f3_ls_64 = LocalSet i64x1 a=2 b=$f3_add_63
+node $f3_blk_65 = Block i64x1 a=0 b=0
+node $f3_lp_66 = Loop i64x1 proof=2 a=0 b=0
+node $f3_lg_67 = LocalGet i64x1 a=2 b=0
+node $f3_lt_68 = CmpLt maskx1 a=$f3_lg_67 b=$f3_slen_2
+node $f3_not_69 = MaskNot maskx1 a=$f3_lt_68 b=0
+node $f3_brif_70 = BrIf i64x1 a=$f3_not_69 b=1
+node $f3_ld8_71 = RegionLoad u8x1 a=0 b=$f3_lg_67
+node $f3_ci64_72 = Cast i64x1 a=$f3_ld8_71 b=0
+node $f3_c_73 = ConstI64 i64x1 const_i64=48
+node $f3_lt_74 = CmpLt maskx1 a=$f3_ci64_72 b=$f3_c_73
+node $f3_not_75 = MaskNot maskx1 a=$f3_lt_74 b=0
+node $f3_c_76 = ConstI64 i64x1 const_i64=57
+node $f3_gt_77 = CmpGt maskx1 a=$f3_ci64_72 b=$f3_c_76
+node $f3_not_78 = MaskNot maskx1 a=$f3_gt_77 b=0
+node $f3_mand_79 = MaskAnd maskx1 a=$f3_not_75 b=$f3_not_78
+node $f3_not_80 = MaskNot maskx1 a=$f3_mand_79 b=0
+node $f3_brif_81 = BrIf i64x1 a=$f3_not_80 b=1
+node $f3_c_82 = ConstI64 i64x1 const_i64=1
+node $f3_add_83 = Add i64x1 a=$f3_lg_67 b=$f3_c_82
+node $f3_ls_84 = LocalSet i64x1 a=2 b=$f3_add_83
+node $f3_br_85 = Br i64x1 a=0 b=0
+node $f3_end_86 = End i64x1 a=0 b=0
+node $f3_end_87 = End i64x1 a=0 b=0
+node $f3_end_88 = End i64x1 a=0 b=0
+node $f3_lg_89 = LocalGet i64x1 a=2 b=0
+node $f3_lt_90 = CmpLt maskx1 a=$f3_lg_89 b=$f3_slen_2
+node $f3_if_91 = If i64x1 a=$f3_lt_90 b=0
+node $f3_ld8_92 = RegionLoad u8x1 a=0 b=$f3_lg_89
+node $f3_ci64_93 = Cast i64x1 a=$f3_ld8_92 b=0
+node $f3_c_94 = ConstI64 i64x1 const_i64=46
+node $f3_eq_95 = CmpEq maskx1 a=$f3_ci64_93 b=$f3_c_94
+node $f3_if_96 = If i64x1 a=$f3_eq_95 b=0
+node $f3_c_97 = ConstI64 i64x1 const_i64=1
+node $f3_add_98 = Add i64x1 a=$f3_lg_89 b=$f3_c_97
+node $f3_lt_99 = CmpLt maskx1 a=$f3_add_98 b=$f3_slen_2
+node $f3_not_100 = MaskNot maskx1 a=$f3_lt_99 b=0
+node $f3_if_101 = If i64x1 a=$f3_not_100 b=0
+node $f3_c_102 = ConstI64 i64x1 const_i64=-1
+node $f3_ret_103 = Return i64x1 a=$f3_c_102 b=0
+node $f3_end_104 = End i64x1 a=0 b=0
+node $f3_ld8_105 = RegionLoad u8x1 a=0 b=$f3_add_98
+node $f3_ci64_106 = Cast i64x1 a=$f3_ld8_105 b=0
+node $f3_c_107 = ConstI64 i64x1 const_i64=48
+node $f3_lt_108 = CmpLt maskx1 a=$f3_ci64_106 b=$f3_c_107
+node $f3_not_109 = MaskNot maskx1 a=$f3_lt_108 b=0
+node $f3_c_110 = ConstI64 i64x1 const_i64=57
+node $f3_gt_111 = CmpGt maskx1 a=$f3_ci64_106 b=$f3_c_110
+node $f3_not_112 = MaskNot maskx1 a=$f3_gt_111 b=0
+node $f3_mand_113 = MaskAnd maskx1 a=$f3_not_109 b=$f3_not_112
+node $f3_not_114 = MaskNot maskx1 a=$f3_mand_113 b=0
+node $f3_if_115 = If i64x1 a=$f3_not_114 b=0
+node $f3_c_116 = ConstI64 i64x1 const_i64=-1
+node $f3_ret_117 = Return i64x1 a=$f3_c_116 b=0
+node $f3_end_118 = End i64x1 a=0 b=0
+node $f3_c_119 = ConstI64 i64x1 const_i64=1
+node $f3_add_120 = Add i64x1 a=$f3_add_98 b=$f3_c_119
+node $f3_ls_121 = LocalSet i64x1 a=2 b=$f3_add_120
+node $f3_blk_122 = Block i64x1 a=0 b=0
+node $f3_lp_123 = Loop i64x1 proof=2 a=0 b=0
+node $f3_lg_124 = LocalGet i64x1 a=2 b=0
+node $f3_lt_125 = CmpLt maskx1 a=$f3_lg_124 b=$f3_slen_2
+node $f3_not_126 = MaskNot maskx1 a=$f3_lt_125 b=0
+node $f3_brif_127 = BrIf i64x1 a=$f3_not_126 b=1
+node $f3_ld8_128 = RegionLoad u8x1 a=0 b=$f3_lg_124
+node $f3_ci64_129 = Cast i64x1 a=$f3_ld8_128 b=0
+node $f3_c_130 = ConstI64 i64x1 const_i64=48
+node $f3_lt_131 = CmpLt maskx1 a=$f3_ci64_129 b=$f3_c_130
+node $f3_not_132 = MaskNot maskx1 a=$f3_lt_131 b=0
+node $f3_c_133 = ConstI64 i64x1 const_i64=57
+node $f3_gt_134 = CmpGt maskx1 a=$f3_ci64_129 b=$f3_c_133
+node $f3_not_135 = MaskNot maskx1 a=$f3_gt_134 b=0
+node $f3_mand_136 = MaskAnd maskx1 a=$f3_not_132 b=$f3_not_135
+node $f3_not_137 = MaskNot maskx1 a=$f3_mand_136 b=0
+node $f3_brif_138 = BrIf i64x1 a=$f3_not_137 b=1
+node $f3_c_139 = ConstI64 i64x1 const_i64=1
+node $f3_add_140 = Add i64x1 a=$f3_lg_124 b=$f3_c_139
+node $f3_ls_141 = LocalSet i64x1 a=2 b=$f3_add_140
+node $f3_br_142 = Br i64x1 a=0 b=0
+node $f3_end_143 = End i64x1 a=0 b=0
+node $f3_end_144 = End i64x1 a=0 b=0
+node $f3_end_145 = End i64x1 a=0 b=0
+node $f3_end_146 = End i64x1 a=0 b=0
+node $f3_lg_147 = LocalGet i64x1 a=2 b=0
+node $f3_lt_148 = CmpLt maskx1 a=$f3_lg_147 b=$f3_slen_2
+node $f3_if_149 = If i64x1 a=$f3_lt_148 b=0
+node $f3_ld8_150 = RegionLoad u8x1 a=0 b=$f3_lg_147
+node $f3_ci64_151 = Cast i64x1 a=$f3_ld8_150 b=0
+node $f3_c_152 = ConstI64 i64x1 const_i64=101
+node $f3_eq_153 = CmpEq maskx1 a=$f3_ci64_151 b=$f3_c_152
+node $f3_c_154 = ConstI64 i64x1 const_i64=69
+node $f3_eq_155 = CmpEq maskx1 a=$f3_ci64_151 b=$f3_c_154
+node $f3_mor_156 = MaskOr maskx1 a=$f3_eq_153 b=$f3_eq_155
+node $f3_if_157 = If i64x1 a=$f3_mor_156 b=0
+node $f3_c_158 = ConstI64 i64x1 const_i64=1
+node $f3_add_159 = Add i64x1 a=$f3_lg_147 b=$f3_c_158
+node $f3_ls_160 = LocalSet i64x1 a=2 b=$f3_add_159
+node $f3_lg_161 = LocalGet i64x1 a=2 b=0
+node $f3_lt_162 = CmpLt maskx1 a=$f3_lg_161 b=$f3_slen_2
+node $f3_if_163 = If i64x1 a=$f3_lt_162 b=0
+node $f3_ld8_164 = RegionLoad u8x1 a=0 b=$f3_lg_161
+node $f3_ci64_165 = Cast i64x1 a=$f3_ld8_164 b=0
+node $f3_c_166 = ConstI64 i64x1 const_i64=43
+node $f3_eq_167 = CmpEq maskx1 a=$f3_ci64_165 b=$f3_c_166
+node $f3_c_168 = ConstI64 i64x1 const_i64=45
+node $f3_eq_169 = CmpEq maskx1 a=$f3_ci64_165 b=$f3_c_168
+node $f3_mor_170 = MaskOr maskx1 a=$f3_eq_167 b=$f3_eq_169
+node $f3_if_171 = If i64x1 a=$f3_mor_170 b=0
+node $f3_c_172 = ConstI64 i64x1 const_i64=1
+node $f3_add_173 = Add i64x1 a=$f3_lg_161 b=$f3_c_172
+node $f3_ls_174 = LocalSet i64x1 a=2 b=$f3_add_173
+node $f3_end_175 = End i64x1 a=0 b=0
+node $f3_end_176 = End i64x1 a=0 b=0
+node $f3_lg_177 = LocalGet i64x1 a=2 b=0
+node $f3_lt_178 = CmpLt maskx1 a=$f3_lg_177 b=$f3_slen_2
+node $f3_not_179 = MaskNot maskx1 a=$f3_lt_178 b=0
+node $f3_if_180 = If i64x1 a=$f3_not_179 b=0
+node $f3_c_181 = ConstI64 i64x1 const_i64=-1
+node $f3_ret_182 = Return i64x1 a=$f3_c_181 b=0
+node $f3_end_183 = End i64x1 a=0 b=0
+node $f3_ld8_184 = RegionLoad u8x1 a=0 b=$f3_lg_177
+node $f3_ci64_185 = Cast i64x1 a=$f3_ld8_184 b=0
+node $f3_c_186 = ConstI64 i64x1 const_i64=48
+node $f3_lt_187 = CmpLt maskx1 a=$f3_ci64_185 b=$f3_c_186
+node $f3_not_188 = MaskNot maskx1 a=$f3_lt_187 b=0
+node $f3_c_189 = ConstI64 i64x1 const_i64=57
+node $f3_gt_190 = CmpGt maskx1 a=$f3_ci64_185 b=$f3_c_189
+node $f3_not_191 = MaskNot maskx1 a=$f3_gt_190 b=0
+node $f3_mand_192 = MaskAnd maskx1 a=$f3_not_188 b=$f3_not_191
+node $f3_not_193 = MaskNot maskx1 a=$f3_mand_192 b=0
+node $f3_if_194 = If i64x1 a=$f3_not_193 b=0
+node $f3_c_195 = ConstI64 i64x1 const_i64=-1
+node $f3_ret_196 = Return i64x1 a=$f3_c_195 b=0
+node $f3_end_197 = End i64x1 a=0 b=0
+node $f3_c_198 = ConstI64 i64x1 const_i64=1
+node $f3_add_199 = Add i64x1 a=$f3_lg_177 b=$f3_c_198
+node $f3_ls_200 = LocalSet i64x1 a=2 b=$f3_add_199
+node $f3_blk_201 = Block i64x1 a=0 b=0
+node $f3_lp_202 = Loop i64x1 proof=2 a=0 b=0
+node $f3_lg_203 = LocalGet i64x1 a=2 b=0
+node $f3_lt_204 = CmpLt maskx1 a=$f3_lg_203 b=$f3_slen_2
+node $f3_not_205 = MaskNot maskx1 a=$f3_lt_204 b=0
+node $f3_brif_206 = BrIf i64x1 a=$f3_not_205 b=1
+node $f3_ld8_207 = RegionLoad u8x1 a=0 b=$f3_lg_203
+node $f3_ci64_208 = Cast i64x1 a=$f3_ld8_207 b=0
+node $f3_c_209 = ConstI64 i64x1 const_i64=48
+node $f3_lt_210 = CmpLt maskx1 a=$f3_ci64_208 b=$f3_c_209
+node $f3_not_211 = MaskNot maskx1 a=$f3_lt_210 b=0
+node $f3_c_212 = ConstI64 i64x1 const_i64=57
+node $f3_gt_213 = CmpGt maskx1 a=$f3_ci64_208 b=$f3_c_212
+node $f3_not_214 = MaskNot maskx1 a=$f3_gt_213 b=0
+node $f3_mand_215 = MaskAnd maskx1 a=$f3_not_211 b=$f3_not_214
+node $f3_not_216 = MaskNot maskx1 a=$f3_mand_215 b=0
+node $f3_brif_217 = BrIf i64x1 a=$f3_not_216 b=1
+node $f3_c_218 = ConstI64 i64x1 const_i64=1
+node $f3_add_219 = Add i64x1 a=$f3_lg_203 b=$f3_c_218
+node $f3_ls_220 = LocalSet i64x1 a=2 b=$f3_add_219
+node $f3_br_221 = Br i64x1 a=0 b=0
+node $f3_end_222 = End i64x1 a=0 b=0
+node $f3_end_223 = End i64x1 a=0 b=0
+node $f3_end_224 = End i64x1 a=0 b=0
+node $f3_end_225 = End i64x1 a=0 b=0
+node $f3_lg_226 = LocalGet i64x1 a=2 b=0
+node $f3_fnend_227 = End i64x1 a=$f3_lg_226 b=1
+
+# func 4: internal tape_push(kind, reserved, byte_off, byte_len) -> node_idx or -1
+node $fn_4 = Func i64x1 a=4 b=0
+node $f4_kind_1 = LocalGet i64x1 a=0 b=0
+node $f4_boff_2 = LocalGet i64x1 a=2 b=0
+node $f4_blen_3 = LocalGet i64x1 a=3 b=0
+node $f4_c_4 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f4_ld64_5 = RegionLoad i64x1 a=1 b=$f4_c_4
+node $f4_c_6 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f4_c_7 = ConstI64 i64x1 const_i64=1
+node $f4_add_8 = Add i64x1 a=$f4_ld64_5 b=$f4_c_7
+node $f4_c_9 = ConstI64 i64x1 const_i64=1
+node $f4_shl_10 = Shl i64x1 a=$f4_add_8 b=$f4_c_9
+node $f4_add_11 = Add i64x1 a=$f4_c_6 b=$f4_shl_10
+node $f4_c_12 = ConstI64 i64x1 const_i64=TAPE_MAX_WORDS
+node $f4_gt_13 = CmpGt maskx1 a=$f4_add_11 b=$f4_c_12
+node $f4_if_14 = If i64x1 a=$f4_gt_13 b=0
+node $f4_c_15 = ConstI64 i64x1 const_i64=-1
+node $f4_ret_16 = Return i64x1 a=$f4_c_15 b=0
+node $f4_end_17 = End i64x1 a=0 b=0
+node $f4_rlen_18 = RegionLen i64x1 a=1 b=0
+node $f4_lt_19 = CmpLt maskx1 a=$f4_rlen_18 b=$f4_add_11
+node $f4_if_20 = If i64x1 a=$f4_lt_19 b=0
+node $f4_sub_21 = Sub i64x1 a=$f4_add_11 b=$f4_rlen_18
+node $f4_ls_22 = LocalSet i64x1 a=4 b=$f4_sub_21
+node $f4_c_23 = ConstI64 i64x1 const_i64=2048
+node $f4_c_24 = ConstI64 i64x1 const_i64=TAPE_MAX_WORDS
+node $f4_sub_25 = Sub i64x1 a=$f4_c_24 b=$f4_rlen_18
+node $f4_lt_26 = CmpLt maskx1 a=$f4_sub_21 b=$f4_c_23
+node $f4_if_27 = If i64x1 a=$f4_lt_26 b=0
+node $f4_ls_28 = LocalSet i64x1 a=4 b=$f4_c_23
+node $f4_lg_29 = LocalGet i64x1 a=4 b=0
+node $f4_gt_30 = CmpGt maskx1 a=$f4_lg_29 b=$f4_sub_25
+node $f4_if_31 = If i64x1 a=$f4_gt_30 b=0
+node $f4_ls_32 = LocalSet i64x1 a=4 b=$f4_sub_25
+node $f4_end_33 = End i64x1 a=0 b=0
+node $f4_end_34 = End i64x1 a=0 b=0
+node $f4_lg_35 = LocalGet i64x1 a=4 b=0
+node $f4_rgrw_36 = RegionGrow i64x1 a=1 b=$f4_lg_35
+node $f4_end_37 = End i64x1 a=0 b=0
+node $f4_c_38 = ConstI64 i64x1 const_i64=1
+node $f4_add_39 = Add i64x1 a=$f4_ld64_5 b=$f4_c_38
+node $f4_c_40 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f4_c_41 = ConstI64 i64x1 const_i64=1
+node $f4_shl_42 = Shl i64x1 a=$f4_ld64_5 b=$f4_c_41
+node $f4_add_43 = Add i64x1 a=$f4_c_40 b=$f4_shl_42
+node $f4_c_44 = ConstI64 i64x1 const_i64=MASK_4
+node $f4_and_45 = BitAnd i64x1 a=$f4_kind_1 b=$f4_c_44
+node $f4_c_46 = ConstI64 i64x1 const_i64=MASK_30
+node $f4_and_47 = BitAnd i64x1 a=$f4_add_39 b=$f4_c_46
+node $f4_c_48 = ConstI64 i64x1 const_i64=4
+node $f4_shl_49 = Shl i64x1 a=$f4_and_47 b=$f4_c_48
+node $f4_or_50 = BitOr i64x1 a=$f4_and_45 b=$f4_shl_49
+node $f4_c_51 = ConstI64 i64x1 const_i64=MASK_32
+node $f4_and_52 = BitAnd i64x1 a=$f4_boff_2 b=$f4_c_51
+node $f4_c_53 = ConstI64 i64x1 const_i64=MASK_32
+node $f4_and_54 = BitAnd i64x1 a=$f4_blen_3 b=$f4_c_53
+node $f4_c_55 = ConstI64 i64x1 const_i64=32
+node $f4_shl_56 = Shl i64x1 a=$f4_and_54 b=$f4_c_55
+node $f4_or_57 = BitOr i64x1 a=$f4_and_52 b=$f4_shl_56
+node $f4_st64_58 = RegionStore i64x1 a=1 b=$f4_add_43 c=$f4_or_50
+node $f4_c_59 = ConstI64 i64x1 const_i64=1
+node $f4_add_60 = Add i64x1 a=$f4_add_43 b=$f4_c_59
+node $f4_st64_61 = RegionStore i64x1 a=1 b=$f4_add_60 c=$f4_or_57
+node $f4_c_62 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f4_st64_63 = RegionStore i64x1 a=1 b=$f4_c_62 c=$f4_add_39
+node $f4_fnend_64 = End i64x1 a=$f4_ld64_5 b=1
+
+# func 5: json::init() -> 0 (initializes tape/stack/out and ensures src if empty)
+node $fn_5 = Func i64x1 a=5 b=0
+node $f5_rlen_1 = RegionLen i64x1 a=0 b=0
+node $f5_c_2 = ConstI64 i64x1 const_i64=0
+node $f5_eq_3 = CmpEq maskx1 a=$f5_rlen_1 b=$f5_c_2
+node $f5_if_4 = If i64x1 a=$f5_eq_3 b=0
+node $f5_c_5 = ConstI64 i64x1 const_i64=4096
+node $f5_rnew_6 = RegionNew u8x1 a=0 b=$f5_c_5
+node $f5_end_7 = End i64x1 a=0 b=0
+node $f5_rlen_8 = RegionLen i64x1 a=1 b=0
+node $f5_c_9 = ConstI64 i64x1 const_i64=1024
+node $f5_lt_10 = CmpLt maskx1 a=$f5_rlen_8 b=$f5_c_9
+node $f5_if_11 = If i64x1 a=$f5_lt_10 b=0
+node $f5_c_12 = ConstI64 i64x1 const_i64=1024
+node $f5_rnew_13 = RegionNew i64x1 a=1 b=$f5_c_12
+node $f5_end_14 = End i64x1 a=0 b=0
+node $f5_c_15 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f5_c_16 = ConstI64 i64x1 const_i64=0
+node $f5_st64_17 = RegionStore i64x1 a=1 b=$f5_c_15 c=$f5_c_16
+node $f5_c_18 = ConstI64 i64x1 const_i64=HDR_SRC_LEN
+node $f5_c_19 = ConstI64 i64x1 const_i64=0
+node $f5_st64_20 = RegionStore i64x1 a=1 b=$f5_c_18 c=$f5_c_19
+node $f5_c_21 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f5_c_22 = ConstI64 i64x1 const_i64=0
+node $f5_st64_23 = RegionStore i64x1 a=1 b=$f5_c_21 c=$f5_c_22
+node $f5_c_24 = ConstI64 i64x1 const_i64=STACK_MAX_WORDS
+node $f5_rnew_25 = RegionNew i64x1 a=2 b=$f5_c_24
+node $f5_rlen_26 = RegionLen i64x1 a=3 b=0
+node $f5_c_27 = ConstI64 i64x1 const_i64=0
+node $f5_eq_28 = CmpEq maskx1 a=$f5_rlen_26 b=$f5_c_27
+node $f5_if_29 = If i64x1 a=$f5_eq_28 b=0
+node $f5_c_30 = ConstI64 i64x1 const_i64=4096
+node $f5_rnew_31 = RegionNew u8x1 a=3 b=$f5_c_30
+node $f5_end_32 = End i64x1 a=0 b=0
+node $f5_c_33 = ConstI64 i64x1 const_i64=0
+node $f5_fnend_34 = End i64x1 a=$f5_c_33 b=1
+
+# func 6: json::parse(src_len) -> node_count >= 1 or negative error
+node $fn_6 = Func i64x1 a=6 b=0
+node $f6_slen_1 = LocalGet i64x1 a=0 b=0
+node $f6_rlen_2 = RegionLen i64x1 a=1 b=0
+node $f6_c_3 = ConstI64 i64x1 const_i64=1024
+node $f6_lt_4 = CmpLt maskx1 a=$f6_rlen_2 b=$f6_c_3
+node $f6_if_5 = If i64x1 a=$f6_lt_4 b=0
+node $f6_c_6 = ConstI64 i64x1 const_i64=1024
+node $f6_rnew_7 = RegionNew i64x1 a=1 b=$f6_c_6
+node $f6_end_8 = End i64x1 a=0 b=0
+node $f6_rlen_9 = RegionLen i64x1 a=2 b=0
+node $f6_c_10 = ConstI64 i64x1 const_i64=STACK_MAX_WORDS
+node $f6_lt_11 = CmpLt maskx1 a=$f6_rlen_9 b=$f6_c_10
+node $f6_if_12 = If i64x1 a=$f6_lt_11 b=0
+node $f6_c_13 = ConstI64 i64x1 const_i64=STACK_MAX_WORDS
+node $f6_rnew_14 = RegionNew i64x1 a=2 b=$f6_c_13
+node $f6_end_15 = End i64x1 a=0 b=0
+node $f6_c_16 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_17 = ConstI64 i64x1 const_i64=0
+node $f6_st64_18 = RegionStore i64x1 a=1 b=$f6_c_16 c=$f6_c_17
+node $f6_c_19 = ConstI64 i64x1 const_i64=HDR_SRC_LEN
+node $f6_st64_20 = RegionStore i64x1 a=1 b=$f6_c_19 c=$f6_slen_1
+node $f6_c_21 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_22 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_23 = RegionStore i64x1 a=1 b=$f6_c_21 c=$f6_c_22
+node $f6_rlen_24 = RegionLen i64x1 a=0 b=0
+node $f6_c_25 = ConstI64 i64x1 const_i64=0
+node $f6_gt_26 = CmpGt maskx1 a=$f6_slen_1 b=$f6_c_25
+node $f6_not_27 = MaskNot maskx1 a=$f6_gt_26 b=0
+node $f6_gt_28 = CmpGt maskx1 a=$f6_slen_1 b=$f6_rlen_24
+node $f6_c_29 = ConstI64 i64x1 const_i64=MAX_SRC_PARSE
+node $f6_gt_30 = CmpGt maskx1 a=$f6_slen_1 b=$f6_c_29
+node $f6_mor_31 = MaskOr maskx1 a=$f6_gt_28 b=$f6_gt_30
+node $f6_mor_32 = MaskOr maskx1 a=$f6_not_27 b=$f6_mor_31
+node $f6_if_33 = If i64x1 a=$f6_mor_32 b=0
+node $f6_c_34 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_35 = ConstI64 i64x1 const_i64=0
+node $f6_st64_36 = RegionStore i64x1 a=1 b=$f6_c_34 c=$f6_c_35
+node $f6_c_37 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_38 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_39 = RegionStore i64x1 a=1 b=$f6_c_37 c=$f6_c_38
+node $f6_c_40 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_41 = Return i64x1 a=$f6_c_40 b=0
+node $f6_end_42 = End i64x1 a=0 b=0
+node $f6_c_43 = ConstI64 i64x1 const_i64=0
+node $f6_ls_44 = LocalSet i64x1 a=1 b=$f6_c_43
+node $f6_c_45 = ConstI64 i64x1 const_i64=0
+node $f6_ls_46 = LocalSet i64x1 a=2 b=$f6_c_45
+node $f6_c_47 = ConstI64 i64x1 const_i64=0
+node $f6_ls_48 = LocalSet i64x1 a=3 b=$f6_c_47
+node $f6_blk_49 = Block i64x1 a=0 b=0
+node $f6_lp_50 = Loop i64x1 proof=3 a=0 b=0
+node $f6_lg_51 = LocalGet i64x1 a=1 b=0
+node $f6_lt_52 = CmpLt maskx1 a=$f6_lg_51 b=$f6_slen_1
+node $f6_not_53 = MaskNot maskx1 a=$f6_lt_52 b=0
+node $f6_brif_54 = BrIf i64x1 a=$f6_not_53 b=1
+node $f6_ld8_55 = RegionLoad u8x1 a=0 b=$f6_lg_51
+node $f6_ci64_56 = Cast i64x1 a=$f6_ld8_55 b=0
+node $f6_c_57 = ConstI64 i64x1 const_i64=32
+node $f6_eq_58 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_57
+node $f6_c_59 = ConstI64 i64x1 const_i64=9
+node $f6_eq_60 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_59
+node $f6_mor_61 = MaskOr maskx1 a=$f6_eq_58 b=$f6_eq_60
+node $f6_c_62 = ConstI64 i64x1 const_i64=10
+node $f6_eq_63 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_62
+node $f6_c_64 = ConstI64 i64x1 const_i64=13
+node $f6_eq_65 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_64
+node $f6_mor_66 = MaskOr maskx1 a=$f6_eq_63 b=$f6_eq_65
+node $f6_mor_67 = MaskOr maskx1 a=$f6_mor_61 b=$f6_mor_66
+node $f6_if_68 = If i64x1 a=$f6_mor_67 b=0
+node $f6_c_69 = ConstI64 i64x1 const_i64=1
+node $f6_add_70 = Add i64x1 a=$f6_lg_51 b=$f6_c_69
+node $f6_ls_71 = LocalSet i64x1 a=1 b=$f6_add_70
+node $f6_br_72 = Br i64x1 a=1 b=0
+node $f6_end_73 = End i64x1 a=0 b=0
+node $f6_lg_74 = LocalGet i64x1 a=3 b=0
+node $f6_c_75 = ConstI64 i64x1 const_i64=7
+node $f6_eq_76 = CmpEq maskx1 a=$f6_lg_74 b=$f6_c_75
+node $f6_if_77 = If i64x1 a=$f6_eq_76 b=0
+node $f6_c_78 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_79 = ConstI64 i64x1 const_i64=0
+node $f6_st64_80 = RegionStore i64x1 a=1 b=$f6_c_78 c=$f6_c_79
+node $f6_c_81 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_82 = ConstI64 i64x1 const_i64=-7
+node $f6_st64_83 = RegionStore i64x1 a=1 b=$f6_c_81 c=$f6_c_82
+node $f6_c_84 = ConstI64 i64x1 const_i64=-7
+node $f6_ret_85 = Return i64x1 a=$f6_c_84 b=0
+node $f6_end_86 = End i64x1 a=0 b=0
+node $f6_c_87 = ConstI64 i64x1 const_i64=3
+node $f6_eq_88 = CmpEq maskx1 a=$f6_lg_74 b=$f6_c_87
+node $f6_if_89 = If i64x1 a=$f6_eq_88 b=0
+node $f6_c_90 = ConstI64 i64x1 const_i64=58
+node $f6_eq_91 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_90
+node $f6_not_92 = MaskNot maskx1 a=$f6_eq_91 b=0
+node $f6_if_93 = If i64x1 a=$f6_not_92 b=0
+node $f6_c_94 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_95 = ConstI64 i64x1 const_i64=0
+node $f6_st64_96 = RegionStore i64x1 a=1 b=$f6_c_94 c=$f6_c_95
+node $f6_c_97 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_98 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_99 = RegionStore i64x1 a=1 b=$f6_c_97 c=$f6_c_98
+node $f6_c_100 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_101 = Return i64x1 a=$f6_c_100 b=0
+node $f6_end_102 = End i64x1 a=0 b=0
+node $f6_c_103 = ConstI64 i64x1 const_i64=1
+node $f6_add_104 = Add i64x1 a=$f6_lg_51 b=$f6_c_103
+node $f6_ls_105 = LocalSet i64x1 a=1 b=$f6_add_104
+node $f6_c_106 = ConstI64 i64x1 const_i64=0
+node $f6_ls_107 = LocalSet i64x1 a=3 b=$f6_c_106
+node $f6_br_108 = Br i64x1 a=1 b=0
+node $f6_end_109 = End i64x1 a=0 b=0
+node $f6_c_110 = ConstI64 i64x1 const_i64=4
+node $f6_eq_111 = CmpEq maskx1 a=$f6_lg_74 b=$f6_c_110
+node $f6_if_112 = If i64x1 a=$f6_eq_111 b=0
+node $f6_c_113 = ConstI64 i64x1 const_i64=44
+node $f6_eq_114 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_113
+node $f6_if_115 = If i64x1 a=$f6_eq_114 b=0
+node $f6_c_116 = ConstI64 i64x1 const_i64=1
+node $f6_add_117 = Add i64x1 a=$f6_lg_51 b=$f6_c_116
+node $f6_ls_118 = LocalSet i64x1 a=1 b=$f6_add_117
+node $f6_c_119 = ConstI64 i64x1 const_i64=2
+node $f6_ls_120 = LocalSet i64x1 a=3 b=$f6_c_119
+node $f6_br_121 = Br i64x1 a=2 b=0
+node $f6_end_122 = End i64x1 a=0 b=0
+node $f6_c_123 = ConstI64 i64x1 const_i64=125
+node $f6_eq_124 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_123
+node $f6_if_125 = If i64x1 a=$f6_eq_124 b=0
+node $f6_lg_126 = LocalGet i64x1 a=2 b=0
+node $f6_c_127 = ConstI64 i64x1 const_i64=0
+node $f6_gt_128 = CmpGt maskx1 a=$f6_lg_126 b=$f6_c_127
+node $f6_not_129 = MaskNot maskx1 a=$f6_gt_128 b=0
+node $f6_if_130 = If i64x1 a=$f6_not_129 b=0
+node $f6_c_131 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_132 = ConstI64 i64x1 const_i64=0
+node $f6_st64_133 = RegionStore i64x1 a=1 b=$f6_c_131 c=$f6_c_132
+node $f6_c_134 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_135 = ConstI64 i64x1 const_i64=-4
+node $f6_st64_136 = RegionStore i64x1 a=1 b=$f6_c_134 c=$f6_c_135
+node $f6_c_137 = ConstI64 i64x1 const_i64=-4
+node $f6_ret_138 = Return i64x1 a=$f6_c_137 b=0
+node $f6_end_139 = End i64x1 a=0 b=0
+node $f6_c_140 = ConstI64 i64x1 const_i64=1
+node $f6_sub_141 = Sub i64x1 a=$f6_lg_126 b=$f6_c_140
+node $f6_ls_142 = LocalSet i64x1 a=2 b=$f6_sub_141
+node $f6_c_143 = ConstI64 i64x1 const_i64=2
+node $f6_shl_144 = Shl i64x1 a=$f6_sub_141 b=$f6_c_143
+node $f6_ld64_145 = RegionLoad i64x1 a=2 b=$f6_shl_144
+node $f6_c_146 = ConstI64 i64x1 const_i64=2
+node $f6_add_147 = Add i64x1 a=$f6_shl_144 b=$f6_c_146
+node $f6_ld64_148 = RegionLoad i64x1 a=2 b=$f6_add_147
+node $f6_c_149 = ConstI64 i64x1 const_i64=3
+node $f6_add_150 = Add i64x1 a=$f6_shl_144 b=$f6_c_149
+node $f6_ld64_151 = RegionLoad i64x1 a=2 b=$f6_add_150
+node $f6_c_152 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_ld64_153 = RegionLoad i64x1 a=1 b=$f6_c_152
+node $f6_c_154 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f6_c_155 = ConstI64 i64x1 const_i64=1
+node $f6_shl_156 = Shl i64x1 a=$f6_ld64_145 b=$f6_c_155
+node $f6_add_157 = Add i64x1 a=$f6_c_154 b=$f6_shl_156
+node $f6_c_158 = ConstI64 i64x1 const_i64=KIND_OBJECT
+node $f6_c_159 = ConstI64 i64x1 const_i64=MASK_30
+node $f6_and_160 = BitAnd i64x1 a=$f6_ld64_153 b=$f6_c_159
+node $f6_c_161 = ConstI64 i64x1 const_i64=4
+node $f6_shl_162 = Shl i64x1 a=$f6_and_160 b=$f6_c_161
+node $f6_c_163 = ConstI64 i64x1 const_i64=MASK_30
+node $f6_and_164 = BitAnd i64x1 a=$f6_ld64_148 b=$f6_c_163
+node $f6_c_165 = ConstI64 i64x1 const_i64=34
+node $f6_shl_166 = Shl i64x1 a=$f6_and_164 b=$f6_c_165
+node $f6_or_167 = BitOr i64x1 a=$f6_shl_162 b=$f6_shl_166
+node $f6_or_168 = BitOr i64x1 a=$f6_c_158 b=$f6_or_167
+node $f6_c_169 = ConstI64 i64x1 const_i64=1
+node $f6_add_170 = Add i64x1 a=$f6_lg_51 b=$f6_c_169
+node $f6_sub_171 = Sub i64x1 a=$f6_add_170 b=$f6_ld64_151
+node $f6_c_172 = ConstI64 i64x1 const_i64=MASK_32
+node $f6_and_173 = BitAnd i64x1 a=$f6_ld64_151 b=$f6_c_172
+node $f6_c_174 = ConstI64 i64x1 const_i64=MASK_32
+node $f6_and_175 = BitAnd i64x1 a=$f6_sub_171 b=$f6_c_174
+node $f6_c_176 = ConstI64 i64x1 const_i64=32
+node $f6_shl_177 = Shl i64x1 a=$f6_and_175 b=$f6_c_176
+node $f6_or_178 = BitOr i64x1 a=$f6_and_173 b=$f6_shl_177
+node $f6_st64_179 = RegionStore i64x1 a=1 b=$f6_add_157 c=$f6_or_168
+node $f6_c_180 = ConstI64 i64x1 const_i64=1
+node $f6_add_181 = Add i64x1 a=$f6_add_157 b=$f6_c_180
+node $f6_st64_182 = RegionStore i64x1 a=1 b=$f6_add_181 c=$f6_or_178
+node $f6_c_183 = ConstI64 i64x1 const_i64=1
+node $f6_add_184 = Add i64x1 a=$f6_lg_51 b=$f6_c_183
+node $f6_ls_185 = LocalSet i64x1 a=1 b=$f6_add_184
+node $f6_lg_186 = LocalGet i64x1 a=2 b=0
+node $f6_c_187 = ConstI64 i64x1 const_i64=0
+node $f6_eq_188 = CmpEq maskx1 a=$f6_lg_186 b=$f6_c_187
+node $f6_if_189 = If i64x1 a=$f6_eq_188 b=0
+node $f6_c_190 = ConstI64 i64x1 const_i64=7
+node $f6_ls_191 = LocalSet i64x1 a=3 b=$f6_c_190
+node $f6_el_192 = Else i64x1 a=0 b=0
+node $f6_c_193 = ConstI64 i64x1 const_i64=1
+node $f6_sub_194 = Sub i64x1 a=$f6_lg_186 b=$f6_c_193
+node $f6_c_195 = ConstI64 i64x1 const_i64=2
+node $f6_shl_196 = Shl i64x1 a=$f6_sub_194 b=$f6_c_195
+node $f6_c_197 = ConstI64 i64x1 const_i64=1
+node $f6_add_198 = Add i64x1 a=$f6_shl_196 b=$f6_c_197
+node $f6_ld64_199 = RegionLoad i64x1 a=2 b=$f6_add_198
+node $f6_c_200 = ConstI64 i64x1 const_i64=2
+node $f6_add_201 = Add i64x1 a=$f6_shl_196 b=$f6_c_200
+node $f6_ld64_202 = RegionLoad i64x1 a=2 b=$f6_add_201
+node $f6_c_203 = ConstI64 i64x1 const_i64=1
+node $f6_add_204 = Add i64x1 a=$f6_ld64_202 b=$f6_c_203
+node $f6_st64_205 = RegionStore i64x1 a=2 b=$f6_add_201 c=$f6_add_204
+node $f6_c_206 = ConstI64 i64x1 const_i64=1
+node $f6_eq_207 = CmpEq maskx1 a=$f6_ld64_199 b=$f6_c_206
+node $f6_if_208 = If i64x1 a=$f6_eq_207 b=0
+node $f6_c_209 = ConstI64 i64x1 const_i64=4
+node $f6_ls_210 = LocalSet i64x1 a=3 b=$f6_c_209
+node $f6_el_211 = Else i64x1 a=0 b=0
+node $f6_c_212 = ConstI64 i64x1 const_i64=6
+node $f6_ls_213 = LocalSet i64x1 a=3 b=$f6_c_212
+node $f6_end_214 = End i64x1 a=0 b=0
+node $f6_end_215 = End i64x1 a=0 b=0
+node $f6_br_216 = Br i64x1 a=2 b=0
+node $f6_end_217 = End i64x1 a=0 b=0
+node $f6_c_218 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_219 = ConstI64 i64x1 const_i64=0
+node $f6_st64_220 = RegionStore i64x1 a=1 b=$f6_c_218 c=$f6_c_219
+node $f6_c_221 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_222 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_223 = RegionStore i64x1 a=1 b=$f6_c_221 c=$f6_c_222
+node $f6_c_224 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_225 = Return i64x1 a=$f6_c_224 b=0
+node $f6_end_226 = End i64x1 a=0 b=0
+node $f6_c_227 = ConstI64 i64x1 const_i64=6
+node $f6_eq_228 = CmpEq maskx1 a=$f6_lg_74 b=$f6_c_227
+node $f6_if_229 = If i64x1 a=$f6_eq_228 b=0
+node $f6_c_230 = ConstI64 i64x1 const_i64=44
+node $f6_eq_231 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_230
+node $f6_if_232 = If i64x1 a=$f6_eq_231 b=0
+node $f6_c_233 = ConstI64 i64x1 const_i64=1
+node $f6_add_234 = Add i64x1 a=$f6_lg_51 b=$f6_c_233
+node $f6_ls_235 = LocalSet i64x1 a=1 b=$f6_add_234
+node $f6_c_236 = ConstI64 i64x1 const_i64=0
+node $f6_ls_237 = LocalSet i64x1 a=3 b=$f6_c_236
+node $f6_br_238 = Br i64x1 a=2 b=0
+node $f6_end_239 = End i64x1 a=0 b=0
+node $f6_c_240 = ConstI64 i64x1 const_i64=93
+node $f6_eq_241 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_240
+node $f6_if_242 = If i64x1 a=$f6_eq_241 b=0
+node $f6_lg_243 = LocalGet i64x1 a=2 b=0
+node $f6_c_244 = ConstI64 i64x1 const_i64=0
+node $f6_gt_245 = CmpGt maskx1 a=$f6_lg_243 b=$f6_c_244
+node $f6_not_246 = MaskNot maskx1 a=$f6_gt_245 b=0
+node $f6_if_247 = If i64x1 a=$f6_not_246 b=0
+node $f6_c_248 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_249 = ConstI64 i64x1 const_i64=0
+node $f6_st64_250 = RegionStore i64x1 a=1 b=$f6_c_248 c=$f6_c_249
+node $f6_c_251 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_252 = ConstI64 i64x1 const_i64=-4
+node $f6_st64_253 = RegionStore i64x1 a=1 b=$f6_c_251 c=$f6_c_252
+node $f6_c_254 = ConstI64 i64x1 const_i64=-4
+node $f6_ret_255 = Return i64x1 a=$f6_c_254 b=0
+node $f6_end_256 = End i64x1 a=0 b=0
+node $f6_c_257 = ConstI64 i64x1 const_i64=1
+node $f6_sub_258 = Sub i64x1 a=$f6_lg_243 b=$f6_c_257
+node $f6_ls_259 = LocalSet i64x1 a=2 b=$f6_sub_258
+node $f6_c_260 = ConstI64 i64x1 const_i64=2
+node $f6_shl_261 = Shl i64x1 a=$f6_sub_258 b=$f6_c_260
+node $f6_ld64_262 = RegionLoad i64x1 a=2 b=$f6_shl_261
+node $f6_c_263 = ConstI64 i64x1 const_i64=2
+node $f6_add_264 = Add i64x1 a=$f6_shl_261 b=$f6_c_263
+node $f6_ld64_265 = RegionLoad i64x1 a=2 b=$f6_add_264
+node $f6_c_266 = ConstI64 i64x1 const_i64=3
+node $f6_add_267 = Add i64x1 a=$f6_shl_261 b=$f6_c_266
+node $f6_ld64_268 = RegionLoad i64x1 a=2 b=$f6_add_267
+node $f6_c_269 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_ld64_270 = RegionLoad i64x1 a=1 b=$f6_c_269
+node $f6_c_271 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f6_c_272 = ConstI64 i64x1 const_i64=1
+node $f6_shl_273 = Shl i64x1 a=$f6_ld64_262 b=$f6_c_272
+node $f6_add_274 = Add i64x1 a=$f6_c_271 b=$f6_shl_273
+node $f6_c_275 = ConstI64 i64x1 const_i64=KIND_ARRAY
+node $f6_c_276 = ConstI64 i64x1 const_i64=MASK_30
+node $f6_and_277 = BitAnd i64x1 a=$f6_ld64_270 b=$f6_c_276
+node $f6_c_278 = ConstI64 i64x1 const_i64=4
+node $f6_shl_279 = Shl i64x1 a=$f6_and_277 b=$f6_c_278
+node $f6_c_280 = ConstI64 i64x1 const_i64=MASK_30
+node $f6_and_281 = BitAnd i64x1 a=$f6_ld64_265 b=$f6_c_280
+node $f6_c_282 = ConstI64 i64x1 const_i64=34
+node $f6_shl_283 = Shl i64x1 a=$f6_and_281 b=$f6_c_282
+node $f6_or_284 = BitOr i64x1 a=$f6_shl_279 b=$f6_shl_283
+node $f6_or_285 = BitOr i64x1 a=$f6_c_275 b=$f6_or_284
+node $f6_c_286 = ConstI64 i64x1 const_i64=1
+node $f6_add_287 = Add i64x1 a=$f6_lg_51 b=$f6_c_286
+node $f6_sub_288 = Sub i64x1 a=$f6_add_287 b=$f6_ld64_268
+node $f6_c_289 = ConstI64 i64x1 const_i64=MASK_32
+node $f6_and_290 = BitAnd i64x1 a=$f6_ld64_268 b=$f6_c_289
+node $f6_c_291 = ConstI64 i64x1 const_i64=MASK_32
+node $f6_and_292 = BitAnd i64x1 a=$f6_sub_288 b=$f6_c_291
+node $f6_c_293 = ConstI64 i64x1 const_i64=32
+node $f6_shl_294 = Shl i64x1 a=$f6_and_292 b=$f6_c_293
+node $f6_or_295 = BitOr i64x1 a=$f6_and_290 b=$f6_shl_294
+node $f6_st64_296 = RegionStore i64x1 a=1 b=$f6_add_274 c=$f6_or_285
+node $f6_c_297 = ConstI64 i64x1 const_i64=1
+node $f6_add_298 = Add i64x1 a=$f6_add_274 b=$f6_c_297
+node $f6_st64_299 = RegionStore i64x1 a=1 b=$f6_add_298 c=$f6_or_295
+node $f6_c_300 = ConstI64 i64x1 const_i64=1
+node $f6_add_301 = Add i64x1 a=$f6_lg_51 b=$f6_c_300
+node $f6_ls_302 = LocalSet i64x1 a=1 b=$f6_add_301
+node $f6_lg_303 = LocalGet i64x1 a=2 b=0
+node $f6_c_304 = ConstI64 i64x1 const_i64=0
+node $f6_eq_305 = CmpEq maskx1 a=$f6_lg_303 b=$f6_c_304
+node $f6_if_306 = If i64x1 a=$f6_eq_305 b=0
+node $f6_c_307 = ConstI64 i64x1 const_i64=7
+node $f6_ls_308 = LocalSet i64x1 a=3 b=$f6_c_307
+node $f6_el_309 = Else i64x1 a=0 b=0
+node $f6_c_310 = ConstI64 i64x1 const_i64=1
+node $f6_sub_311 = Sub i64x1 a=$f6_lg_303 b=$f6_c_310
+node $f6_c_312 = ConstI64 i64x1 const_i64=2
+node $f6_shl_313 = Shl i64x1 a=$f6_sub_311 b=$f6_c_312
+node $f6_c_314 = ConstI64 i64x1 const_i64=1
+node $f6_add_315 = Add i64x1 a=$f6_shl_313 b=$f6_c_314
+node $f6_ld64_316 = RegionLoad i64x1 a=2 b=$f6_add_315
+node $f6_c_317 = ConstI64 i64x1 const_i64=2
+node $f6_add_318 = Add i64x1 a=$f6_shl_313 b=$f6_c_317
+node $f6_ld64_319 = RegionLoad i64x1 a=2 b=$f6_add_318
+node $f6_c_320 = ConstI64 i64x1 const_i64=1
+node $f6_add_321 = Add i64x1 a=$f6_ld64_319 b=$f6_c_320
+node $f6_st64_322 = RegionStore i64x1 a=2 b=$f6_add_318 c=$f6_add_321
+node $f6_c_323 = ConstI64 i64x1 const_i64=1
+node $f6_eq_324 = CmpEq maskx1 a=$f6_ld64_316 b=$f6_c_323
+node $f6_if_325 = If i64x1 a=$f6_eq_324 b=0
+node $f6_c_326 = ConstI64 i64x1 const_i64=4
+node $f6_ls_327 = LocalSet i64x1 a=3 b=$f6_c_326
+node $f6_el_328 = Else i64x1 a=0 b=0
+node $f6_c_329 = ConstI64 i64x1 const_i64=6
+node $f6_ls_330 = LocalSet i64x1 a=3 b=$f6_c_329
+node $f6_end_331 = End i64x1 a=0 b=0
+node $f6_end_332 = End i64x1 a=0 b=0
+node $f6_br_333 = Br i64x1 a=2 b=0
+node $f6_end_334 = End i64x1 a=0 b=0
+node $f6_c_335 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_336 = ConstI64 i64x1 const_i64=0
+node $f6_st64_337 = RegionStore i64x1 a=1 b=$f6_c_335 c=$f6_c_336
+node $f6_c_338 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_339 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_340 = RegionStore i64x1 a=1 b=$f6_c_338 c=$f6_c_339
+node $f6_c_341 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_342 = Return i64x1 a=$f6_c_341 b=0
+node $f6_end_343 = End i64x1 a=0 b=0
+node $f6_c_344 = ConstI64 i64x1 const_i64=1
+node $f6_eq_345 = CmpEq maskx1 a=$f6_lg_74 b=$f6_c_344
+node $f6_c_346 = ConstI64 i64x1 const_i64=2
+node $f6_eq_347 = CmpEq maskx1 a=$f6_lg_74 b=$f6_c_346
+node $f6_mor_348 = MaskOr maskx1 a=$f6_eq_345 b=$f6_eq_347
+node $f6_if_349 = If i64x1 a=$f6_mor_348 b=0
+node $f6_c_350 = ConstI64 i64x1 const_i64=1
+node $f6_eq_351 = CmpEq maskx1 a=$f6_lg_74 b=$f6_c_350
+node $f6_c_352 = ConstI64 i64x1 const_i64=125
+node $f6_eq_353 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_352
+node $f6_mand_354 = MaskAnd maskx1 a=$f6_eq_351 b=$f6_eq_353
+node $f6_if_355 = If i64x1 a=$f6_mand_354 b=0
+node $f6_lg_356 = LocalGet i64x1 a=2 b=0
+node $f6_c_357 = ConstI64 i64x1 const_i64=1
+node $f6_sub_358 = Sub i64x1 a=$f6_lg_356 b=$f6_c_357
+node $f6_ls_359 = LocalSet i64x1 a=2 b=$f6_sub_358
+node $f6_c_360 = ConstI64 i64x1 const_i64=2
+node $f6_shl_361 = Shl i64x1 a=$f6_sub_358 b=$f6_c_360
+node $f6_ld64_362 = RegionLoad i64x1 a=2 b=$f6_shl_361
+node $f6_c_363 = ConstI64 i64x1 const_i64=3
+node $f6_add_364 = Add i64x1 a=$f6_shl_361 b=$f6_c_363
+node $f6_ld64_365 = RegionLoad i64x1 a=2 b=$f6_add_364
+node $f6_c_366 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_ld64_367 = RegionLoad i64x1 a=1 b=$f6_c_366
+node $f6_c_368 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f6_c_369 = ConstI64 i64x1 const_i64=1
+node $f6_shl_370 = Shl i64x1 a=$f6_ld64_362 b=$f6_c_369
+node $f6_add_371 = Add i64x1 a=$f6_c_368 b=$f6_shl_370
+node $f6_c_372 = ConstI64 i64x1 const_i64=KIND_OBJECT
+node $f6_c_373 = ConstI64 i64x1 const_i64=MASK_30
+node $f6_and_374 = BitAnd i64x1 a=$f6_ld64_367 b=$f6_c_373
+node $f6_c_375 = ConstI64 i64x1 const_i64=4
+node $f6_shl_376 = Shl i64x1 a=$f6_and_374 b=$f6_c_375
+node $f6_or_377 = BitOr i64x1 a=$f6_c_372 b=$f6_shl_376
+node $f6_c_378 = ConstI64 i64x1 const_i64=1
+node $f6_add_379 = Add i64x1 a=$f6_lg_51 b=$f6_c_378
+node $f6_sub_380 = Sub i64x1 a=$f6_add_379 b=$f6_ld64_365
+node $f6_c_381 = ConstI64 i64x1 const_i64=MASK_32
+node $f6_and_382 = BitAnd i64x1 a=$f6_ld64_365 b=$f6_c_381
+node $f6_c_383 = ConstI64 i64x1 const_i64=MASK_32
+node $f6_and_384 = BitAnd i64x1 a=$f6_sub_380 b=$f6_c_383
+node $f6_c_385 = ConstI64 i64x1 const_i64=32
+node $f6_shl_386 = Shl i64x1 a=$f6_and_384 b=$f6_c_385
+node $f6_or_387 = BitOr i64x1 a=$f6_and_382 b=$f6_shl_386
+node $f6_st64_388 = RegionStore i64x1 a=1 b=$f6_add_371 c=$f6_or_377
+node $f6_c_389 = ConstI64 i64x1 const_i64=1
+node $f6_add_390 = Add i64x1 a=$f6_add_371 b=$f6_c_389
+node $f6_st64_391 = RegionStore i64x1 a=1 b=$f6_add_390 c=$f6_or_387
+node $f6_c_392 = ConstI64 i64x1 const_i64=1
+node $f6_add_393 = Add i64x1 a=$f6_lg_51 b=$f6_c_392
+node $f6_ls_394 = LocalSet i64x1 a=1 b=$f6_add_393
+node $f6_lg_395 = LocalGet i64x1 a=2 b=0
+node $f6_c_396 = ConstI64 i64x1 const_i64=0
+node $f6_eq_397 = CmpEq maskx1 a=$f6_lg_395 b=$f6_c_396
+node $f6_if_398 = If i64x1 a=$f6_eq_397 b=0
+node $f6_c_399 = ConstI64 i64x1 const_i64=7
+node $f6_ls_400 = LocalSet i64x1 a=3 b=$f6_c_399
+node $f6_el_401 = Else i64x1 a=0 b=0
+node $f6_c_402 = ConstI64 i64x1 const_i64=1
+node $f6_sub_403 = Sub i64x1 a=$f6_lg_395 b=$f6_c_402
+node $f6_c_404 = ConstI64 i64x1 const_i64=2
+node $f6_shl_405 = Shl i64x1 a=$f6_sub_403 b=$f6_c_404
+node $f6_c_406 = ConstI64 i64x1 const_i64=1
+node $f6_add_407 = Add i64x1 a=$f6_shl_405 b=$f6_c_406
+node $f6_ld64_408 = RegionLoad i64x1 a=2 b=$f6_add_407
+node $f6_c_409 = ConstI64 i64x1 const_i64=2
+node $f6_add_410 = Add i64x1 a=$f6_shl_405 b=$f6_c_409
+node $f6_ld64_411 = RegionLoad i64x1 a=2 b=$f6_add_410
+node $f6_c_412 = ConstI64 i64x1 const_i64=1
+node $f6_add_413 = Add i64x1 a=$f6_ld64_411 b=$f6_c_412
+node $f6_st64_414 = RegionStore i64x1 a=2 b=$f6_add_410 c=$f6_add_413
+node $f6_c_415 = ConstI64 i64x1 const_i64=1
+node $f6_eq_416 = CmpEq maskx1 a=$f6_ld64_408 b=$f6_c_415
+node $f6_if_417 = If i64x1 a=$f6_eq_416 b=0
+node $f6_c_418 = ConstI64 i64x1 const_i64=4
+node $f6_ls_419 = LocalSet i64x1 a=3 b=$f6_c_418
+node $f6_el_420 = Else i64x1 a=0 b=0
+node $f6_c_421 = ConstI64 i64x1 const_i64=6
+node $f6_ls_422 = LocalSet i64x1 a=3 b=$f6_c_421
+node $f6_end_423 = End i64x1 a=0 b=0
+node $f6_end_424 = End i64x1 a=0 b=0
+node $f6_br_425 = Br i64x1 a=2 b=0
+node $f6_end_426 = End i64x1 a=0 b=0
+node $f6_c_427 = ConstI64 i64x1 const_i64=34
+node $f6_eq_428 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_427
+node $f6_not_429 = MaskNot maskx1 a=$f6_eq_428 b=0
+node $f6_if_430 = If i64x1 a=$f6_not_429 b=0
+node $f6_c_431 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_432 = ConstI64 i64x1 const_i64=0
+node $f6_st64_433 = RegionStore i64x1 a=1 b=$f6_c_431 c=$f6_c_432
+node $f6_c_434 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_435 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_436 = RegionStore i64x1 a=1 b=$f6_c_434 c=$f6_c_435
+node $f6_c_437 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_438 = Return i64x1 a=$f6_c_437 b=0
+node $f6_end_439 = End i64x1 a=0 b=0
+node $f6_call_440 = Call i64x1 a=2 b=$f6_lg_51 c=$f6_slen_1
+node $f6_c_441 = ConstI64 i64x1 const_i64=0
+node $f6_lt_442 = CmpLt maskx1 a=$f6_call_440 b=$f6_c_441
+node $f6_if_443 = If i64x1 a=$f6_lt_442 b=0
+node $f6_c_444 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_445 = ConstI64 i64x1 const_i64=0
+node $f6_st64_446 = RegionStore i64x1 a=1 b=$f6_c_444 c=$f6_c_445
+node $f6_c_447 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_448 = ConstI64 i64x1 const_i64=-2
+node $f6_st64_449 = RegionStore i64x1 a=1 b=$f6_c_447 c=$f6_c_448
+node $f6_c_450 = ConstI64 i64x1 const_i64=-2
+node $f6_ret_451 = Return i64x1 a=$f6_c_450 b=0
+node $f6_end_452 = End i64x1 a=0 b=0
+node $f6_c_453 = ConstI64 i64x1 const_i64=1
+node $f6_add_454 = Add i64x1 a=$f6_lg_51 b=$f6_c_453
+node $f6_sub_455 = Sub i64x1 a=$f6_call_440 b=$f6_add_454
+node $f6_c_456 = ConstI64 i64x1 const_i64=KIND_STRING
+node $f6_c_457 = ConstI64 i64x1 const_i64=0
+node $f6_carg_458 = CallArg i64x1 a=$f6_add_454 b=$f6_sub_455
+node $f6_call_459 = Call i64x1 a=4 b=$f6_c_456 c=$f6_c_457
+node $f6_c_460 = ConstI64 i64x1 const_i64=0
+node $f6_lt_461 = CmpLt maskx1 a=$f6_call_459 b=$f6_c_460
+node $f6_if_462 = If i64x1 a=$f6_lt_461 b=0
+node $f6_c_463 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_464 = ConstI64 i64x1 const_i64=0
+node $f6_st64_465 = RegionStore i64x1 a=1 b=$f6_c_463 c=$f6_c_464
+node $f6_c_466 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_467 = ConstI64 i64x1 const_i64=-6
+node $f6_st64_468 = RegionStore i64x1 a=1 b=$f6_c_466 c=$f6_c_467
+node $f6_c_469 = ConstI64 i64x1 const_i64=-6
+node $f6_ret_470 = Return i64x1 a=$f6_c_469 b=0
+node $f6_end_471 = End i64x1 a=0 b=0
+node $f6_c_472 = ConstI64 i64x1 const_i64=1
+node $f6_add_473 = Add i64x1 a=$f6_call_440 b=$f6_c_472
+node $f6_ls_474 = LocalSet i64x1 a=1 b=$f6_add_473
+node $f6_c_475 = ConstI64 i64x1 const_i64=3
+node $f6_ls_476 = LocalSet i64x1 a=3 b=$f6_c_475
+node $f6_br_477 = Br i64x1 a=1 b=0
+node $f6_end_478 = End i64x1 a=0 b=0
+node $f6_c_479 = ConstI64 i64x1 const_i64=5
+node $f6_eq_480 = CmpEq maskx1 a=$f6_lg_74 b=$f6_c_479
+node $f6_c_481 = ConstI64 i64x1 const_i64=93
+node $f6_eq_482 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_481
+node $f6_mand_483 = MaskAnd maskx1 a=$f6_eq_480 b=$f6_eq_482
+node $f6_if_484 = If i64x1 a=$f6_mand_483 b=0
+node $f6_lg_485 = LocalGet i64x1 a=2 b=0
+node $f6_c_486 = ConstI64 i64x1 const_i64=1
+node $f6_sub_487 = Sub i64x1 a=$f6_lg_485 b=$f6_c_486
+node $f6_ls_488 = LocalSet i64x1 a=2 b=$f6_sub_487
+node $f6_c_489 = ConstI64 i64x1 const_i64=2
+node $f6_shl_490 = Shl i64x1 a=$f6_sub_487 b=$f6_c_489
+node $f6_ld64_491 = RegionLoad i64x1 a=2 b=$f6_shl_490
+node $f6_c_492 = ConstI64 i64x1 const_i64=3
+node $f6_add_493 = Add i64x1 a=$f6_shl_490 b=$f6_c_492
+node $f6_ld64_494 = RegionLoad i64x1 a=2 b=$f6_add_493
+node $f6_c_495 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_ld64_496 = RegionLoad i64x1 a=1 b=$f6_c_495
+node $f6_c_497 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f6_c_498 = ConstI64 i64x1 const_i64=1
+node $f6_shl_499 = Shl i64x1 a=$f6_ld64_491 b=$f6_c_498
+node $f6_add_500 = Add i64x1 a=$f6_c_497 b=$f6_shl_499
+node $f6_c_501 = ConstI64 i64x1 const_i64=KIND_ARRAY
+node $f6_c_502 = ConstI64 i64x1 const_i64=MASK_30
+node $f6_and_503 = BitAnd i64x1 a=$f6_ld64_496 b=$f6_c_502
+node $f6_c_504 = ConstI64 i64x1 const_i64=4
+node $f6_shl_505 = Shl i64x1 a=$f6_and_503 b=$f6_c_504
+node $f6_or_506 = BitOr i64x1 a=$f6_c_501 b=$f6_shl_505
+node $f6_c_507 = ConstI64 i64x1 const_i64=1
+node $f6_add_508 = Add i64x1 a=$f6_lg_51 b=$f6_c_507
+node $f6_sub_509 = Sub i64x1 a=$f6_add_508 b=$f6_ld64_494
+node $f6_c_510 = ConstI64 i64x1 const_i64=MASK_32
+node $f6_and_511 = BitAnd i64x1 a=$f6_ld64_494 b=$f6_c_510
+node $f6_c_512 = ConstI64 i64x1 const_i64=MASK_32
+node $f6_and_513 = BitAnd i64x1 a=$f6_sub_509 b=$f6_c_512
+node $f6_c_514 = ConstI64 i64x1 const_i64=32
+node $f6_shl_515 = Shl i64x1 a=$f6_and_513 b=$f6_c_514
+node $f6_or_516 = BitOr i64x1 a=$f6_and_511 b=$f6_shl_515
+node $f6_st64_517 = RegionStore i64x1 a=1 b=$f6_add_500 c=$f6_or_506
+node $f6_c_518 = ConstI64 i64x1 const_i64=1
+node $f6_add_519 = Add i64x1 a=$f6_add_500 b=$f6_c_518
+node $f6_st64_520 = RegionStore i64x1 a=1 b=$f6_add_519 c=$f6_or_516
+node $f6_c_521 = ConstI64 i64x1 const_i64=1
+node $f6_add_522 = Add i64x1 a=$f6_lg_51 b=$f6_c_521
+node $f6_ls_523 = LocalSet i64x1 a=1 b=$f6_add_522
+node $f6_lg_524 = LocalGet i64x1 a=2 b=0
+node $f6_c_525 = ConstI64 i64x1 const_i64=0
+node $f6_eq_526 = CmpEq maskx1 a=$f6_lg_524 b=$f6_c_525
+node $f6_if_527 = If i64x1 a=$f6_eq_526 b=0
+node $f6_c_528 = ConstI64 i64x1 const_i64=7
+node $f6_ls_529 = LocalSet i64x1 a=3 b=$f6_c_528
+node $f6_el_530 = Else i64x1 a=0 b=0
+node $f6_c_531 = ConstI64 i64x1 const_i64=1
+node $f6_sub_532 = Sub i64x1 a=$f6_lg_524 b=$f6_c_531
+node $f6_c_533 = ConstI64 i64x1 const_i64=2
+node $f6_shl_534 = Shl i64x1 a=$f6_sub_532 b=$f6_c_533
+node $f6_c_535 = ConstI64 i64x1 const_i64=1
+node $f6_add_536 = Add i64x1 a=$f6_shl_534 b=$f6_c_535
+node $f6_ld64_537 = RegionLoad i64x1 a=2 b=$f6_add_536
+node $f6_c_538 = ConstI64 i64x1 const_i64=2
+node $f6_add_539 = Add i64x1 a=$f6_shl_534 b=$f6_c_538
+node $f6_ld64_540 = RegionLoad i64x1 a=2 b=$f6_add_539
+node $f6_c_541 = ConstI64 i64x1 const_i64=1
+node $f6_add_542 = Add i64x1 a=$f6_ld64_540 b=$f6_c_541
+node $f6_st64_543 = RegionStore i64x1 a=2 b=$f6_add_539 c=$f6_add_542
+node $f6_c_544 = ConstI64 i64x1 const_i64=1
+node $f6_eq_545 = CmpEq maskx1 a=$f6_ld64_537 b=$f6_c_544
+node $f6_if_546 = If i64x1 a=$f6_eq_545 b=0
+node $f6_c_547 = ConstI64 i64x1 const_i64=4
+node $f6_ls_548 = LocalSet i64x1 a=3 b=$f6_c_547
+node $f6_el_549 = Else i64x1 a=0 b=0
+node $f6_c_550 = ConstI64 i64x1 const_i64=6
+node $f6_ls_551 = LocalSet i64x1 a=3 b=$f6_c_550
+node $f6_end_552 = End i64x1 a=0 b=0
+node $f6_end_553 = End i64x1 a=0 b=0
+node $f6_br_554 = Br i64x1 a=1 b=0
+node $f6_end_555 = End i64x1 a=0 b=0
+node $f6_c_556 = ConstI64 i64x1 const_i64=123
+node $f6_eq_557 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_556
+node $f6_if_558 = If i64x1 a=$f6_eq_557 b=0
+node $f6_lg_559 = LocalGet i64x1 a=2 b=0
+node $f6_c_560 = ConstI64 i64x1 const_i64=MAX_DEPTH
+node $f6_lt_561 = CmpLt maskx1 a=$f6_lg_559 b=$f6_c_560
+node $f6_not_562 = MaskNot maskx1 a=$f6_lt_561 b=0
+node $f6_if_563 = If i64x1 a=$f6_not_562 b=0
+node $f6_c_564 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_565 = ConstI64 i64x1 const_i64=0
+node $f6_st64_566 = RegionStore i64x1 a=1 b=$f6_c_564 c=$f6_c_565
+node $f6_c_567 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_568 = ConstI64 i64x1 const_i64=-5
+node $f6_st64_569 = RegionStore i64x1 a=1 b=$f6_c_567 c=$f6_c_568
+node $f6_c_570 = ConstI64 i64x1 const_i64=-5
+node $f6_ret_571 = Return i64x1 a=$f6_c_570 b=0
+node $f6_end_572 = End i64x1 a=0 b=0
+node $f6_c_573 = ConstI64 i64x1 const_i64=KIND_OBJECT
+node $f6_c_574 = ConstI64 i64x1 const_i64=0
+node $f6_c_575 = ConstI64 i64x1 const_i64=0
+node $f6_carg_576 = CallArg i64x1 a=$f6_lg_51 b=$f6_c_575
+node $f6_call_577 = Call i64x1 a=4 b=$f6_c_573 c=$f6_c_574
+node $f6_c_578 = ConstI64 i64x1 const_i64=0
+node $f6_lt_579 = CmpLt maskx1 a=$f6_call_577 b=$f6_c_578
+node $f6_if_580 = If i64x1 a=$f6_lt_579 b=0
+node $f6_c_581 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_582 = ConstI64 i64x1 const_i64=0
+node $f6_st64_583 = RegionStore i64x1 a=1 b=$f6_c_581 c=$f6_c_582
+node $f6_c_584 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_585 = ConstI64 i64x1 const_i64=-6
+node $f6_st64_586 = RegionStore i64x1 a=1 b=$f6_c_584 c=$f6_c_585
+node $f6_c_587 = ConstI64 i64x1 const_i64=-6
+node $f6_ret_588 = Return i64x1 a=$f6_c_587 b=0
+node $f6_end_589 = End i64x1 a=0 b=0
+node $f6_c_590 = ConstI64 i64x1 const_i64=2
+node $f6_shl_591 = Shl i64x1 a=$f6_lg_559 b=$f6_c_590
+node $f6_st64_592 = RegionStore i64x1 a=2 b=$f6_shl_591 c=$f6_call_577
+node $f6_c_593 = ConstI64 i64x1 const_i64=1
+node $f6_add_594 = Add i64x1 a=$f6_shl_591 b=$f6_c_593
+node $f6_c_595 = ConstI64 i64x1 const_i64=1
+node $f6_st64_596 = RegionStore i64x1 a=2 b=$f6_add_594 c=$f6_c_595
+node $f6_c_597 = ConstI64 i64x1 const_i64=2
+node $f6_add_598 = Add i64x1 a=$f6_shl_591 b=$f6_c_597
+node $f6_c_599 = ConstI64 i64x1 const_i64=0
+node $f6_st64_600 = RegionStore i64x1 a=2 b=$f6_add_598 c=$f6_c_599
+node $f6_c_601 = ConstI64 i64x1 const_i64=3
+node $f6_add_602 = Add i64x1 a=$f6_shl_591 b=$f6_c_601
+node $f6_st64_603 = RegionStore i64x1 a=2 b=$f6_add_602 c=$f6_lg_51
+node $f6_c_604 = ConstI64 i64x1 const_i64=1
+node $f6_add_605 = Add i64x1 a=$f6_lg_559 b=$f6_c_604
+node $f6_ls_606 = LocalSet i64x1 a=2 b=$f6_add_605
+node $f6_c_607 = ConstI64 i64x1 const_i64=1
+node $f6_add_608 = Add i64x1 a=$f6_lg_51 b=$f6_c_607
+node $f6_ls_609 = LocalSet i64x1 a=1 b=$f6_add_608
+node $f6_c_610 = ConstI64 i64x1 const_i64=1
+node $f6_ls_611 = LocalSet i64x1 a=3 b=$f6_c_610
+node $f6_br_612 = Br i64x1 a=1 b=0
+node $f6_end_613 = End i64x1 a=0 b=0
+node $f6_c_614 = ConstI64 i64x1 const_i64=91
+node $f6_eq_615 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_614
+node $f6_if_616 = If i64x1 a=$f6_eq_615 b=0
+node $f6_lg_617 = LocalGet i64x1 a=2 b=0
+node $f6_c_618 = ConstI64 i64x1 const_i64=MAX_DEPTH
+node $f6_lt_619 = CmpLt maskx1 a=$f6_lg_617 b=$f6_c_618
+node $f6_not_620 = MaskNot maskx1 a=$f6_lt_619 b=0
+node $f6_if_621 = If i64x1 a=$f6_not_620 b=0
+node $f6_c_622 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_623 = ConstI64 i64x1 const_i64=0
+node $f6_st64_624 = RegionStore i64x1 a=1 b=$f6_c_622 c=$f6_c_623
+node $f6_c_625 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_626 = ConstI64 i64x1 const_i64=-5
+node $f6_st64_627 = RegionStore i64x1 a=1 b=$f6_c_625 c=$f6_c_626
+node $f6_c_628 = ConstI64 i64x1 const_i64=-5
+node $f6_ret_629 = Return i64x1 a=$f6_c_628 b=0
+node $f6_end_630 = End i64x1 a=0 b=0
+node $f6_c_631 = ConstI64 i64x1 const_i64=KIND_ARRAY
+node $f6_c_632 = ConstI64 i64x1 const_i64=0
+node $f6_c_633 = ConstI64 i64x1 const_i64=0
+node $f6_carg_634 = CallArg i64x1 a=$f6_lg_51 b=$f6_c_633
+node $f6_call_635 = Call i64x1 a=4 b=$f6_c_631 c=$f6_c_632
+node $f6_c_636 = ConstI64 i64x1 const_i64=0
+node $f6_lt_637 = CmpLt maskx1 a=$f6_call_635 b=$f6_c_636
+node $f6_if_638 = If i64x1 a=$f6_lt_637 b=0
+node $f6_c_639 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_640 = ConstI64 i64x1 const_i64=0
+node $f6_st64_641 = RegionStore i64x1 a=1 b=$f6_c_639 c=$f6_c_640
+node $f6_c_642 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_643 = ConstI64 i64x1 const_i64=-6
+node $f6_st64_644 = RegionStore i64x1 a=1 b=$f6_c_642 c=$f6_c_643
+node $f6_c_645 = ConstI64 i64x1 const_i64=-6
+node $f6_ret_646 = Return i64x1 a=$f6_c_645 b=0
+node $f6_end_647 = End i64x1 a=0 b=0
+node $f6_c_648 = ConstI64 i64x1 const_i64=2
+node $f6_shl_649 = Shl i64x1 a=$f6_lg_617 b=$f6_c_648
+node $f6_st64_650 = RegionStore i64x1 a=2 b=$f6_shl_649 c=$f6_call_635
+node $f6_c_651 = ConstI64 i64x1 const_i64=1
+node $f6_add_652 = Add i64x1 a=$f6_shl_649 b=$f6_c_651
+node $f6_c_653 = ConstI64 i64x1 const_i64=0
+node $f6_st64_654 = RegionStore i64x1 a=2 b=$f6_add_652 c=$f6_c_653
+node $f6_c_655 = ConstI64 i64x1 const_i64=2
+node $f6_add_656 = Add i64x1 a=$f6_shl_649 b=$f6_c_655
+node $f6_c_657 = ConstI64 i64x1 const_i64=0
+node $f6_st64_658 = RegionStore i64x1 a=2 b=$f6_add_656 c=$f6_c_657
+node $f6_c_659 = ConstI64 i64x1 const_i64=3
+node $f6_add_660 = Add i64x1 a=$f6_shl_649 b=$f6_c_659
+node $f6_st64_661 = RegionStore i64x1 a=2 b=$f6_add_660 c=$f6_lg_51
+node $f6_c_662 = ConstI64 i64x1 const_i64=1
+node $f6_add_663 = Add i64x1 a=$f6_lg_617 b=$f6_c_662
+node $f6_ls_664 = LocalSet i64x1 a=2 b=$f6_add_663
+node $f6_c_665 = ConstI64 i64x1 const_i64=1
+node $f6_add_666 = Add i64x1 a=$f6_lg_51 b=$f6_c_665
+node $f6_ls_667 = LocalSet i64x1 a=1 b=$f6_add_666
+node $f6_c_668 = ConstI64 i64x1 const_i64=5
+node $f6_ls_669 = LocalSet i64x1 a=3 b=$f6_c_668
+node $f6_br_670 = Br i64x1 a=1 b=0
+node $f6_end_671 = End i64x1 a=0 b=0
+node $f6_c_672 = ConstI64 i64x1 const_i64=34
+node $f6_eq_673 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_672
+node $f6_if_674 = If i64x1 a=$f6_eq_673 b=0
+node $f6_call_675 = Call i64x1 a=2 b=$f6_lg_51 c=$f6_slen_1
+node $f6_c_676 = ConstI64 i64x1 const_i64=0
+node $f6_lt_677 = CmpLt maskx1 a=$f6_call_675 b=$f6_c_676
+node $f6_if_678 = If i64x1 a=$f6_lt_677 b=0
+node $f6_c_679 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_680 = ConstI64 i64x1 const_i64=0
+node $f6_st64_681 = RegionStore i64x1 a=1 b=$f6_c_679 c=$f6_c_680
+node $f6_c_682 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_683 = ConstI64 i64x1 const_i64=-2
+node $f6_st64_684 = RegionStore i64x1 a=1 b=$f6_c_682 c=$f6_c_683
+node $f6_c_685 = ConstI64 i64x1 const_i64=-2
+node $f6_ret_686 = Return i64x1 a=$f6_c_685 b=0
+node $f6_end_687 = End i64x1 a=0 b=0
+node $f6_c_688 = ConstI64 i64x1 const_i64=1
+node $f6_add_689 = Add i64x1 a=$f6_lg_51 b=$f6_c_688
+node $f6_sub_690 = Sub i64x1 a=$f6_call_675 b=$f6_add_689
+node $f6_c_691 = ConstI64 i64x1 const_i64=KIND_STRING
+node $f6_c_692 = ConstI64 i64x1 const_i64=0
+node $f6_carg_693 = CallArg i64x1 a=$f6_add_689 b=$f6_sub_690
+node $f6_call_694 = Call i64x1 a=4 b=$f6_c_691 c=$f6_c_692
+node $f6_c_695 = ConstI64 i64x1 const_i64=0
+node $f6_lt_696 = CmpLt maskx1 a=$f6_call_694 b=$f6_c_695
+node $f6_if_697 = If i64x1 a=$f6_lt_696 b=0
+node $f6_c_698 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_699 = ConstI64 i64x1 const_i64=0
+node $f6_st64_700 = RegionStore i64x1 a=1 b=$f6_c_698 c=$f6_c_699
+node $f6_c_701 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_702 = ConstI64 i64x1 const_i64=-6
+node $f6_st64_703 = RegionStore i64x1 a=1 b=$f6_c_701 c=$f6_c_702
+node $f6_c_704 = ConstI64 i64x1 const_i64=-6
+node $f6_ret_705 = Return i64x1 a=$f6_c_704 b=0
+node $f6_end_706 = End i64x1 a=0 b=0
+node $f6_c_707 = ConstI64 i64x1 const_i64=1
+node $f6_add_708 = Add i64x1 a=$f6_call_675 b=$f6_c_707
+node $f6_ls_709 = LocalSet i64x1 a=1 b=$f6_add_708
+node $f6_lg_710 = LocalGet i64x1 a=2 b=0
+node $f6_c_711 = ConstI64 i64x1 const_i64=0
+node $f6_eq_712 = CmpEq maskx1 a=$f6_lg_710 b=$f6_c_711
+node $f6_if_713 = If i64x1 a=$f6_eq_712 b=0
+node $f6_c_714 = ConstI64 i64x1 const_i64=7
+node $f6_ls_715 = LocalSet i64x1 a=3 b=$f6_c_714
+node $f6_el_716 = Else i64x1 a=0 b=0
+node $f6_c_717 = ConstI64 i64x1 const_i64=1
+node $f6_sub_718 = Sub i64x1 a=$f6_lg_710 b=$f6_c_717
+node $f6_c_719 = ConstI64 i64x1 const_i64=2
+node $f6_shl_720 = Shl i64x1 a=$f6_sub_718 b=$f6_c_719
+node $f6_c_721 = ConstI64 i64x1 const_i64=1
+node $f6_add_722 = Add i64x1 a=$f6_shl_720 b=$f6_c_721
+node $f6_ld64_723 = RegionLoad i64x1 a=2 b=$f6_add_722
+node $f6_c_724 = ConstI64 i64x1 const_i64=2
+node $f6_add_725 = Add i64x1 a=$f6_shl_720 b=$f6_c_724
+node $f6_ld64_726 = RegionLoad i64x1 a=2 b=$f6_add_725
+node $f6_c_727 = ConstI64 i64x1 const_i64=1
+node $f6_add_728 = Add i64x1 a=$f6_ld64_726 b=$f6_c_727
+node $f6_st64_729 = RegionStore i64x1 a=2 b=$f6_add_725 c=$f6_add_728
+node $f6_c_730 = ConstI64 i64x1 const_i64=1
+node $f6_eq_731 = CmpEq maskx1 a=$f6_ld64_723 b=$f6_c_730
+node $f6_if_732 = If i64x1 a=$f6_eq_731 b=0
+node $f6_c_733 = ConstI64 i64x1 const_i64=4
+node $f6_ls_734 = LocalSet i64x1 a=3 b=$f6_c_733
+node $f6_el_735 = Else i64x1 a=0 b=0
+node $f6_c_736 = ConstI64 i64x1 const_i64=6
+node $f6_ls_737 = LocalSet i64x1 a=3 b=$f6_c_736
+node $f6_end_738 = End i64x1 a=0 b=0
+node $f6_end_739 = End i64x1 a=0 b=0
+node $f6_br_740 = Br i64x1 a=1 b=0
+node $f6_end_741 = End i64x1 a=0 b=0
+node $f6_c_742 = ConstI64 i64x1 const_i64=116
+node $f6_eq_743 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_742
+node $f6_if_744 = If i64x1 a=$f6_eq_743 b=0
+node $f6_c_745 = ConstI64 i64x1 const_i64=4
+node $f6_add_746 = Add i64x1 a=$f6_lg_51 b=$f6_c_745
+node $f6_gt_747 = CmpGt maskx1 a=$f6_add_746 b=$f6_slen_1
+node $f6_if_748 = If i64x1 a=$f6_gt_747 b=0
+node $f6_c_749 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_750 = ConstI64 i64x1 const_i64=0
+node $f6_st64_751 = RegionStore i64x1 a=1 b=$f6_c_749 c=$f6_c_750
+node $f6_c_752 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_753 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_754 = RegionStore i64x1 a=1 b=$f6_c_752 c=$f6_c_753
+node $f6_c_755 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_756 = Return i64x1 a=$f6_c_755 b=0
+node $f6_end_757 = End i64x1 a=0 b=0
+node $f6_c_758 = ConstI64 i64x1 const_i64=1
+node $f6_add_759 = Add i64x1 a=$f6_lg_51 b=$f6_c_758
+node $f6_ld8_760 = RegionLoad u8x1 a=0 b=$f6_add_759
+node $f6_ci64_761 = Cast i64x1 a=$f6_ld8_760 b=0
+node $f6_c_762 = ConstI64 i64x1 const_i64=114
+node $f6_eq_763 = CmpEq maskx1 a=$f6_ci64_761 b=$f6_c_762
+node $f6_c_764 = ConstI64 i64x1 const_i64=2
+node $f6_add_765 = Add i64x1 a=$f6_lg_51 b=$f6_c_764
+node $f6_ld8_766 = RegionLoad u8x1 a=0 b=$f6_add_765
+node $f6_ci64_767 = Cast i64x1 a=$f6_ld8_766 b=0
+node $f6_c_768 = ConstI64 i64x1 const_i64=117
+node $f6_eq_769 = CmpEq maskx1 a=$f6_ci64_767 b=$f6_c_768
+node $f6_c_770 = ConstI64 i64x1 const_i64=3
+node $f6_add_771 = Add i64x1 a=$f6_lg_51 b=$f6_c_770
+node $f6_ld8_772 = RegionLoad u8x1 a=0 b=$f6_add_771
+node $f6_ci64_773 = Cast i64x1 a=$f6_ld8_772 b=0
+node $f6_c_774 = ConstI64 i64x1 const_i64=101
+node $f6_eq_775 = CmpEq maskx1 a=$f6_ci64_773 b=$f6_c_774
+node $f6_mand_776 = MaskAnd maskx1 a=$f6_eq_769 b=$f6_eq_775
+node $f6_mand_777 = MaskAnd maskx1 a=$f6_eq_763 b=$f6_mand_776
+node $f6_not_778 = MaskNot maskx1 a=$f6_mand_777 b=0
+node $f6_if_779 = If i64x1 a=$f6_not_778 b=0
+node $f6_c_780 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_781 = ConstI64 i64x1 const_i64=0
+node $f6_st64_782 = RegionStore i64x1 a=1 b=$f6_c_780 c=$f6_c_781
+node $f6_c_783 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_784 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_785 = RegionStore i64x1 a=1 b=$f6_c_783 c=$f6_c_784
+node $f6_c_786 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_787 = Return i64x1 a=$f6_c_786 b=0
+node $f6_end_788 = End i64x1 a=0 b=0
+node $f6_c_789 = ConstI64 i64x1 const_i64=KIND_TRUE
+node $f6_c_790 = ConstI64 i64x1 const_i64=0
+node $f6_c_791 = ConstI64 i64x1 const_i64=4
+node $f6_carg_792 = CallArg i64x1 a=$f6_lg_51 b=$f6_c_791
+node $f6_call_793 = Call i64x1 a=4 b=$f6_c_789 c=$f6_c_790
+node $f6_c_794 = ConstI64 i64x1 const_i64=0
+node $f6_lt_795 = CmpLt maskx1 a=$f6_call_793 b=$f6_c_794
+node $f6_if_796 = If i64x1 a=$f6_lt_795 b=0
+node $f6_c_797 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_798 = ConstI64 i64x1 const_i64=0
+node $f6_st64_799 = RegionStore i64x1 a=1 b=$f6_c_797 c=$f6_c_798
+node $f6_c_800 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_801 = ConstI64 i64x1 const_i64=-6
+node $f6_st64_802 = RegionStore i64x1 a=1 b=$f6_c_800 c=$f6_c_801
+node $f6_c_803 = ConstI64 i64x1 const_i64=-6
+node $f6_ret_804 = Return i64x1 a=$f6_c_803 b=0
+node $f6_end_805 = End i64x1 a=0 b=0
+node $f6_c_806 = ConstI64 i64x1 const_i64=4
+node $f6_add_807 = Add i64x1 a=$f6_lg_51 b=$f6_c_806
+node $f6_ls_808 = LocalSet i64x1 a=1 b=$f6_add_807
+node $f6_lg_809 = LocalGet i64x1 a=2 b=0
+node $f6_c_810 = ConstI64 i64x1 const_i64=0
+node $f6_eq_811 = CmpEq maskx1 a=$f6_lg_809 b=$f6_c_810
+node $f6_if_812 = If i64x1 a=$f6_eq_811 b=0
+node $f6_c_813 = ConstI64 i64x1 const_i64=7
+node $f6_ls_814 = LocalSet i64x1 a=3 b=$f6_c_813
+node $f6_el_815 = Else i64x1 a=0 b=0
+node $f6_c_816 = ConstI64 i64x1 const_i64=1
+node $f6_sub_817 = Sub i64x1 a=$f6_lg_809 b=$f6_c_816
+node $f6_c_818 = ConstI64 i64x1 const_i64=2
+node $f6_shl_819 = Shl i64x1 a=$f6_sub_817 b=$f6_c_818
+node $f6_c_820 = ConstI64 i64x1 const_i64=1
+node $f6_add_821 = Add i64x1 a=$f6_shl_819 b=$f6_c_820
+node $f6_ld64_822 = RegionLoad i64x1 a=2 b=$f6_add_821
+node $f6_c_823 = ConstI64 i64x1 const_i64=2
+node $f6_add_824 = Add i64x1 a=$f6_shl_819 b=$f6_c_823
+node $f6_ld64_825 = RegionLoad i64x1 a=2 b=$f6_add_824
+node $f6_c_826 = ConstI64 i64x1 const_i64=1
+node $f6_add_827 = Add i64x1 a=$f6_ld64_825 b=$f6_c_826
+node $f6_st64_828 = RegionStore i64x1 a=2 b=$f6_add_824 c=$f6_add_827
+node $f6_c_829 = ConstI64 i64x1 const_i64=1
+node $f6_eq_830 = CmpEq maskx1 a=$f6_ld64_822 b=$f6_c_829
+node $f6_if_831 = If i64x1 a=$f6_eq_830 b=0
+node $f6_c_832 = ConstI64 i64x1 const_i64=4
+node $f6_ls_833 = LocalSet i64x1 a=3 b=$f6_c_832
+node $f6_el_834 = Else i64x1 a=0 b=0
+node $f6_c_835 = ConstI64 i64x1 const_i64=6
+node $f6_ls_836 = LocalSet i64x1 a=3 b=$f6_c_835
+node $f6_end_837 = End i64x1 a=0 b=0
+node $f6_end_838 = End i64x1 a=0 b=0
+node $f6_br_839 = Br i64x1 a=1 b=0
+node $f6_end_840 = End i64x1 a=0 b=0
+node $f6_c_841 = ConstI64 i64x1 const_i64=102
+node $f6_eq_842 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_841
+node $f6_if_843 = If i64x1 a=$f6_eq_842 b=0
+node $f6_c_844 = ConstI64 i64x1 const_i64=5
+node $f6_add_845 = Add i64x1 a=$f6_lg_51 b=$f6_c_844
+node $f6_gt_846 = CmpGt maskx1 a=$f6_add_845 b=$f6_slen_1
+node $f6_if_847 = If i64x1 a=$f6_gt_846 b=0
+node $f6_c_848 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_849 = ConstI64 i64x1 const_i64=0
+node $f6_st64_850 = RegionStore i64x1 a=1 b=$f6_c_848 c=$f6_c_849
+node $f6_c_851 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_852 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_853 = RegionStore i64x1 a=1 b=$f6_c_851 c=$f6_c_852
+node $f6_c_854 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_855 = Return i64x1 a=$f6_c_854 b=0
+node $f6_end_856 = End i64x1 a=0 b=0
+node $f6_c_857 = ConstI64 i64x1 const_i64=1
+node $f6_add_858 = Add i64x1 a=$f6_lg_51 b=$f6_c_857
+node $f6_ld8_859 = RegionLoad u8x1 a=0 b=$f6_add_858
+node $f6_ci64_860 = Cast i64x1 a=$f6_ld8_859 b=0
+node $f6_c_861 = ConstI64 i64x1 const_i64=97
+node $f6_eq_862 = CmpEq maskx1 a=$f6_ci64_860 b=$f6_c_861
+node $f6_c_863 = ConstI64 i64x1 const_i64=2
+node $f6_add_864 = Add i64x1 a=$f6_lg_51 b=$f6_c_863
+node $f6_ld8_865 = RegionLoad u8x1 a=0 b=$f6_add_864
+node $f6_ci64_866 = Cast i64x1 a=$f6_ld8_865 b=0
+node $f6_c_867 = ConstI64 i64x1 const_i64=108
+node $f6_eq_868 = CmpEq maskx1 a=$f6_ci64_866 b=$f6_c_867
+node $f6_mand_869 = MaskAnd maskx1 a=$f6_eq_862 b=$f6_eq_868
+node $f6_c_870 = ConstI64 i64x1 const_i64=3
+node $f6_add_871 = Add i64x1 a=$f6_lg_51 b=$f6_c_870
+node $f6_ld8_872 = RegionLoad u8x1 a=0 b=$f6_add_871
+node $f6_ci64_873 = Cast i64x1 a=$f6_ld8_872 b=0
+node $f6_c_874 = ConstI64 i64x1 const_i64=115
+node $f6_eq_875 = CmpEq maskx1 a=$f6_ci64_873 b=$f6_c_874
+node $f6_c_876 = ConstI64 i64x1 const_i64=4
+node $f6_add_877 = Add i64x1 a=$f6_lg_51 b=$f6_c_876
+node $f6_ld8_878 = RegionLoad u8x1 a=0 b=$f6_add_877
+node $f6_ci64_879 = Cast i64x1 a=$f6_ld8_878 b=0
+node $f6_c_880 = ConstI64 i64x1 const_i64=101
+node $f6_eq_881 = CmpEq maskx1 a=$f6_ci64_879 b=$f6_c_880
+node $f6_mand_882 = MaskAnd maskx1 a=$f6_eq_875 b=$f6_eq_881
+node $f6_mand_883 = MaskAnd maskx1 a=$f6_mand_869 b=$f6_mand_882
+node $f6_not_884 = MaskNot maskx1 a=$f6_mand_883 b=0
+node $f6_if_885 = If i64x1 a=$f6_not_884 b=0
+node $f6_c_886 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_887 = ConstI64 i64x1 const_i64=0
+node $f6_st64_888 = RegionStore i64x1 a=1 b=$f6_c_886 c=$f6_c_887
+node $f6_c_889 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_890 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_891 = RegionStore i64x1 a=1 b=$f6_c_889 c=$f6_c_890
+node $f6_c_892 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_893 = Return i64x1 a=$f6_c_892 b=0
+node $f6_end_894 = End i64x1 a=0 b=0
+node $f6_c_895 = ConstI64 i64x1 const_i64=KIND_FALSE
+node $f6_c_896 = ConstI64 i64x1 const_i64=0
+node $f6_c_897 = ConstI64 i64x1 const_i64=5
+node $f6_carg_898 = CallArg i64x1 a=$f6_lg_51 b=$f6_c_897
+node $f6_call_899 = Call i64x1 a=4 b=$f6_c_895 c=$f6_c_896
+node $f6_c_900 = ConstI64 i64x1 const_i64=0
+node $f6_lt_901 = CmpLt maskx1 a=$f6_call_899 b=$f6_c_900
+node $f6_if_902 = If i64x1 a=$f6_lt_901 b=0
+node $f6_c_903 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_904 = ConstI64 i64x1 const_i64=0
+node $f6_st64_905 = RegionStore i64x1 a=1 b=$f6_c_903 c=$f6_c_904
+node $f6_c_906 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_907 = ConstI64 i64x1 const_i64=-6
+node $f6_st64_908 = RegionStore i64x1 a=1 b=$f6_c_906 c=$f6_c_907
+node $f6_c_909 = ConstI64 i64x1 const_i64=-6
+node $f6_ret_910 = Return i64x1 a=$f6_c_909 b=0
+node $f6_end_911 = End i64x1 a=0 b=0
+node $f6_c_912 = ConstI64 i64x1 const_i64=5
+node $f6_add_913 = Add i64x1 a=$f6_lg_51 b=$f6_c_912
+node $f6_ls_914 = LocalSet i64x1 a=1 b=$f6_add_913
+node $f6_lg_915 = LocalGet i64x1 a=2 b=0
+node $f6_c_916 = ConstI64 i64x1 const_i64=0
+node $f6_eq_917 = CmpEq maskx1 a=$f6_lg_915 b=$f6_c_916
+node $f6_if_918 = If i64x1 a=$f6_eq_917 b=0
+node $f6_c_919 = ConstI64 i64x1 const_i64=7
+node $f6_ls_920 = LocalSet i64x1 a=3 b=$f6_c_919
+node $f6_el_921 = Else i64x1 a=0 b=0
+node $f6_c_922 = ConstI64 i64x1 const_i64=1
+node $f6_sub_923 = Sub i64x1 a=$f6_lg_915 b=$f6_c_922
+node $f6_c_924 = ConstI64 i64x1 const_i64=2
+node $f6_shl_925 = Shl i64x1 a=$f6_sub_923 b=$f6_c_924
+node $f6_c_926 = ConstI64 i64x1 const_i64=1
+node $f6_add_927 = Add i64x1 a=$f6_shl_925 b=$f6_c_926
+node $f6_ld64_928 = RegionLoad i64x1 a=2 b=$f6_add_927
+node $f6_c_929 = ConstI64 i64x1 const_i64=2
+node $f6_add_930 = Add i64x1 a=$f6_shl_925 b=$f6_c_929
+node $f6_ld64_931 = RegionLoad i64x1 a=2 b=$f6_add_930
+node $f6_c_932 = ConstI64 i64x1 const_i64=1
+node $f6_add_933 = Add i64x1 a=$f6_ld64_931 b=$f6_c_932
+node $f6_st64_934 = RegionStore i64x1 a=2 b=$f6_add_930 c=$f6_add_933
+node $f6_c_935 = ConstI64 i64x1 const_i64=1
+node $f6_eq_936 = CmpEq maskx1 a=$f6_ld64_928 b=$f6_c_935
+node $f6_if_937 = If i64x1 a=$f6_eq_936 b=0
+node $f6_c_938 = ConstI64 i64x1 const_i64=4
+node $f6_ls_939 = LocalSet i64x1 a=3 b=$f6_c_938
+node $f6_el_940 = Else i64x1 a=0 b=0
+node $f6_c_941 = ConstI64 i64x1 const_i64=6
+node $f6_ls_942 = LocalSet i64x1 a=3 b=$f6_c_941
+node $f6_end_943 = End i64x1 a=0 b=0
+node $f6_end_944 = End i64x1 a=0 b=0
+node $f6_br_945 = Br i64x1 a=1 b=0
+node $f6_end_946 = End i64x1 a=0 b=0
+node $f6_c_947 = ConstI64 i64x1 const_i64=110
+node $f6_eq_948 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_947
+node $f6_if_949 = If i64x1 a=$f6_eq_948 b=0
+node $f6_c_950 = ConstI64 i64x1 const_i64=4
+node $f6_add_951 = Add i64x1 a=$f6_lg_51 b=$f6_c_950
+node $f6_gt_952 = CmpGt maskx1 a=$f6_add_951 b=$f6_slen_1
+node $f6_if_953 = If i64x1 a=$f6_gt_952 b=0
+node $f6_c_954 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_955 = ConstI64 i64x1 const_i64=0
+node $f6_st64_956 = RegionStore i64x1 a=1 b=$f6_c_954 c=$f6_c_955
+node $f6_c_957 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_958 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_959 = RegionStore i64x1 a=1 b=$f6_c_957 c=$f6_c_958
+node $f6_c_960 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_961 = Return i64x1 a=$f6_c_960 b=0
+node $f6_end_962 = End i64x1 a=0 b=0
+node $f6_c_963 = ConstI64 i64x1 const_i64=1
+node $f6_add_964 = Add i64x1 a=$f6_lg_51 b=$f6_c_963
+node $f6_ld8_965 = RegionLoad u8x1 a=0 b=$f6_add_964
+node $f6_ci64_966 = Cast i64x1 a=$f6_ld8_965 b=0
+node $f6_c_967 = ConstI64 i64x1 const_i64=117
+node $f6_eq_968 = CmpEq maskx1 a=$f6_ci64_966 b=$f6_c_967
+node $f6_c_969 = ConstI64 i64x1 const_i64=2
+node $f6_add_970 = Add i64x1 a=$f6_lg_51 b=$f6_c_969
+node $f6_ld8_971 = RegionLoad u8x1 a=0 b=$f6_add_970
+node $f6_ci64_972 = Cast i64x1 a=$f6_ld8_971 b=0
+node $f6_c_973 = ConstI64 i64x1 const_i64=108
+node $f6_eq_974 = CmpEq maskx1 a=$f6_ci64_972 b=$f6_c_973
+node $f6_c_975 = ConstI64 i64x1 const_i64=3
+node $f6_add_976 = Add i64x1 a=$f6_lg_51 b=$f6_c_975
+node $f6_ld8_977 = RegionLoad u8x1 a=0 b=$f6_add_976
+node $f6_ci64_978 = Cast i64x1 a=$f6_ld8_977 b=0
+node $f6_c_979 = ConstI64 i64x1 const_i64=108
+node $f6_eq_980 = CmpEq maskx1 a=$f6_ci64_978 b=$f6_c_979
+node $f6_mand_981 = MaskAnd maskx1 a=$f6_eq_974 b=$f6_eq_980
+node $f6_mand_982 = MaskAnd maskx1 a=$f6_eq_968 b=$f6_mand_981
+node $f6_not_983 = MaskNot maskx1 a=$f6_mand_982 b=0
+node $f6_if_984 = If i64x1 a=$f6_not_983 b=0
+node $f6_c_985 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_986 = ConstI64 i64x1 const_i64=0
+node $f6_st64_987 = RegionStore i64x1 a=1 b=$f6_c_985 c=$f6_c_986
+node $f6_c_988 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_989 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_990 = RegionStore i64x1 a=1 b=$f6_c_988 c=$f6_c_989
+node $f6_c_991 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_992 = Return i64x1 a=$f6_c_991 b=0
+node $f6_end_993 = End i64x1 a=0 b=0
+node $f6_c_994 = ConstI64 i64x1 const_i64=KIND_NULL
+node $f6_c_995 = ConstI64 i64x1 const_i64=0
+node $f6_c_996 = ConstI64 i64x1 const_i64=4
+node $f6_carg_997 = CallArg i64x1 a=$f6_lg_51 b=$f6_c_996
+node $f6_call_998 = Call i64x1 a=4 b=$f6_c_994 c=$f6_c_995
+node $f6_c_999 = ConstI64 i64x1 const_i64=0
+node $f6_lt_1000 = CmpLt maskx1 a=$f6_call_998 b=$f6_c_999
+node $f6_if_1001 = If i64x1 a=$f6_lt_1000 b=0
+node $f6_c_1002 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_1003 = ConstI64 i64x1 const_i64=0
+node $f6_st64_1004 = RegionStore i64x1 a=1 b=$f6_c_1002 c=$f6_c_1003
+node $f6_c_1005 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_1006 = ConstI64 i64x1 const_i64=-6
+node $f6_st64_1007 = RegionStore i64x1 a=1 b=$f6_c_1005 c=$f6_c_1006
+node $f6_c_1008 = ConstI64 i64x1 const_i64=-6
+node $f6_ret_1009 = Return i64x1 a=$f6_c_1008 b=0
+node $f6_end_1010 = End i64x1 a=0 b=0
+node $f6_c_1011 = ConstI64 i64x1 const_i64=4
+node $f6_add_1012 = Add i64x1 a=$f6_lg_51 b=$f6_c_1011
+node $f6_ls_1013 = LocalSet i64x1 a=1 b=$f6_add_1012
+node $f6_lg_1014 = LocalGet i64x1 a=2 b=0
+node $f6_c_1015 = ConstI64 i64x1 const_i64=0
+node $f6_eq_1016 = CmpEq maskx1 a=$f6_lg_1014 b=$f6_c_1015
+node $f6_if_1017 = If i64x1 a=$f6_eq_1016 b=0
+node $f6_c_1018 = ConstI64 i64x1 const_i64=7
+node $f6_ls_1019 = LocalSet i64x1 a=3 b=$f6_c_1018
+node $f6_el_1020 = Else i64x1 a=0 b=0
+node $f6_c_1021 = ConstI64 i64x1 const_i64=1
+node $f6_sub_1022 = Sub i64x1 a=$f6_lg_1014 b=$f6_c_1021
+node $f6_c_1023 = ConstI64 i64x1 const_i64=2
+node $f6_shl_1024 = Shl i64x1 a=$f6_sub_1022 b=$f6_c_1023
+node $f6_c_1025 = ConstI64 i64x1 const_i64=1
+node $f6_add_1026 = Add i64x1 a=$f6_shl_1024 b=$f6_c_1025
+node $f6_ld64_1027 = RegionLoad i64x1 a=2 b=$f6_add_1026
+node $f6_c_1028 = ConstI64 i64x1 const_i64=2
+node $f6_add_1029 = Add i64x1 a=$f6_shl_1024 b=$f6_c_1028
+node $f6_ld64_1030 = RegionLoad i64x1 a=2 b=$f6_add_1029
+node $f6_c_1031 = ConstI64 i64x1 const_i64=1
+node $f6_add_1032 = Add i64x1 a=$f6_ld64_1030 b=$f6_c_1031
+node $f6_st64_1033 = RegionStore i64x1 a=2 b=$f6_add_1029 c=$f6_add_1032
+node $f6_c_1034 = ConstI64 i64x1 const_i64=1
+node $f6_eq_1035 = CmpEq maskx1 a=$f6_ld64_1027 b=$f6_c_1034
+node $f6_if_1036 = If i64x1 a=$f6_eq_1035 b=0
+node $f6_c_1037 = ConstI64 i64x1 const_i64=4
+node $f6_ls_1038 = LocalSet i64x1 a=3 b=$f6_c_1037
+node $f6_el_1039 = Else i64x1 a=0 b=0
+node $f6_c_1040 = ConstI64 i64x1 const_i64=6
+node $f6_ls_1041 = LocalSet i64x1 a=3 b=$f6_c_1040
+node $f6_end_1042 = End i64x1 a=0 b=0
+node $f6_end_1043 = End i64x1 a=0 b=0
+node $f6_br_1044 = Br i64x1 a=1 b=0
+node $f6_end_1045 = End i64x1 a=0 b=0
+node $f6_c_1046 = ConstI64 i64x1 const_i64=45
+node $f6_eq_1047 = CmpEq maskx1 a=$f6_ci64_56 b=$f6_c_1046
+node $f6_c_1048 = ConstI64 i64x1 const_i64=48
+node $f6_lt_1049 = CmpLt maskx1 a=$f6_ci64_56 b=$f6_c_1048
+node $f6_not_1050 = MaskNot maskx1 a=$f6_lt_1049 b=0
+node $f6_c_1051 = ConstI64 i64x1 const_i64=57
+node $f6_gt_1052 = CmpGt maskx1 a=$f6_ci64_56 b=$f6_c_1051
+node $f6_not_1053 = MaskNot maskx1 a=$f6_gt_1052 b=0
+node $f6_mand_1054 = MaskAnd maskx1 a=$f6_not_1050 b=$f6_not_1053
+node $f6_mor_1055 = MaskOr maskx1 a=$f6_eq_1047 b=$f6_mand_1054
+node $f6_if_1056 = If i64x1 a=$f6_mor_1055 b=0
+node $f6_call_1057 = Call i64x1 a=3 b=$f6_lg_51 c=$f6_slen_1
+node $f6_c_1058 = ConstI64 i64x1 const_i64=0
+node $f6_lt_1059 = CmpLt maskx1 a=$f6_call_1057 b=$f6_c_1058
+node $f6_if_1060 = If i64x1 a=$f6_lt_1059 b=0
+node $f6_c_1061 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_1062 = ConstI64 i64x1 const_i64=0
+node $f6_st64_1063 = RegionStore i64x1 a=1 b=$f6_c_1061 c=$f6_c_1062
+node $f6_c_1064 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_1065 = ConstI64 i64x1 const_i64=-3
+node $f6_st64_1066 = RegionStore i64x1 a=1 b=$f6_c_1064 c=$f6_c_1065
+node $f6_c_1067 = ConstI64 i64x1 const_i64=-3
+node $f6_ret_1068 = Return i64x1 a=$f6_c_1067 b=0
+node $f6_end_1069 = End i64x1 a=0 b=0
+node $f6_sub_1070 = Sub i64x1 a=$f6_call_1057 b=$f6_lg_51
+node $f6_c_1071 = ConstI64 i64x1 const_i64=KIND_NUMBER
+node $f6_c_1072 = ConstI64 i64x1 const_i64=0
+node $f6_carg_1073 = CallArg i64x1 a=$f6_lg_51 b=$f6_sub_1070
+node $f6_call_1074 = Call i64x1 a=4 b=$f6_c_1071 c=$f6_c_1072
+node $f6_c_1075 = ConstI64 i64x1 const_i64=0
+node $f6_lt_1076 = CmpLt maskx1 a=$f6_call_1074 b=$f6_c_1075
+node $f6_if_1077 = If i64x1 a=$f6_lt_1076 b=0
+node $f6_c_1078 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_1079 = ConstI64 i64x1 const_i64=0
+node $f6_st64_1080 = RegionStore i64x1 a=1 b=$f6_c_1078 c=$f6_c_1079
+node $f6_c_1081 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_1082 = ConstI64 i64x1 const_i64=-6
+node $f6_st64_1083 = RegionStore i64x1 a=1 b=$f6_c_1081 c=$f6_c_1082
+node $f6_c_1084 = ConstI64 i64x1 const_i64=-6
+node $f6_ret_1085 = Return i64x1 a=$f6_c_1084 b=0
+node $f6_end_1086 = End i64x1 a=0 b=0
+node $f6_ls_1087 = LocalSet i64x1 a=1 b=$f6_call_1057
+node $f6_lg_1088 = LocalGet i64x1 a=2 b=0
+node $f6_c_1089 = ConstI64 i64x1 const_i64=0
+node $f6_eq_1090 = CmpEq maskx1 a=$f6_lg_1088 b=$f6_c_1089
+node $f6_if_1091 = If i64x1 a=$f6_eq_1090 b=0
+node $f6_c_1092 = ConstI64 i64x1 const_i64=7
+node $f6_ls_1093 = LocalSet i64x1 a=3 b=$f6_c_1092
+node $f6_el_1094 = Else i64x1 a=0 b=0
+node $f6_c_1095 = ConstI64 i64x1 const_i64=1
+node $f6_sub_1096 = Sub i64x1 a=$f6_lg_1088 b=$f6_c_1095
+node $f6_c_1097 = ConstI64 i64x1 const_i64=2
+node $f6_shl_1098 = Shl i64x1 a=$f6_sub_1096 b=$f6_c_1097
+node $f6_c_1099 = ConstI64 i64x1 const_i64=1
+node $f6_add_1100 = Add i64x1 a=$f6_shl_1098 b=$f6_c_1099
+node $f6_ld64_1101 = RegionLoad i64x1 a=2 b=$f6_add_1100
+node $f6_c_1102 = ConstI64 i64x1 const_i64=2
+node $f6_add_1103 = Add i64x1 a=$f6_shl_1098 b=$f6_c_1102
+node $f6_ld64_1104 = RegionLoad i64x1 a=2 b=$f6_add_1103
+node $f6_c_1105 = ConstI64 i64x1 const_i64=1
+node $f6_add_1106 = Add i64x1 a=$f6_ld64_1104 b=$f6_c_1105
+node $f6_st64_1107 = RegionStore i64x1 a=2 b=$f6_add_1103 c=$f6_add_1106
+node $f6_c_1108 = ConstI64 i64x1 const_i64=1
+node $f6_eq_1109 = CmpEq maskx1 a=$f6_ld64_1101 b=$f6_c_1108
+node $f6_if_1110 = If i64x1 a=$f6_eq_1109 b=0
+node $f6_c_1111 = ConstI64 i64x1 const_i64=4
+node $f6_ls_1112 = LocalSet i64x1 a=3 b=$f6_c_1111
+node $f6_el_1113 = Else i64x1 a=0 b=0
+node $f6_c_1114 = ConstI64 i64x1 const_i64=6
+node $f6_ls_1115 = LocalSet i64x1 a=3 b=$f6_c_1114
+node $f6_end_1116 = End i64x1 a=0 b=0
+node $f6_end_1117 = End i64x1 a=0 b=0
+node $f6_br_1118 = Br i64x1 a=1 b=0
+node $f6_end_1119 = End i64x1 a=0 b=0
+node $f6_c_1120 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_1121 = ConstI64 i64x1 const_i64=0
+node $f6_st64_1122 = RegionStore i64x1 a=1 b=$f6_c_1120 c=$f6_c_1121
+node $f6_c_1123 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_1124 = ConstI64 i64x1 const_i64=-1
+node $f6_st64_1125 = RegionStore i64x1 a=1 b=$f6_c_1123 c=$f6_c_1124
+node $f6_c_1126 = ConstI64 i64x1 const_i64=-1
+node $f6_ret_1127 = Return i64x1 a=$f6_c_1126 b=0
+node $f6_end_1128 = End i64x1 a=0 b=0
+node $f6_end_1129 = End i64x1 a=0 b=0
+node $f6_lg_1130 = LocalGet i64x1 a=3 b=0
+node $f6_c_1131 = ConstI64 i64x1 const_i64=7
+node $f6_eq_1132 = CmpEq maskx1 a=$f6_lg_1130 b=$f6_c_1131
+node $f6_not_1133 = MaskNot maskx1 a=$f6_eq_1132 b=0
+node $f6_lg_1134 = LocalGet i64x1 a=2 b=0
+node $f6_c_1135 = ConstI64 i64x1 const_i64=0
+node $f6_eq_1136 = CmpEq maskx1 a=$f6_lg_1134 b=$f6_c_1135
+node $f6_not_1137 = MaskNot maskx1 a=$f6_eq_1136 b=0
+node $f6_mor_1138 = MaskOr maskx1 a=$f6_not_1133 b=$f6_not_1137
+node $f6_if_1139 = If i64x1 a=$f6_mor_1138 b=0
+node $f6_c_1140 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_c_1141 = ConstI64 i64x1 const_i64=0
+node $f6_st64_1142 = RegionStore i64x1 a=1 b=$f6_c_1140 c=$f6_c_1141
+node $f6_c_1143 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_1144 = ConstI64 i64x1 const_i64=-4
+node $f6_st64_1145 = RegionStore i64x1 a=1 b=$f6_c_1143 c=$f6_c_1144
+node $f6_c_1146 = ConstI64 i64x1 const_i64=-4
+node $f6_ret_1147 = Return i64x1 a=$f6_c_1146 b=0
+node $f6_end_1148 = End i64x1 a=0 b=0
+node $f6_c_1149 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f6_ld64_1150 = RegionLoad i64x1 a=1 b=$f6_c_1149
+node $f6_c_1151 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f6_c_1152 = ConstI64 i64x1 const_i64=0
+node $f6_st64_1153 = RegionStore i64x1 a=1 b=$f6_c_1151 c=$f6_c_1152
+node $f6_fnend_1154 = End i64x1 a=$f6_ld64_1150 b=1
+
+# func 7: json::node_count() -> i64
+node $fn_7 = Func i64x1 a=7 b=0
+node $f7_rlen_1 = RegionLen i64x1 a=1 b=0
+node $f7_c_2 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f7_lt_3 = CmpLt maskx1 a=$f7_rlen_1 b=$f7_c_2
+node $f7_if_4 = If i64x1 a=$f7_lt_3 b=0
+node $f7_c_5 = ConstI64 i64x1 const_i64=0
+node $f7_ret_6 = Return i64x1 a=$f7_c_5 b=0
+node $f7_end_7 = End i64x1 a=0 b=0
+node $f7_c_8 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f7_ld64_9 = RegionLoad i64x1 a=1 b=$f7_c_8
+node $f7_fnend_10 = End i64x1 a=$f7_ld64_9 b=1
+
+# func 8: json::node_kind(idx) -> i64 or -1
+node $fn_8 = Func i64x1 a=8 b=0
+node $f8_idx_1 = LocalGet i64x1 a=0 b=0
+node $f8_rlen_2 = RegionLen i64x1 a=1 b=0
+node $f8_c_3 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f8_lt_4 = CmpLt maskx1 a=$f8_rlen_2 b=$f8_c_3
+node $f8_if_5 = If i64x1 a=$f8_lt_4 b=0
+node $f8_c_6 = ConstI64 i64x1 const_i64=-1
+node $f8_ret_7 = Return i64x1 a=$f8_c_6 b=0
+node $f8_end_8 = End i64x1 a=0 b=0
+node $f8_c_9 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f8_ld64_10 = RegionLoad i64x1 a=1 b=$f8_c_9
+node $f8_c_11 = ConstI64 i64x1 const_i64=0
+node $f8_lt_12 = CmpLt maskx1 a=$f8_idx_1 b=$f8_c_11
+node $f8_lt_13 = CmpLt maskx1 a=$f8_idx_1 b=$f8_ld64_10
+node $f8_not_14 = MaskNot maskx1 a=$f8_lt_13 b=0
+node $f8_mor_15 = MaskOr maskx1 a=$f8_lt_12 b=$f8_not_14
+node $f8_if_16 = If i64x1 a=$f8_mor_15 b=0
+node $f8_c_17 = ConstI64 i64x1 const_i64=-1
+node $f8_ret_18 = Return i64x1 a=$f8_c_17 b=0
+node $f8_end_19 = End i64x1 a=0 b=0
+node $f8_c_20 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f8_c_21 = ConstI64 i64x1 const_i64=1
+node $f8_shl_22 = Shl i64x1 a=$f8_idx_1 b=$f8_c_21
+node $f8_add_23 = Add i64x1 a=$f8_c_20 b=$f8_shl_22
+node $f8_ld64_24 = RegionLoad i64x1 a=1 b=$f8_add_23
+node $f8_c_25 = ConstI64 i64x1 const_i64=MASK_4
+node $f8_and_26 = BitAnd i64x1 a=$f8_ld64_24 b=$f8_c_25
+node $f8_fnend_27 = End i64x1 a=$f8_and_26 b=1
+
+# func 9: json::node_off(idx) -> i64 or -1
+node $fn_9 = Func i64x1 a=9 b=0
+node $f9_idx_1 = LocalGet i64x1 a=0 b=0
+node $f9_rlen_2 = RegionLen i64x1 a=1 b=0
+node $f9_c_3 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f9_lt_4 = CmpLt maskx1 a=$f9_rlen_2 b=$f9_c_3
+node $f9_if_5 = If i64x1 a=$f9_lt_4 b=0
+node $f9_c_6 = ConstI64 i64x1 const_i64=-1
+node $f9_ret_7 = Return i64x1 a=$f9_c_6 b=0
+node $f9_end_8 = End i64x1 a=0 b=0
+node $f9_c_9 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f9_ld64_10 = RegionLoad i64x1 a=1 b=$f9_c_9
+node $f9_c_11 = ConstI64 i64x1 const_i64=0
+node $f9_lt_12 = CmpLt maskx1 a=$f9_idx_1 b=$f9_c_11
+node $f9_lt_13 = CmpLt maskx1 a=$f9_idx_1 b=$f9_ld64_10
+node $f9_not_14 = MaskNot maskx1 a=$f9_lt_13 b=0
+node $f9_mor_15 = MaskOr maskx1 a=$f9_lt_12 b=$f9_not_14
+node $f9_if_16 = If i64x1 a=$f9_mor_15 b=0
+node $f9_c_17 = ConstI64 i64x1 const_i64=-1
+node $f9_ret_18 = Return i64x1 a=$f9_c_17 b=0
+node $f9_end_19 = End i64x1 a=0 b=0
+node $f9_c_20 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f9_c_21 = ConstI64 i64x1 const_i64=1
+node $f9_shl_22 = Shl i64x1 a=$f9_idx_1 b=$f9_c_21
+node $f9_add_23 = Add i64x1 a=$f9_c_20 b=$f9_shl_22
+node $f9_c_24 = ConstI64 i64x1 const_i64=1
+node $f9_add_25 = Add i64x1 a=$f9_add_23 b=$f9_c_24
+node $f9_ld64_26 = RegionLoad i64x1 a=1 b=$f9_add_25
+node $f9_c_27 = ConstI64 i64x1 const_i64=MASK_32
+node $f9_and_28 = BitAnd i64x1 a=$f9_ld64_26 b=$f9_c_27
+node $f9_fnend_29 = End i64x1 a=$f9_and_28 b=1
+
+# func 10: json::node_len(idx) -> i64 or -1
+node $fn_10 = Func i64x1 a=10 b=0
+node $f10_idx_1 = LocalGet i64x1 a=0 b=0
+node $f10_rlen_2 = RegionLen i64x1 a=1 b=0
+node $f10_c_3 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f10_lt_4 = CmpLt maskx1 a=$f10_rlen_2 b=$f10_c_3
+node $f10_if_5 = If i64x1 a=$f10_lt_4 b=0
+node $f10_c_6 = ConstI64 i64x1 const_i64=-1
+node $f10_ret_7 = Return i64x1 a=$f10_c_6 b=0
+node $f10_end_8 = End i64x1 a=0 b=0
+node $f10_c_9 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f10_ld64_10 = RegionLoad i64x1 a=1 b=$f10_c_9
+node $f10_c_11 = ConstI64 i64x1 const_i64=0
+node $f10_lt_12 = CmpLt maskx1 a=$f10_idx_1 b=$f10_c_11
+node $f10_lt_13 = CmpLt maskx1 a=$f10_idx_1 b=$f10_ld64_10
+node $f10_not_14 = MaskNot maskx1 a=$f10_lt_13 b=0
+node $f10_mor_15 = MaskOr maskx1 a=$f10_lt_12 b=$f10_not_14
+node $f10_if_16 = If i64x1 a=$f10_mor_15 b=0
+node $f10_c_17 = ConstI64 i64x1 const_i64=-1
+node $f10_ret_18 = Return i64x1 a=$f10_c_17 b=0
+node $f10_end_19 = End i64x1 a=0 b=0
+node $f10_c_20 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f10_c_21 = ConstI64 i64x1 const_i64=1
+node $f10_shl_22 = Shl i64x1 a=$f10_idx_1 b=$f10_c_21
+node $f10_add_23 = Add i64x1 a=$f10_c_20 b=$f10_shl_22
+node $f10_c_24 = ConstI64 i64x1 const_i64=1
+node $f10_add_25 = Add i64x1 a=$f10_add_23 b=$f10_c_24
+node $f10_ld64_26 = RegionLoad i64x1 a=1 b=$f10_add_25
+node $f10_c_27 = ConstI64 i64x1 const_i64=32
+node $f10_shru_28 = ShrU i64x1 a=$f10_ld64_26 b=$f10_c_27
+node $f10_c_29 = ConstI64 i64x1 const_i64=MASK_32
+node $f10_and_30 = BitAnd i64x1 a=$f10_shru_28 b=$f10_c_29
+node $f10_fnend_31 = End i64x1 a=$f10_and_30 b=1
+
+# func 11: json::node_size(idx) -> i64 or -1
+node $fn_11 = Func i64x1 a=11 b=0
+node $f11_idx_1 = LocalGet i64x1 a=0 b=0
+node $f11_rlen_2 = RegionLen i64x1 a=1 b=0
+node $f11_c_3 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f11_lt_4 = CmpLt maskx1 a=$f11_rlen_2 b=$f11_c_3
+node $f11_if_5 = If i64x1 a=$f11_lt_4 b=0
+node $f11_c_6 = ConstI64 i64x1 const_i64=-1
+node $f11_ret_7 = Return i64x1 a=$f11_c_6 b=0
+node $f11_end_8 = End i64x1 a=0 b=0
+node $f11_c_9 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f11_ld64_10 = RegionLoad i64x1 a=1 b=$f11_c_9
+node $f11_c_11 = ConstI64 i64x1 const_i64=0
+node $f11_lt_12 = CmpLt maskx1 a=$f11_idx_1 b=$f11_c_11
+node $f11_lt_13 = CmpLt maskx1 a=$f11_idx_1 b=$f11_ld64_10
+node $f11_not_14 = MaskNot maskx1 a=$f11_lt_13 b=0
+node $f11_mor_15 = MaskOr maskx1 a=$f11_lt_12 b=$f11_not_14
+node $f11_if_16 = If i64x1 a=$f11_mor_15 b=0
+node $f11_c_17 = ConstI64 i64x1 const_i64=-1
+node $f11_ret_18 = Return i64x1 a=$f11_c_17 b=0
+node $f11_end_19 = End i64x1 a=0 b=0
+node $f11_c_20 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f11_c_21 = ConstI64 i64x1 const_i64=1
+node $f11_shl_22 = Shl i64x1 a=$f11_idx_1 b=$f11_c_21
+node $f11_add_23 = Add i64x1 a=$f11_c_20 b=$f11_shl_22
+node $f11_ld64_24 = RegionLoad i64x1 a=1 b=$f11_add_23
+node $f11_c_25 = ConstI64 i64x1 const_i64=34
+node $f11_shru_26 = ShrU i64x1 a=$f11_ld64_24 b=$f11_c_25
+node $f11_c_27 = ConstI64 i64x1 const_i64=MASK_30
+node $f11_and_28 = BitAnd i64x1 a=$f11_shru_26 b=$f11_c_27
+node $f11_fnend_29 = End i64x1 a=$f11_and_28 b=1
+
+# func 12: json::node_next(idx) -> i64 or -1
+node $fn_12 = Func i64x1 a=12 b=0
+node $f12_idx_1 = LocalGet i64x1 a=0 b=0
+node $f12_rlen_2 = RegionLen i64x1 a=1 b=0
+node $f12_c_3 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f12_lt_4 = CmpLt maskx1 a=$f12_rlen_2 b=$f12_c_3
+node $f12_if_5 = If i64x1 a=$f12_lt_4 b=0
+node $f12_c_6 = ConstI64 i64x1 const_i64=-1
+node $f12_ret_7 = Return i64x1 a=$f12_c_6 b=0
+node $f12_end_8 = End i64x1 a=0 b=0
+node $f12_c_9 = ConstI64 i64x1 const_i64=HDR_COUNT
+node $f12_ld64_10 = RegionLoad i64x1 a=1 b=$f12_c_9
+node $f12_c_11 = ConstI64 i64x1 const_i64=0
+node $f12_lt_12 = CmpLt maskx1 a=$f12_idx_1 b=$f12_c_11
+node $f12_lt_13 = CmpLt maskx1 a=$f12_idx_1 b=$f12_ld64_10
+node $f12_not_14 = MaskNot maskx1 a=$f12_lt_13 b=0
+node $f12_mor_15 = MaskOr maskx1 a=$f12_lt_12 b=$f12_not_14
+node $f12_if_16 = If i64x1 a=$f12_mor_15 b=0
+node $f12_c_17 = ConstI64 i64x1 const_i64=-1
+node $f12_ret_18 = Return i64x1 a=$f12_c_17 b=0
+node $f12_end_19 = End i64x1 a=0 b=0
+node $f12_c_20 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f12_c_21 = ConstI64 i64x1 const_i64=1
+node $f12_shl_22 = Shl i64x1 a=$f12_idx_1 b=$f12_c_21
+node $f12_add_23 = Add i64x1 a=$f12_c_20 b=$f12_shl_22
+node $f12_ld64_24 = RegionLoad i64x1 a=1 b=$f12_add_23
+node $f12_c_25 = ConstI64 i64x1 const_i64=4
+node $f12_shru_26 = ShrU i64x1 a=$f12_ld64_24 b=$f12_c_25
+node $f12_c_27 = ConstI64 i64x1 const_i64=MASK_30
+node $f12_and_28 = BitAnd i64x1 a=$f12_shru_26 b=$f12_c_27
+node $f12_fnend_29 = End i64x1 a=$f12_and_28 b=1
+
+# func 13: json::last_status() -> i64
+node $fn_13 = Func i64x1 a=13 b=0
+node $f13_rlen_1 = RegionLen i64x1 a=1 b=0
+node $f13_c_2 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f13_lt_3 = CmpLt maskx1 a=$f13_rlen_1 b=$f13_c_2
+node $f13_if_4 = If i64x1 a=$f13_lt_3 b=0
+node $f13_c_5 = ConstI64 i64x1 const_i64=-1
+node $f13_ret_6 = Return i64x1 a=$f13_c_5 b=0
+node $f13_end_7 = End i64x1 a=0 b=0
+node $f13_c_8 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f13_ld64_9 = RegionLoad i64x1 a=1 b=$f13_c_8
+node $f13_fnend_10 = End i64x1 a=$f13_ld64_9 b=1
+
+# func 14: internal str_eq_out(src_off, src_len, key_off, key_len) -> 1 or 0
+node $fn_14 = Func i64x1 a=14 b=0
+node $f14_soff_1 = LocalGet i64x1 a=0 b=0
+node $f14_slen_2 = LocalGet i64x1 a=1 b=0
+node $f14_koff_3 = LocalGet i64x1 a=2 b=0
+node $f14_klen_4 = LocalGet i64x1 a=3 b=0
+node $f14_add_5 = Add i64x1 a=$f14_soff_1 b=$f14_slen_2
+node $f14_ls_6 = LocalSet i64x1 a=4 b=$f14_soff_1
+node $f14_c_7 = ConstI64 i64x1 const_i64=0
+node $f14_ls_8 = LocalSet i64x1 a=5 b=$f14_c_7
+node $f14_blk_9 = Block i64x1 a=0 b=0
+node $f14_lp_10 = Loop i64x1 proof=2 a=0 b=0
+node $f14_lg_11 = LocalGet i64x1 a=4 b=0
+node $f14_lt_12 = CmpLt maskx1 a=$f14_lg_11 b=$f14_add_5
+node $f14_not_13 = MaskNot maskx1 a=$f14_lt_12 b=0
+node $f14_brif_14 = BrIf i64x1 a=$f14_not_13 b=1
+node $f14_ld8_15 = RegionLoad u8x1 a=0 b=$f14_lg_11
+node $f14_ci64_16 = Cast i64x1 a=$f14_ld8_15 b=0
+node $f14_c_17 = ConstI64 i64x1 const_i64=92
+node $f14_eq_18 = CmpEq maskx1 a=$f14_ci64_16 b=$f14_c_17
+node $f14_not_19 = MaskNot maskx1 a=$f14_eq_18 b=0
+node $f14_if_20 = If i64x1 a=$f14_not_19 b=0
+node $f14_lg_21 = LocalGet i64x1 a=5 b=0
+node $f14_lt_22 = CmpLt maskx1 a=$f14_lg_21 b=$f14_klen_4
+node $f14_not_23 = MaskNot maskx1 a=$f14_lt_22 b=0
+node $f14_if_24 = If i64x1 a=$f14_not_23 b=0
+node $f14_c_25 = ConstI64 i64x1 const_i64=0
+node $f14_ret_26 = Return i64x1 a=$f14_c_25 b=0
+node $f14_end_27 = End i64x1 a=0 b=0
+node $f14_add_28 = Add i64x1 a=$f14_koff_3 b=$f14_lg_21
+node $f14_ld8_29 = RegionLoad u8x1 a=3 b=$f14_add_28
+node $f14_ci64_30 = Cast i64x1 a=$f14_ld8_29 b=0
+node $f14_eq_31 = CmpEq maskx1 a=$f14_ci64_30 b=$f14_ci64_16
+node $f14_not_32 = MaskNot maskx1 a=$f14_eq_31 b=0
+node $f14_if_33 = If i64x1 a=$f14_not_32 b=0
+node $f14_c_34 = ConstI64 i64x1 const_i64=0
+node $f14_ret_35 = Return i64x1 a=$f14_c_34 b=0
+node $f14_end_36 = End i64x1 a=0 b=0
+node $f14_c_37 = ConstI64 i64x1 const_i64=1
+node $f14_add_38 = Add i64x1 a=$f14_lg_21 b=$f14_c_37
+node $f14_ls_39 = LocalSet i64x1 a=5 b=$f14_add_38
+node $f14_c_40 = ConstI64 i64x1 const_i64=1
+node $f14_add_41 = Add i64x1 a=$f14_lg_11 b=$f14_c_40
+node $f14_ls_42 = LocalSet i64x1 a=4 b=$f14_add_41
+node $f14_br_43 = Br i64x1 a=1 b=0
+node $f14_end_44 = End i64x1 a=0 b=0
+node $f14_c_45 = ConstI64 i64x1 const_i64=1
+node $f14_add_46 = Add i64x1 a=$f14_lg_11 b=$f14_c_45
+node $f14_lt_47 = CmpLt maskx1 a=$f14_add_46 b=$f14_add_5
+node $f14_not_48 = MaskNot maskx1 a=$f14_lt_47 b=0
+node $f14_if_49 = If i64x1 a=$f14_not_48 b=0
+node $f14_c_50 = ConstI64 i64x1 const_i64=0
+node $f14_ret_51 = Return i64x1 a=$f14_c_50 b=0
+node $f14_end_52 = End i64x1 a=0 b=0
+node $f14_ld8_53 = RegionLoad u8x1 a=0 b=$f14_add_46
+node $f14_ci64_54 = Cast i64x1 a=$f14_ld8_53 b=0
+node $f14_c_55 = ConstI64 i64x1 const_i64=117
+node $f14_eq_56 = CmpEq maskx1 a=$f14_ci64_54 b=$f14_c_55
+node $f14_not_57 = MaskNot maskx1 a=$f14_eq_56 b=0
+node $f14_if_58 = If i64x1 a=$f14_not_57 b=0
+node $f14_ls_59 = LocalSet i64x1 a=6 b=$f14_ci64_54
+node $f14_c_60 = ConstI64 i64x1 const_i64=98
+node $f14_eq_61 = CmpEq maskx1 a=$f14_ci64_54 b=$f14_c_60
+node $f14_if_62 = If i64x1 a=$f14_eq_61 b=0
+node $f14_c_63 = ConstI64 i64x1 const_i64=8
+node $f14_ls_64 = LocalSet i64x1 a=6 b=$f14_c_63
+node $f14_end_65 = End i64x1 a=0 b=0
+node $f14_c_66 = ConstI64 i64x1 const_i64=102
+node $f14_eq_67 = CmpEq maskx1 a=$f14_ci64_54 b=$f14_c_66
+node $f14_if_68 = If i64x1 a=$f14_eq_67 b=0
+node $f14_c_69 = ConstI64 i64x1 const_i64=12
+node $f14_ls_70 = LocalSet i64x1 a=6 b=$f14_c_69
+node $f14_end_71 = End i64x1 a=0 b=0
+node $f14_c_72 = ConstI64 i64x1 const_i64=110
+node $f14_eq_73 = CmpEq maskx1 a=$f14_ci64_54 b=$f14_c_72
+node $f14_if_74 = If i64x1 a=$f14_eq_73 b=0
+node $f14_c_75 = ConstI64 i64x1 const_i64=10
+node $f14_ls_76 = LocalSet i64x1 a=6 b=$f14_c_75
+node $f14_end_77 = End i64x1 a=0 b=0
+node $f14_c_78 = ConstI64 i64x1 const_i64=114
+node $f14_eq_79 = CmpEq maskx1 a=$f14_ci64_54 b=$f14_c_78
+node $f14_if_80 = If i64x1 a=$f14_eq_79 b=0
+node $f14_c_81 = ConstI64 i64x1 const_i64=13
+node $f14_ls_82 = LocalSet i64x1 a=6 b=$f14_c_81
+node $f14_end_83 = End i64x1 a=0 b=0
+node $f14_c_84 = ConstI64 i64x1 const_i64=116
+node $f14_eq_85 = CmpEq maskx1 a=$f14_ci64_54 b=$f14_c_84
+node $f14_if_86 = If i64x1 a=$f14_eq_85 b=0
+node $f14_c_87 = ConstI64 i64x1 const_i64=9
+node $f14_ls_88 = LocalSet i64x1 a=6 b=$f14_c_87
+node $f14_end_89 = End i64x1 a=0 b=0
+node $f14_lg_90 = LocalGet i64x1 a=6 b=0
+node $f14_lg_91 = LocalGet i64x1 a=5 b=0
+node $f14_lt_92 = CmpLt maskx1 a=$f14_lg_91 b=$f14_klen_4
+node $f14_not_93 = MaskNot maskx1 a=$f14_lt_92 b=0
+node $f14_if_94 = If i64x1 a=$f14_not_93 b=0
+node $f14_c_95 = ConstI64 i64x1 const_i64=0
+node $f14_ret_96 = Return i64x1 a=$f14_c_95 b=0
+node $f14_end_97 = End i64x1 a=0 b=0
+node $f14_add_98 = Add i64x1 a=$f14_koff_3 b=$f14_lg_91
+node $f14_ld8_99 = RegionLoad u8x1 a=3 b=$f14_add_98
+node $f14_ci64_100 = Cast i64x1 a=$f14_ld8_99 b=0
+node $f14_eq_101 = CmpEq maskx1 a=$f14_ci64_100 b=$f14_lg_90
+node $f14_not_102 = MaskNot maskx1 a=$f14_eq_101 b=0
+node $f14_if_103 = If i64x1 a=$f14_not_102 b=0
+node $f14_c_104 = ConstI64 i64x1 const_i64=0
+node $f14_ret_105 = Return i64x1 a=$f14_c_104 b=0
+node $f14_end_106 = End i64x1 a=0 b=0
+node $f14_c_107 = ConstI64 i64x1 const_i64=1
+node $f14_add_108 = Add i64x1 a=$f14_lg_91 b=$f14_c_107
+node $f14_ls_109 = LocalSet i64x1 a=5 b=$f14_add_108
+node $f14_c_110 = ConstI64 i64x1 const_i64=2
+node $f14_add_111 = Add i64x1 a=$f14_lg_11 b=$f14_c_110
+node $f14_ls_112 = LocalSet i64x1 a=4 b=$f14_add_111
+node $f14_br_113 = Br i64x1 a=1 b=0
+node $f14_end_114 = End i64x1 a=0 b=0
+node $f14_c_115 = ConstI64 i64x1 const_i64=2
+node $f14_add_116 = Add i64x1 a=$f14_lg_11 b=$f14_c_115
+node $f14_call_117 = Call i64x1 a=1 b=$f14_add_116 c=$f14_add_5
+node $f14_c_118 = ConstI64 i64x1 const_i64=0
+node $f14_lt_119 = CmpLt maskx1 a=$f14_call_117 b=$f14_c_118
+node $f14_if_120 = If i64x1 a=$f14_lt_119 b=0
+node $f14_c_121 = ConstI64 i64x1 const_i64=0
+node $f14_ret_122 = Return i64x1 a=$f14_c_121 b=0
+node $f14_end_123 = End i64x1 a=0 b=0
+node $f14_ls_124 = LocalSet i64x1 a=7 b=$f14_call_117
+node $f14_c_125 = ConstI64 i64x1 const_i64=6
+node $f14_add_126 = Add i64x1 a=$f14_lg_11 b=$f14_c_125
+node $f14_ls_127 = LocalSet i64x1 a=4 b=$f14_add_126
+node $f14_c_128 = ConstI64 i64x1 const_i64=56320
+node $f14_lt_129 = CmpLt maskx1 a=$f14_call_117 b=$f14_c_128
+node $f14_not_130 = MaskNot maskx1 a=$f14_lt_129 b=0
+node $f14_c_131 = ConstI64 i64x1 const_i64=57343
+node $f14_gt_132 = CmpGt maskx1 a=$f14_call_117 b=$f14_c_131
+node $f14_not_133 = MaskNot maskx1 a=$f14_gt_132 b=0
+node $f14_mand_134 = MaskAnd maskx1 a=$f14_not_130 b=$f14_not_133
+node $f14_if_135 = If i64x1 a=$f14_mand_134 b=0
+node $f14_c_136 = ConstI64 i64x1 const_i64=0
+node $f14_ret_137 = Return i64x1 a=$f14_c_136 b=0
+node $f14_end_138 = End i64x1 a=0 b=0
+node $f14_c_139 = ConstI64 i64x1 const_i64=55296
+node $f14_lt_140 = CmpLt maskx1 a=$f14_call_117 b=$f14_c_139
+node $f14_not_141 = MaskNot maskx1 a=$f14_lt_140 b=0
+node $f14_c_142 = ConstI64 i64x1 const_i64=56319
+node $f14_gt_143 = CmpGt maskx1 a=$f14_call_117 b=$f14_c_142
+node $f14_not_144 = MaskNot maskx1 a=$f14_gt_143 b=0
+node $f14_mand_145 = MaskAnd maskx1 a=$f14_not_141 b=$f14_not_144
+node $f14_if_146 = If i64x1 a=$f14_mand_145 b=0
+node $f14_lg_147 = LocalGet i64x1 a=4 b=0
+node $f14_c_148 = ConstI64 i64x1 const_i64=6
+node $f14_add_149 = Add i64x1 a=$f14_lg_147 b=$f14_c_148
+node $f14_gt_150 = CmpGt maskx1 a=$f14_add_149 b=$f14_add_5
+node $f14_if_151 = If i64x1 a=$f14_gt_150 b=0
+node $f14_c_152 = ConstI64 i64x1 const_i64=0
+node $f14_ret_153 = Return i64x1 a=$f14_c_152 b=0
+node $f14_end_154 = End i64x1 a=0 b=0
+node $f14_ld8_155 = RegionLoad u8x1 a=0 b=$f14_lg_147
+node $f14_ci64_156 = Cast i64x1 a=$f14_ld8_155 b=0
+node $f14_c_157 = ConstI64 i64x1 const_i64=92
+node $f14_eq_158 = CmpEq maskx1 a=$f14_ci64_156 b=$f14_c_157
+node $f14_not_159 = MaskNot maskx1 a=$f14_eq_158 b=0
+node $f14_c_160 = ConstI64 i64x1 const_i64=1
+node $f14_add_161 = Add i64x1 a=$f14_lg_147 b=$f14_c_160
+node $f14_ld8_162 = RegionLoad u8x1 a=0 b=$f14_add_161
+node $f14_ci64_163 = Cast i64x1 a=$f14_ld8_162 b=0
+node $f14_c_164 = ConstI64 i64x1 const_i64=117
+node $f14_eq_165 = CmpEq maskx1 a=$f14_ci64_163 b=$f14_c_164
+node $f14_not_166 = MaskNot maskx1 a=$f14_eq_165 b=0
+node $f14_mor_167 = MaskOr maskx1 a=$f14_not_159 b=$f14_not_166
+node $f14_if_168 = If i64x1 a=$f14_mor_167 b=0
+node $f14_c_169 = ConstI64 i64x1 const_i64=0
+node $f14_ret_170 = Return i64x1 a=$f14_c_169 b=0
+node $f14_end_171 = End i64x1 a=0 b=0
+node $f14_c_172 = ConstI64 i64x1 const_i64=2
+node $f14_add_173 = Add i64x1 a=$f14_lg_147 b=$f14_c_172
+node $f14_call_174 = Call i64x1 a=1 b=$f14_add_173 c=$f14_add_5
+node $f14_c_175 = ConstI64 i64x1 const_i64=56320
+node $f14_lt_176 = CmpLt maskx1 a=$f14_call_174 b=$f14_c_175
+node $f14_not_177 = MaskNot maskx1 a=$f14_lt_176 b=0
+node $f14_c_178 = ConstI64 i64x1 const_i64=57343
+node $f14_gt_179 = CmpGt maskx1 a=$f14_call_174 b=$f14_c_178
+node $f14_not_180 = MaskNot maskx1 a=$f14_gt_179 b=0
+node $f14_mand_181 = MaskAnd maskx1 a=$f14_not_177 b=$f14_not_180
+node $f14_not_182 = MaskNot maskx1 a=$f14_mand_181 b=0
+node $f14_if_183 = If i64x1 a=$f14_not_182 b=0
+node $f14_c_184 = ConstI64 i64x1 const_i64=0
+node $f14_ret_185 = Return i64x1 a=$f14_c_184 b=0
+node $f14_end_186 = End i64x1 a=0 b=0
+node $f14_c_187 = ConstI64 i64x1 const_i64=55296
+node $f14_sub_188 = Sub i64x1 a=$f14_call_117 b=$f14_c_187
+node $f14_c_189 = ConstI64 i64x1 const_i64=10
+node $f14_shl_190 = Shl i64x1 a=$f14_sub_188 b=$f14_c_189
+node $f14_c_191 = ConstI64 i64x1 const_i64=56320
+node $f14_sub_192 = Sub i64x1 a=$f14_call_174 b=$f14_c_191
+node $f14_c_193 = ConstI64 i64x1 const_i64=65536
+node $f14_add_194 = Add i64x1 a=$f14_shl_190 b=$f14_sub_192
+node $f14_add_195 = Add i64x1 a=$f14_c_193 b=$f14_add_194
+node $f14_ls_196 = LocalSet i64x1 a=7 b=$f14_add_195
+node $f14_c_197 = ConstI64 i64x1 const_i64=6
+node $f14_add_198 = Add i64x1 a=$f14_lg_147 b=$f14_c_197
+node $f14_ls_199 = LocalSet i64x1 a=4 b=$f14_add_198
+node $f14_end_200 = End i64x1 a=0 b=0
+node $f14_lg_201 = LocalGet i64x1 a=7 b=0
+node $f14_c_202 = ConstI64 i64x1 const_i64=127
+node $f14_gt_203 = CmpGt maskx1 a=$f14_lg_201 b=$f14_c_202
+node $f14_not_204 = MaskNot maskx1 a=$f14_gt_203 b=0
+node $f14_if_205 = If i64x1 a=$f14_not_204 b=0
+node $f14_lg_206 = LocalGet i64x1 a=5 b=0
+node $f14_lt_207 = CmpLt maskx1 a=$f14_lg_206 b=$f14_klen_4
+node $f14_not_208 = MaskNot maskx1 a=$f14_lt_207 b=0
+node $f14_if_209 = If i64x1 a=$f14_not_208 b=0
+node $f14_c_210 = ConstI64 i64x1 const_i64=0
+node $f14_ret_211 = Return i64x1 a=$f14_c_210 b=0
+node $f14_end_212 = End i64x1 a=0 b=0
+node $f14_add_213 = Add i64x1 a=$f14_koff_3 b=$f14_lg_206
+node $f14_ld8_214 = RegionLoad u8x1 a=3 b=$f14_add_213
+node $f14_ci64_215 = Cast i64x1 a=$f14_ld8_214 b=0
+node $f14_eq_216 = CmpEq maskx1 a=$f14_ci64_215 b=$f14_lg_201
+node $f14_not_217 = MaskNot maskx1 a=$f14_eq_216 b=0
+node $f14_if_218 = If i64x1 a=$f14_not_217 b=0
+node $f14_c_219 = ConstI64 i64x1 const_i64=0
+node $f14_ret_220 = Return i64x1 a=$f14_c_219 b=0
+node $f14_end_221 = End i64x1 a=0 b=0
+node $f14_c_222 = ConstI64 i64x1 const_i64=1
+node $f14_add_223 = Add i64x1 a=$f14_lg_206 b=$f14_c_222
+node $f14_ls_224 = LocalSet i64x1 a=5 b=$f14_add_223
+node $f14_el_225 = Else i64x1 a=0 b=0
+node $f14_c_226 = ConstI64 i64x1 const_i64=2047
+node $f14_gt_227 = CmpGt maskx1 a=$f14_lg_201 b=$f14_c_226
+node $f14_not_228 = MaskNot maskx1 a=$f14_gt_227 b=0
+node $f14_if_229 = If i64x1 a=$f14_not_228 b=0
+node $f14_c_230 = ConstI64 i64x1 const_i64=192
+node $f14_c_231 = ConstI64 i64x1 const_i64=6
+node $f14_shru_232 = ShrU i64x1 a=$f14_lg_201 b=$f14_c_231
+node $f14_or_233 = BitOr i64x1 a=$f14_c_230 b=$f14_shru_232
+node $f14_lg_234 = LocalGet i64x1 a=5 b=0
+node $f14_lt_235 = CmpLt maskx1 a=$f14_lg_234 b=$f14_klen_4
+node $f14_not_236 = MaskNot maskx1 a=$f14_lt_235 b=0
+node $f14_if_237 = If i64x1 a=$f14_not_236 b=0
+node $f14_c_238 = ConstI64 i64x1 const_i64=0
+node $f14_ret_239 = Return i64x1 a=$f14_c_238 b=0
+node $f14_end_240 = End i64x1 a=0 b=0
+node $f14_add_241 = Add i64x1 a=$f14_koff_3 b=$f14_lg_234
+node $f14_ld8_242 = RegionLoad u8x1 a=3 b=$f14_add_241
+node $f14_ci64_243 = Cast i64x1 a=$f14_ld8_242 b=0
+node $f14_eq_244 = CmpEq maskx1 a=$f14_ci64_243 b=$f14_or_233
+node $f14_not_245 = MaskNot maskx1 a=$f14_eq_244 b=0
+node $f14_if_246 = If i64x1 a=$f14_not_245 b=0
+node $f14_c_247 = ConstI64 i64x1 const_i64=0
+node $f14_ret_248 = Return i64x1 a=$f14_c_247 b=0
+node $f14_end_249 = End i64x1 a=0 b=0
+node $f14_c_250 = ConstI64 i64x1 const_i64=1
+node $f14_add_251 = Add i64x1 a=$f14_lg_234 b=$f14_c_250
+node $f14_ls_252 = LocalSet i64x1 a=5 b=$f14_add_251
+node $f14_c_253 = ConstI64 i64x1 const_i64=128
+node $f14_c_254 = ConstI64 i64x1 const_i64=63
+node $f14_and_255 = BitAnd i64x1 a=$f14_lg_201 b=$f14_c_254
+node $f14_or_256 = BitOr i64x1 a=$f14_c_253 b=$f14_and_255
+node $f14_lg_257 = LocalGet i64x1 a=5 b=0
+node $f14_lt_258 = CmpLt maskx1 a=$f14_lg_257 b=$f14_klen_4
+node $f14_not_259 = MaskNot maskx1 a=$f14_lt_258 b=0
+node $f14_if_260 = If i64x1 a=$f14_not_259 b=0
+node $f14_c_261 = ConstI64 i64x1 const_i64=0
+node $f14_ret_262 = Return i64x1 a=$f14_c_261 b=0
+node $f14_end_263 = End i64x1 a=0 b=0
+node $f14_add_264 = Add i64x1 a=$f14_koff_3 b=$f14_lg_257
+node $f14_ld8_265 = RegionLoad u8x1 a=3 b=$f14_add_264
+node $f14_ci64_266 = Cast i64x1 a=$f14_ld8_265 b=0
+node $f14_eq_267 = CmpEq maskx1 a=$f14_ci64_266 b=$f14_or_256
+node $f14_not_268 = MaskNot maskx1 a=$f14_eq_267 b=0
+node $f14_if_269 = If i64x1 a=$f14_not_268 b=0
+node $f14_c_270 = ConstI64 i64x1 const_i64=0
+node $f14_ret_271 = Return i64x1 a=$f14_c_270 b=0
+node $f14_end_272 = End i64x1 a=0 b=0
+node $f14_c_273 = ConstI64 i64x1 const_i64=1
+node $f14_add_274 = Add i64x1 a=$f14_lg_257 b=$f14_c_273
+node $f14_ls_275 = LocalSet i64x1 a=5 b=$f14_add_274
+node $f14_el_276 = Else i64x1 a=0 b=0
+node $f14_c_277 = ConstI64 i64x1 const_i64=65535
+node $f14_gt_278 = CmpGt maskx1 a=$f14_lg_201 b=$f14_c_277
+node $f14_not_279 = MaskNot maskx1 a=$f14_gt_278 b=0
+node $f14_if_280 = If i64x1 a=$f14_not_279 b=0
+node $f14_c_281 = ConstI64 i64x1 const_i64=224
+node $f14_c_282 = ConstI64 i64x1 const_i64=12
+node $f14_shru_283 = ShrU i64x1 a=$f14_lg_201 b=$f14_c_282
+node $f14_or_284 = BitOr i64x1 a=$f14_c_281 b=$f14_shru_283
+node $f14_lg_285 = LocalGet i64x1 a=5 b=0
+node $f14_lt_286 = CmpLt maskx1 a=$f14_lg_285 b=$f14_klen_4
+node $f14_not_287 = MaskNot maskx1 a=$f14_lt_286 b=0
+node $f14_if_288 = If i64x1 a=$f14_not_287 b=0
+node $f14_c_289 = ConstI64 i64x1 const_i64=0
+node $f14_ret_290 = Return i64x1 a=$f14_c_289 b=0
+node $f14_end_291 = End i64x1 a=0 b=0
+node $f14_add_292 = Add i64x1 a=$f14_koff_3 b=$f14_lg_285
+node $f14_ld8_293 = RegionLoad u8x1 a=3 b=$f14_add_292
+node $f14_ci64_294 = Cast i64x1 a=$f14_ld8_293 b=0
+node $f14_eq_295 = CmpEq maskx1 a=$f14_ci64_294 b=$f14_or_284
+node $f14_not_296 = MaskNot maskx1 a=$f14_eq_295 b=0
+node $f14_if_297 = If i64x1 a=$f14_not_296 b=0
+node $f14_c_298 = ConstI64 i64x1 const_i64=0
+node $f14_ret_299 = Return i64x1 a=$f14_c_298 b=0
+node $f14_end_300 = End i64x1 a=0 b=0
+node $f14_c_301 = ConstI64 i64x1 const_i64=1
+node $f14_add_302 = Add i64x1 a=$f14_lg_285 b=$f14_c_301
+node $f14_ls_303 = LocalSet i64x1 a=5 b=$f14_add_302
+node $f14_c_304 = ConstI64 i64x1 const_i64=128
+node $f14_c_305 = ConstI64 i64x1 const_i64=6
+node $f14_shru_306 = ShrU i64x1 a=$f14_lg_201 b=$f14_c_305
+node $f14_c_307 = ConstI64 i64x1 const_i64=63
+node $f14_and_308 = BitAnd i64x1 a=$f14_shru_306 b=$f14_c_307
+node $f14_or_309 = BitOr i64x1 a=$f14_c_304 b=$f14_and_308
+node $f14_lg_310 = LocalGet i64x1 a=5 b=0
+node $f14_lt_311 = CmpLt maskx1 a=$f14_lg_310 b=$f14_klen_4
+node $f14_not_312 = MaskNot maskx1 a=$f14_lt_311 b=0
+node $f14_if_313 = If i64x1 a=$f14_not_312 b=0
+node $f14_c_314 = ConstI64 i64x1 const_i64=0
+node $f14_ret_315 = Return i64x1 a=$f14_c_314 b=0
+node $f14_end_316 = End i64x1 a=0 b=0
+node $f14_add_317 = Add i64x1 a=$f14_koff_3 b=$f14_lg_310
+node $f14_ld8_318 = RegionLoad u8x1 a=3 b=$f14_add_317
+node $f14_ci64_319 = Cast i64x1 a=$f14_ld8_318 b=0
+node $f14_eq_320 = CmpEq maskx1 a=$f14_ci64_319 b=$f14_or_309
+node $f14_not_321 = MaskNot maskx1 a=$f14_eq_320 b=0
+node $f14_if_322 = If i64x1 a=$f14_not_321 b=0
+node $f14_c_323 = ConstI64 i64x1 const_i64=0
+node $f14_ret_324 = Return i64x1 a=$f14_c_323 b=0
+node $f14_end_325 = End i64x1 a=0 b=0
+node $f14_c_326 = ConstI64 i64x1 const_i64=1
+node $f14_add_327 = Add i64x1 a=$f14_lg_310 b=$f14_c_326
+node $f14_ls_328 = LocalSet i64x1 a=5 b=$f14_add_327
+node $f14_c_329 = ConstI64 i64x1 const_i64=128
+node $f14_c_330 = ConstI64 i64x1 const_i64=63
+node $f14_and_331 = BitAnd i64x1 a=$f14_lg_201 b=$f14_c_330
+node $f14_or_332 = BitOr i64x1 a=$f14_c_329 b=$f14_and_331
+node $f14_lg_333 = LocalGet i64x1 a=5 b=0
+node $f14_lt_334 = CmpLt maskx1 a=$f14_lg_333 b=$f14_klen_4
+node $f14_not_335 = MaskNot maskx1 a=$f14_lt_334 b=0
+node $f14_if_336 = If i64x1 a=$f14_not_335 b=0
+node $f14_c_337 = ConstI64 i64x1 const_i64=0
+node $f14_ret_338 = Return i64x1 a=$f14_c_337 b=0
+node $f14_end_339 = End i64x1 a=0 b=0
+node $f14_add_340 = Add i64x1 a=$f14_koff_3 b=$f14_lg_333
+node $f14_ld8_341 = RegionLoad u8x1 a=3 b=$f14_add_340
+node $f14_ci64_342 = Cast i64x1 a=$f14_ld8_341 b=0
+node $f14_eq_343 = CmpEq maskx1 a=$f14_ci64_342 b=$f14_or_332
+node $f14_not_344 = MaskNot maskx1 a=$f14_eq_343 b=0
+node $f14_if_345 = If i64x1 a=$f14_not_344 b=0
+node $f14_c_346 = ConstI64 i64x1 const_i64=0
+node $f14_ret_347 = Return i64x1 a=$f14_c_346 b=0
+node $f14_end_348 = End i64x1 a=0 b=0
+node $f14_c_349 = ConstI64 i64x1 const_i64=1
+node $f14_add_350 = Add i64x1 a=$f14_lg_333 b=$f14_c_349
+node $f14_ls_351 = LocalSet i64x1 a=5 b=$f14_add_350
+node $f14_el_352 = Else i64x1 a=0 b=0
+node $f14_c_353 = ConstI64 i64x1 const_i64=240
+node $f14_c_354 = ConstI64 i64x1 const_i64=18
+node $f14_shru_355 = ShrU i64x1 a=$f14_lg_201 b=$f14_c_354
+node $f14_or_356 = BitOr i64x1 a=$f14_c_353 b=$f14_shru_355
+node $f14_lg_357 = LocalGet i64x1 a=5 b=0
+node $f14_lt_358 = CmpLt maskx1 a=$f14_lg_357 b=$f14_klen_4
+node $f14_not_359 = MaskNot maskx1 a=$f14_lt_358 b=0
+node $f14_if_360 = If i64x1 a=$f14_not_359 b=0
+node $f14_c_361 = ConstI64 i64x1 const_i64=0
+node $f14_ret_362 = Return i64x1 a=$f14_c_361 b=0
+node $f14_end_363 = End i64x1 a=0 b=0
+node $f14_add_364 = Add i64x1 a=$f14_koff_3 b=$f14_lg_357
+node $f14_ld8_365 = RegionLoad u8x1 a=3 b=$f14_add_364
+node $f14_ci64_366 = Cast i64x1 a=$f14_ld8_365 b=0
+node $f14_eq_367 = CmpEq maskx1 a=$f14_ci64_366 b=$f14_or_356
+node $f14_not_368 = MaskNot maskx1 a=$f14_eq_367 b=0
+node $f14_if_369 = If i64x1 a=$f14_not_368 b=0
+node $f14_c_370 = ConstI64 i64x1 const_i64=0
+node $f14_ret_371 = Return i64x1 a=$f14_c_370 b=0
+node $f14_end_372 = End i64x1 a=0 b=0
+node $f14_c_373 = ConstI64 i64x1 const_i64=1
+node $f14_add_374 = Add i64x1 a=$f14_lg_357 b=$f14_c_373
+node $f14_ls_375 = LocalSet i64x1 a=5 b=$f14_add_374
+node $f14_c_376 = ConstI64 i64x1 const_i64=128
+node $f14_c_377 = ConstI64 i64x1 const_i64=12
+node $f14_shru_378 = ShrU i64x1 a=$f14_lg_201 b=$f14_c_377
+node $f14_c_379 = ConstI64 i64x1 const_i64=63
+node $f14_and_380 = BitAnd i64x1 a=$f14_shru_378 b=$f14_c_379
+node $f14_or_381 = BitOr i64x1 a=$f14_c_376 b=$f14_and_380
+node $f14_lg_382 = LocalGet i64x1 a=5 b=0
+node $f14_lt_383 = CmpLt maskx1 a=$f14_lg_382 b=$f14_klen_4
+node $f14_not_384 = MaskNot maskx1 a=$f14_lt_383 b=0
+node $f14_if_385 = If i64x1 a=$f14_not_384 b=0
+node $f14_c_386 = ConstI64 i64x1 const_i64=0
+node $f14_ret_387 = Return i64x1 a=$f14_c_386 b=0
+node $f14_end_388 = End i64x1 a=0 b=0
+node $f14_add_389 = Add i64x1 a=$f14_koff_3 b=$f14_lg_382
+node $f14_ld8_390 = RegionLoad u8x1 a=3 b=$f14_add_389
+node $f14_ci64_391 = Cast i64x1 a=$f14_ld8_390 b=0
+node $f14_eq_392 = CmpEq maskx1 a=$f14_ci64_391 b=$f14_or_381
+node $f14_not_393 = MaskNot maskx1 a=$f14_eq_392 b=0
+node $f14_if_394 = If i64x1 a=$f14_not_393 b=0
+node $f14_c_395 = ConstI64 i64x1 const_i64=0
+node $f14_ret_396 = Return i64x1 a=$f14_c_395 b=0
+node $f14_end_397 = End i64x1 a=0 b=0
+node $f14_c_398 = ConstI64 i64x1 const_i64=1
+node $f14_add_399 = Add i64x1 a=$f14_lg_382 b=$f14_c_398
+node $f14_ls_400 = LocalSet i64x1 a=5 b=$f14_add_399
+node $f14_c_401 = ConstI64 i64x1 const_i64=128
+node $f14_c_402 = ConstI64 i64x1 const_i64=6
+node $f14_shru_403 = ShrU i64x1 a=$f14_lg_201 b=$f14_c_402
+node $f14_c_404 = ConstI64 i64x1 const_i64=63
+node $f14_and_405 = BitAnd i64x1 a=$f14_shru_403 b=$f14_c_404
+node $f14_or_406 = BitOr i64x1 a=$f14_c_401 b=$f14_and_405
+node $f14_lg_407 = LocalGet i64x1 a=5 b=0
+node $f14_lt_408 = CmpLt maskx1 a=$f14_lg_407 b=$f14_klen_4
+node $f14_not_409 = MaskNot maskx1 a=$f14_lt_408 b=0
+node $f14_if_410 = If i64x1 a=$f14_not_409 b=0
+node $f14_c_411 = ConstI64 i64x1 const_i64=0
+node $f14_ret_412 = Return i64x1 a=$f14_c_411 b=0
+node $f14_end_413 = End i64x1 a=0 b=0
+node $f14_add_414 = Add i64x1 a=$f14_koff_3 b=$f14_lg_407
+node $f14_ld8_415 = RegionLoad u8x1 a=3 b=$f14_add_414
+node $f14_ci64_416 = Cast i64x1 a=$f14_ld8_415 b=0
+node $f14_eq_417 = CmpEq maskx1 a=$f14_ci64_416 b=$f14_or_406
+node $f14_not_418 = MaskNot maskx1 a=$f14_eq_417 b=0
+node $f14_if_419 = If i64x1 a=$f14_not_418 b=0
+node $f14_c_420 = ConstI64 i64x1 const_i64=0
+node $f14_ret_421 = Return i64x1 a=$f14_c_420 b=0
+node $f14_end_422 = End i64x1 a=0 b=0
+node $f14_c_423 = ConstI64 i64x1 const_i64=1
+node $f14_add_424 = Add i64x1 a=$f14_lg_407 b=$f14_c_423
+node $f14_ls_425 = LocalSet i64x1 a=5 b=$f14_add_424
+node $f14_c_426 = ConstI64 i64x1 const_i64=128
+node $f14_c_427 = ConstI64 i64x1 const_i64=63
+node $f14_and_428 = BitAnd i64x1 a=$f14_lg_201 b=$f14_c_427
+node $f14_or_429 = BitOr i64x1 a=$f14_c_426 b=$f14_and_428
+node $f14_lg_430 = LocalGet i64x1 a=5 b=0
+node $f14_lt_431 = CmpLt maskx1 a=$f14_lg_430 b=$f14_klen_4
+node $f14_not_432 = MaskNot maskx1 a=$f14_lt_431 b=0
+node $f14_if_433 = If i64x1 a=$f14_not_432 b=0
+node $f14_c_434 = ConstI64 i64x1 const_i64=0
+node $f14_ret_435 = Return i64x1 a=$f14_c_434 b=0
+node $f14_end_436 = End i64x1 a=0 b=0
+node $f14_add_437 = Add i64x1 a=$f14_koff_3 b=$f14_lg_430
+node $f14_ld8_438 = RegionLoad u8x1 a=3 b=$f14_add_437
+node $f14_ci64_439 = Cast i64x1 a=$f14_ld8_438 b=0
+node $f14_eq_440 = CmpEq maskx1 a=$f14_ci64_439 b=$f14_or_429
+node $f14_not_441 = MaskNot maskx1 a=$f14_eq_440 b=0
+node $f14_if_442 = If i64x1 a=$f14_not_441 b=0
+node $f14_c_443 = ConstI64 i64x1 const_i64=0
+node $f14_ret_444 = Return i64x1 a=$f14_c_443 b=0
+node $f14_end_445 = End i64x1 a=0 b=0
+node $f14_c_446 = ConstI64 i64x1 const_i64=1
+node $f14_add_447 = Add i64x1 a=$f14_lg_430 b=$f14_c_446
+node $f14_ls_448 = LocalSet i64x1 a=5 b=$f14_add_447
+node $f14_end_449 = End i64x1 a=0 b=0
+node $f14_end_450 = End i64x1 a=0 b=0
+node $f14_end_451 = End i64x1 a=0 b=0
+node $f14_br_452 = Br i64x1 a=0 b=0
+node $f14_end_453 = End i64x1 a=0 b=0
+node $f14_end_454 = End i64x1 a=0 b=0
+node $f14_lg_455 = LocalGet i64x1 a=5 b=0
+node $f14_eq_456 = CmpEq maskx1 a=$f14_lg_455 b=$f14_klen_4
+node $f14_if_457 = If i64x1 a=$f14_eq_456 b=0
+node $f14_c_458 = ConstI64 i64x1 const_i64=1
+node $f14_ret_459 = Return i64x1 a=$f14_c_458 b=0
+node $f14_end_460 = End i64x1 a=0 b=0
+node $f14_c_461 = ConstI64 i64x1 const_i64=0
+node $f14_fnend_462 = End i64x1 a=$f14_c_461 b=1
+
+# func 15: json::obj_find_key(obj_idx, key_off, key_len) -> val_idx or -1
+node $fn_15 = Func i64x1 a=15 b=0
+node $f15_oidx_1 = LocalGet i64x1 a=0 b=0
+node $f15_koff_2 = LocalGet i64x1 a=1 b=0
+node $f15_klen_3 = LocalGet i64x1 a=2 b=0
+node $f15_call_4 = Call i64x1 a=8 b=$f15_oidx_1 c=none
+node $f15_c_5 = ConstI64 i64x1 const_i64=KIND_OBJECT
+node $f15_eq_6 = CmpEq maskx1 a=$f15_call_4 b=$f15_c_5
+node $f15_not_7 = MaskNot maskx1 a=$f15_eq_6 b=0
+node $f15_if_8 = If i64x1 a=$f15_not_7 b=0
+node $f15_c_9 = ConstI64 i64x1 const_i64=-1
+node $f15_ret_10 = Return i64x1 a=$f15_c_9 b=0
+node $f15_end_11 = End i64x1 a=0 b=0
+node $f15_c_12 = ConstI64 i64x1 const_i64=0
+node $f15_lt_13 = CmpLt maskx1 a=$f15_koff_2 b=$f15_c_12
+node $f15_c_14 = ConstI64 i64x1 const_i64=0
+node $f15_lt_15 = CmpLt maskx1 a=$f15_klen_3 b=$f15_c_14
+node $f15_rlen_17 = RegionLen i64x1 a=3 b=0
+node $f15_gt_koff = CmpGt maskx1 a=$f15_koff_2 b=$f15_rlen_17
+node $f15_rem_16 = Sub i64x1 a=$f15_rlen_17 b=$f15_koff_2
+node $f15_gt_18 = CmpGt maskx1 a=$f15_klen_3 b=$f15_rem_16
+node $f15_mor_ovf = MaskOr maskx1 a=$f15_gt_koff b=$f15_gt_18
+node $f15_mor_19 = MaskOr maskx1 a=$f15_lt_15 b=$f15_mor_ovf
+node $f15_mor_20 = MaskOr maskx1 a=$f15_lt_13 b=$f15_mor_19
+node $f15_if_21 = If i64x1 a=$f15_mor_20 b=0
+node $f15_c_22 = ConstI64 i64x1 const_i64=-1
+node $f15_ret_23 = Return i64x1 a=$f15_c_22 b=0
+node $f15_end_24 = End i64x1 a=0 b=0
+node $f15_call_25 = Call i64x1 a=12 b=$f15_oidx_1 c=none
+node $f15_c_26 = ConstI64 i64x1 const_i64=1
+node $f15_add_27 = Add i64x1 a=$f15_oidx_1 b=$f15_c_26
+node $f15_ls_28 = LocalSet i64x1 a=3 b=$f15_add_27
+node $f15_blk_29 = Block i64x1 a=0 b=0
+node $f15_lp_30 = Loop i64x1 proof=2 a=0 b=0
+node $f15_lg_31 = LocalGet i64x1 a=3 b=0
+node $f15_lt_32 = CmpLt maskx1 a=$f15_lg_31 b=$f15_call_25
+node $f15_not_33 = MaskNot maskx1 a=$f15_lt_32 b=0
+node $f15_brif_34 = BrIf i64x1 a=$f15_not_33 b=1
+node $f15_c_35 = ConstI64 i64x1 const_i64=1
+node $f15_add_36 = Add i64x1 a=$f15_lg_31 b=$f15_c_35
+node $f15_lt_37 = CmpLt maskx1 a=$f15_add_36 b=$f15_call_25
+node $f15_not_38 = MaskNot maskx1 a=$f15_lt_37 b=0
+node $f15_brif_39 = BrIf i64x1 a=$f15_not_38 b=1
+node $f15_call_40 = Call i64x1 a=9 b=$f15_lg_31 c=none
+node $f15_call_41 = Call i64x1 a=10 b=$f15_lg_31 c=none
+node $f15_carg_42 = CallArg i64x1 a=$f15_koff_2 b=$f15_klen_3
+node $f15_call_43 = Call i64x1 a=14 b=$f15_call_40 c=$f15_call_41
+node $f15_c_44 = ConstI64 i64x1 const_i64=1
+node $f15_eq_45 = CmpEq maskx1 a=$f15_call_43 b=$f15_c_44
+node $f15_if_46 = If i64x1 a=$f15_eq_45 b=0
+node $f15_ret_47 = Return i64x1 a=$f15_add_36 b=0
+node $f15_end_48 = End i64x1 a=0 b=0
+node $f15_call_49 = Call i64x1 a=12 b=$f15_add_36 c=none
+node $f15_gt_50 = CmpGt maskx1 a=$f15_call_49 b=$f15_lg_31
+node $f15_not_51 = MaskNot maskx1 a=$f15_gt_50 b=0
+node $f15_if_52 = If i64x1 a=$f15_not_51 b=0
+node $f15_c_53 = ConstI64 i64x1 const_i64=-1
+node $f15_ret_54 = Return i64x1 a=$f15_c_53 b=0
+node $f15_end_55 = End i64x1 a=0 b=0
+node $f15_ls_56 = LocalSet i64x1 a=3 b=$f15_call_49
+node $f15_br_57 = Br i64x1 a=0 b=0
+node $f15_end_58 = End i64x1 a=0 b=0
+node $f15_end_59 = End i64x1 a=0 b=0
+node $f15_c_60 = ConstI64 i64x1 const_i64=-1
+node $f15_fnend_61 = End i64x1 a=$f15_c_60 b=1
+
+# func 16: json::arr_get(arr_idx, nth) -> elem_idx or -1
+node $fn_16 = Func i64x1 a=16 b=0
+node $f16_aidx_1 = LocalGet i64x1 a=0 b=0
+node $f16_nth_2 = LocalGet i64x1 a=1 b=0
+node $f16_call_3 = Call i64x1 a=8 b=$f16_aidx_1 c=none
+node $f16_c_4 = ConstI64 i64x1 const_i64=KIND_ARRAY
+node $f16_eq_5 = CmpEq maskx1 a=$f16_call_3 b=$f16_c_4
+node $f16_not_6 = MaskNot maskx1 a=$f16_eq_5 b=0
+node $f16_if_7 = If i64x1 a=$f16_not_6 b=0
+node $f16_c_8 = ConstI64 i64x1 const_i64=-1
+node $f16_ret_9 = Return i64x1 a=$f16_c_8 b=0
+node $f16_end_10 = End i64x1 a=0 b=0
+node $f16_call_11 = Call i64x1 a=11 b=$f16_aidx_1 c=none
+node $f16_c_12 = ConstI64 i64x1 const_i64=0
+node $f16_lt_13 = CmpLt maskx1 a=$f16_nth_2 b=$f16_c_12
+node $f16_lt_14 = CmpLt maskx1 a=$f16_nth_2 b=$f16_call_11
+node $f16_not_15 = MaskNot maskx1 a=$f16_lt_14 b=0
+node $f16_mor_16 = MaskOr maskx1 a=$f16_lt_13 b=$f16_not_15
+node $f16_if_17 = If i64x1 a=$f16_mor_16 b=0
+node $f16_c_18 = ConstI64 i64x1 const_i64=-1
+node $f16_ret_19 = Return i64x1 a=$f16_c_18 b=0
+node $f16_end_20 = End i64x1 a=0 b=0
+node $f16_c_21 = ConstI64 i64x1 const_i64=1
+node $f16_add_22 = Add i64x1 a=$f16_aidx_1 b=$f16_c_21
+node $f16_ls_23 = LocalSet i64x1 a=2 b=$f16_add_22
+node $f16_c_24 = ConstI64 i64x1 const_i64=0
+node $f16_ls_25 = LocalSet i64x1 a=3 b=$f16_c_24
+node $f16_blk_26 = Block i64x1 a=0 b=0
+node $f16_lp_27 = Loop i64x1 proof=2 a=0 b=0
+node $f16_lg_28 = LocalGet i64x1 a=3 b=0
+node $f16_lt_29 = CmpLt maskx1 a=$f16_lg_28 b=$f16_nth_2
+node $f16_not_30 = MaskNot maskx1 a=$f16_lt_29 b=0
+node $f16_brif_31 = BrIf i64x1 a=$f16_not_30 b=1
+node $f16_lg_32 = LocalGet i64x1 a=2 b=0
+node $f16_call_33 = Call i64x1 a=12 b=$f16_lg_32 c=none
+node $f16_c_34 = ConstI64 i64x1 const_i64=0
+node $f16_lt_35 = CmpLt maskx1 a=$f16_call_33 b=$f16_c_34
+node $f16_if_36 = If i64x1 a=$f16_lt_35 b=0
+node $f16_c_37 = ConstI64 i64x1 const_i64=-1
+node $f16_ret_38 = Return i64x1 a=$f16_c_37 b=0
+node $f16_end_39 = End i64x1 a=0 b=0
+node $f16_ls_40 = LocalSet i64x1 a=2 b=$f16_call_33
+node $f16_c_41 = ConstI64 i64x1 const_i64=1
+node $f16_add_42 = Add i64x1 a=$f16_lg_28 b=$f16_c_41
+node $f16_ls_43 = LocalSet i64x1 a=3 b=$f16_add_42
+node $f16_br_44 = Br i64x1 a=0 b=0
+node $f16_end_45 = End i64x1 a=0 b=0
+node $f16_end_46 = End i64x1 a=0 b=0
+node $f16_lg_47 = LocalGet i64x1 a=2 b=0
+node $f16_fnend_48 = End i64x1 a=$f16_lg_47 b=1
+
+# func 17: json::read_i64(idx) -> checked signed i64 (full i64::MIN..=i64::MAX), status in last_status()
+node $fn_17 = Func i64x1 a=17 b=0
+node $f17_idx_1 = LocalGet i64x1 a=0 b=0
+node $f17_rlen_2 = RegionLen i64x1 a=1 b=0
+node $f17_c_3 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f17_lt_4 = CmpLt maskx1 a=$f17_rlen_2 b=$f17_c_3
+node $f17_if_5 = If i64x1 a=$f17_lt_4 b=0
+node $f17_c_6 = ConstI64 i64x1 const_i64=0
+node $f17_ret_7 = Return i64x1 a=$f17_c_6 b=0
+node $f17_end_8 = End i64x1 a=0 b=0
+node $f17_c_9 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f17_c_10 = ConstI64 i64x1 const_i64=-1
+node $f17_st64_11 = RegionStore i64x1 a=1 b=$f17_c_9 c=$f17_c_10
+node $f17_call_12 = Call i64x1 a=8 b=$f17_idx_1 c=none
+node $f17_c_13 = ConstI64 i64x1 const_i64=KIND_NUMBER
+node $f17_eq_14 = CmpEq maskx1 a=$f17_call_12 b=$f17_c_13
+node $f17_not_15 = MaskNot maskx1 a=$f17_eq_14 b=0
+node $f17_if_16 = If i64x1 a=$f17_not_15 b=0
+node $f17_c_17 = ConstI64 i64x1 const_i64=0
+node $f17_ret_18 = Return i64x1 a=$f17_c_17 b=0
+node $f17_end_19 = End i64x1 a=0 b=0
+node $f17_call_20 = Call i64x1 a=9 b=$f17_idx_1 c=none
+node $f17_call_21 = Call i64x1 a=10 b=$f17_idx_1 c=none
+node $f17_c_22 = ConstI64 i64x1 const_i64=0
+node $f17_gt_23 = CmpGt maskx1 a=$f17_call_21 b=$f17_c_22
+node $f17_not_24 = MaskNot maskx1 a=$f17_gt_23 b=0
+node $f17_c_25 = ConstI64 i64x1 const_i64=24
+node $f17_gt_26 = CmpGt maskx1 a=$f17_call_21 b=$f17_c_25
+node $f17_mor_27 = MaskOr maskx1 a=$f17_not_24 b=$f17_gt_26
+node $f17_if_28 = If i64x1 a=$f17_mor_27 b=0
+node $f17_c_29 = ConstI64 i64x1 const_i64=0
+node $f17_ret_30 = Return i64x1 a=$f17_c_29 b=0
+node $f17_end_31 = End i64x1 a=0 b=0
+node $f17_ls_32 = LocalSet i64x1 a=1 b=$f17_call_20
+node $f17_add_33 = Add i64x1 a=$f17_call_20 b=$f17_call_21
+node $f17_ls_34 = LocalSet i64x1 a=2 b=$f17_add_33
+node $f17_c_35 = ConstI64 i64x1 const_i64=0
+node $f17_ls_36 = LocalSet i64x1 a=3 b=$f17_c_35
+node $f17_ld8_37 = RegionLoad u8x1 a=0 b=$f17_call_20
+node $f17_ci64_38 = Cast i64x1 a=$f17_ld8_37 b=0
+node $f17_c_39 = ConstI64 i64x1 const_i64=45
+node $f17_eq_40 = CmpEq maskx1 a=$f17_ci64_38 b=$f17_c_39
+node $f17_if_41 = If i64x1 a=$f17_eq_40 b=0
+node $f17_c_42 = ConstI64 i64x1 const_i64=1
+node $f17_ls_43 = LocalSet i64x1 a=3 b=$f17_c_42
+node $f17_c_44 = ConstI64 i64x1 const_i64=1
+node $f17_add_45 = Add i64x1 a=$f17_call_20 b=$f17_c_44
+node $f17_ls_46 = LocalSet i64x1 a=1 b=$f17_add_45
+node $f17_end_47 = End i64x1 a=0 b=0
+node $f17_lg_48 = LocalGet i64x1 a=1 b=0
+node $f17_lg_49 = LocalGet i64x1 a=2 b=0
+node $f17_lt_50 = CmpLt maskx1 a=$f17_lg_48 b=$f17_lg_49
+node $f17_not_51 = MaskNot maskx1 a=$f17_lt_50 b=0
+node $f17_if_52 = If i64x1 a=$f17_not_51 b=0
+node $f17_c_53 = ConstI64 i64x1 const_i64=0
+node $f17_ret_54 = Return i64x1 a=$f17_c_53 b=0
+node $f17_end_55 = End i64x1 a=0 b=0
+node $f17_c_56 = ConstI64 i64x1 const_i64=0
+node $f17_ls_57 = LocalSet i64x1 a=4 b=$f17_c_56
+node $f17_blk_58 = Block i64x1 a=0 b=0
+node $f17_lp_59 = Loop i64x1 proof=1 a=0 b=0
+node $f17_lg_60 = LocalGet i64x1 a=1 b=0
+node $f17_lg_61 = LocalGet i64x1 a=2 b=0
+node $f17_lt_62 = CmpLt maskx1 a=$f17_lg_60 b=$f17_lg_61
+node $f17_not_63 = MaskNot maskx1 a=$f17_lt_62 b=0
+node $f17_brif_64 = BrIf i64x1 a=$f17_not_63 b=1
+node $f17_ld8_65 = RegionLoad u8x1 a=0 b=$f17_lg_60
+node $f17_ci64_66 = Cast i64x1 a=$f17_ld8_65 b=0
+node $f17_c_67 = ConstI64 i64x1 const_i64=48
+node $f17_lt_68 = CmpLt maskx1 a=$f17_ci64_66 b=$f17_c_67
+node $f17_not_69 = MaskNot maskx1 a=$f17_lt_68 b=0
+node $f17_c_70 = ConstI64 i64x1 const_i64=57
+node $f17_gt_71 = CmpGt maskx1 a=$f17_ci64_66 b=$f17_c_70
+node $f17_not_72 = MaskNot maskx1 a=$f17_gt_71 b=0
+node $f17_mand_73 = MaskAnd maskx1 a=$f17_not_69 b=$f17_not_72
+node $f17_not_74 = MaskNot maskx1 a=$f17_mand_73 b=0
+node $f17_if_75 = If i64x1 a=$f17_not_74 b=0
+node $f17_c_76 = ConstI64 i64x1 const_i64=0
+node $f17_ret_77 = Return i64x1 a=$f17_c_76 b=0
+node $f17_end_78 = End i64x1 a=0 b=0
+node $f17_c_79 = ConstI64 i64x1 const_i64=48
+node $f17_sub_80 = Sub i64x1 a=$f17_ci64_66 b=$f17_c_79
+node $f17_lg_81 = LocalGet i64x1 a=4 b=0
+node $f17_c_82 = ConstI64 i64x1 const_i64=-922337203685477580
+node $f17_lt_83 = CmpLt maskx1 a=$f17_lg_81 b=$f17_c_82
+node $f17_if_84 = If i64x1 a=$f17_lt_83 b=0
+node $f17_c_85 = ConstI64 i64x1 const_i64=0
+node $f17_ret_86 = Return i64x1 a=$f17_c_85 b=0
+node $f17_end_87 = End i64x1 a=0 b=0
+node $f17_eq_88 = CmpEq maskx1 a=$f17_lg_81 b=$f17_c_82
+node $f17_if_89 = If i64x1 a=$f17_eq_88 b=0
+node $f17_c_90 = ConstI64 i64x1 const_i64=7
+node $f17_ls_91 = LocalSet i64x1 a=5 b=$f17_c_90
+node $f17_lg_92 = LocalGet i64x1 a=3 b=0
+node $f17_c_93 = ConstI64 i64x1 const_i64=1
+node $f17_eq_94 = CmpEq maskx1 a=$f17_lg_92 b=$f17_c_93
+node $f17_if_95 = If i64x1 a=$f17_eq_94 b=0
+node $f17_c_96 = ConstI64 i64x1 const_i64=8
+node $f17_ls_97 = LocalSet i64x1 a=5 b=$f17_c_96
+node $f17_end_98 = End i64x1 a=0 b=0
+node $f17_lg_99 = LocalGet i64x1 a=5 b=0
+node $f17_gt_100 = CmpGt maskx1 a=$f17_sub_80 b=$f17_lg_99
+node $f17_if_101 = If i64x1 a=$f17_gt_100 b=0
+node $f17_c_102 = ConstI64 i64x1 const_i64=0
+node $f17_ret_103 = Return i64x1 a=$f17_c_102 b=0
+node $f17_end_104 = End i64x1 a=0 b=0
+node $f17_end_105 = End i64x1 a=0 b=0
+node $f17_c_106 = ConstI64 i64x1 const_i64=10
+node $f17_mul_107 = Mul i64x1 a=$f17_lg_81 b=$f17_c_106
+node $f17_sub_108 = Sub i64x1 a=$f17_mul_107 b=$f17_sub_80
+node $f17_ls_109 = LocalSet i64x1 a=4 b=$f17_sub_108
+node $f17_c_110 = ConstI64 i64x1 const_i64=1
+node $f17_add_111 = Add i64x1 a=$f17_lg_60 b=$f17_c_110
+node $f17_ls_112 = LocalSet i64x1 a=1 b=$f17_add_111
+node $f17_br_113 = Br i64x1 a=0 b=0
+node $f17_end_114 = End i64x1 a=0 b=0
+node $f17_end_115 = End i64x1 a=0 b=0
+node $f17_c_116 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f17_c_117 = ConstI64 i64x1 const_i64=0
+node $f17_st64_118 = RegionStore i64x1 a=1 b=$f17_c_116 c=$f17_c_117
+node $f17_lg_119 = LocalGet i64x1 a=3 b=0
+node $f17_c_120 = ConstI64 i64x1 const_i64=1
+node $f17_eq_121 = CmpEq maskx1 a=$f17_lg_119 b=$f17_c_120
+node $f17_if_122 = If i64x1 a=$f17_eq_121 b=0
+node $f17_lg_123 = LocalGet i64x1 a=4 b=0
+node $f17_ret_124 = Return i64x1 a=$f17_lg_123 b=0
+node $f17_end_125 = End i64x1 a=0 b=0
+node $f17_c_126 = ConstI64 i64x1 const_i64=0
+node $f17_lg_127 = LocalGet i64x1 a=4 b=0
+node $f17_sub_128 = Sub i64x1 a=$f17_c_126 b=$f17_lg_127
+node $f17_fnend_129 = End i64x1 a=$f17_sub_128 b=1
+
+# func 18: json::unescape_str(idx, dst_off) -> decoded UTF-8 byte len or <0 (rejects lone surrogates)
+node $fn_18 = Func i64x1 a=18 b=0
+node $f18_idx_1 = LocalGet i64x1 a=0 b=0
+node $f18_doff_2 = LocalGet i64x1 a=1 b=0
+node $f18_rlen_3 = RegionLen i64x1 a=1 b=0
+node $f18_c_4 = ConstI64 i64x1 const_i64=HDR_WORDS
+node $f18_lt_5 = CmpLt maskx1 a=$f18_rlen_3 b=$f18_c_4
+node $f18_if_6 = If i64x1 a=$f18_lt_5 b=0
+node $f18_c_7 = ConstI64 i64x1 const_i64=-1
+node $f18_ret_8 = Return i64x1 a=$f18_c_7 b=0
+node $f18_end_9 = End i64x1 a=0 b=0
+node $f18_c_10 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f18_c_11 = ConstI64 i64x1 const_i64=-1
+node $f18_st64_12 = RegionStore i64x1 a=1 b=$f18_c_10 c=$f18_c_11
+node $f18_call_13 = Call i64x1 a=8 b=$f18_idx_1 c=none
+node $f18_c_14 = ConstI64 i64x1 const_i64=KIND_STRING
+node $f18_eq_15 = CmpEq maskx1 a=$f18_call_13 b=$f18_c_14
+node $f18_not_16 = MaskNot maskx1 a=$f18_eq_15 b=0
+node $f18_c_17 = ConstI64 i64x1 const_i64=0
+node $f18_lt_18 = CmpLt maskx1 a=$f18_doff_2 b=$f18_c_17
+node $f18_mor_19 = MaskOr maskx1 a=$f18_not_16 b=$f18_lt_18
+node $f18_if_20 = If i64x1 a=$f18_mor_19 b=0
+node $f18_c_21 = ConstI64 i64x1 const_i64=-1
+node $f18_ret_22 = Return i64x1 a=$f18_c_21 b=0
+node $f18_end_23 = End i64x1 a=0 b=0
+node $f18_call_24 = Call i64x1 a=9 b=$f18_idx_1 c=none
+node $f18_call_25 = Call i64x1 a=10 b=$f18_idx_1 c=none
+node $f18_add_26 = Add i64x1 a=$f18_doff_2 b=$f18_call_25
+node $f18_c_27 = ConstI64 i64x1 const_i64=OUT_MAX_BYTES
+node $f18_c_28 = ConstI64 i64x1 const_i64=1
+node $f18_ls_29 = LocalSet i64x1 a=2 b=$f18_c_28
+node $f18_gt_doff = CmpGt maskx1 a=$f18_doff_2 b=$f18_c_27
+node $f18_rem_27 = Sub i64x1 a=$f18_c_27 b=$f18_doff_2
+node $f18_gt_slen = CmpGt maskx1 a=$f18_call_25 b=$f18_rem_27
+node $f18_gt_30 = MaskOr maskx1 a=$f18_gt_doff b=$f18_gt_slen
+node $f18_if_31 = If i64x1 a=$f18_gt_30 b=0
+node $f18_c_32 = ConstI64 i64x1 const_i64=0
+node $f18_ls_33 = LocalSet i64x1 a=2 b=$f18_c_32
+node $f18_el_34 = Else i64x1 a=0 b=0
+node $f18_rlen_35 = RegionLen i64x1 a=3 b=0
+node $f18_lt_36 = CmpLt maskx1 a=$f18_rlen_35 b=$f18_add_26
+node $f18_if_37 = If i64x1 a=$f18_lt_36 b=0
+node $f18_sub_38 = Sub i64x1 a=$f18_add_26 b=$f18_rlen_35
+node $f18_c_39 = ConstI64 i64x1 const_i64=4096
+node $f18_sub_40 = Sub i64x1 a=$f18_c_27 b=$f18_rlen_35
+node $f18_ls_41 = LocalSet i64x1 a=3 b=$f18_sub_38
+node $f18_lt_42 = CmpLt maskx1 a=$f18_sub_38 b=$f18_c_39
+node $f18_if_43 = If i64x1 a=$f18_lt_42 b=0
+node $f18_ls_44 = LocalSet i64x1 a=3 b=$f18_c_39
+node $f18_lg_45 = LocalGet i64x1 a=3 b=0
+node $f18_gt_46 = CmpGt maskx1 a=$f18_lg_45 b=$f18_sub_40
+node $f18_if_47 = If i64x1 a=$f18_gt_46 b=0
+node $f18_ls_48 = LocalSet i64x1 a=3 b=$f18_sub_40
+node $f18_end_49 = End i64x1 a=0 b=0
+node $f18_end_50 = End i64x1 a=0 b=0
+node $f18_lg_51 = LocalGet i64x1 a=3 b=0
+node $f18_rgrw_52 = RegionGrow i64x1 a=3 b=$f18_lg_51
+node $f18_end_53 = End i64x1 a=0 b=0
+node $f18_end_54 = End i64x1 a=0 b=0
+node $f18_lg_55 = LocalGet i64x1 a=2 b=0
+node $f18_c_56 = ConstI64 i64x1 const_i64=1
+node $f18_eq_57 = CmpEq maskx1 a=$f18_lg_55 b=$f18_c_56
+node $f18_not_58 = MaskNot maskx1 a=$f18_eq_57 b=0
+node $f18_if_59 = If i64x1 a=$f18_not_58 b=0
+node $f18_c_60 = ConstI64 i64x1 const_i64=-3
+node $f18_ret_61 = Return i64x1 a=$f18_c_60 b=0
+node $f18_end_62 = End i64x1 a=0 b=0
+node $f18_add_63 = Add i64x1 a=$f18_call_24 b=$f18_call_25
+node $f18_ls_64 = LocalSet i64x1 a=4 b=$f18_call_24
+node $f18_ls_65 = LocalSet i64x1 a=5 b=$f18_doff_2
+node $f18_blk_66 = Block i64x1 a=0 b=0
+node $f18_lp_67 = Loop i64x1 proof=2 a=0 b=0
+node $f18_lg_68 = LocalGet i64x1 a=4 b=0
+node $f18_lt_69 = CmpLt maskx1 a=$f18_lg_68 b=$f18_add_63
+node $f18_not_70 = MaskNot maskx1 a=$f18_lt_69 b=0
+node $f18_brif_71 = BrIf i64x1 a=$f18_not_70 b=1
+node $f18_ld8_72 = RegionLoad u8x1 a=0 b=$f18_lg_68
+node $f18_ci64_73 = Cast i64x1 a=$f18_ld8_72 b=0
+node $f18_c_74 = ConstI64 i64x1 const_i64=92
+node $f18_eq_75 = CmpEq maskx1 a=$f18_ci64_73 b=$f18_c_74
+node $f18_not_76 = MaskNot maskx1 a=$f18_eq_75 b=0
+node $f18_if_77 = If i64x1 a=$f18_not_76 b=0
+node $f18_lg_78 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_79 = Cast u8x1 a=$f18_ci64_73 b=0
+node $f18_st8_80 = RegionStore u8x1 a=3 b=$f18_lg_78 c=$f18_cu8_79
+node $f18_c_81 = ConstI64 i64x1 const_i64=1
+node $f18_add_82 = Add i64x1 a=$f18_lg_78 b=$f18_c_81
+node $f18_ls_83 = LocalSet i64x1 a=5 b=$f18_add_82
+node $f18_c_84 = ConstI64 i64x1 const_i64=1
+node $f18_add_85 = Add i64x1 a=$f18_lg_68 b=$f18_c_84
+node $f18_ls_86 = LocalSet i64x1 a=4 b=$f18_add_85
+node $f18_br_87 = Br i64x1 a=1 b=0
+node $f18_end_88 = End i64x1 a=0 b=0
+node $f18_c_89 = ConstI64 i64x1 const_i64=1
+node $f18_add_90 = Add i64x1 a=$f18_lg_68 b=$f18_c_89
+node $f18_lt_91 = CmpLt maskx1 a=$f18_add_90 b=$f18_add_63
+node $f18_not_92 = MaskNot maskx1 a=$f18_lt_91 b=0
+node $f18_if_93 = If i64x1 a=$f18_not_92 b=0
+node $f18_c_94 = ConstI64 i64x1 const_i64=-1
+node $f18_ret_95 = Return i64x1 a=$f18_c_94 b=0
+node $f18_end_96 = End i64x1 a=0 b=0
+node $f18_ld8_97 = RegionLoad u8x1 a=0 b=$f18_add_90
+node $f18_ci64_98 = Cast i64x1 a=$f18_ld8_97 b=0
+node $f18_c_99 = ConstI64 i64x1 const_i64=117
+node $f18_eq_100 = CmpEq maskx1 a=$f18_ci64_98 b=$f18_c_99
+node $f18_not_101 = MaskNot maskx1 a=$f18_eq_100 b=0
+node $f18_if_102 = If i64x1 a=$f18_not_101 b=0
+node $f18_ls_103 = LocalSet i64x1 a=6 b=$f18_ci64_98
+node $f18_c_104 = ConstI64 i64x1 const_i64=98
+node $f18_eq_105 = CmpEq maskx1 a=$f18_ci64_98 b=$f18_c_104
+node $f18_if_106 = If i64x1 a=$f18_eq_105 b=0
+node $f18_c_107 = ConstI64 i64x1 const_i64=8
+node $f18_ls_108 = LocalSet i64x1 a=6 b=$f18_c_107
+node $f18_end_109 = End i64x1 a=0 b=0
+node $f18_c_110 = ConstI64 i64x1 const_i64=102
+node $f18_eq_111 = CmpEq maskx1 a=$f18_ci64_98 b=$f18_c_110
+node $f18_if_112 = If i64x1 a=$f18_eq_111 b=0
+node $f18_c_113 = ConstI64 i64x1 const_i64=12
+node $f18_ls_114 = LocalSet i64x1 a=6 b=$f18_c_113
+node $f18_end_115 = End i64x1 a=0 b=0
+node $f18_c_116 = ConstI64 i64x1 const_i64=110
+node $f18_eq_117 = CmpEq maskx1 a=$f18_ci64_98 b=$f18_c_116
+node $f18_if_118 = If i64x1 a=$f18_eq_117 b=0
+node $f18_c_119 = ConstI64 i64x1 const_i64=10
+node $f18_ls_120 = LocalSet i64x1 a=6 b=$f18_c_119
+node $f18_end_121 = End i64x1 a=0 b=0
+node $f18_c_122 = ConstI64 i64x1 const_i64=114
+node $f18_eq_123 = CmpEq maskx1 a=$f18_ci64_98 b=$f18_c_122
+node $f18_if_124 = If i64x1 a=$f18_eq_123 b=0
+node $f18_c_125 = ConstI64 i64x1 const_i64=13
+node $f18_ls_126 = LocalSet i64x1 a=6 b=$f18_c_125
+node $f18_end_127 = End i64x1 a=0 b=0
+node $f18_c_128 = ConstI64 i64x1 const_i64=116
+node $f18_eq_129 = CmpEq maskx1 a=$f18_ci64_98 b=$f18_c_128
+node $f18_if_130 = If i64x1 a=$f18_eq_129 b=0
+node $f18_c_131 = ConstI64 i64x1 const_i64=9
+node $f18_ls_132 = LocalSet i64x1 a=6 b=$f18_c_131
+node $f18_end_133 = End i64x1 a=0 b=0
+node $f18_lg_134 = LocalGet i64x1 a=6 b=0
+node $f18_lg_135 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_136 = Cast u8x1 a=$f18_lg_134 b=0
+node $f18_st8_137 = RegionStore u8x1 a=3 b=$f18_lg_135 c=$f18_cu8_136
+node $f18_c_138 = ConstI64 i64x1 const_i64=1
+node $f18_add_139 = Add i64x1 a=$f18_lg_135 b=$f18_c_138
+node $f18_ls_140 = LocalSet i64x1 a=5 b=$f18_add_139
+node $f18_c_141 = ConstI64 i64x1 const_i64=2
+node $f18_add_142 = Add i64x1 a=$f18_lg_68 b=$f18_c_141
+node $f18_ls_143 = LocalSet i64x1 a=4 b=$f18_add_142
+node $f18_br_144 = Br i64x1 a=1 b=0
+node $f18_end_145 = End i64x1 a=0 b=0
+node $f18_c_146 = ConstI64 i64x1 const_i64=2
+node $f18_add_147 = Add i64x1 a=$f18_lg_68 b=$f18_c_146
+node $f18_call_148 = Call i64x1 a=1 b=$f18_add_147 c=$f18_add_63
+node $f18_c_149 = ConstI64 i64x1 const_i64=0
+node $f18_lt_150 = CmpLt maskx1 a=$f18_call_148 b=$f18_c_149
+node $f18_if_151 = If i64x1 a=$f18_lt_150 b=0
+node $f18_c_152 = ConstI64 i64x1 const_i64=-1
+node $f18_ret_153 = Return i64x1 a=$f18_c_152 b=0
+node $f18_end_154 = End i64x1 a=0 b=0
+node $f18_ls_155 = LocalSet i64x1 a=7 b=$f18_call_148
+node $f18_c_156 = ConstI64 i64x1 const_i64=6
+node $f18_add_157 = Add i64x1 a=$f18_lg_68 b=$f18_c_156
+node $f18_ls_158 = LocalSet i64x1 a=4 b=$f18_add_157
+node $f18_c_159 = ConstI64 i64x1 const_i64=56320
+node $f18_lt_160 = CmpLt maskx1 a=$f18_call_148 b=$f18_c_159
+node $f18_not_161 = MaskNot maskx1 a=$f18_lt_160 b=0
+node $f18_c_162 = ConstI64 i64x1 const_i64=57343
+node $f18_gt_163 = CmpGt maskx1 a=$f18_call_148 b=$f18_c_162
+node $f18_not_164 = MaskNot maskx1 a=$f18_gt_163 b=0
+node $f18_mand_165 = MaskAnd maskx1 a=$f18_not_161 b=$f18_not_164
+node $f18_if_166 = If i64x1 a=$f18_mand_165 b=0
+node $f18_c_167 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f18_c_168 = ConstI64 i64x1 const_i64=-2
+node $f18_st64_169 = RegionStore i64x1 a=1 b=$f18_c_167 c=$f18_c_168
+node $f18_c_170 = ConstI64 i64x1 const_i64=-2
+node $f18_ret_171 = Return i64x1 a=$f18_c_170 b=0
+node $f18_end_172 = End i64x1 a=0 b=0
+node $f18_c_173 = ConstI64 i64x1 const_i64=55296
+node $f18_lt_174 = CmpLt maskx1 a=$f18_call_148 b=$f18_c_173
+node $f18_not_175 = MaskNot maskx1 a=$f18_lt_174 b=0
+node $f18_c_176 = ConstI64 i64x1 const_i64=56319
+node $f18_gt_177 = CmpGt maskx1 a=$f18_call_148 b=$f18_c_176
+node $f18_not_178 = MaskNot maskx1 a=$f18_gt_177 b=0
+node $f18_mand_179 = MaskAnd maskx1 a=$f18_not_175 b=$f18_not_178
+node $f18_if_180 = If i64x1 a=$f18_mand_179 b=0
+node $f18_lg_181 = LocalGet i64x1 a=4 b=0
+node $f18_c_182 = ConstI64 i64x1 const_i64=6
+node $f18_add_183 = Add i64x1 a=$f18_lg_181 b=$f18_c_182
+node $f18_gt_184 = CmpGt maskx1 a=$f18_add_183 b=$f18_add_63
+node $f18_if_185 = If i64x1 a=$f18_gt_184 b=0
+node $f18_c_186 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f18_c_187 = ConstI64 i64x1 const_i64=-2
+node $f18_st64_188 = RegionStore i64x1 a=1 b=$f18_c_186 c=$f18_c_187
+node $f18_c_189 = ConstI64 i64x1 const_i64=-2
+node $f18_ret_190 = Return i64x1 a=$f18_c_189 b=0
+node $f18_end_191 = End i64x1 a=0 b=0
+node $f18_ld8_192 = RegionLoad u8x1 a=0 b=$f18_lg_181
+node $f18_ci64_193 = Cast i64x1 a=$f18_ld8_192 b=0
+node $f18_c_194 = ConstI64 i64x1 const_i64=92
+node $f18_eq_195 = CmpEq maskx1 a=$f18_ci64_193 b=$f18_c_194
+node $f18_not_196 = MaskNot maskx1 a=$f18_eq_195 b=0
+node $f18_c_197 = ConstI64 i64x1 const_i64=1
+node $f18_add_198 = Add i64x1 a=$f18_lg_181 b=$f18_c_197
+node $f18_ld8_199 = RegionLoad u8x1 a=0 b=$f18_add_198
+node $f18_ci64_200 = Cast i64x1 a=$f18_ld8_199 b=0
+node $f18_c_201 = ConstI64 i64x1 const_i64=117
+node $f18_eq_202 = CmpEq maskx1 a=$f18_ci64_200 b=$f18_c_201
+node $f18_not_203 = MaskNot maskx1 a=$f18_eq_202 b=0
+node $f18_mor_204 = MaskOr maskx1 a=$f18_not_196 b=$f18_not_203
+node $f18_if_205 = If i64x1 a=$f18_mor_204 b=0
+node $f18_c_206 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f18_c_207 = ConstI64 i64x1 const_i64=-2
+node $f18_st64_208 = RegionStore i64x1 a=1 b=$f18_c_206 c=$f18_c_207
+node $f18_c_209 = ConstI64 i64x1 const_i64=-2
+node $f18_ret_210 = Return i64x1 a=$f18_c_209 b=0
+node $f18_end_211 = End i64x1 a=0 b=0
+node $f18_c_212 = ConstI64 i64x1 const_i64=2
+node $f18_add_213 = Add i64x1 a=$f18_lg_181 b=$f18_c_212
+node $f18_call_214 = Call i64x1 a=1 b=$f18_add_213 c=$f18_add_63
+node $f18_c_215 = ConstI64 i64x1 const_i64=56320
+node $f18_lt_216 = CmpLt maskx1 a=$f18_call_214 b=$f18_c_215
+node $f18_not_217 = MaskNot maskx1 a=$f18_lt_216 b=0
+node $f18_c_218 = ConstI64 i64x1 const_i64=57343
+node $f18_gt_219 = CmpGt maskx1 a=$f18_call_214 b=$f18_c_218
+node $f18_not_220 = MaskNot maskx1 a=$f18_gt_219 b=0
+node $f18_mand_221 = MaskAnd maskx1 a=$f18_not_217 b=$f18_not_220
+node $f18_not_222 = MaskNot maskx1 a=$f18_mand_221 b=0
+node $f18_if_223 = If i64x1 a=$f18_not_222 b=0
+node $f18_c_224 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f18_c_225 = ConstI64 i64x1 const_i64=-2
+node $f18_st64_226 = RegionStore i64x1 a=1 b=$f18_c_224 c=$f18_c_225
+node $f18_c_227 = ConstI64 i64x1 const_i64=-2
+node $f18_ret_228 = Return i64x1 a=$f18_c_227 b=0
+node $f18_end_229 = End i64x1 a=0 b=0
+node $f18_c_230 = ConstI64 i64x1 const_i64=55296
+node $f18_sub_231 = Sub i64x1 a=$f18_call_148 b=$f18_c_230
+node $f18_c_232 = ConstI64 i64x1 const_i64=10
+node $f18_shl_233 = Shl i64x1 a=$f18_sub_231 b=$f18_c_232
+node $f18_c_234 = ConstI64 i64x1 const_i64=56320
+node $f18_sub_235 = Sub i64x1 a=$f18_call_214 b=$f18_c_234
+node $f18_c_236 = ConstI64 i64x1 const_i64=65536
+node $f18_add_237 = Add i64x1 a=$f18_shl_233 b=$f18_sub_235
+node $f18_add_238 = Add i64x1 a=$f18_c_236 b=$f18_add_237
+node $f18_ls_239 = LocalSet i64x1 a=7 b=$f18_add_238
+node $f18_c_240 = ConstI64 i64x1 const_i64=6
+node $f18_add_241 = Add i64x1 a=$f18_lg_181 b=$f18_c_240
+node $f18_ls_242 = LocalSet i64x1 a=4 b=$f18_add_241
+node $f18_end_243 = End i64x1 a=0 b=0
+node $f18_lg_244 = LocalGet i64x1 a=7 b=0
+node $f18_c_245 = ConstI64 i64x1 const_i64=127
+node $f18_gt_246 = CmpGt maskx1 a=$f18_lg_244 b=$f18_c_245
+node $f18_not_247 = MaskNot maskx1 a=$f18_gt_246 b=0
+node $f18_if_248 = If i64x1 a=$f18_not_247 b=0
+node $f18_lg_249 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_250 = Cast u8x1 a=$f18_lg_244 b=0
+node $f18_st8_251 = RegionStore u8x1 a=3 b=$f18_lg_249 c=$f18_cu8_250
+node $f18_c_252 = ConstI64 i64x1 const_i64=1
+node $f18_add_253 = Add i64x1 a=$f18_lg_249 b=$f18_c_252
+node $f18_ls_254 = LocalSet i64x1 a=5 b=$f18_add_253
+node $f18_el_255 = Else i64x1 a=0 b=0
+node $f18_c_256 = ConstI64 i64x1 const_i64=2047
+node $f18_gt_257 = CmpGt maskx1 a=$f18_lg_244 b=$f18_c_256
+node $f18_not_258 = MaskNot maskx1 a=$f18_gt_257 b=0
+node $f18_if_259 = If i64x1 a=$f18_not_258 b=0
+node $f18_c_260 = ConstI64 i64x1 const_i64=192
+node $f18_c_261 = ConstI64 i64x1 const_i64=6
+node $f18_shru_262 = ShrU i64x1 a=$f18_lg_244 b=$f18_c_261
+node $f18_or_263 = BitOr i64x1 a=$f18_c_260 b=$f18_shru_262
+node $f18_lg_264 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_265 = Cast u8x1 a=$f18_or_263 b=0
+node $f18_st8_266 = RegionStore u8x1 a=3 b=$f18_lg_264 c=$f18_cu8_265
+node $f18_c_267 = ConstI64 i64x1 const_i64=1
+node $f18_add_268 = Add i64x1 a=$f18_lg_264 b=$f18_c_267
+node $f18_ls_269 = LocalSet i64x1 a=5 b=$f18_add_268
+node $f18_c_270 = ConstI64 i64x1 const_i64=128
+node $f18_c_271 = ConstI64 i64x1 const_i64=63
+node $f18_and_272 = BitAnd i64x1 a=$f18_lg_244 b=$f18_c_271
+node $f18_or_273 = BitOr i64x1 a=$f18_c_270 b=$f18_and_272
+node $f18_lg_274 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_275 = Cast u8x1 a=$f18_or_273 b=0
+node $f18_st8_276 = RegionStore u8x1 a=3 b=$f18_lg_274 c=$f18_cu8_275
+node $f18_c_277 = ConstI64 i64x1 const_i64=1
+node $f18_add_278 = Add i64x1 a=$f18_lg_274 b=$f18_c_277
+node $f18_ls_279 = LocalSet i64x1 a=5 b=$f18_add_278
+node $f18_el_280 = Else i64x1 a=0 b=0
+node $f18_c_281 = ConstI64 i64x1 const_i64=65535
+node $f18_gt_282 = CmpGt maskx1 a=$f18_lg_244 b=$f18_c_281
+node $f18_not_283 = MaskNot maskx1 a=$f18_gt_282 b=0
+node $f18_if_284 = If i64x1 a=$f18_not_283 b=0
+node $f18_c_285 = ConstI64 i64x1 const_i64=224
+node $f18_c_286 = ConstI64 i64x1 const_i64=12
+node $f18_shru_287 = ShrU i64x1 a=$f18_lg_244 b=$f18_c_286
+node $f18_or_288 = BitOr i64x1 a=$f18_c_285 b=$f18_shru_287
+node $f18_lg_289 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_290 = Cast u8x1 a=$f18_or_288 b=0
+node $f18_st8_291 = RegionStore u8x1 a=3 b=$f18_lg_289 c=$f18_cu8_290
+node $f18_c_292 = ConstI64 i64x1 const_i64=1
+node $f18_add_293 = Add i64x1 a=$f18_lg_289 b=$f18_c_292
+node $f18_ls_294 = LocalSet i64x1 a=5 b=$f18_add_293
+node $f18_c_295 = ConstI64 i64x1 const_i64=128
+node $f18_c_296 = ConstI64 i64x1 const_i64=6
+node $f18_shru_297 = ShrU i64x1 a=$f18_lg_244 b=$f18_c_296
+node $f18_c_298 = ConstI64 i64x1 const_i64=63
+node $f18_and_299 = BitAnd i64x1 a=$f18_shru_297 b=$f18_c_298
+node $f18_or_300 = BitOr i64x1 a=$f18_c_295 b=$f18_and_299
+node $f18_lg_301 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_302 = Cast u8x1 a=$f18_or_300 b=0
+node $f18_st8_303 = RegionStore u8x1 a=3 b=$f18_lg_301 c=$f18_cu8_302
+node $f18_c_304 = ConstI64 i64x1 const_i64=1
+node $f18_add_305 = Add i64x1 a=$f18_lg_301 b=$f18_c_304
+node $f18_ls_306 = LocalSet i64x1 a=5 b=$f18_add_305
+node $f18_c_307 = ConstI64 i64x1 const_i64=128
+node $f18_c_308 = ConstI64 i64x1 const_i64=63
+node $f18_and_309 = BitAnd i64x1 a=$f18_lg_244 b=$f18_c_308
+node $f18_or_310 = BitOr i64x1 a=$f18_c_307 b=$f18_and_309
+node $f18_lg_311 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_312 = Cast u8x1 a=$f18_or_310 b=0
+node $f18_st8_313 = RegionStore u8x1 a=3 b=$f18_lg_311 c=$f18_cu8_312
+node $f18_c_314 = ConstI64 i64x1 const_i64=1
+node $f18_add_315 = Add i64x1 a=$f18_lg_311 b=$f18_c_314
+node $f18_ls_316 = LocalSet i64x1 a=5 b=$f18_add_315
+node $f18_el_317 = Else i64x1 a=0 b=0
+node $f18_c_318 = ConstI64 i64x1 const_i64=240
+node $f18_c_319 = ConstI64 i64x1 const_i64=18
+node $f18_shru_320 = ShrU i64x1 a=$f18_lg_244 b=$f18_c_319
+node $f18_or_321 = BitOr i64x1 a=$f18_c_318 b=$f18_shru_320
+node $f18_lg_322 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_323 = Cast u8x1 a=$f18_or_321 b=0
+node $f18_st8_324 = RegionStore u8x1 a=3 b=$f18_lg_322 c=$f18_cu8_323
+node $f18_c_325 = ConstI64 i64x1 const_i64=1
+node $f18_add_326 = Add i64x1 a=$f18_lg_322 b=$f18_c_325
+node $f18_ls_327 = LocalSet i64x1 a=5 b=$f18_add_326
+node $f18_c_328 = ConstI64 i64x1 const_i64=128
+node $f18_c_329 = ConstI64 i64x1 const_i64=12
+node $f18_shru_330 = ShrU i64x1 a=$f18_lg_244 b=$f18_c_329
+node $f18_c_331 = ConstI64 i64x1 const_i64=63
+node $f18_and_332 = BitAnd i64x1 a=$f18_shru_330 b=$f18_c_331
+node $f18_or_333 = BitOr i64x1 a=$f18_c_328 b=$f18_and_332
+node $f18_lg_334 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_335 = Cast u8x1 a=$f18_or_333 b=0
+node $f18_st8_336 = RegionStore u8x1 a=3 b=$f18_lg_334 c=$f18_cu8_335
+node $f18_c_337 = ConstI64 i64x1 const_i64=1
+node $f18_add_338 = Add i64x1 a=$f18_lg_334 b=$f18_c_337
+node $f18_ls_339 = LocalSet i64x1 a=5 b=$f18_add_338
+node $f18_c_340 = ConstI64 i64x1 const_i64=128
+node $f18_c_341 = ConstI64 i64x1 const_i64=6
+node $f18_shru_342 = ShrU i64x1 a=$f18_lg_244 b=$f18_c_341
+node $f18_c_343 = ConstI64 i64x1 const_i64=63
+node $f18_and_344 = BitAnd i64x1 a=$f18_shru_342 b=$f18_c_343
+node $f18_or_345 = BitOr i64x1 a=$f18_c_340 b=$f18_and_344
+node $f18_lg_346 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_347 = Cast u8x1 a=$f18_or_345 b=0
+node $f18_st8_348 = RegionStore u8x1 a=3 b=$f18_lg_346 c=$f18_cu8_347
+node $f18_c_349 = ConstI64 i64x1 const_i64=1
+node $f18_add_350 = Add i64x1 a=$f18_lg_346 b=$f18_c_349
+node $f18_ls_351 = LocalSet i64x1 a=5 b=$f18_add_350
+node $f18_c_352 = ConstI64 i64x1 const_i64=128
+node $f18_c_353 = ConstI64 i64x1 const_i64=63
+node $f18_and_354 = BitAnd i64x1 a=$f18_lg_244 b=$f18_c_353
+node $f18_or_355 = BitOr i64x1 a=$f18_c_352 b=$f18_and_354
+node $f18_lg_356 = LocalGet i64x1 a=5 b=0
+node $f18_cu8_357 = Cast u8x1 a=$f18_or_355 b=0
+node $f18_st8_358 = RegionStore u8x1 a=3 b=$f18_lg_356 c=$f18_cu8_357
+node $f18_c_359 = ConstI64 i64x1 const_i64=1
+node $f18_add_360 = Add i64x1 a=$f18_lg_356 b=$f18_c_359
+node $f18_ls_361 = LocalSet i64x1 a=5 b=$f18_add_360
+node $f18_end_362 = End i64x1 a=0 b=0
+node $f18_end_363 = End i64x1 a=0 b=0
+node $f18_end_364 = End i64x1 a=0 b=0
+node $f18_br_365 = Br i64x1 a=0 b=0
+node $f18_end_366 = End i64x1 a=0 b=0
+node $f18_end_367 = End i64x1 a=0 b=0
+node $f18_c_368 = ConstI64 i64x1 const_i64=HDR_STATUS
+node $f18_c_369 = ConstI64 i64x1 const_i64=0
+node $f18_st64_370 = RegionStore i64x1 a=1 b=$f18_c_368 c=$f18_c_369
+node $f18_lg_371 = LocalGet i64x1 a=5 b=0
+node $f18_sub_372 = Sub i64x1 a=$f18_lg_371 b=$f18_doff_2
+node $f18_fnend_373 = End i64x1 a=$f18_sub_372 b=1
+
+output $fn_5

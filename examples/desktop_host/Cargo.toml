@@ -1,0 +1,14 @@
+[workspace]
+members = [".", "abi_bridge"]
+default-members = [".", "abi_bridge"]
+resolver = "2"
+
+[package]
+name = "desktop_host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Reference Thin Native Rust Desktop Shell + Verified Rul Core (.so/.dylib/.dll) host (RFC §4.1)"
+
+[dependencies]
+abi_bridge = { path = "abi_bridge" }

@@ -113,14 +113,20 @@ pub(crate) const WIN_POLLNVAL: u16 = 0x0004;
 /// - `[+0..+8]`  `os_handle: u64` (`HANDLE` / `SOCKET` / `epoll_table_ptr`)
 /// - `[+8..+12]` `tag_flags: u32`
 /// - `[+12..+16]` `bound_af_port: u32` (`(af << 16) | port_be`)
-/// - `[+16..+24]` `aux64_a: u64` (atomic `eventfd` counter)
-/// - `[+24..+32]` `aux64_b: u64` (low `u32` spinlock for `eventfd`)
+/// - `[+16..+24]` `aux64_a: u64` (atomic `eventfd` counter OR `ReusePortGroup` pointer for `SOCKET`)
+/// - `[+24..+32]` `aux64_b: u64` (low `u32` `[+24]` spinlock for `eventfd`; high `u32` `[+28]` per-slot `WSAPoll` `poll_lock`)
 pub(crate) const WIN_VFD_SLOT_BYTES: i32 = 32;
 pub(crate) const WIN_WPATH_SCRATCH_OFF: i32 = 8192;
 pub(crate) const WIN_VFD_TABLE_OFF: i32 = 16384;
+/// Offset from `vfd_base` to the 64-entry `ReusePortGroup` table (`1024 * 32 = 32768`).
+pub(crate) const WIN_REUSEPORT_GROUPS_OFF: i32 = 32768;
+pub(crate) const WIN_REUSEPORT_MAX_GROUPS: u32 = 64;
+pub(crate) const WIN_REUSEPORT_GROUP_BYTES: i32 = 64;
 pub(crate) const WIN_META_BYTES_BASE: u32 = 4096;
 pub(crate) const WIN_META_BYTES_PATH: u32 = 16384;
-pub(crate) const WIN_META_BYTES_VFD: u32 = 49152; // 16384 + 1024 * 32
+pub(crate) const WIN_META_BYTES_VFD: u32 = 53248; // 16384 + 1024 * 32 + 64 * 64 (4 KiB aligned)
+pub(crate) const WIN_RP_GRP_LISTENING: u32 = 0x01;
+pub(crate) const WIN_RP_GRP_NONBLOCK: u32 = 0x02;
 
 pub(crate) const WIN_VFD_NONBLOCK: u32 = 0x0100;
 pub(crate) const WIN_VFD_IS_DIR: u32 = 0x0200;
@@ -128,6 +134,7 @@ pub(crate) const WIN_VFD_TCP_CONNECTED: u32 = 0x0400;
 pub(crate) const WIN_VFD_TCP_LISTENING: u32 = 0x0800;
 pub(crate) const WIN_VFD_TCP_BOUND: u32 = 0x1000;
 pub(crate) const WIN_VFD_TCP_CONNECTING: u32 = 0x2000;
+pub(crate) const WIN_VFD_REUSEPORT: u32 = 0x4000;
 
 /// Per-epoll-VFD registration table capacity (`512` entries * `24` bytes + `16` header = `12304 <= 16384`).
 pub(crate) const WIN_EPOLL_TABLE_BYTES: u32 = 16384;

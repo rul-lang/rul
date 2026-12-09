@@ -419,8 +419,20 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         );
     }
 
-    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 7 stdlib modules including `"slab"`.
-    let expected_stdlib_enum = ["vec", "string", "hashmap", "io", "http", "sqlite", "slab"];
+    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 11 stdlib modules.
+    let expected_stdlib_enum = [
+        "vec",
+        "string",
+        "hashmap",
+        "io",
+        "http",
+        "sqlite",
+        "slab",
+        "json_tape",
+        "http_client",
+        "ws_frame",
+        "tls",
+    ];
     let isa_tool = tools
         .iter()
         .find(|t| t.field("name").and_then(JsonVal::as_str).ok() == Some("rul_isa_reference"))
@@ -437,7 +449,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     assert_eq!(
         isa_stdlib_enum.as_slice(),
         &expected_stdlib_enum,
-        "rul_isa_reference stdlib_module.enum must include all 7 stdlib modules including slab"
+        "rul_isa_reference stdlib_module.enum must include all 11 stdlib modules"
     );
 
     let link_tool = tools
@@ -457,7 +469,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     assert_eq!(
         link_stdlib_enum.as_slice(),
         &expected_stdlib_enum,
-        "rul_link_modules stdlib.items.enum must include all 7 stdlib modules including slab"
+        "rul_link_modules stdlib.items.enum must include all 11 stdlib modules"
     );
 
     // 3. `resources/list` & `resources/templates/list`.
@@ -466,8 +478,8 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     let resources = rlist.field("result")?.field("resources")?.as_arr()?;
     assert_eq!(
         resources.len(),
-        10,
-        "expected 3 spec/catalog + 7 stdlib resources"
+        14,
+        "expected 3 spec/catalog + 11 stdlib resources"
     );
 
     let rtpl_raw =
@@ -582,8 +594,20 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         assert!(text.contains(needle), "resource {uri} missing '{needle}'");
     }
 
-    // 6. All 7 embedded `rul://stdlib/{vec,string,hashmap,io,http,sqlite,slab}` sources assemble & verify_module!
-    for name in ["vec", "string", "hashmap", "io", "http", "sqlite", "slab"] {
+    // 6. All 11 embedded `rul://stdlib/*` sources assemble & verify_module!
+    for name in [
+        "vec",
+        "string",
+        "hashmap",
+        "io",
+        "http",
+        "sqlite",
+        "slab",
+        "json_tape",
+        "http_client",
+        "ws_frame",
+        "tls",
+    ] {
         let uri = format!("rul://stdlib/{name}");
         let req = format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
@@ -1503,14 +1527,18 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
     }
 
     // 2. Stdlib caller import header templates in default (`include_source: false`) summaries
-    //    for `vec`, `string`, `hashmap`, `io`, `sqlite`, and `slab` assemble, verify_module, and link cleanly!
-    let template_cases: [(&str, u32, &str); 6] = [
+    //    for all caller-template stdlib modules assemble, verify_module, and link cleanly!
+    let template_cases: [(&str, u32, &str); 10] = [
         ("vec", 4, "NONE"),
         ("string", 3, "NONE"),
         ("hashmap", 3, "NONE"),
         ("io", 3, "STDIO|DIVERGE"),
         ("sqlite", 6, "FFI|DIVERGE"),
         ("slab", 9, "NONE"),
+        ("json_tape", 7, "NONE"),
+        ("http_client", 8, "NONE"),
+        ("ws_frame", 6, "NONE"),
+        ("tls", 9, "FFI|DIVERGE"),
     ];
     for (mod_name, entry_fid, cap_str) in template_cases {
         let (is_err, txt) = mcp_call_text(

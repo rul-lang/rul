@@ -1,0 +1,17 @@
+# Faulty Customer AI Rule Plugin (CAP_NONE = 0x0) demonstrating fail-closed Rul ISA trap 72
+# isolation across the Section 5d (RLFX v1) C-ABI boundary without crashing the desktop host.
+cap NONE
+
+c_export 0 func=0 sym="rul_ai_eval_rule" params=i64,i64 ret=i64
+
+proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned
+
+# rul_ai_eval_rule(amount_cents: i64, divisor: i64) -> amount_cents / divisor
+# Passing divisor == 0 triggers trap status = 72 (RUL_TRAP_INT_DIV_ERR) cleanly in rul_abi_result_t.
+node $fn_0 = Func i64x1 a=0 b=0
+node $amt = LocalGet i64x1 a=0 b=0
+node $div = LocalGet i64x1 a=1 b=0
+node $q = Div i64x1 a=$amt b=$div
+node $fn_end = End i64x1 a=$q b=1
+output $fn_0
