@@ -222,3 +222,88 @@ output $v
     let _ = std::fs::remove_dir_all(&work_dir);
     Ok(())
 }
+
+#[test]
+fn test_cli_rul_check_module_cost_deferred_for_cap_none_library() -> Result<(), String> {
+    // Regression test for #72: a `cap NONE` library module whose functions
+    // are parameterized exports (no 0-arity entry matching `output_node`)
+    // gets `static_cost = None` from `verify_module` because its cost is
+    // deferred until link time — it must NOT be reported as
+    // `Cost=unbounded(CAP_DIVERGE)`. The same file with its capability line
+    // flipped to `cap DIVERGE` must keep the `unbounded` label.
+    let rul_bin = env!("CARGO_BIN_EXE_rul");
+    let plugin_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/desktop_host/rul_core/ai_rule_plugin.rls");
+    let work_dir =
+        std::env::temp_dir().join(format!("rul_cli_check_v06_mod_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+
+    // 1. `cap NONE` library module: deferred label, never `unbounded`.
+    let mod_out = Command::new(rul_bin)
+        .args(["check", "--module"])
+        .arg(&plugin_path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        mod_out.status.success(),
+        "rul check --module failed: stderr={}",
+        String::from_utf8_lossy(&mod_out.stderr)
+    );
+    let mod_stdout = String::from_utf8_lossy(&mod_out.stdout);
+    assert!(
+        mod_stdout.contains("Cost=deferred(module)"),
+        "expected deferred cost label for CAP_NONE library module: {mod_stdout}"
+    );
+    assert!(
+        !mod_stdout.contains("unbounded"),
+        "CAP_NONE module must not be labelled unbounded: {mod_stdout}"
+    );
+    assert!(
+        mod_stdout.contains("Mode=module"),
+        "missing Mode=module suffix: {mod_stdout}"
+    );
+
+    // 2. `--shared` on the same file still reports the real computed cost.
+    let shared_out = Command::new(rul_bin)
+        .args(["check", "--shared"])
+        .arg(&plugin_path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        shared_out.status.success(),
+        "rul check --shared failed: stderr={}",
+        String::from_utf8_lossy(&shared_out.stderr)
+    );
+    let shared_stdout = String::from_utf8_lossy(&shared_out.stdout);
+    assert!(
+        shared_stdout.contains("Cost(steps=27,"),
+        "expected real cost for --shared: {shared_stdout}"
+    );
+
+    // 3. Same module source with `cap DIVERGE`: genuinely unbounded, and
+    // the label must stay `Cost=unbounded(CAP_DIVERGE)`.
+    let plugin_src = std::fs::read_to_string(&plugin_path).map_err(|e| e.to_string())?;
+    let diverge_src = plugin_src.replacen("cap NONE", "cap DIVERGE", 1);
+    assert_ne!(diverge_src, plugin_src, "cap line not flipped");
+    let diverge_path = work_dir.join("ai_rule_plugin_diverge.rls");
+    std::fs::write(&diverge_path, diverge_src).map_err(|e| e.to_string())?;
+    let div_out = Command::new(rul_bin)
+        .args(["check", "--module"])
+        .arg(&diverge_path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        div_out.status.success(),
+        "rul check --module (CAP_DIVERGE) failed: stderr={}",
+        String::from_utf8_lossy(&div_out.stderr)
+    );
+    let div_stdout = String::from_utf8_lossy(&div_out.stdout);
+    assert!(
+        div_stdout.contains("Cost=unbounded(CAP_DIVERGE)"),
+        "CAP_DIVERGE module must stay unbounded: {div_stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    Ok(())
+}
