@@ -20,9 +20,15 @@
 //! `b` of `LocalSet`). Slots that instead hold constants (`ConstF64`,
 //! `ConstI64`), arena / region / channel / segment identifiers, local slots,
 //! function ids, relative branch depths, flag words, or **packed `u16` pairs**
-//! of node indices (`Fma` slot `b`, `RegionStore`, `Call` / `CallIndirect` /
+//! of node indices (`RegionStore`, `Call` / `CallIndirect` /
 //! `TaskSpawn` arguments, most `Sys*` pairs, `FfiBuf` / `FfiCall`) never
 //! produce an edge: a single edge cannot faithfully name two packed nodes.
+//! Two documented exceptions apply. `Fma`'s slot `b` packs exactly two node
+//! indices (`b` in the low half, `c` in the high half), so it yields one
+//! edge per half, labelled `b` and `c`. And `ChanSend` / `ChanTrySend` slot
+//! `b` is a node index only when the channel named by slot `a` is declared
+//! `Scalar` in the program's `ChanDecl` proofs; for a `Region` channel (or
+//! an undeclared slot) slot `b` is a region slot and yields no edge.
 //!
 //! Inside a `Func` scope, value operands are function-relative (see
 //! `verifier::get_prior_meta_raw`): a raw operand `r > 0` of a node inside the
@@ -36,7 +42,8 @@
 use std::fmt::Write as _;
 
 use crate::bytecode::{
-    ElemType, ExecPolicy, NodeFrame, Opcode, RulProgram, SimdWidth, TypeLane, CALL_ARG_SENTINEL,
+    ChanKind, ElemType, ExecPolicy, NodeFrame, Opcode, RulProgram, SimdWidth, TypeLane,
+    CALL_ARG_SENTINEL, MAX_CHAN_SLOTS,
 };
 use crate::diagnostics::escape_json_string;
 
@@ -84,17 +91,20 @@ impl GraphFormat {
 pub enum GraphOperand {
     /// The `in_a` slot.
     A,
-    /// The `in_b` slot.
+    /// The `in_b` slot (or, for `Fma`, the low `u16` half of `in_b`).
     B,
+    /// The high `u16` half of `Fma`'s `in_b` slot (its `c` operand).
+    C,
 }
 
 impl GraphOperand {
-    /// Returns the stable JSON spelling (`"a"` or `"b"`).
+    /// Returns the stable JSON spelling (`"a"`, `"b"`, or `"c"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::A => "a",
             Self::B => "b",
+            Self::C => "c",
         }
     }
 }
@@ -188,7 +198,10 @@ fn policy_label(policy: ExecPolicy) -> &'static str {
 /// when `in_b != 0` (`has_result`); `Return` carries a value node only when
 /// `in_a != 0` (`0` is `void`); `RegionColumn` carries a length node in
 /// `in_b` unless the slot holds the `0xFFFF` sentinel.
-fn operand_node_refs(frame: &NodeFrame) -> (bool, bool) {
+fn operand_node_refs(
+    frame: &NodeFrame,
+    chan_kinds: &[Option<ChanKind>; MAX_CHAN_SLOTS],
+) -> (bool, bool) {
     let both = (true, true);
     let a_only = (true, false);
     let b_only = (false, true);
@@ -251,15 +264,25 @@ fn operand_node_refs(frame: &NodeFrame) -> (bool, bool) {
         | Opcode::RegionGrow
         | Opcode::RegionLoad
         | Opcode::RegionColumnStore
-        | Opcode::ChanSend
-        | Opcode::ChanTrySend
         | Opcode::ChanBindEventfd
         | Opcode::SysSetsockopt
         | Opcode::SysEpollCtl
         | Opcode::SysEpollWait => b_only,
         // `Fma`'s `in_a` is a whole node index; its `in_b` packs the `b` and
-        // `c` node indices as a `u16` pair, so it yields no `b` edge.
+        // `c` node indices as a `u16` pair, which the caller emits as
+        // separate `b` / `c` edges (see `build_program_graph`).
         Opcode::Fma => a_only,
+        // `ChanSend` / `ChanTrySend`: `in_b` is a value node only for a
+        // `Scalar` channel; for a `Region` channel it is a source region
+        // slot, and an undeclared slot proves nothing — neither yields an
+        // edge. `in_a` is the channel slot, never a node.
+        Opcode::ChanSend | Opcode::ChanTrySend => (
+            false,
+            usize::try_from(frame.in_a)
+                .ok()
+                .and_then(|slot| chan_kinds.get(slot).copied().flatten())
+                == Some(ChanKind::Scalar),
+        ),
         // Optional-result slots: present only when the flag word says so.
         Opcode::Else | Opcode::End => (frame.in_b != 0, false),
         Opcode::Return => (frame.in_a != 0, false),
@@ -302,6 +325,17 @@ fn resolve_node_ref(raw: u32, to: u32, func_start: Option<u32>) -> Option<u32> {
 /// program, and identical programs always yield identical graphs.
 #[must_use]
 pub fn build_program_graph(program: &RulProgram) -> ProgramGraph {
+    // Channel kinds by slot, decoded once from the `ChanDecl` proof sidecar;
+    // `ChanSend` / `ChanTrySend` edge classification depends on them.
+    let mut chan_kinds: [Option<ChanKind>; MAX_CHAN_SLOTS] = [None; MAX_CHAN_SLOTS];
+    for proof in &program.proofs {
+        if let Some(info) = proof.decode_chan_decl() {
+            if let Some(entry) = chan_kinds.get_mut(usize::from(info.slot)) {
+                *entry = Some(info.kind);
+            }
+        }
+    }
+
     let mut nodes: Vec<GraphNode> = Vec::with_capacity(program.nodes.len());
     let mut edges: Vec<GraphEdge> = Vec::new();
     let mut scopes: Vec<Scope> = Vec::new();
@@ -325,7 +359,7 @@ pub fn build_program_graph(program: &RulProgram) -> ProgramGraph {
             Scope::Func(start) => Some(*start),
             Scope::Block => None,
         });
-        let (a_ref, b_ref) = operand_node_refs(frame);
+        let (a_ref, b_ref) = operand_node_refs(frame, &chan_kinds);
         if a_ref {
             if let Some(from) = resolve_node_ref(frame.in_a, idx_u32, func_start) {
                 edges.push(GraphEdge {
@@ -342,6 +376,22 @@ pub fn build_program_graph(program: &RulProgram) -> ProgramGraph {
                     to: idx_u32,
                     operand: GraphOperand::B,
                 });
+            }
+        }
+        if frame.opcode == Opcode::Fma {
+            // `in_b` packs the `b` (low half) and `c` (high half) node
+            // indices as a `u16` pair; each half names one producer node.
+            for (raw, operand) in [
+                (frame.in_b & 0xFFFF, GraphOperand::B),
+                (frame.in_b >> 16, GraphOperand::C),
+            ] {
+                if let Some(from) = resolve_node_ref(raw, idx_u32, func_start) {
+                    edges.push(GraphEdge {
+                        from,
+                        to: idx_u32,
+                        operand,
+                    });
+                }
             }
         }
 
@@ -694,5 +744,111 @@ output $f0
         assert_eq!(GraphFormat::parse("mermaid"), Some(GraphFormat::Mermaid));
         assert_eq!(GraphFormat::parse("svg"), None);
         assert_eq!(GraphFormat::parse(""), None);
+    }
+
+    fn manual_program(
+        nodes: Vec<NodeFrame>,
+        proofs: Vec<crate::bytecode::ProofEntry>,
+    ) -> RulProgram {
+        RulProgram {
+            capability_mask: 0,
+            arenas: Vec::new(),
+            proofs,
+            output_node: u32::try_from(nodes.len().saturating_sub(1)).unwrap_or(0),
+            nodes,
+            const_data: Vec::new(),
+            link_meta: Vec::new(),
+            ffi_meta: Vec::new(),
+            export_meta: Vec::new(),
+        }
+    }
+
+    fn plain_frame(opcode: Opcode, in_a: u32, in_b: u32) -> NodeFrame {
+        NodeFrame {
+            opcode,
+            type_lane: TypeLane::I64_SCALAR,
+            schedule: crate::bytecode::ScheduleHint::UNFUSED,
+            proof_idx: 0,
+            token_op: crate::bytecode::TokenOp::PURE,
+            in_a,
+            in_b,
+        }
+    }
+
+    #[test]
+    fn test_graph_fma_packed_operands_yield_b_and_c_edges() {
+        // Nodes 0..2 are producers; node 3 is `Fma` with `a = 0` and the
+        // packed pair `(b = 1, c = 2)` in `in_b`.
+        let program = manual_program(
+            vec![
+                NodeFrame::const_i64(1, crate::bytecode::ScheduleHint::UNFUSED),
+                NodeFrame::const_i64(2, crate::bytecode::ScheduleHint::UNFUSED),
+                NodeFrame::const_i64(3, crate::bytecode::ScheduleHint::UNFUSED),
+                NodeFrame::fma(
+                    TypeLane::F64_SCALAR,
+                    0,
+                    1,
+                    2,
+                    crate::bytecode::ScheduleHint::UNFUSED,
+                ),
+            ],
+            Vec::new(),
+        );
+        let graph = build_program_graph(&program);
+        assert_eq!(
+            graph.edges.as_slice(),
+            [
+                GraphEdge {
+                    from: 0,
+                    to: 3,
+                    operand: GraphOperand::A
+                },
+                GraphEdge {
+                    from: 1,
+                    to: 3,
+                    operand: GraphOperand::B
+                },
+                GraphEdge {
+                    from: 2,
+                    to: 3,
+                    operand: GraphOperand::C
+                },
+            ]
+            .as_slice()
+        );
+        // The `c` edge is visible under its own label in the JSON surface.
+        assert!(graph.to_json().contains("\"operand\": \"c\""));
+    }
+
+    #[test]
+    fn test_graph_chan_send_edge_only_for_scalar_channels() {
+        use crate::bytecode::{ChanKind, ElemType, ProofEntry};
+        // Slot 0: scalar channel. Slot 1: region channel. Slot 2: undeclared.
+        let proofs = vec![
+            ProofEntry::chan_decl(0, 4, ChanKind::Scalar, ElemType::I64, 0),
+            ProofEntry::chan_decl(1, 4, ChanKind::Region, ElemType::F64, 16),
+        ];
+        let program = manual_program(
+            vec![
+                NodeFrame::const_i64(7, crate::bytecode::ScheduleHint::UNFUSED),
+                plain_frame(Opcode::ChanSend, 0, 0),
+                plain_frame(Opcode::ChanSend, 1, 0),
+                plain_frame(Opcode::ChanTrySend, 2, 0),
+            ],
+            proofs,
+        );
+        let graph = build_program_graph(&program);
+        // Only the scalar-channel send (node 1) carries a value edge; the
+        // region send's `in_b` is a region slot and the undeclared slot
+        // proves nothing, so nodes 2 and 3 have no edges.
+        assert_eq!(
+            graph.edges.as_slice(),
+            [GraphEdge {
+                from: 0,
+                to: 1,
+                operand: GraphOperand::B
+            }]
+            .as_slice()
+        );
     }
 }
