@@ -25,6 +25,7 @@ pub mod diagnostics;
 pub mod engine;
 pub mod ffi;
 pub mod fuzz_harness;
+pub mod graph;
 pub mod issue_report;
 #[cfg(any(test, kani))]
 mod kani_proofs;

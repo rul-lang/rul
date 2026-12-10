@@ -10,6 +10,7 @@
 //! - `rul trace [path]`   : Run white-box node-by-node execution trace (`min`, `max`, `sum`, `NaN/Inf`, samples)
 //! - `rul inspect <path>` : Disassemble a `.rl` or `.rls` program into a 128-bit `NodeFrame` table
 //! - `rul decompile <rl>` : Decompile a `.rl` binary into lossless flat symbolic `.rls` text
+//! - `rul graph <path>`   : Export the program DAG (nodes/edges) as JSON, Graphviz DOT, or Mermaid
 //! - `rul report-issue`   : Draft, sanitize, deduplicate, and confirmation-gate GitHub issue reports
 
 #![forbid(unsafe_code)]
@@ -49,6 +50,7 @@ use rul::engine::{
     execute_tier0_with_io, execute_tier2_fused, format_trace_table, scalars_equivalent_f64,
     trace_program, RuntimeValue, Tier0IoEnv,
 };
+use rul::graph::{build_program_graph, GraphFormat, HUMAN_READABLE_NODE_LIMIT};
 use rul::issue_report::{
     execute_issue_report, IssueAction, IssueCategory, IssueReportEnv, IssueReportError,
     IssueReportOutcome, IssueReportRequest, IssueTarget, MAX_ISSUE_RLS_SOURCE_BYTES,
@@ -102,6 +104,8 @@ COMMANDS:
     trace [file]        Execute in white-box trace mode (inspect per-node min/max/sum/NaN/samples)
     inspect <file>      Disassemble a .rl or .rls file into a 128-bit NodeFrame table
     decompile <file.rl> Decompile a binary .rl graph into lossless .rls symbolic text
+    graph [--format dot|mermaid|json] [--output <path>] [file]
+                        Export the program DAG (nodes/edges) as JSON (default), Graphviz DOT, or Mermaid
     report-issue [OPTS] Draft, deduplicate, sanitize, and confirmation-gate GitHub issue reports (preview by default; requires --submit --confirm-token <tok> --yes to create)
     version             Print the Rul toolchain version"
     );
@@ -1584,6 +1588,107 @@ fn cmd_trace(arg: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+fn print_graph_help() {
+    println!(
+        "\
+USAGE:
+    rul graph [--format dot|mermaid|json] [--output <path>] [file]
+
+ARGS:
+    [file]              Input .rl binary or .rls symbolic source
+                        (defaults to src/main.rls, like `rul inspect`)
+
+OPTIONS:
+    --format <fmt>      Output format: json (default, for agent/tool consumers),
+                        dot (Graphviz DOT), or mermaid (GitHub-renderable flowchart)
+    --output <path>     Write the export to <path> instead of stdout
+    -h, --help          Show this help message"
+    );
+}
+
+fn cmd_graph(args: &[String]) -> Result<ExitCode, String> {
+    let mut format = GraphFormat::Json;
+    let mut output_path: Option<PathBuf> = None;
+    let mut file_arg: Option<&str> = None;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let raw = args.get(idx).map(String::as_str).unwrap_or("");
+        if raw == "-h" || raw == "--help" {
+            print_graph_help();
+            return Ok(ExitCode::SUCCESS);
+        }
+        let (flag, inline_val) = match raw.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (raw, None),
+        };
+        match flag {
+            "--format" => {
+                let v = match inline_val {
+                    Some(v) => v,
+                    None => {
+                        idx += 1;
+                        args.get(idx).map(String::as_str).ok_or_else(|| {
+                            "missing value for `--format` in `rul graph`".to_owned()
+                        })?
+                    }
+                };
+                format = GraphFormat::parse(v).ok_or_else(|| {
+                    format!("unknown graph format `{v}` (expected `dot`, `mermaid`, or `json`)")
+                })?;
+            }
+            "--output" => {
+                let v = match inline_val {
+                    Some(v) => v,
+                    None => {
+                        idx += 1;
+                        args.get(idx).map(String::as_str).ok_or_else(|| {
+                            "missing value for `--output` in `rul graph`".to_owned()
+                        })?
+                    }
+                };
+                output_path = Some(PathBuf::from(v));
+            }
+            other if !other.starts_with('-') && inline_val.is_none() => {
+                if file_arg.is_some() {
+                    return Err(format!(
+                        "unexpected extra argument `{other}` for `rul graph` (run `rul graph --help`)"
+                    ));
+                }
+                file_arg = Some(other);
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}` for `rul graph` (run `rul graph --help`)"
+                ));
+            }
+        }
+        idx += 1;
+    }
+
+    let entry = resolve_entry_path(file_arg)?;
+    let prog = load_program_with_diag(&entry)
+        .map_err(|(msg, diag)| format_text_err_with_diag(&msg, diag.as_deref()))?;
+    let graph = build_program_graph(&prog);
+    if format != GraphFormat::Json && graph.exceeds_human_readable() {
+        eprintln!(
+            "[RUL GRAPH] notice: {} nodes exceeds the human-readable range ({} nodes); the full {} export is still emitted",
+            graph.node_count,
+            HUMAN_READABLE_NODE_LIMIT,
+            format.as_str()
+        );
+    }
+    let rendered = graph.render(format);
+    match output_path {
+        Some(path) => {
+            fs::write(&path, rendered)
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        }
+        None => print!("{rendered}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn print_report_issue_help() {
     println!(
         "\
@@ -1925,6 +2030,7 @@ fn main() -> ExitCode {
                 print!("{}", program_to_rls(&prog));
                 ExitCode::SUCCESS
             }),
+        "graph" => cmd_graph(args.get(2..).unwrap_or(&[])),
         "report-issue" => cmd_report_issue(args.get(2..).unwrap_or(&[])),
         "version" | "--version" | "-V" => {
             println!("rul {RUL_VERSION} (128-bit schedule- and proof-carrying binary toolchain)");
