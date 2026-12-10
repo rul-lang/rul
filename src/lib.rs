@@ -94,6 +94,8 @@ mod v12_client_protocols_tls_tests;
 #[cfg(test)]
 mod v12_macos_macho_kqueue_tests;
 #[cfg(test)]
+mod v12_sqlite_stmt_stdlib_tests;
+#[cfg(test)]
 mod v12_windows_pe64_wsapoll_tests;
 
 #[cfg(test)]

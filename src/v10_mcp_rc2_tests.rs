@@ -452,7 +452,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "public MCP schema must not expose git_bin"
     );
 
-    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 11 stdlib modules.
+    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 12 stdlib modules.
     let expected_stdlib_enum = [
         "vec",
         "string",
@@ -460,6 +460,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "io",
         "http",
         "sqlite",
+        "sqlite_stmt",
         "slab",
         "json_tape",
         "http_client",
@@ -482,7 +483,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     assert_eq!(
         isa_stdlib_enum.as_slice(),
         &expected_stdlib_enum,
-        "rul_isa_reference stdlib_module.enum must include all 11 stdlib modules"
+        "rul_isa_reference stdlib_module.enum must include all 12 stdlib modules"
     );
 
     let link_tool = tools
@@ -502,7 +503,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     assert_eq!(
         link_stdlib_enum.as_slice(),
         &expected_stdlib_enum,
-        "rul_link_modules stdlib.items.enum must include all 11 stdlib modules"
+        "rul_link_modules stdlib.items.enum must include all 12 stdlib modules"
     );
 
     // 3. `resources/list` & `resources/templates/list`.
@@ -511,8 +512,8 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     let resources = rlist.field("result")?.field("resources")?.as_arr()?;
     assert_eq!(
         resources.len(),
-        14,
-        "expected 3 spec/catalog + 11 stdlib resources"
+        15,
+        "expected 3 spec/catalog + 12 stdlib resources"
     );
 
     let rtpl_raw =
@@ -627,7 +628,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         assert!(text.contains(needle), "resource {uri} missing '{needle}'");
     }
 
-    // 6. All 11 embedded `rul://stdlib/*` sources assemble & verify_module!
+    // 6. All 12 embedded `rul://stdlib/*` sources assemble & verify_module!
     for name in [
         "vec",
         "string",
@@ -635,6 +636,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "io",
         "http",
         "sqlite",
+        "sqlite_stmt",
         "slab",
         "json_tape",
         "http_client",
