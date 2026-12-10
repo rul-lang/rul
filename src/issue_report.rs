@@ -2933,6 +2933,16 @@ mod tests {
         Ok(path)
     }
 
+    #[cfg(not(any(unix, windows)))]
+    fn write_mock_executable(
+        _dir: &Path,
+        _name: &str,
+        _unix_body: &str,
+        _win_body: &str,
+    ) -> Result<PathBuf, String> {
+        Err("mock executables are not supported on this target".to_owned())
+    }
+
     fn base_request(category: IssueCategory) -> IssueReportRequest {
         IssueReportRequest {
             action: IssueAction::Preview,
