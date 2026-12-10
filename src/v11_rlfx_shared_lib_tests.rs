@@ -690,6 +690,53 @@ output $f0
     Ok(())
 }
 
+/// Issue #71 regression: `stdlib/string.rls` imports the caller-provided
+/// `std.io.in` / `std.io.out` role regions, so a `CAP_NONE` RLFX shared library
+/// cannot link it (`RUL-E074`). `stdlib/str_buf.rls` is the plain-region variant
+/// (exports its own `str.in` / `str.out` `Plain` regions, same `str::*` surface),
+/// so it must link cleanly next to a `CAP_NONE` C-ABI plugin.
+#[test]
+fn test_v11_rlfx_str_buf_links_into_cap_none_shared_library() -> Result<(), String> {
+    let str_src =
+        stdlib_module_source("string").ok_or_else(|| "missing stdlib/string".to_owned())?;
+    let str_buf_src =
+        stdlib_module_source("str_buf").ok_or_else(|| "missing stdlib/str_buf".to_owned())?;
+    let plugin_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/desktop_host/rul_core/ai_rule_plugin.rls");
+    let plugin_src = fs::read_to_string(&plugin_path)
+        .map_err(|e| format!("read {}: {e}", plugin_path.display()))?;
+    let str_mod = assemble_rls(str_src).map_err(|e| format!("assemble string: {e}"))?;
+    let str_buf_mod = assemble_rls(str_buf_src).map_err(|e| format!("assemble str_buf: {e}"))?;
+    let plugin_mod = assemble_rls(&plugin_src).map_err(|e| format!("assemble plugin: {e}"))?;
+    verify_module(&str_buf_mod).map_err(|e| format!("verify_module(str_buf): {e}"))?;
+
+    // Negative control: string.rls still fails the shared link with RUL-E074
+    // (its std.io role-region contract is unchanged by this fix).
+    let err = link_shared_modules(&[str_mod, plugin_mod.clone()], Some(CAP_NONE))
+        .err()
+        .ok_or_else(|| "expected string.rls CAP_NONE shared link to fail".to_owned())?;
+    assert_eq!(diagnose_link_error(&err).code, "RUL-E074");
+
+    // The fix: str_buf.rls links into the same CAP_NONE shared library.
+    let linked = link_shared_modules(&[str_buf_mod, plugin_mod], Some(CAP_NONE))
+        .map_err(|e| format!("link_shared_modules str_buf + plugin: {e}"))?;
+    assert_eq!(linked.capability_mask, CAP_NONE);
+    verify_shared_library(&linked.program)
+        .map_err(|e| format!("verify_shared_library(str_buf linked): {e}"))?;
+
+    // The linked library still executes its C-ABI export:
+    // rul_ai_eval_rule(10000, 3) = 10000 * clamp(3, 1..=5) + 15000 = 45000.
+    let res = execute_tier0_export_call(
+        &linked.program,
+        "rul_ai_eval_rule",
+        &mut [Tier0ExportArg::I64(10_000), Tier0ExportArg::I64(3)],
+    )
+    .map_err(|e| format!("tier0 rul_ai_eval_rule: {e}"))?;
+    assert_eq!(res.status, RUL_ABI_OK);
+    assert_eq!(res.bits, 45_000);
+    Ok(())
+}
+
 /// Runs the native C host interop tests (both `dlopen`/`dlsym` AND direct `-L/-l` linking)
 /// against a compiled `ET_DYN` `.so` + generated `.h` header on the current host architecture.
 fn run_native_c_host_shared_lib_suite(program: &RulProgram, tmp_dir: &Path) -> Result<(), String> {
