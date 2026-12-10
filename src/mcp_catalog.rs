@@ -1,6 +1,6 @@
 //! Embedded Cold-Start Onboarding Catalog, Resources, Prompts, and ISA Lookup for `rul-mcp`.
 //!
-//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all eleven zero-new-opcode
+//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all twelve zero-new-opcode
 //! Rul standard library modules (`stdlib/*.rls`) at compile time via `include_str!` so a standalone
 //! `rul-mcp` binary installed via `install.sh` in an empty directory can onboard any AI model or
 //! agent with zero repository checkout on disk.
@@ -24,6 +24,9 @@ pub const STDLIB_IO_RLS: &str = include_str!("../stdlib/io.rls");
 pub const STDLIB_HTTP_RLS: &str = include_str!("../stdlib/http.rls");
 /// Verbatim embedded `stdlib/sqlite.rls` module source.
 pub const STDLIB_SQLITE_RLS: &str = include_str!("../stdlib/sqlite.rls");
+
+/// Verbatim embedded `stdlib/sqlite_stmt.rls` module source.
+pub const STDLIB_SQLITE_STMT_RLS: &str = include_str!("../stdlib/sqlite_stmt.rls");
 /// Verbatim embedded `stdlib/slab.rls` module source.
 pub const STDLIB_SLAB_RLS: &str = include_str!("../stdlib/slab.rls");
 /// Verbatim embedded `stdlib/json_tape.rls` module source.
@@ -47,7 +50,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "or prompt `write_verified_rul_program`) before authoring .rls; ",
     "(2) Validate and iteratively repair .rls using `rul_diagnose_and_repair_hint` (`mode`: \"executable\" or \"module\") ",
     "which returns structured `RUL-E001..RUL-E093` diagnostics with `repair_hint` and `example_fix`; ",
-    "(3) Link multi-module programs and built-in stdlib (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`) in memory ",
+    "(3) Link multi-module programs and built-in stdlib (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`) in memory ",
     "via `rul_link_modules` using zero-token-copy `.rl` binary handoff (`include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
     "(4) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path` (or `rl_hex` / `rls_source`) to `rul_test_differential` ",
     "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`; ",
@@ -96,7 +99,7 @@ Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$
 /// Built-in zero-new-opcode standard library catalog served by `rul://stdlib/catalog` and `rul_isa_reference`.
 pub const STDLIB_CATALOG_MD: &str = r#"# Rul v1.2 Embedded Standard Library Catalog
 
-All eleven standard library modules are written in pure Rul (`.rls`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
+All twelve standard library modules are written in pure Rul (`.rls`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
 
 | Module | Cap | Regions (Export / Import) | Key Exported Functions |
 | :--- | :--- | :--- | :--- |
@@ -106,6 +109,7 @@ All eleven standard library modules are written in pure Rul (`.rls`) with zero n
 | `io` | `STDIO\|DIVERGE` (`0x108`) | exports `io.buf`, `io.out`, `io.path` (each `u8:plain` 65536..65536) | `io::write_all_buf(fd,off,len)->i64` (leased `io.buf`), `io::write_all_out(fd,off,len)->i64`, `io::fmt_u64_out(val,off)->i64`, `io::fmt_cents_out(cents,off)->i64`, `io::finish_errno_stderr(po,pl,err,code)->i64` |
 | `http` | `NONE` (`0x0`) | exports 16 `Plain` `min_len==0` worker-safe regions: `http.rx`, `http.tx`, `http.req`, `http.env`, `http.env_meta`, `http.kv_*` | `http::parse_req`, `http::fmt_resp_fixed`, `http::fmt_resp_rx_body`, `http::key_shard`, `http::pack_shard_req`, `http::unpack_shard_req`, `http::unpack_shard_resp`, `http::fmt_resp_env`, `http::kv_init`, `http::kv_put`, `http::kv_get`, `http::kv_del`, `http::pack_shard_resp`, `http::kv_put_rx`, `http::kv_get_rx`, `http::kv_del_rx`, `http::fmt_resp_kv`, `http::kv_count`, `http::kv_cap` |
 | `sqlite` | `FFI\|DIVERGE` (`0x408`) | exports `sqlite.handles` (`i64:plain` 0..16), `sqlite.sql` (`u8:plain` 0..512), `sqlite.key` (`u8:plain` 0..512), `sqlite.val` (`u8:plain` 0..65536), `sqlite.hex` (`u8:plain` 0..128), `sqlite.null` (`u8:plain` 0..16) | `sqlite::init()->i64`, `sqlite::open(path_len)->i64`, `sqlite::ledger_init()->i64`, `sqlite::ledger_put(klen,vlen)->i64`, `sqlite::ledger_get(klen)->i64`, `sqlite::ledger_del(klen)->i64`, `sqlite::ledger_stats()->i64`, `sqlite::close()->i64` |
+| `sqlite_stmt` | `FFI\|DIVERGE` (`0x408`) | exports `sqlitx.handles` (`i64:plain` 0..64), `sqlitx.sql` (`u8:plain` 0..4096), `sqlitx.buf` (`u8:plain` 0..65536), `sqlitx.null` (`u8:plain` 0..16) (all imports `RLFF` v2 `worker_safe=true`) | `sqlitx::init()->i64`, `sqlitx::open(path_len)->i64`, `sqlitx::close()->i64`, `sqlitx::exec(sql_len)->i64`, `sqlitx::wal_enable()->i64`, `sqlitx::prepare(sql_len,slot)->i64`, `sqlitx::bind_text/blob(slot,idx,len)->i64`, `sqlitx::bind_int64(slot,idx,v)->i64`, `sqlitx::bind_double(slot,idx,v)->i64`, `sqlitx::bind_null(slot,idx)->i64`, `sqlitx::step/reset/clear_bindings/finalize(slot)->i64`, `sqlitx::column_text/blob(slot,col)->i64`, `sqlitx::column_int64/bytes/type(slot,col)->i64`, `sqlitx::column_double(slot,col)->f64`, `sqlitx::changes()->i64`, `sqlitx::busy_timeout(ms)->i64` |
 | `slab` | `NONE` (`0x0`) | exports `slab.meta` (`i64:plain` 0..4194304), `slab.data` (`u8:plain` 0..268435456) (`TaskSpawn` & `ET_DYN` safe, zero loops) | `slab::init(stride,init_slots)->i64`, `slab::alloc()->GenHandle`, `slab::free(h)->i64`, `slab::offset(h)->i64`, `slab::live_count()->i64`, `slab::get_u8(h,off)->u8`, `slab::set_u8(h,off,v)->i64`, `slab::get_i64(h,off)->i64`, `slab::set_i64(h,off,v)->i64` |
 | `json_tape` | `NONE` (`0x0`) | exports `json.src` (`u8:plain` 0..4M), `json.tape` (`i64:plain` 0..4M), `json.stack` (`i64:plain` 0..256), `json.out` (`u8:plain` 0..4M) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `json::init()->i64`, `json::parse(len)->i64`, `json::node_count()->i64`, `json::node_kind/off/len/size/next(idx)->i64`, `json::obj_find_key(obj,ko,kl)->i64`, `json::arr_get(arr,nth)->i64`, `json::read_i64(idx)->i64`, `json::last_status()->i64`, `json::unescape_str(idx,doff)->i64` |
 | `http_client` | `NONE` (`0x0`) | exports `httpc.tx`, `httpc.rx`, `httpc.body` (`u8:plain` 0..4M), `httpc.scratch` (`u8:plain` 0..64K), `httpc.meta` (`i64:plain` 0..64) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `httpc::init()->i64`, `httpc::span(off,len)->i64`, `httpc::req_begin(m,pspan,hspan)->i64`, `httpc::req_add_header(no,nl,vo,vl)->i64`, `httpc::req_finish(bo,bl,ka)->i64`, `httpc::req_ws_upgrade(ps,hs,ks)->i64`, `httpc::resp_reset()->i64`, `httpc::resp_parse(rx_len,is_head)->i64`, `httpc::resp_status/body_len/keep_alive()->i64`, `httpc::resp_find_header(no,nl,doff)->i64` |
@@ -122,7 +126,7 @@ All eleven standard library modules are written in pure Rul (`.rls`) with zero n
 /// Metadata describing an embedded stdlib module.
 #[derive(Debug, Clone, Copy)]
 pub struct StdlibModuleInfo {
-    /// Short module name (`"vec"`, `"string"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`, `"slab"`, `"json_tape"`, `"http_client"`, `"ws_frame"`, `"tls"`).
+    /// Short module name (`"vec"`, `"string"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`, `"sqlite_stmt"`, `"slab"`, `"json_tape"`, `"http_client"`, `"ws_frame"`, `"tls"`).
     pub name: &'static str,
     /// MCP resource URI (`"rul://stdlib/<name>"`).
     pub uri: &'static str,
@@ -134,7 +138,7 @@ pub struct StdlibModuleInfo {
     pub source: &'static str,
 }
 
-/// All 11 embedded zero-new-opcode Rul standard library modules.
+/// All 12 embedded zero-new-opcode Rul standard library modules.
 pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
     StdlibModuleInfo {
         name: "vec",
@@ -438,6 +442,127 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "```\n"
         ),
         source: STDLIB_SQLITE_RLS,
+    },
+    StdlibModuleInfo {
+        name: "sqlite_stmt",
+        uri: "rul://stdlib/sqlite_stmt",
+        cap: "FFI|DIVERGE (0x408)",
+        summary: concat!(
+            "# stdlib/sqlite_stmt (`cap FFI|DIVERGE` / `0x408`)\n",
+            "Generic parameterized SQLite3 statement wrapper (companion to the ledger-specific `stdlib/sqlite`): full prepare / bind / step / column lifecycle for arbitrary multi-table schemas, `sqlite3_exec`, WAL setup, and `changes` / `busy_timeout` helpers. All 22 `libsqlite3.so.0` + `libc.so.6` `memcpy` imports are `RLFF` v2 `worker_safe=true` (serialized-mode libsqlite3), and the canonical soname is auto-mapped per target (macOS `/usr/lib/libsqlite3.dylib`, Windows `sqlite3.dll`).\n",
+            "Exported regions: `sqlitx.handles` (`i64:plain` 0..64; [0]=connection, [slot]=statement), `sqlitx.sql` (`u8:plain` 0..4096), ",
+            "`sqlitx.buf` (`u8:plain` 0..65536), `sqlitx.null` (`u8:plain` 0..16).\n",
+            "Exported functions (23): `sqlitx::init() -> i64`, `sqlitx::open(path_len) -> i64`, `sqlitx::close() -> i64`, `sqlitx::exec(sql_len) -> i64`, ",
+            "`sqlitx::wal_enable() -> i64`, `sqlitx::prepare(sql_len, slot) -> i64`, `sqlitx::bind_text(slot, idx, len) -> i64`, `sqlitx::bind_blob(slot, idx, len) -> i64`, ",
+            "`sqlitx::bind_int64(slot, idx, v) -> i64`, `sqlitx::bind_double(slot, idx, v: f64) -> i64`, `sqlitx::bind_null(slot, idx) -> i64`, `sqlitx::step(slot) -> i64`, ",
+            "`sqlitx::reset(slot) -> i64`, `sqlitx::clear_bindings(slot) -> i64`, `sqlitx::finalize(slot) -> i64`, `sqlitx::column_text(slot, col) -> i64`, ",
+            "`sqlitx::column_blob(slot, col) -> i64`, `sqlitx::column_int64(slot, col) -> i64`, `sqlitx::column_double(slot, col) -> f64`, `sqlitx::column_bytes(slot, col) -> i64`, ",
+            "`sqlitx::column_type(slot, col) -> i64`, `sqlitx::changes() -> i64`, `sqlitx::busy_timeout(ms) -> i64`.\n",
+            "`sqlite3_create_function_v2` is intentionally not wrapped: it requires C callback function pointers, which the import-only Section 5c FFI surface cannot express; do case-folding/search in Rul over `column_*` values instead.\n\n",
+            "## Caller Import Header Template (`.rls`)\n",
+            "```rls\n",
+            "cap FFI|DIVERGE\n",
+            "import region sqlitx.handles 0\n",
+            "import region sqlitx.sql 1\n",
+            "import region sqlitx.buf 2\n",
+            "import region sqlitx.null 3\n",
+            "import func sqlitx::init 0\n",
+            "import func sqlitx::open 1\n",
+            "import func sqlitx::close 2\n",
+            "import func sqlitx::exec 3\n",
+            "import func sqlitx::wal_enable 4\n",
+            "import func sqlitx::prepare 5\n",
+            "import func sqlitx::bind_text 6\n",
+            "import func sqlitx::bind_blob 7\n",
+            "import func sqlitx::bind_int64 8\n",
+            "import func sqlitx::bind_double 9\n",
+            "import func sqlitx::bind_null 10\n",
+            "import func sqlitx::step 11\n",
+            "import func sqlitx::reset 12\n",
+            "import func sqlitx::clear_bindings 13\n",
+            "import func sqlitx::finalize 14\n",
+            "import func sqlitx::column_text 15\n",
+            "import func sqlitx::column_blob 16\n",
+            "import func sqlitx::column_int64 17\n",
+            "import func sqlitx::column_double 18\n",
+            "import func sqlitx::column_bytes 19\n",
+            "import func sqlitx::column_type 20\n",
+            "import func sqlitx::changes 21\n",
+            "import func sqlitx::busy_timeout 22\n",
+            "export func app::entry 23\n",
+            "proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=4096 witness=u8:plain\n",
+            "proof 3 rule=region_decl target=2 lo=0 hi=65536 witness=u8:plain\n",
+            "proof 4 rule=region_decl target=3 lo=0 hi=16 witness=u8:plain\n",
+            "proof 5 rule=func_sig target=0 lo=0 hi=0 witness=i64\n",
+            "proof 6 rule=func_sig target=1 lo=1 hi=i64 witness=i64\n",
+            "proof 7 rule=func_sig target=2 lo=0 hi=0 witness=i64\n",
+            "proof 8 rule=func_sig target=3 lo=1 hi=i64 witness=i64\n",
+            "proof 9 rule=func_sig target=4 lo=0 hi=0 witness=i64\n",
+            "proof 10 rule=func_sig target=5 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 11 rule=func_sig target=6 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 12 rule=func_sig target=7 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 13 rule=func_sig target=8 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 14 rule=func_sig target=9 lo=3 hi=i64,i64,f64 witness=i64\n",
+            "proof 15 rule=func_sig target=10 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 16 rule=func_sig target=11 lo=1 hi=i64 witness=i64\n",
+            "proof 17 rule=func_sig target=12 lo=1 hi=i64 witness=i64\n",
+            "proof 18 rule=func_sig target=13 lo=1 hi=i64 witness=i64\n",
+            "proof 19 rule=func_sig target=14 lo=1 hi=i64 witness=i64\n",
+            "proof 20 rule=func_sig target=15 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 21 rule=func_sig target=16 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 22 rule=func_sig target=17 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 23 rule=func_sig target=18 lo=2 hi=i64,i64 witness=f64\n",
+            "proof 24 rule=func_sig target=19 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 25 rule=func_sig target=20 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 26 rule=func_sig target=21 lo=0 hi=0 witness=i64\n",
+            "proof 27 rule=func_sig target=22 lo=1 hi=i64 witness=i64\n",
+            "proof 28 rule=func_sig target=23 lo=0 hi=0 witness=i64\n",
+            "proof 29 rule=func_region_effect func=0 slot=0 pre=owned post=owned\n",
+            "proof 30 rule=func_region_effect func=0 slot=1 pre=owned post=owned\n",
+            "proof 31 rule=func_region_effect func=0 slot=2 pre=owned post=owned\n",
+            "proof 32 rule=func_region_effect func=0 slot=3 pre=owned post=owned\n",
+            "proof 33 rule=func_region_effect func=1 slot=0 pre=owned post=owned\n",
+            "proof 34 rule=func_region_effect func=1 slot=1 pre=owned post=owned\n",
+            "proof 35 rule=func_region_effect func=1 slot=3 pre=owned post=owned\n",
+            "proof 36 rule=func_region_effect func=2 slot=0 pre=owned post=owned\n",
+            "proof 37 rule=func_region_effect func=3 slot=0 pre=owned post=owned\n",
+            "proof 38 rule=func_region_effect func=3 slot=1 pre=owned post=owned\n",
+            "proof 39 rule=func_region_effect func=3 slot=3 pre=owned post=owned\n",
+            "proof 40 rule=func_region_effect func=4 slot=0 pre=owned post=owned\n",
+            "proof 41 rule=func_region_effect func=4 slot=1 pre=owned post=owned\n",
+            "proof 42 rule=func_region_effect func=4 slot=3 pre=owned post=owned\n",
+            "proof 43 rule=func_region_effect func=5 slot=0 pre=owned post=owned\n",
+            "proof 44 rule=func_region_effect func=5 slot=1 pre=owned post=owned\n",
+            "proof 45 rule=func_region_effect func=5 slot=3 pre=owned post=owned\n",
+            "proof 46 rule=func_region_effect func=6 slot=0 pre=owned post=owned\n",
+            "proof 47 rule=func_region_effect func=6 slot=2 pre=owned post=owned\n",
+            "proof 48 rule=func_region_effect func=7 slot=0 pre=owned post=owned\n",
+            "proof 49 rule=func_region_effect func=7 slot=2 pre=owned post=owned\n",
+            "proof 50 rule=func_region_effect func=8 slot=0 pre=owned post=owned\n",
+            "proof 51 rule=func_region_effect func=9 slot=0 pre=owned post=owned\n",
+            "proof 52 rule=func_region_effect func=10 slot=0 pre=owned post=owned\n",
+            "proof 53 rule=func_region_effect func=11 slot=0 pre=owned post=owned\n",
+            "proof 54 rule=func_region_effect func=12 slot=0 pre=owned post=owned\n",
+            "proof 55 rule=func_region_effect func=13 slot=0 pre=owned post=owned\n",
+            "proof 56 rule=func_region_effect func=14 slot=0 pre=owned post=owned\n",
+            "proof 57 rule=func_region_effect func=15 slot=0 pre=owned post=owned\n",
+            "proof 58 rule=func_region_effect func=15 slot=2 pre=owned post=owned\n",
+            "proof 59 rule=func_region_effect func=16 slot=0 pre=owned post=owned\n",
+            "proof 60 rule=func_region_effect func=16 slot=2 pre=owned post=owned\n",
+            "proof 61 rule=func_region_effect func=17 slot=0 pre=owned post=owned\n",
+            "proof 62 rule=func_region_effect func=18 slot=0 pre=owned post=owned\n",
+            "proof 63 rule=func_region_effect func=19 slot=0 pre=owned post=owned\n",
+            "proof 64 rule=func_region_effect func=20 slot=0 pre=owned post=owned\n",
+            "proof 65 rule=func_region_effect func=21 slot=0 pre=owned post=owned\n",
+            "proof 66 rule=func_region_effect func=22 slot=0 pre=owned post=owned\n",
+            "proof 67 rule=func_region_effect func=23 slot=0 pre=owned post=owned\n",
+            "proof 68 rule=func_region_effect func=23 slot=1 pre=owned post=owned\n",
+            "proof 69 rule=func_region_effect func=23 slot=2 pre=owned post=owned\n",
+            "proof 70 rule=func_region_effect func=23 slot=3 pre=owned post=owned\n",
+            "```\n"
+        ),
+        source: STDLIB_SQLITE_STMT_RLS,
     },
     StdlibModuleInfo {
         name: "slab",
@@ -790,7 +915,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
     },
 ];
 
-/// Looks up an embedded standard library module by short name (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`).
+/// Looks up an embedded standard library module by short name (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`).
 #[must_use]
 pub fn lookup_stdlib_module(name: &str) -> Option<&'static StdlibModuleInfo> {
     STDLIB_MODULES.iter().find(|m| m.name == name)
@@ -814,7 +939,7 @@ pub fn resources_list_json() -> String {
         r#"{"uri":"rul://spec/diagnostics","name":"Rul RUL-E001..RUL-E093 Diagnostics Guide","description":"Structured JSON diagnostic code table and single-turn AI repair loop across format, assemble, verify, and link stages.","mimeType":"text/markdown"},"#,
     );
     out.push_str(
-        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 11 embedded zero-new-opcode Rul stdlib modules (vec, string, hashmap, io, http, sqlite, slab, json_tape, http_client, ws_frame, tls), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
+        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 12 embedded zero-new-opcode Rul stdlib modules (vec, string, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
     );
     for m in STDLIB_MODULES {
         let _ = write!(
@@ -835,7 +960,7 @@ pub fn resources_list_json() -> String {
 pub const fn resource_templates_list_json() -> &'static str {
     concat!(
         r#"{"resourceTemplates":["#,
-        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rls source for a built-in stdlib module: vec, string, hashmap, io, http, sqlite, slab, json_tape, http_client, ws_frame, or tls.","mimeType":"text/plain"}"#,
+        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rls source for a built-in stdlib module: vec, string, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, or tls.","mimeType":"text/plain"}"#,
         r#"]}"#
     )
 }
@@ -886,7 +1011,7 @@ pub fn get_prompt_json(name: &str, goal: Option<&str>) -> Result<String, String>
         "## Required Agent Workflow\n\
 1. Follow the frozen Rul `v1.0` `.rls` ISA Reference Card below strictly (forward SSA order, explicit `cap`, correct `proof` numbering).\n\
 2. Verify your `.rls` with `rul_diagnose_and_repair_hint` (`mode: \"executable\"` for single-file programs or `mode: \"module\"` for linkable libraries). If an error occurs, apply the returned `RUL-E*` `repair_hint` and `example_fix`.\n\
-3. If using built-in `stdlib` (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`) or multiple modules, copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link in memory with `rul_link_modules` using zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
+3. If using built-in `stdlib` (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`) or multiple modules, copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link in memory with `rul_link_modules` using zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
 4. Prove semantic equivalence (`Tier 0 == native ELF64 AOT`) by passing `rl_path: \"/tmp/app.rl\"` (or `rl_hex` / `rls_source`) to `rul_test_differential` with realistic `stdin_utf8`/`stdin_hex`/`args` (or `sample_size` for columnar pipelines).\n\
 5. Emit a standalone native binary (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rl_hex` / `rls_source`) using `rul_compile_standalone`, and optionally inspect/trace/autotune `.rl` output with `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`.\n\
 6. If you discover a genuine Rul toolchain/stdlib defect or an application bug in the active project, draft a sanitized report with `rul_report_issue` (`action: \"preview\"`), present `target_repo`, `title`, `duplicate_issues`, and `markdown_body` to the user, and ONLY call `action: \"submit\"` with `user_confirmed: true` and the returned `confirm_token` after explicit user confirmation.\n\n",
@@ -1091,7 +1216,7 @@ pub fn query_isa_reference(
         let trimmed = mod_name.trim();
         let Some(info) = lookup_stdlib_module(trimmed) else {
             return Err(format!(
-                "Unknown stdlib_module '{mod_name}' (valid modules: 'vec', 'string', 'hashmap', 'io', 'http', 'sqlite', 'slab', 'json_tape', 'http_client', 'ws_frame', 'tls')"
+                "Unknown stdlib_module '{mod_name}' (valid modules: 'vec', 'string', 'hashmap', 'io', 'http', 'sqlite', 'sqlite_stmt', 'slab', 'json_tape', 'http_client', 'ws_frame', 'tls')"
             ));
         };
         let mut buf = String::with_capacity(

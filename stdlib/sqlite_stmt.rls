@@ -1,0 +1,450 @@
+# Rul v1.2 Standard Library: CAP_FFI Generic SQLite3 Statement Wrapper (`sqlite_stmt`)
+# Capability: cap FFI|DIVERGE (0x408), zero new opcodes, Plain min_len==0 regions.
+# All FFI imports are marked worker_safe=true (RLFF v2): libsqlite3 is built in
+# serialized mode by default, so the same module can be called from TaskSpawn
+# workers in multi-worker WAL pools (each worker opens its own connection).
+#
+# Companion to stdlib/sqlite.rls: that module wraps one hardcoded key/value
+# `ledger` table; this module exposes the reusable, parameterized statement
+# lifecycle for arbitrary schemas (multi-table WAL apps, CRMs, ...):
+#
+#   lifecycle : init / open / close / exec / wal_enable / busy_timeout / changes
+#   statement : prepare / bind_text / bind_blob / bind_int64 / bind_double /
+#               bind_null / step / reset / clear_bindings / finalize
+#   columns   : column_text / column_blob / column_bytes / column_int64 /
+#               column_double / column_type
+#
+# Handle model (same scratch-region idiom as stdlib/sqlite.rls):
+#   - sqlitx.handles[0]     = the sqlite3* connection handle (set by `open`)
+#   - sqlitx.handles[slot]  = a prepared sqlite3_stmt* for slot in 1..64
+#   - sqlitx.sql            = caller-writable SQL text (for `prepare`/`exec`)
+#                             and the DB path (for `open`)
+#   - sqlitx.buf            = bind_text/bind_blob source bytes and the
+#                             column_text/column_blob destination buffer
+# Return values are raw SQLite3 result codes (0=SQLITE_OK, 100=SQLITE_ROW,
+# 101=SQLITE_DONE) unless documented otherwise; column_text/column_blob return
+# the byte length copied into sqlitx.buf, or -1 for SQL NULL.
+#
+# Cross-OS library naming: imports declare the canonical Linux soname
+# `libsqlite3.so.0`; the AOT backends already map it per target
+# (macOS -> /usr/lib/libsqlite3.dylib, Windows -> sqlite3.dll), exactly as
+# with stdlib/sqlite.rls and the OpenSSL sonames in stdlib/tls.rls.
+#
+# NOT included: sqlite3_create_function_v2. It takes C function pointers
+# (xFunc/xStep/xFinal/xDestroy callbacks into host code); the Section 5c FFI
+# surface is import-only and has no function-pointer parameter kind, so a Rul
+# function cannot be registered as a SQLite callback. Documented Rul-side
+# pattern instead: pull values out with column_* and do case-folding /
+# search / scoring in Rul code (or in SQL with precomputed normalized
+# columns maintained by the app's own INSERT/UPDATE statements).
+cap FFI|DIVERGE
+export region sqlitx.handles 0
+export region sqlitx.sql 1
+export region sqlitx.buf 2
+export region sqlitx.null 3
+export func sqlitx::init 1
+export func sqlitx::open 2
+export func sqlitx::close 3
+export func sqlitx::exec 4
+export func sqlitx::wal_enable 5
+export func sqlitx::prepare 6
+export func sqlitx::bind_text 7
+export func sqlitx::bind_blob 8
+export func sqlitx::bind_int64 9
+export func sqlitx::bind_double 10
+export func sqlitx::bind_null 11
+export func sqlitx::step 12
+export func sqlitx::reset 13
+export func sqlitx::clear_bindings 14
+export func sqlitx::finalize 15
+export func sqlitx::column_text 16
+export func sqlitx::column_blob 17
+export func sqlitx::column_int64 18
+export func sqlitx::column_double 19
+export func sqlitx::column_bytes 20
+export func sqlitx::column_type 21
+export func sqlitx::changes 22
+export func sqlitx::busy_timeout 23
+data seg 0 hex "505241474D41206A6F75726E616C5F6D6F64653D57414C3B505241474D412073796E6368726F6E6F75733D4E4F524D414C3B505241474D4120666F726569676E5F6B6579733D4F4E3B"
+ffi 0 lib="libsqlite3.so.0" sym="sqlite3_open_v2" params=ptr_nul,ptr_mut,i64,ptr_ro ret=i64 worker_safe=true
+ffi 1 lib="libsqlite3.so.0" sym="sqlite3_prepare_v2" params=i64,ptr_ro,i64,ptr_mut,ptr_mut ret=i64 worker_safe=true
+ffi 2 lib="libsqlite3.so.0" sym="sqlite3_bind_text" params=i64,i64,ptr_ro,i64,i64 ret=i64 worker_safe=true
+ffi 3 lib="libsqlite3.so.0" sym="sqlite3_bind_blob" params=i64,i64,ptr_ro,i64,i64 ret=i64 worker_safe=true
+ffi 4 lib="libsqlite3.so.0" sym="sqlite3_bind_int64" params=i64,i64,i64 ret=i64 worker_safe=true
+ffi 5 lib="libsqlite3.so.0" sym="sqlite3_bind_double" params=i64,i64,f64 ret=i64 worker_safe=true
+ffi 6 lib="libsqlite3.so.0" sym="sqlite3_bind_null" params=i64,i64 ret=i64 worker_safe=true
+ffi 7 lib="libsqlite3.so.0" sym="sqlite3_step" params=i64 ret=i64 worker_safe=true
+ffi 8 lib="libsqlite3.so.0" sym="sqlite3_reset" params=i64 ret=i64 worker_safe=true
+ffi 9 lib="libsqlite3.so.0" sym="sqlite3_clear_bindings" params=i64 ret=i64 worker_safe=true
+ffi 10 lib="libsqlite3.so.0" sym="sqlite3_column_text" params=i64,i64 ret=i64 worker_safe=true
+ffi 11 lib="libsqlite3.so.0" sym="sqlite3_column_blob" params=i64,i64 ret=i64 worker_safe=true
+ffi 12 lib="libsqlite3.so.0" sym="sqlite3_column_bytes" params=i64,i64 ret=i64 worker_safe=true
+ffi 13 lib="libsqlite3.so.0" sym="sqlite3_column_int64" params=i64,i64 ret=i64 worker_safe=true
+ffi 14 lib="libsqlite3.so.0" sym="sqlite3_column_double" params=i64,i64 ret=f64 worker_safe=true
+ffi 15 lib="libsqlite3.so.0" sym="sqlite3_column_type" params=i64,i64 ret=i64 worker_safe=true
+ffi 16 lib="libsqlite3.so.0" sym="sqlite3_finalize" params=i64 ret=i64 worker_safe=true
+ffi 17 lib="libsqlite3.so.0" sym="sqlite3_close_v2" params=i64 ret=i64 worker_safe=true
+ffi 18 lib="libsqlite3.so.0" sym="sqlite3_exec" params=i64,ptr_ro,i64,i64,ptr_mut ret=i64 worker_safe=true
+ffi 19 lib="libsqlite3.so.0" sym="sqlite3_busy_timeout" params=i64,i64 ret=i64 worker_safe=true
+ffi 20 lib="libsqlite3.so.0" sym="sqlite3_changes" params=i64 ret=i64 worker_safe=true
+ffi 21 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
+proof 2 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
+proof 3 rule=region_decl target=1 lo=0 hi=4096 witness=u8:plain
+proof 4 rule=region_decl target=2 lo=0 hi=65536 witness=u8:plain
+proof 5 rule=region_decl target=3 lo=0 hi=16 witness=u8:plain
+proof 6 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 7 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 8 rule=func_sig target=2 lo=1 hi=i64 witness=i64
+proof 9 rule=func_sig target=3 lo=0 hi=0 witness=i64
+proof 10 rule=func_sig target=4 lo=1 hi=i64 witness=i64
+proof 11 rule=func_sig target=5 lo=0 hi=0 witness=i64
+proof 12 rule=func_sig target=6 lo=2 hi=i64,i64 witness=i64
+proof 13 rule=func_sig target=7 lo=3 hi=i64,i64,i64 witness=i64
+proof 14 rule=func_sig target=8 lo=3 hi=i64,i64,i64 witness=i64
+proof 15 rule=func_sig target=9 lo=3 hi=i64,i64,i64 witness=i64
+proof 16 rule=func_sig target=10 lo=3 hi=i64,i64,f64 witness=i64
+proof 17 rule=func_sig target=11 lo=2 hi=i64,i64 witness=i64
+proof 18 rule=func_sig target=12 lo=1 hi=i64 witness=i64
+proof 19 rule=func_sig target=13 lo=1 hi=i64 witness=i64
+proof 20 rule=func_sig target=14 lo=1 hi=i64 witness=i64
+proof 21 rule=func_sig target=15 lo=1 hi=i64 witness=i64
+proof 22 rule=func_sig target=16 lo=2 hi=i64,i64 witness=i64
+proof 23 rule=func_sig target=17 lo=2 hi=i64,i64 witness=i64
+proof 24 rule=func_sig target=18 lo=2 hi=i64,i64 witness=i64
+proof 25 rule=func_sig target=19 lo=2 hi=i64,i64 witness=f64
+proof 26 rule=func_sig target=20 lo=2 hi=i64,i64 witness=i64
+proof 27 rule=func_sig target=21 lo=2 hi=i64,i64 witness=i64
+proof 28 rule=func_sig target=22 lo=0 hi=0 witness=i64
+proof 29 rule=func_sig target=23 lo=1 hi=i64 witness=i64
+proof 30 rule=func_region_effect func=0 slot=0 pre=owned post=owned
+proof 31 rule=func_region_effect func=0 slot=1 pre=owned post=owned
+proof 32 rule=func_region_effect func=0 slot=3 pre=owned post=owned
+proof 33 rule=func_region_effect func=1 slot=0 pre=owned post=owned
+proof 34 rule=func_region_effect func=1 slot=1 pre=owned post=owned
+proof 35 rule=func_region_effect func=1 slot=2 pre=owned post=owned
+proof 36 rule=func_region_effect func=1 slot=3 pre=owned post=owned
+proof 37 rule=func_region_effect func=2 slot=0 pre=owned post=owned
+proof 38 rule=func_region_effect func=2 slot=1 pre=owned post=owned
+proof 39 rule=func_region_effect func=2 slot=3 pre=owned post=owned
+proof 40 rule=func_region_effect func=3 slot=0 pre=owned post=owned
+proof 41 rule=func_region_effect func=4 slot=0 pre=owned post=owned
+proof 42 rule=func_region_effect func=4 slot=1 pre=owned post=owned
+proof 43 rule=func_region_effect func=4 slot=3 pre=owned post=owned
+proof 44 rule=func_region_effect func=5 slot=0 pre=owned post=owned
+proof 45 rule=func_region_effect func=5 slot=1 pre=owned post=owned
+proof 46 rule=func_region_effect func=5 slot=3 pre=owned post=owned
+proof 47 rule=func_region_effect func=6 slot=0 pre=owned post=owned
+proof 48 rule=func_region_effect func=6 slot=1 pre=owned post=owned
+proof 49 rule=func_region_effect func=6 slot=3 pre=owned post=owned
+proof 50 rule=func_region_effect func=7 slot=0 pre=owned post=owned
+proof 51 rule=func_region_effect func=7 slot=2 pre=owned post=owned
+proof 52 rule=func_region_effect func=8 slot=0 pre=owned post=owned
+proof 53 rule=func_region_effect func=8 slot=2 pre=owned post=owned
+proof 54 rule=func_region_effect func=9 slot=0 pre=owned post=owned
+proof 55 rule=func_region_effect func=10 slot=0 pre=owned post=owned
+proof 56 rule=func_region_effect func=11 slot=0 pre=owned post=owned
+proof 57 rule=func_region_effect func=12 slot=0 pre=owned post=owned
+proof 58 rule=func_region_effect func=13 slot=0 pre=owned post=owned
+proof 59 rule=func_region_effect func=14 slot=0 pre=owned post=owned
+proof 60 rule=func_region_effect func=15 slot=0 pre=owned post=owned
+proof 61 rule=func_region_effect func=16 slot=0 pre=owned post=owned
+proof 62 rule=func_region_effect func=16 slot=2 pre=owned post=owned
+proof 63 rule=func_region_effect func=17 slot=0 pre=owned post=owned
+proof 64 rule=func_region_effect func=17 slot=2 pre=owned post=owned
+proof 65 rule=func_region_effect func=18 slot=0 pre=owned post=owned
+proof 66 rule=func_region_effect func=19 slot=0 pre=owned post=owned
+proof 67 rule=func_region_effect func=20 slot=0 pre=owned post=owned
+proof 68 rule=func_region_effect func=21 slot=0 pre=owned post=owned
+proof 69 rule=func_region_effect func=22 slot=0 pre=owned post=owned
+proof 70 rule=func_region_effect func=23 slot=0 pre=owned post=owned
+# internal exec_sql(sql_len) -> rc: NUL-terminate sqlitx.sql[0..sql_len] and sqlite3_exec it
+node $fn_0 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_0_len = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_0_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_0_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_0_n1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $op_0_len1 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_0_len b=$ci_0_1
+node $cast_0_0 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_0_0 b=0
+node $rst_0_nul = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_0_len c=$cast_0_0
+node $rld_0_db = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_0_0
+node $rl_0_sql = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $fb_0_sql = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=ptr_ro c=$ci_0_0 d=$op_0_len1
+node $fb_0_err = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=ptr_mut c=$ci_0_n1 d=$ci_0_0
+node $ca_0_exec = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$ci_0_0 b=$fb_0_err c=none
+node $fc_0_exec = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=$rld_0_db c=$fb_0_sql d=$ci_0_0
+node $re_0_sql = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_0_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_0_exec b=1
+# sqlitx::init() -> 0
+node $fn_1 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_1_64 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=64
+node $rn_1_0 = RegionNew i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_1_64
+node $ci_1_4096 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=4096
+node $rn_1_1 = RegionNew u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_1_4096
+node $ci_1_65536 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=65536
+node $rn_1_2 = RegionNew u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_1_65536
+node $ci_1_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rn_1_3 = RegionNew u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$ci_1_0
+node $end_1_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_1_0 b=1
+# sqlitx::open(path_len) -> rc: path bytes in sqlitx.sql[0..path_len]; sets busy_timeout(5000)
+node $fn_2 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $lg_2_len = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_2_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_2_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_2_n1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $ci_2_6 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=6
+node $cast_2_0 = Cast u8x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_2_0 b=0
+node $rst_2_nul = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_2_len c=$cast_2_0
+node $op_2_len1 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_2_len b=$ci_2_1
+node $rl_2_sql = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $rl_2_null = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $fb_2_path = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=ptr_nul c=$ci_2_0 d=$op_2_len1
+node $fb_2_db = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=ptr_mut c=$ci_2_0 d=$ci_2_1
+node $fb_2_vfs = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=ptr_ro c=$ci_2_n1 d=$ci_2_0
+node $ca_2_open = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$fb_2_vfs b=none c=none
+node $fc_2_open = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$fb_2_path c=$fb_2_db d=$ci_2_6
+node $re_2_null = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $re_2_sql = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ls_2_rc = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$fc_2_open
+node $cmp_2_ok = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_2_open b=$ci_2_0
+node $if_2_ok = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_2_ok b=0
+node $rld_2_db = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_2_0
+node $ci_2_5000 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=5000
+node $fc_2_bt = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$rld_2_db c=$ci_2_5000 d=none
+node $ls_2_rc2 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$fc_2_bt
+node $end_2_if = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_2_rc = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_2_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_2_rc b=1
+# sqlitx::close() -> rc: finalize every live stmt slot (1..64), then close_v2 the connection
+node $fn_3 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $ci_3_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_3_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_3_64 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=64
+node $ls_3_i0 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_3_1
+node $blk_3_f = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_3_f = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_3_i = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $cmp_3_i = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_3_i b=$ci_3_64
+node $not_3_i = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_3_i b=0
+node $bri_3_i = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_3_i b=1
+node $rld_3_h = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_3_i
+node $cmp_3_h = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_3_h b=$ci_3_0
+node $not_3_h = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_3_h b=0
+node $if_3_h = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_3_h b=0
+node $fc_3_fin = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=$rld_3_h c=none d=none
+node $rst_3_h = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_3_i c=$ci_3_0
+node $end_3_if = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $op_3_inc = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_3_i b=$ci_3_1
+node $ls_3_inc = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$op_3_inc
+node $br_3_f = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_3_lp = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_3_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $rld_3_db = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_3_0
+node $ls_3_rc0 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_3_0
+node $cmp_3_db = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$rld_3_db b=$ci_3_0
+node $not_3_db = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_3_db b=0
+node $if_3_db = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_3_db b=0
+node $fc_3_close = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=$rld_3_db c=none d=none
+node $rst_3_db = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_3_0 c=$ci_3_0
+node $ls_3_rc = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$fc_3_close
+node $end_3_ifdb = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_3_rc = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_3_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_3_rc b=1
+# sqlitx::exec(sql_len) -> rc: run sqlitx.sql[0..sql_len] via sqlite3_exec (no result rows)
+node $fn_4 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $lg_4_len = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $call_4_exec = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_4_len c=none
+node $end_4_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$call_4_exec b=1
+# sqlitx::wal_enable() -> rc: copy the bundled PRAGMA batch (data seg 0, 73 bytes) and exec it
+node $fn_5 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $ci_5_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_5_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_5_len = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=73
+node $ls_5_i0 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_5_0
+node $blk_5_cp = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lp_5_cp = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_5_i = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $cmp_5_cp = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_i b=$ci_5_len
+node $not_5_cp = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_5_cp b=0
+node $bri_5_cp = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$not_5_cp b=1
+node $cld_5_cp = ConstDataLoad u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_5_i
+node $rst_5_cp = RegionStore u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$lg_5_i c=$cld_5_cp
+node $op_5_inc = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_i b=$ci_5_1
+node $ls_5_inc = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$op_5_inc
+node $br_5_cp = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_5_lp = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_5_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $call_5_exec = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_5_len c=none
+node $end_5_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$call_5_exec b=1
+# sqlitx::prepare(sql_len, slot) -> rc: prepare sqlitx.sql[0..sql_len] into handles[slot]
+node $fn_6 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $lg_6_len = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_6_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_6_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_6_1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
+node $ci_6_n1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $rld_6_db = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_6_0
+node $rl_6_sql = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $fb_6_sql = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=ptr_ro c=$ci_6_0 d=$lg_6_len
+node $fb_6_stmt = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=ptr_mut c=$lg_6_slot d=$ci_6_1
+node $fb_6_tail = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=ptr_mut c=$ci_6_n1 d=$ci_6_0
+node $ca_6_prep = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$fb_6_stmt b=$fb_6_tail c=none
+node $fc_6_prep = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$rld_6_db c=$fb_6_sql d=$lg_6_len
+node $re_6_sql = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $end_6_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_6_prep b=1
+# sqlitx::bind_text(slot, idx, len) -> rc: bind sqlitx.buf[0..len] as TEXT (SQLITE_TRANSIENT)
+node $fn_7 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $lg_7_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_7_idx = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $lg_7_len = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $ci_7_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_7_n1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $rld_7_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_7_slot
+node $rl_7_buf = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $fb_7_buf = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=ptr_ro c=$ci_7_0 d=$lg_7_len
+node $ca_7_bind = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$lg_7_len b=$ci_7_n1 c=none
+node $fc_7_bind = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$rld_7_stmt c=$lg_7_idx d=$fb_7_buf
+node $re_7_buf = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_7_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_7_bind b=1
+# sqlitx::bind_blob(slot, idx, len) -> rc: bind sqlitx.buf[0..len] as BLOB (SQLITE_TRANSIENT)
+node $fn_8 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $lg_8_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_8_idx = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $lg_8_len = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $ci_8_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_8_n1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $rld_8_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_8_slot
+node $rl_8_buf = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $fb_8_buf = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=ptr_ro c=$ci_8_0 d=$lg_8_len
+node $ca_8_bind = CallArg i64x1 fg=0 pol=l1 proof=1 tok=pure a=$lg_8_len b=$ci_8_n1 c=none
+node $fc_8_bind = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$rld_8_stmt c=$lg_8_idx d=$fb_8_buf
+node $re_8_buf = RegionEndLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $end_8_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_8_bind b=1
+# sqlitx::bind_int64(slot, idx, value) -> rc
+node $fn_9 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $lg_9_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_9_idx = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $lg_9_val = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $rld_9_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_9_slot
+node $fc_9_bind = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$rld_9_stmt c=$lg_9_idx d=$lg_9_val
+node $end_9_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_9_bind b=1
+# sqlitx::bind_double(slot, idx, value) -> rc
+node $fn_10 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $lg_10_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_10_idx = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $lg_10_val = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $rld_10_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_10_slot
+node $fc_10_bind = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$rld_10_stmt c=$lg_10_idx d=$lg_10_val
+node $end_10_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_10_bind b=1
+# sqlitx::bind_null(slot, idx) -> rc
+node $fn_11 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $lg_11_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_11_idx = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $rld_11_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_11_slot
+node $fc_11_bind = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$rld_11_stmt c=$lg_11_idx d=none
+node $end_11_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_11_bind b=1
+# sqlitx::step(slot) -> rc (100=SQLITE_ROW, 101=SQLITE_DONE)
+node $fn_12 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $lg_12_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $rld_12_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_12_slot
+node $fc_12_step = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$rld_12_stmt c=none d=none
+node $end_12_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_12_step b=1
+# sqlitx::reset(slot) -> rc
+node $fn_13 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $lg_13_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $rld_13_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_13_slot
+node $fc_13_reset = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$rld_13_stmt c=none d=none
+node $end_13_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_13_reset b=1
+# sqlitx::clear_bindings(slot) -> rc
+node $fn_14 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=0
+node $lg_14_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $rld_14_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_14_slot
+node $fc_14_clear = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$rld_14_stmt c=none d=none
+node $end_14_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_14_clear b=1
+# sqlitx::finalize(slot) -> rc: finalize the statement and clear handles[slot]
+node $fn_15 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=0
+node $lg_15_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_15_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_15_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_15_slot
+node $fc_15_fin = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=$rld_15_stmt c=none d=none
+node $rst_15_slot = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_15_slot c=$ci_15_0
+node $end_15_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_15_fin b=1
+# sqlitx::column_text(slot, col) -> bytes copied into sqlitx.buf, or -1 for SQL NULL
+node $fn_16 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
+node $lg_16_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_16_col = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_16_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_16_n1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $rld_16_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_16_slot
+node $fc_16_ptr = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$rld_16_stmt c=$lg_16_col d=none
+node $fc_16_bytes = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$rld_16_stmt c=$lg_16_col d=none
+node $cmp_16_null = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_16_ptr b=$ci_16_0
+node $if_16_null = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_16_null b=0
+node $ret_16_null = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_16_n1 b=0
+node $end_16_ifnull = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $cmp_16_pos = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_16_bytes b=$ci_16_0
+node $if_16_pos = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_16_pos b=0
+node $fb_16_dst = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=ptr_mut c=$ci_16_0 d=$fc_16_bytes
+node $fc_16_copy = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$fb_16_dst c=$fc_16_ptr d=$fc_16_bytes
+node $end_16_ifpos = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_16_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_16_bytes b=1
+# sqlitx::column_blob(slot, col) -> bytes copied into sqlitx.buf, or -1 for SQL NULL
+node $fn_17 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
+node $lg_17_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_17_col = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $ci_17_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $ci_17_n1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=-1
+node $rld_17_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_17_slot
+node $fc_17_ptr = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$rld_17_stmt c=$lg_17_col d=none
+node $fc_17_bytes = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$rld_17_stmt c=$lg_17_col d=none
+node $cmp_17_null = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_17_ptr b=$ci_17_0
+node $if_17_null = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_17_null b=0
+node $ret_17_null = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_17_n1 b=0
+node $end_17_ifnull = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $cmp_17_pos = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_17_bytes b=$ci_17_0
+node $if_17_pos = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_17_pos b=0
+node $fb_17_dst = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=ptr_mut c=$ci_17_0 d=$fc_17_bytes
+node $fc_17_copy = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$fb_17_dst c=$fc_17_ptr d=$fc_17_bytes
+node $end_17_ifpos = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_17_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_17_bytes b=1
+# sqlitx::column_int64(slot, col) -> i64
+node $fn_18 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=18 b=0
+node $lg_18_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_18_col = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $rld_18_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_18_slot
+node $fc_18_val = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$rld_18_stmt c=$lg_18_col d=none
+node $end_18_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_18_val b=1
+# sqlitx::column_double(slot, col) -> f64
+node $fn_19 = Func f64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=0
+node $lg_19_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_19_col = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $rld_19_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_19_slot
+node $fc_19_val = FfiCall f64x1 fg=0 pol=l1 proof=0 tok=pure a=14 b=$rld_19_stmt c=$lg_19_col d=none
+node $end_19_final = End f64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_19_val b=1
+# sqlitx::column_bytes(slot, col) -> i64
+node $fn_20 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=0
+node $lg_20_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_20_col = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $rld_20_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_20_slot
+node $fc_20_val = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$rld_20_stmt c=$lg_20_col d=none
+node $end_20_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_20_val b=1
+# sqlitx::column_type(slot, col) -> i64 (1=INTEGER, 2=FLOAT, 3=TEXT, 4=BLOB, 5=NULL)
+node $fn_21 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=0
+node $lg_21_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lg_21_col = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $rld_21_stmt = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_21_slot
+node $fc_21_val = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=15 b=$rld_21_stmt c=$lg_21_col d=none
+node $end_21_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_21_val b=1
+# sqlitx::changes() -> i64 (rows modified by the last INSERT/UPDATE/DELETE)
+node $fn_22 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=22 b=0
+node $ci_22_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_22_db = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_22_0
+node $fc_22_val = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=20 b=$rld_22_db c=none d=none
+node $end_22_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_22_val b=1
+# sqlitx::busy_timeout(ms) -> rc
+node $fn_23 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=23 b=0
+node $lg_23_ms = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $ci_23_0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
+node $rld_23_db = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$ci_23_0
+node $fc_23_rc = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=19 b=$rld_23_db c=$lg_23_ms d=none
+node $end_23_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_23_rc b=1
+output $fn_1
