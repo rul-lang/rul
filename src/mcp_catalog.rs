@@ -1,6 +1,6 @@
 //! Embedded Cold-Start Onboarding Catalog, Resources, Prompts, and ISA Lookup for `rul-mcp`.
 //!
-//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all eleven zero-new-opcode
+//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all twelve zero-new-opcode
 //! Rul standard library modules (`stdlib/*.rls`) at compile time via `include_str!` so a standalone
 //! `rul-mcp` binary installed via `install.sh` in an empty directory can onboard any AI model or
 //! agent with zero repository checkout on disk.
@@ -16,6 +16,8 @@ pub const RUL_ISA_CARD_V1: &str = include_str!("../docs/rul_isa_card_v1.md");
 pub const STDLIB_VEC_RLS: &str = include_str!("../stdlib/vec.rls");
 /// Verbatim embedded `stdlib/string.rls` module source.
 pub const STDLIB_STRING_RLS: &str = include_str!("../stdlib/string.rls");
+/// Verbatim embedded `stdlib/str_buf.rls` module source.
+pub const STDLIB_STR_BUF_RLS: &str = include_str!("../stdlib/str_buf.rls");
 /// Verbatim embedded `stdlib/hashmap.rls` module source.
 pub const STDLIB_HASHMAP_RLS: &str = include_str!("../stdlib/hashmap.rls");
 /// Verbatim embedded `stdlib/io.rls` module source.
@@ -47,7 +49,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "or prompt `write_verified_rul_program`) before authoring .rls; ",
     "(2) Validate and iteratively repair .rls using `rul_diagnose_and_repair_hint` (`mode`: \"executable\" or \"module\") ",
     "which returns structured `RUL-E001..RUL-E093` diagnostics with `repair_hint` and `example_fix`; ",
-    "(3) Link multi-module programs and built-in stdlib (`vec`, `string`, `hashmap`, `io`, `http`, `sqlite`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`) in memory ",
+    "(3) Link multi-module programs and built-in stdlib (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`) in memory ",
     "via `rul_link_modules` using zero-token-copy `.rl` binary handoff (`include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
     "(4) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path` (or `rl_hex` / `rls_source`) to `rul_test_differential` ",
     "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`; ",
@@ -96,12 +98,13 @@ Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$
 /// Built-in zero-new-opcode standard library catalog served by `rul://stdlib/catalog` and `rul_isa_reference`.
 pub const STDLIB_CATALOG_MD: &str = r#"# Rul v1.2 Embedded Standard Library Catalog
 
-All eleven standard library modules are written in pure Rul (`.rls`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
+All twelve standard library modules are written in pure Rul (`.rls`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
 
 | Module | Cap | Regions (Export / Import) | Key Exported Functions |
 | :--- | :--- | :--- | :--- |
 | `vec` | `NONE` (`0x0`) | exports `vec.meta` (`i64:plain` 4096..4096), `vec.i64_data` (`i64:plain` 0..4M), `vec.u8_data` (`u8:plain` 0..16M) | `vec::new_i64(cap)->id`, `vec::new_u8(cap)->id`, `vec::len(id)->i64`, `vec::clear(id)->i64`, `vec::push_i64(id,v)->i64`, `vec::pop_i64(id)->i64`, `vec::get_i64(id,i)->i64`, `vec::set_i64(id,i,v)->i64`, `vec::append_i64(dst,src)->i64`, `vec::push_u8(id,b)->i64`, `vec::pop_u8(id)->u8`, `vec::get_u8(id,i)->u8`, `vec::set_u8(id,i,b)->i64`, `vec::append_u8(dst,src)->i64` |
 | `string` | `NONE` (`0x0`) | imports `std.io.in` (`u8:input` 0..134217728), `std.io.out` (`u8:output` 0..268435456) | `str::utf8_validate(off,len)->i64` (leased `std.io.in`), `str::eq_span(o1,o2,len)->i64`, `str::find_substr(ho,hl,no,nl)->i64`, `str::parse_i64(off,len)->i64`, `str::fmt_i64(val)->i64` (owned `std.io.out`), `str::append_input_span(off,len)->i64` |
+| `str_buf` | `NONE` (`0x0`) | exports `str.in` (`u8:plain` 0..134217728), `str.out` (`u8:plain` 0..268435456) (`RLFX` shared-library safe; plain-region variant of `string` — link either `string` or `str_buf`, never both) | `str::utf8_validate(off,len)->i64` (leased `str.in`), `str::eq_span(o1,o2,len)->i64`, `str::find_substr(ho,hl,no,nl)->i64`, `str::parse_i64(off,len)->i64`, `str::fmt_i64(val)->i64` (owned `str.out`), `str::append_input_span(off,len)->i64` |
 | `hashmap` | `NONE` (`0x0`) | imports `std.io.in` (`u8:input` 0..134217728); exports `map.meta` (`i64:plain` 8..8), `map.kmeta`, `map.hash`, `map.val`, `map.keys`, `map.*_scratch` | `map::init(cap)->i64`, `map::set_span(koff,klen,val)->i64` (leased `std.io.in`), `map::get_span(koff,klen)->i64`, `map::del_span(koff,klen)->i64`, `map::count()->i64`, `map::last_found()->i64` |
 | `io` | `STDIO\|DIVERGE` (`0x108`) | exports `io.buf`, `io.out`, `io.path` (each `u8:plain` 65536..65536) | `io::write_all_buf(fd,off,len)->i64` (leased `io.buf`), `io::write_all_out(fd,off,len)->i64`, `io::fmt_u64_out(val,off)->i64`, `io::fmt_cents_out(cents,off)->i64`, `io::finish_errno_stderr(po,pl,err,code)->i64` |
 | `http` | `NONE` (`0x0`) | exports 16 `Plain` `min_len==0` worker-safe regions: `http.rx`, `http.tx`, `http.req`, `http.env`, `http.env_meta`, `http.kv_*` | `http::parse_req`, `http::fmt_resp_fixed`, `http::fmt_resp_rx_body`, `http::key_shard`, `http::pack_shard_req`, `http::unpack_shard_req`, `http::unpack_shard_resp`, `http::fmt_resp_env`, `http::kv_init`, `http::kv_put`, `http::kv_get`, `http::kv_del`, `http::pack_shard_resp`, `http::kv_put_rx`, `http::kv_get_rx`, `http::kv_del_rx`, `http::fmt_resp_kv`, `http::kv_count`, `http::kv_cap` |
@@ -116,13 +119,14 @@ All eleven standard library modules are written in pure Rul (`.rls`) with zero n
 
 - Remember to match `region_decl` (`lo`, `hi`, `elem:role`) and `func_region_effect` (`pre`, `post`) in your importing module!
 - For `string` and `hashmap`, your entry module (or a shared I/O module) must `export region std.io.in <slot>` (`lo=0 hi=134217728 witness=u8:input`) and, for `string`, `export region std.io.out <slot>` (`lo=0 hi=268435456 witness=u8:output`).
+- For `CAP_NONE` (`RLFX`) shared libraries, use `str_buf` instead of `string`: it exports its own `Plain` regions `str.in` / `str.out`, so no `std.io.in` / `std.io.out` provider module is required (and `Input`/`Output` role regions can never bind to a `c_export` buffer parameter).
 - For `io` (`cap STDIO|DIVERGE`), `sqlite` (`cap FFI|DIVERGE`), or `tls` (`cap FFI|DIVERGE`), grant at least those capability bits in your entry module's `cap` directive or pass `cap` to `rul_link_modules`.
 "#;
 
 /// Metadata describing an embedded stdlib module.
 #[derive(Debug, Clone, Copy)]
 pub struct StdlibModuleInfo {
-    /// Short module name (`"vec"`, `"string"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`, `"slab"`, `"json_tape"`, `"http_client"`, `"ws_frame"`, `"tls"`).
+    /// Short module name (`"vec"`, `"string"`, `"str_buf"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`, `"slab"`, `"json_tape"`, `"http_client"`, `"ws_frame"`, `"tls"`).
     pub name: &'static str,
     /// MCP resource URI (`"rul://stdlib/<name>"`).
     pub uri: &'static str,
@@ -134,7 +138,7 @@ pub struct StdlibModuleInfo {
     pub source: &'static str,
 }
 
-/// All 11 embedded zero-new-opcode Rul standard library modules.
+/// All 12 embedded zero-new-opcode Rul standard library modules.
 pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
     StdlibModuleInfo {
         name: "vec",
@@ -225,6 +229,52 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "```\n"
         ),
         source: STDLIB_STRING_RLS,
+    },
+    StdlibModuleInfo {
+        name: "str_buf",
+        uri: "rul://stdlib/str_buf",
+        cap: "NONE (0x0)",
+        summary: concat!(
+            "# stdlib/str_buf (`cap NONE` / `0x0`)\n",
+            "Plain-region variant of `stdlib/string.rls` for `CAP_NONE` Section 5d RLFX shared libraries: ",
+            "identical `str::*` functions and effects, but the module exports its own `Plain` regions ",
+            "instead of importing the caller-provided `std.io.in` / `std.io.out` role regions, so it links ",
+            "with no `CAP_STDIO` provider module. Link either `string` or `str_buf`, never both ",
+            "(duplicate `str::*` exports, `RUL-E073`).\n",
+            "Exported regions:\n",
+            "- `export region str.in 0` (`lo=0 hi=134217728 witness=u8:plain`)\n",
+            "- `export region str.out 1` (`lo=0 hi=268435456 witness=u8:plain`)\n",
+            "Exported functions:\n",
+            "- `str::utf8_validate(off: i64, len: i64) -> i64` (`str.in: leased->leased`)\n",
+            "- `str::eq_span(o1: i64, o2: i64, len: i64) -> i64` (`str.in: leased->leased`)\n",
+            "- `str::find_substr(ho: i64, hl: i64, no: i64, nl: i64) -> i64` (`str.in: leased->leased`)\n",
+            "- `str::parse_i64(off: i64, len: i64) -> i64` (`str.in: leased->leased`)\n",
+            "- `str::fmt_i64(val: i64) -> i64` (`str.out: owned->owned`)\n",
+            "- `str::append_input_span(off: i64, len: i64) -> i64` (`str.in: leased->leased`, `str.out: owned->owned`)\n",
+            "Note: Wrap calls touching `str.in` inside `RegionLease` .. `RegionEndLease`; in-process callers must `RegionGrow` `str.in` to the span length before storing bytes (Plain regions start at length 0).\n\n",
+            "## Caller Import Header Template (`.rls`)\n",
+            "```rls\n",
+            "cap NONE\n",
+            "import region str.in 0\n",
+            "import region str.out 1\n",
+            "import func str::utf8_validate 0\n",
+            "import func str::parse_i64 1\n",
+            "import func str::fmt_i64 2\n",
+            "export func app::entry 3\n",
+            "proof 1 rule=region_decl target=0 lo=0 hi=134217728 witness=u8:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=268435456 witness=u8:plain\n",
+            "proof 3 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64\n",
+            "proof 5 rule=func_sig target=2 lo=1 hi=i64 witness=i64\n",
+            "proof 6 rule=func_sig target=3 lo=0 hi=0 witness=i64\n",
+            "proof 7 rule=func_region_effect func=0 slot=0 pre=leased post=leased\n",
+            "proof 8 rule=func_region_effect func=1 slot=0 pre=leased post=leased\n",
+            "proof 9 rule=func_region_effect func=2 slot=1 pre=owned post=owned\n",
+            "proof 10 rule=func_region_effect func=3 slot=0 pre=owned post=owned\n",
+            "proof 11 rule=func_region_effect func=3 slot=1 pre=owned post=owned\n",
+            "```\n"
+        ),
+        source: STDLIB_STR_BUF_RLS,
     },
     StdlibModuleInfo {
         name: "hashmap",
@@ -814,7 +864,7 @@ pub fn resources_list_json() -> String {
         r#"{"uri":"rul://spec/diagnostics","name":"Rul RUL-E001..RUL-E093 Diagnostics Guide","description":"Structured JSON diagnostic code table and single-turn AI repair loop across format, assemble, verify, and link stages.","mimeType":"text/markdown"},"#,
     );
     out.push_str(
-        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 11 embedded zero-new-opcode Rul stdlib modules (vec, string, hashmap, io, http, sqlite, slab, json_tape, http_client, ws_frame, tls), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
+        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 12 embedded zero-new-opcode Rul stdlib modules (vec, string, str_buf, hashmap, io, http, sqlite, slab, json_tape, http_client, ws_frame, tls), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
     );
     for m in STDLIB_MODULES {
         let _ = write!(

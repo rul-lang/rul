@@ -757,6 +757,32 @@ fn link_exit_wc_grep() -> Result<RulProgram, String> {
 }
 
 // =========================================================================
+// Issue #71: stdlib/str_buf.rls plain-region variant of stdlib/string.rls.
+// The harness stores "-12345" into the module-owned Plain region str.in,
+// leases it, and checks parse/validate/fmt against str.out:
+//   total = parse_i64("-12345") + utf8_validate * 1_000_000
+//         + fmt_i64_len * 100 + str.out[0] ('-')
+//         = -12345 + 1_000_000 + 600 + 45 = 988300.
+// =========================================================================
+#[test]
+fn test_v06_stdlib_str_buf_plain_region_variant() -> Result<(), String> {
+    let mod_buf = load_rls("stdlib/str_buf.rls")?;
+    assert_eq!(mod_buf.capability_mask, CAP_NONE);
+    verify_module(&mod_buf).map_err(|e| format!("verify_module(str_buf): {e}"))?;
+
+    let harness_rls = "cap 0x0\nimport region str.in 0\nimport region str.out 1\nimport func str::utf8_validate 0\nimport func str::parse_i64 1\nimport func str::fmt_i64 2\nproof 1 rule=region_decl target=0 lo=0 hi=134217728 witness=u8:plain\nproof 2 rule=region_decl target=1 lo=0 hi=268435456 witness=u8:plain\nproof 3 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64\nproof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64\nproof 5 rule=func_sig target=2 lo=1 hi=i64 witness=i64\nproof 6 rule=func_sig target=3 lo=0 hi=0 witness=i64\nproof 7 rule=func_region_effect func=0 slot=0 pre=leased post=leased\nproof 8 rule=func_region_effect func=1 slot=0 pre=leased post=leased\nproof 9 rule=func_region_effect func=2 slot=1 pre=owned post=owned\nproof 10 rule=func_region_effect func=3 slot=0 pre=owned post=owned\nproof 11 rule=func_region_effect func=3 slot=1 pre=owned post=owned\nnode $f3 = Func i64x1 a=3 b=0\nnode $six0 = ConstI64 i64x1 const_i64=6\nnode $g0 = RegionGrow i64x1 a=0 b=$six0\nnode $i0 = ConstI64 i64x1 const_i64=0\nnode $c0 = ConstI64 i64x1 const_i64=45\nnode $u0 = Cast u8x1 a=$c0\nnode $s0 = RegionStore u8x1 a=0 b=$i0 c=$u0\nnode $i1 = ConstI64 i64x1 const_i64=1\nnode $c1 = ConstI64 i64x1 const_i64=49\nnode $u1 = Cast u8x1 a=$c1\nnode $s1 = RegionStore u8x1 a=0 b=$i1 c=$u1\nnode $i2 = ConstI64 i64x1 const_i64=2\nnode $c2 = ConstI64 i64x1 const_i64=50\nnode $u2 = Cast u8x1 a=$c2\nnode $s2 = RegionStore u8x1 a=0 b=$i2 c=$u2\nnode $i3 = ConstI64 i64x1 const_i64=3\nnode $c3 = ConstI64 i64x1 const_i64=51\nnode $u3 = Cast u8x1 a=$c3\nnode $s3 = RegionStore u8x1 a=0 b=$i3 c=$u3\nnode $i4 = ConstI64 i64x1 const_i64=4\nnode $c4 = ConstI64 i64x1 const_i64=52\nnode $u4 = Cast u8x1 a=$c4\nnode $s4 = RegionStore u8x1 a=0 b=$i4 c=$u4\nnode $i5 = ConstI64 i64x1 const_i64=5\nnode $c5 = ConstI64 i64x1 const_i64=53\nnode $u5 = Cast u8x1 a=$c5\nnode $s5 = RegionStore u8x1 a=0 b=$i5 c=$u5\nnode $z = ConstI64 i64x1 const_i64=0\nnode $six = ConstI64 i64x1 const_i64=6\nnode $l = RegionLease u8x1 a=0 b=0\nnode $val = Call i64x1 a=0 b=$z c=$six\nnode $parsed = Call i64x1 a=1 b=$z c=$six\nnode $el = RegionEndLease u8x1 a=0 b=0\nnode $fmt = Call i64x1 a=2 b=$parsed c=none\nnode $b0 = RegionLoad u8x1 a=1 b=$z\nnode $b0i = Cast i64x1 a=$b0\nnode $k1 = ConstI64 i64x1 const_i64=1000000\nnode $t1 = Mul i64x1 a=$val b=$k1\nnode $k2 = ConstI64 i64x1 const_i64=100\nnode $t2 = Mul i64x1 a=$fmt b=$k2\nnode $sum = Add i64x1 a=$parsed b=$t1\nnode $sum2 = Add i64x1 a=$sum b=$t2\nnode $total = Add i64x1 a=$sum2 b=$b0i\nnode $e = End i64x1 a=$total b=1\noutput $f3\n";
+    let harness = assemble_rls(harness_rls).map_err(|e| format!("str_buf harness: {e}"))?;
+    let link = link_modules(&[mod_buf, harness], &LinkOptions::default())
+        .map_err(|e| format!("link str_buf harness: {e}"))?;
+    assert_eq!(link.capability_mask, CAP_NONE);
+    assert_eq!(
+        run_tier0_eq_aot_scalar_only(&link.program, "stdlib_str_buf")?,
+        988_300
+    );
+    Ok(())
+}
+
+// =========================================================================
 // AC-2: Linked v0.6 Exit Programs Differential Equivalence
 //       (`Tier 0 == ELF64 AOT == rustc -O` on valid & adversarial inputs)
 // =========================================================================
