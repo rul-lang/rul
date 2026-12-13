@@ -1059,6 +1059,14 @@ output $res
         let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
         size ^ mode ^ mtime_sec ^ mtime_nsec ^ 1
     };
+    #[cfg(not(any(unix, windows)))]
+    let expected_xor = {
+        // Mirrors the portable stat-field subset the engine reports on
+        // targets with no platform stat metadata: [size, mode, 0, 0, 0, 0, 1, 0].
+        let mode: i64 = if meta.is_dir() { 0o040_755 } else { 0o100_644 };
+        let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+        size ^ mode ^ 1
+    };
     let target_arg = path_to_arg_bytes(&target_file);
     let (_ec, _so, _se, stat_xor) =
         assert_tier0_eq_aot_io(&stat8_prog, "stat8_fields", &[target_arg], &[], None, None)?;

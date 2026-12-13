@@ -38,6 +38,11 @@ fn build_child_path_with_prefix(prefix_dir: &Path) -> Result<OsString, String> {
     std::env::join_paths(paths).map_err(|e| format!("join PATH: {e}"))
 }
 
+#[cfg(not(any(unix, windows)))]
+fn install_mock_gh(_bin_dir: &Path, _args_file: &Path, _stdin_file: &Path) -> Result<(), String> {
+    Err("mock gh installation is not supported on this target".to_owned())
+}
+
 #[cfg(unix)]
 fn install_mock_gh(bin_dir: &Path, args_file: &Path, stdin_file: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;

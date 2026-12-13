@@ -25,16 +25,64 @@ use std::os::unix::net::UnixStream;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, Command, Stdio};
+use std::process::{Child, ChildStderr};
+#[cfg(any(unix, windows))]
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+#[cfg(not(target_family = "wasm"))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(target_family = "wasm"))]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+// Monotonic clock abstraction for engine timing.
+//
+// `Instant::now()` panics on `wasm32-unknown-unknown` ("time not implemented
+// on this platform"), yet the public execution entry points read a monotonic
+// clock unconditionally for telemetry (`verify_ns` / `exec_ns`), so every
+// engine monotonic read goes through `monotonic_now()`. On wasm targets
+// there is no monotonic clock source: the stub instant never advances, so
+// measured durations read as zero and Tier-0 wait deadlines expire
+// immediately instead of panicking or blocking forever.
+#[cfg(not(target_family = "wasm"))]
+fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(target_family = "wasm")]
+fn monotonic_now() -> MonotonicInstant {
+    MonotonicInstant
+}
+
+/// Zero-advance stand-in for [`Instant`] on wasm targets, providing the
+/// small surface the engine uses (`elapsed`, `checked_add`,
+/// `saturating_duration_since`, and ordering against other stub instants).
+#[cfg(target_family = "wasm")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MonotonicInstant;
+
+#[cfg(target_family = "wasm")]
+impl MonotonicInstant {
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn checked_add(&self, _duration: Duration) -> Option<Self> {
+        Some(*self)
+    }
+
+    fn saturating_duration_since(&self, _earlier: Self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+#[cfg(any(unix, windows))]
+use crate::aot::compile_ffi_bridge_worker_elf64;
 use crate::aot::{
-    compile_ffi_bridge_worker_elf64, AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED,
-    AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM,
-    AOT_EXIT_STACK_OVERFLOW,
+    AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
+    AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW,
 };
 #[cfg(unix)]
 use crate::bytecode::SYS_O_NONBLOCK;
@@ -47,13 +95,17 @@ use crate::bytecode::{
     ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET,
     CAP_STDIO, MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_LIVE_TASKS,
     MAX_REGION_SLOTS, MAX_STACK_UNITS, RUL_ABI_OK, SYS_AF_INET, SYS_AF_INET6, SYS_AT_FDCWD,
-    SYS_AT_SYMLINK_NOFOLLOW, SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME, SYS_EFD_NONBLOCK,
-    SYS_EPOLLERR, SYS_EPOLLHUP, SYS_EPOLLIN, SYS_EPOLLOUT, SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL,
-    SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS, SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT,
-    SYS_O_DIRECTORY, SYS_O_EXCL, SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC, SYS_O_WRONLY,
-    SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN, SYS_SOCKOPT_REUSEADDR, SYS_SOCKOPT_REUSEPORT,
-    SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK, SYS_SOCK_STREAM,
+    SYS_AT_SYMLINK_NOFOLLOW, SYS_EFD_NONBLOCK, SYS_EPOLLERR, SYS_EPOLLHUP, SYS_EPOLLIN,
+    SYS_EPOLLOUT, SYS_EPOLL_CTL_ADD, SYS_EPOLL_CTL_DEL, SYS_EPOLL_CTL_MOD, SYS_EPOLL_MAX_EVENTS,
+    SYS_MAX_PATH_BYTES, SYS_O_APPEND, SYS_O_CREAT, SYS_O_RDONLY, SYS_O_RDWR, SYS_O_TRUNC,
+    SYS_O_WRONLY, SYS_SOCKADDR_IN6_LEN, SYS_SOCKADDR_IN_LEN, SYS_SOCKOPT_REUSEADDR,
+    SYS_SOCKOPT_REUSEPORT, SYS_SOCKOPT_TCP_NODELAY, SYS_SOCK_DGRAM, SYS_SOCK_NONBLOCK,
+    SYS_SOCK_STREAM,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::bytecode::{SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME};
+#[cfg(any(unix, windows))]
+use crate::bytecode::{SYS_O_DIRECTORY, SYS_O_EXCL};
 use crate::verifier::{verify_program, verify_shared_library, VerifyDiagnostic};
 
 /// L1-Cache Tile width (`1,024` `f64` elements = `8 KB`, fitting comfortably inside 32–48 KB L1d).
@@ -1130,6 +1182,15 @@ impl Tier0FdTable {
     }
 
     fn resolve_path(&self, dirfd: i64, path_bytes: &[u8]) -> Result<PathBuf, i64> {
+        #[cfg(not(any(unix, windows)))]
+        let (os_path, is_abs) = {
+            // No platform path encoding on this target (e.g.
+            // wasm32-unknown-unknown): paths are plain UTF-8.
+            let Ok(s) = std::str::from_utf8(path_bytes) else {
+                return Err(-22); // -EINVAL
+            };
+            (Path::new(s), path_bytes.first() == Some(&b'/'))
+        };
         #[cfg(unix)]
         let (os_path, is_abs) = (
             OsStr::from_bytes(path_bytes),
@@ -1668,6 +1729,20 @@ fn validate_path_bytes(path_bytes: &[u8]) -> Result<(), i64> {
 }
 
 fn write_stat_fields(meta: &std::fs::Metadata, out_slice: &mut [i64]) {
+    #[cfg(not(any(unix, windows)))]
+    let fields: [i64; 8] = [
+        // No platform stat metadata on this target (e.g.
+        // wasm32-unknown-unknown): report the portable subset (size, a
+        // synthesized mode, and a single hard link) and zero the rest.
+        i64::try_from(meta.len()).unwrap_or(i64::MAX),
+        if meta.is_dir() { 0o040_755 } else { 0o100_644 },
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+    ];
     #[cfg(unix)]
     let fields: [i64; 8] = {
         #[expect(
@@ -2063,6 +2138,17 @@ fn eval_sys_op_tier0<'a>(
                         Ok(f) => f,
                         Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                     }
+                }
+            };
+            #[cfg(not(any(unix, windows)))]
+            let file = {
+                let _ = mode;
+                // No host filesystem integration on this target (e.g.
+                // wasm32-unknown-unknown): the open simply fails and the
+                // error is mapped to a negative errno as on other targets.
+                match OpenOptions::new().read(true).write(true).open(&full_path) {
+                    Ok(f) => f,
+                    Err(e) => return Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                 }
             };
             let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
@@ -2552,18 +2638,30 @@ fn eval_sys_op_tier0<'a>(
             Ok(SysEvalOutcome::Value(0))
         }
         Opcode::SysClockGettime => {
-            static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
             let clock_id = get_i64(frame.in_a)?;
-            let ns = match clock_id {
-                SYS_CLOCK_REALTIME => match SystemTime::now().duration_since(UNIX_EPOCH) {
-                    Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
-                    Err(_) => -22,
-                },
-                SYS_CLOCK_MONOTONIC => {
-                    let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
-                    i64::try_from(origin.elapsed().as_nanos()).unwrap_or(i64::MAX)
+            // Wasm targets have no clock source — both `SystemTime::now()`
+            // and `Instant::now()` panic on `wasm32-unknown-unknown` — so
+            // the emulated syscall reports -ENOSYS there instead of reading
+            // a host clock.
+            #[cfg(target_family = "wasm")]
+            let ns = {
+                let _ = clock_id;
+                -38 // -ENOSYS
+            };
+            #[cfg(not(target_family = "wasm"))]
+            let ns = {
+                static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+                match clock_id {
+                    SYS_CLOCK_REALTIME => match SystemTime::now().duration_since(UNIX_EPOCH) {
+                        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
+                        Err(_) => -22,
+                    },
+                    SYS_CLOCK_MONOTONIC => {
+                        let origin = MONOTONIC_EPOCH.get_or_init(Instant::now);
+                        i64::try_from(origin.elapsed().as_nanos()).unwrap_or(i64::MAX)
+                    }
+                    _ => -22, // -EINVAL
                 }
-                _ => -22, // -EINVAL
             };
             Ok(SysEvalOutcome::Value(ns))
         }
@@ -3799,7 +3897,7 @@ fn eval_sys_op_tier0<'a>(
             let deadline = if timeout_ms > 0 {
                 #[expect(clippy::cast_sign_loss, reason = "timeout_ms > 0 checked above")]
                 let ms = timeout_ms as u64;
-                Instant::now().checked_add(Duration::from_millis(ms))
+                monotonic_now().checked_add(Duration::from_millis(ms))
             } else {
                 None
             };
@@ -3859,7 +3957,7 @@ fn eval_sys_op_tier0<'a>(
                     break;
                 }
                 if let Some(dl) = deadline {
-                    if Instant::now() >= dl {
+                    if monotonic_now() >= dl {
                         break;
                     }
                 }
@@ -3870,7 +3968,7 @@ fn eval_sys_op_tier0<'a>(
                 if *g == wake_seq && !shared.is_terminated() {
                     if !has_socket_watch {
                         if let Some(dl) = deadline {
-                            let rem = dl.saturating_duration_since(Instant::now());
+                            let rem = dl.saturating_duration_since(monotonic_now());
                             let _ = cv
                                 .wait_timeout(g, rem)
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3886,7 +3984,7 @@ fn eval_sys_op_tier0<'a>(
                         std::thread::yield_now();
                     } else {
                         let slice = deadline.map_or(Duration::from_millis(1), |dl| {
-                            dl.saturating_duration_since(Instant::now())
+                            dl.saturating_duration_since(monotonic_now())
                                 .min(Duration::from_millis(1))
                         });
                         let _ = cv
@@ -3933,7 +4031,7 @@ pub fn execute_tier0_with_io(
     inputs: &[&[f64]],
     io_env: &Tier0IoEnv<'_>,
 ) -> Result<Tier0IoReport, ExecError> {
-    let t_verify = Instant::now();
+    let t_verify = monotonic_now();
     verify_program(program).map_err(ExecError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
@@ -3942,7 +4040,7 @@ pub fn execute_tier0_with_io(
     let input_region_bytes: &[u8] = if has_input_region { io_env.stdin } else { &[] };
     let fd_table = Arc::new(Tier0FdTable::new(io_env, has_input_region));
 
-    let t_exec = Instant::now();
+    let t_exec = monotonic_now();
     if program.uses_structured_control_or_locals() {
         let (values, intermediate_bytes, output_bytes, early_exit) =
             eval_structured_tier0_with_io(program, inputs, input_region_bytes, &fd_table)?;
@@ -4024,13 +4122,13 @@ pub fn execute_tier0_interpreter_with_input(
     inputs: &[&[f64]],
     input_bytes: &[u8],
 ) -> Result<ExecutionReport, ExecError> {
-    let t_verify = Instant::now();
+    let t_verify = monotonic_now();
     verify_program(program).map_err(ExecError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
     let elements_processed = validate_inputs(program, inputs)?;
 
-    let t_exec = Instant::now();
+    let t_exec = monotonic_now();
     let (values, intermediate_bytes, output_bytes) = if program.uses_structured_control_or_locals()
     {
         eval_structured_tier0(program, inputs, input_bytes)?
@@ -4304,6 +4402,7 @@ impl Tier0TaskSlot {
     }
 }
 
+#[cfg(any(unix, windows))]
 static TIER0_FFI_WORKER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Out-of-process dynamically linked multi-threaded FFI bridge server owned by a single `Tier 0`
@@ -4332,12 +4431,31 @@ struct Tier0FfiConn {
     stream: UnixStream,
     #[cfg(windows)]
     stream: TcpStream,
+    #[cfg(not(any(unix, windows)))]
+    stream: std::io::Cursor<Vec<u8>>,
     bridge: Arc<Tier0FfiBridge>,
 }
 
 type FfiWritebackBuffers = [Option<Vec<u8>>; 6];
 
 impl Tier0FfiBridge {
+    // The FFI bridge worker is a native helper process connected over a
+    // Unix socket / TCP stream, so it cannot exist on targets with neither
+    // (e.g. wasm32-unknown-unknown): report a clean error instead.
+    #[cfg(not(any(unix, windows)))]
+    fn spawn(_ffi_meta: &FfiMetadata) -> Result<Arc<Self>, ExecError> {
+        Err(ExecError::FfiBridgeFailed(
+            "Tier-0 FFI bridge is not available on this target".to_owned(),
+        ))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn connect(self: &Arc<Self>) -> Result<Tier0FfiConn, ExecError> {
+        Err(ExecError::FfiBridgeFailed(
+            "Tier-0 FFI bridge is not available on this target".to_owned(),
+        ))
+    }
+
     #[cfg(unix)]
     fn spawn(ffi_meta: &FfiMetadata) -> Result<Arc<Self>, ExecError> {
         let elf_bytes = compile_ffi_bridge_worker_elf64(ffi_meta)
@@ -9549,7 +9667,7 @@ pub fn execute_tier1_stencil(
     program: &RulProgram,
     inputs: &[&[f64]],
 ) -> Result<ExecutionReport, ExecError> {
-    let t_verify = Instant::now();
+    let t_verify = monotonic_now();
     verify_program(program).map_err(ExecError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
@@ -9559,7 +9677,7 @@ pub fn execute_tier1_stencil(
 
     let elements_processed = validate_inputs(program, inputs)?;
 
-    let t_exec = Instant::now();
+    let t_exec = monotonic_now();
     let live = compute_live_nodes(program);
     let mut values: Vec<EvalValue<'_>> = Vec::with_capacity(program.nodes.len());
     let mut intermediate_bytes = 0usize;
@@ -9624,7 +9742,7 @@ pub fn execute_tier2_with_zonemap(
     inputs: &[&[f64]],
     zonemap_a0: Option<&ArenaZoneMap>,
 ) -> Result<ExecutionReport, ExecError> {
-    let t_verify = Instant::now();
+    let t_verify = monotonic_now();
     verify_program(program).map_err(ExecError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
@@ -9634,7 +9752,7 @@ pub fn execute_tier2_with_zonemap(
 
     let elements_processed = validate_inputs(program, inputs)?;
 
-    let t_exec = Instant::now();
+    let t_exec = monotonic_now();
     let live = compute_live_nodes(program);
 
     // Check if the live DAG is eligible for Zero-Allocation L1-Cache Tile Fusion.
@@ -11070,14 +11188,14 @@ pub fn trace_program(
     program: &RulProgram,
     inputs: &[&[f64]],
 ) -> Result<ProgramTraceReport, ExecError> {
-    let t_verify = Instant::now();
+    let t_verify = monotonic_now();
     verify_program(program).map_err(ExecError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
     let elements_processed = validate_inputs(program, inputs)?;
     let live = compute_live_nodes(program);
 
-    let t_exec = Instant::now();
+    let t_exec = monotonic_now();
     let mut entries: Vec<NodeTraceEntry> = Vec::with_capacity(program.nodes.len());
     let (values, intermediate_bytes) = if program.uses_structured_control_or_locals() {
         let (vals, inter_bytes, _out_bytes) = eval_structured_tier0(program, inputs, &[])?;

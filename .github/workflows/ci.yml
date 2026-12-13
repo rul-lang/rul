@@ -30,12 +30,16 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run Clippy with warnings denied
         run: cargo clippy --all-targets -- -D warnings
+
+      - name: Check wasm32-unknown-unknown library target
+        run: cargo check --target wasm32-unknown-unknown --lib
 
       - name: Run unit, verifier, differential, and AOT tests
         run: cargo test --all-targets

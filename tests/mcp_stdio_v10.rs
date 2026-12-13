@@ -267,6 +267,15 @@ fn build_child_path_with_prefix(
     std::env::join_paths(paths).map_err(|e| format!("join PATH: {e}"))
 }
 
+#[cfg(not(any(unix, windows)))]
+fn install_mock_gh(
+    _bin_dir: &std::path::Path,
+    _args_file: &std::path::Path,
+    _stdin_file: &std::path::Path,
+) -> Result<(), String> {
+    Err("mock gh installation is not supported on this target".to_owned())
+}
+
 #[cfg(unix)]
 fn install_mock_gh(
     bin_dir: &std::path::Path,
