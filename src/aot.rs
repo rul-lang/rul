@@ -2191,6 +2191,7 @@ struct AotPatchLists {
     worker_trampoline_patches: Vec<usize>,
     stub_patches: Vec<(usize, RuntimeStubKind)>,
     got_patches: Vec<(usize, u16)>,
+    shared_pool_patches: Vec<usize>,
 }
 
 fn emit_call_runtime_stub(out: &mut Vec<u8>, patches: &mut AotPatchLists, kind: RuntimeStubKind) {
@@ -14768,8 +14769,10 @@ fn emit_x86_64_scalar_control_flow(
         code.resize(code_offset, 0);
     }
     if is_windows && shared_lib {
-        // Minimal 6-byte `DllMain`: `mov eax, 1; ret` at RVA 0x1000 (`AddressOfEntryPoint`).
-        code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+        // `DllMain(hinstDLL, fdwReason, lpvReserved)` at RVA 0x1000 (`AddressOfEntryPoint`):
+        // drains the shared `(meta, guarded_stack)` context pool on `DLL_PROCESS_DETACH` (`0`)
+        // with `lpvReserved == NULL` (`FreeLibrary`) via `VirtualFree`.
+        emit_win64_shared_dll_main(&mut code)?;
     }
 
     let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
@@ -14985,6 +14988,7 @@ fn emit_x86_64_scalar_control_flow(
         worker_trampoline_patches: Vec::new(),
         stub_patches: Vec::new(),
         got_patches: Vec::new(),
+        shared_pool_patches: Vec::new(),
     };
     thread_local! {
         static SC_SCRATCH_TLS: std::cell::RefCell<Option<ScUnitScratch>> =
@@ -15019,12 +15023,29 @@ fn emit_x86_64_scalar_control_flow(
         .ok_or(AotError::UnsupportedGraph("missing scratch pool"))?;
     let mut any_avx2_vectorized = false;
     let mut export_stub_spans: Vec<(usize, usize)> = Vec::new();
+    let mut shared_pool_fini_off: Option<usize> = None;
 
     if func_mode {
         if let Some(exports) = export_meta {
             let stack_total_bytes = u64::from(MAX_STACK_UNITS)
                 .saturating_mul(8)
                 .saturating_add(4096);
+            // 0. Emit shared lock-free `(meta, guarded_stack)` context pool acquire helper
+            //    and (on Linux `ET_DYN`) `DT_FINI` unload teardown routine.
+            while (code.len() & 15) != 0 {
+                code.push(0x90);
+            }
+            let pool_acquire_off = code.len();
+            emit_sc_shared_ctx_pool_acquire(&mut code, &mut patches)?;
+            if !is_windows {
+                while (code.len() & 15) != 0 {
+                    code.push(0x90);
+                }
+                let fini_off = code.len();
+                emit_sc_shared_ctx_pool_fini(&mut code, stack_total_bytes, &mut patches)?;
+                shared_pool_fini_off = Some(fini_off);
+            }
+
             // 1. Emit shared trap landing pad & cleanup epilogue.
             while (code.len() & 15) != 0 {
                 code.push(0x90);
@@ -15046,12 +15067,14 @@ fn emit_x86_64_scalar_control_flow(
                 let stub_start = code.len();
                 emit_sc_shared_export_stub(
                     &mut code,
+                    program,
                     exp,
                     &regions,
                     &tables,
                     flags.needs_path_scratch,
                     flags.needs_vfd_table,
                     stack_total_bytes,
+                    pool_acquire_off,
                     trap_landing_off,
                     epilogue_off,
                     &mut patches,
@@ -15513,6 +15536,8 @@ fn emit_x86_64_scalar_control_flow(
                 text_end_offset,
                 rodata_segment,
                 &patches.got_patches,
+                &patches.shared_pool_patches,
+                shared_pool_fini_off,
                 &export_stub_spans,
             )?;
         } else {
@@ -19710,6 +19735,11 @@ fn win64_record_iat(pos: usize, kind: crate::aot_windows::WinImportKind) {
     WIN64_IAT_PATCHES.with(|v| v.borrow_mut().push((pos, kind)));
 }
 
+#[inline]
+fn win64_record_data(pos: usize, kind: crate::aot_windows::WinDataKind) {
+    WIN64_DATA_PATCHES.with(|v| v.borrow_mut().push((pos, kind)));
+}
+
 /// Saves the Windows x64 TEB `NT_TIB.StackBase` (`gs:[0x08]`) and `NT_TIB.StackLimit` (`gs:[0x10]`)
 /// into `[r15 + SC_WIN_TEB_STACK_BASE_OFF / LIMIT_OFF]`. Clobbers `rax`.
 fn emit_win64_save_teb_stack_bounds(code: &mut Vec<u8>) {
@@ -20523,12 +20553,18 @@ fn prepare_shared_lib_elf64_prefix(
 }
 
 /// Finalizes a position-independent `ET_DYN` `ELF64` shared library on `x86_64` (`base_vaddr = 0`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ELF64 ET_DYN finalization wires dynamic tables, GOT patches, shared context pool .bss, DT_FINI, and exports"
+)]
 fn finalize_shared_lib_elf64(
     elf: &mut Vec<u8>,
     prep: &DynamicElfPrep,
     text_end_offset: usize,
     rodata_segment: Option<(u64, u64)>,
     got_patches: &[(usize, u16)],
+    shared_pool_patches: &[usize],
+    fini_off: Option<usize>,
     export_stub_spans: &[(usize, usize)],
 ) -> Result<(), AotError> {
     // 1. Patch `.dynsym` entries M+1..=M+E with `st_value` (0-based vaddr) and `st_size`.
@@ -20547,7 +20583,8 @@ fn finalize_shared_lib_elf64(
         sz_dst.copy_from_slice(&(stub_len as u64).to_le_bytes());
     }
 
-    // 2. Append 4 KiB-aligned RW `.dynamic` + `.got` segment (`base_vaddr = 0`).
+    // 2. Append 4 KiB-aligned RW `.dynamic` + `.got` segment (`base_vaddr = 0`) with zero-file-bloat
+    //    64-byte-aligned 4096-byte `.bss` tail for the lock-free `(meta, guarded_stack)` context pool.
     let rw_file_offset = usize::try_from(align_up_4096(elf.len() as u64))
         .map_err(|_e| AotError::UnsupportedGraph("shared RW segment offset overflow"))?;
     elf.resize(rw_file_offset, 0);
@@ -20562,6 +20599,9 @@ fn finalize_shared_lib_elf64(
     push_elf64_dyn(elf, 6, prep.dynsym_off as u64); // DT_SYMTAB
     push_elf64_dyn(elf, 10, prep.dynstr_sz as u64); // DT_STRSZ
     push_elf64_dyn(elf, 11, 24); // DT_SYMENT
+    if let Some(fini) = fini_off {
+        push_elf64_dyn(elf, 13, fini as u64); // DT_FINI
+    }
     if prep.rela_count > 0 {
         push_elf64_dyn(elf, 7, prep.rela_off as u64); // DT_RELA
         push_elf64_dyn(elf, 8, (prep.rela_count.saturating_mul(24)) as u64); // DT_RELASZ
@@ -20576,7 +20616,11 @@ fn finalize_shared_lib_elf64(
         got_file_offset.saturating_add(prep.rela_count.saturating_mul(8)),
         0,
     );
-    let rw_total_bytes = elf.len().saturating_sub(rw_file_offset);
+    let rw_filesz = elf.len().saturating_sub(rw_file_offset);
+    let pool_rel_off = (rw_filesz.saturating_add(crate::aot_windows::SHARED_CTX_POOL_STRIDE - 1))
+        & !(crate::aot_windows::SHARED_CTX_POOL_STRIDE - 1);
+    let pool_vaddr = rw_vaddr.saturating_add(pool_rel_off as u64);
+    let rw_memsz = pool_rel_off.saturating_add(crate::aot_windows::SHARED_CTX_POOL_BYTES);
 
     // 3. Patch `.rela.dyn` `r_offset` entries (0-based vaddr).
     for k in 0..prep.rela_count {
@@ -20588,7 +20632,7 @@ fn finalize_shared_lib_elf64(
         dst.copy_from_slice(&slot_vaddr.to_le_bytes());
     }
 
-    // 4. Patch all `call qword ptr [rip + disp32]` sites in `.text`.
+    // 4. Patch all `call qword ptr [rip + disp32]` GOT sites and `lea reg, [rip + pool]` sites in `.text`.
     for &(patch_pos, ffi_id) in got_patches {
         let idx = usize::from(ffi_id);
         if idx >= prep.rela_count {
@@ -20596,6 +20640,11 @@ fn finalize_shared_lib_elf64(
         }
         let target_pos = got_file_offset.saturating_add(idx.saturating_mul(8));
         patch_rel32(elf, patch_pos, target_pos)?;
+    }
+    let pool_target_pos = usize::try_from(pool_vaddr)
+        .map_err(|_e| AotError::UnsupportedGraph("shared context pool vaddr overflow"))?;
+    for &patch_pos in shared_pool_patches {
+        patch_rel32(elf, patch_pos, pool_target_pos)?;
     }
 
     // 5. Append `.shstrtab` and 7-entry ELF64 Section Header Table for `-l` linking & `readelf`.
@@ -20679,7 +20728,7 @@ fn finalize_shared_lib_elf64(
             },
         );
     }
-    // PT_LOAD RW (.dynamic + .got)
+    // PT_LOAD RW (.dynamic + .got + .bss shared context pool)
     push_elf64_phdr(
         &mut hdr,
         Elf64PhdrSpec {
@@ -20687,8 +20736,8 @@ fn finalize_shared_lib_elf64(
             p_flags: 6,
             p_offset: rw_file_offset as u64,
             p_vaddr: rw_vaddr,
-            p_filesz: rw_total_bytes as u64,
-            p_memsz: rw_total_bytes as u64,
+            p_filesz: rw_filesz as u64,
+            p_memsz: rw_memsz as u64,
             p_align: 0x1000,
         },
     );
@@ -20750,6 +20799,227 @@ fn emit_store_rsp_xmm(code: &mut Vec<u8>, disp: i32, xmm: u8) {
     code.push(0x80 | ((xmm & 7) << 3) | 4);
     code.push(0x24);
     code.extend_from_slice(&disp.to_le_bytes());
+}
+
+/// Emits the Win64 `DllMain(hinstDLL [rcx], fdwReason [edx], lpvReserved [r8])` entry point at
+/// `.text` offset `0` (`RVA 0x1000`). On `DLL_PROCESS_DETACH` (`edx == 0`) with `lpvReserved == NULL`
+/// (`r8 == 0`, i.e. dynamic `FreeLibrary`), atomically drains all 64 slots of `WinDataKind::SharedCtxPool`
+/// and releases every cached `(stack_base, meta_base)` mapping via `VirtualFree(..., 0, MEM_RELEASE)`.
+fn emit_win64_shared_dll_main(code: &mut Vec<u8>) -> Result<(), AotError> {
+    // Early-return `TRUE (1)` before pushing any registers whenever `fdwReason != DLL_PROCESS_DETACH (0)`
+    // or `lpvReserved != NULL` (process-exit detach).
+    // test edx, edx; jz +6; mov eax, 1; ret
+    code.extend_from_slice(&[0x85, 0xD2, 0x74, 0x06, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+    // test r8, r8; jz +6; mov eax, 1; ret
+    code.extend_from_slice(&[
+        0x4D, 0x85, 0xC0, 0x74, 0x06, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,
+    ]);
+
+    // Save non-volatile `rbx`, `r14`, `r15`.
+    code.extend_from_slice(&[0x53, 0x41, 0x56, 0x41, 0x57]);
+    // lea r14, [rip + SharedCtxPool]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x35, 0, 0, 0, 0]);
+    win64_record_data(
+        code.len() - 4,
+        crate::aot_windows::WinDataKind::SharedCtxPool,
+    );
+    code.extend_from_slice(&[0x31, 0xDB]); // xor ebx, ebx (slot = 0)
+
+    let slot_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x8B, 0x06]); // mov rax, [r14] (load-before-RMW)
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz next_slot
+    let skip_1 = code.len() - 4;
+    code.extend_from_slice(&[0x45, 0x31, 0xFF]); // xor r15d, r15d
+    code.extend_from_slice(&[0x4D, 0x87, 0x3E]); // xchg [r14], r15
+    code.extend_from_slice(&[0x4D, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]); // test r15, r15; jz next_slot
+    let skip_2 = code.len() - 4;
+
+    // Free guarded stack if mapped (`[r15 + SC_STACK_BASE_OFF] != 0`).
+    emit_load_reg_r15(code, REG_RCX, SC_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test rcx, rcx; jz skip_stack
+    let skip_stack = code.len() - 4;
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (dwSize = 0)
+    code.extend_from_slice(&[0x41, 0xB8]); // mov r8d, MEM_RELEASE
+    code.extend_from_slice(&crate::aot_windows::WIN_MEM_RELEASE.to_le_bytes());
+    win64_call_iat(code, crate::aot_windows::WinImportKind::VirtualFree);
+    let skip_stack_pos = code.len();
+    patch_rel32(code, skip_stack, skip_stack_pos)?;
+
+    // Free `r15` metadata buffer (`VirtualFree(r15, 0, MEM_RELEASE)`).
+    code.extend_from_slice(&[0x4C, 0x89, 0xF9]); // mov rcx, r15
+    code.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx
+    code.extend_from_slice(&[0x41, 0xB8]); // mov r8d, MEM_RELEASE
+    code.extend_from_slice(&crate::aot_windows::WIN_MEM_RELEASE.to_le_bytes());
+    win64_call_iat(code, crate::aot_windows::WinImportKind::VirtualFree);
+
+    let next_slot = code.len();
+    patch_rel32(code, skip_1, next_slot)?;
+    patch_rel32(code, skip_2, next_slot)?;
+    code.extend_from_slice(&[
+        0x49,
+        0x83,
+        0xC6,
+        crate::aot_windows::SHARED_CTX_POOL_STRIDE as u8,
+    ]); // add r14, 64
+    code.extend_from_slice(&[0xFF, 0xC3]); // inc ebx
+    code.extend_from_slice(&[
+        0x83,
+        0xFB,
+        crate::aot_windows::SHARED_CTX_POOL_SLOTS as u8,
+        0x0F,
+        0x82,
+        0,
+        0,
+        0,
+        0,
+    ]); // cmp ebx, 64; jb slot_loop
+    let loop_back = code.len() - 4;
+    patch_rel32(code, loop_back, slot_loop)?;
+
+    code.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x5B]); // pop r15; pop r14; pop rbx
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 1; ret
+    Ok(())
+}
+
+/// Emits the shared `x86_64` lock-free `(meta, guarded_stack)` context pool acquire helper
+/// (used by both `X86_64Linux` `.so` and `X86_64Windows` `.dll`).
+///
+/// Probes up to 64 cache-line-padded slots starting at `((rsp >> 12) ^ (rsp >> 21)) & 63` using
+/// load-before-`xchg`. On hit, zeroes `[meta .. meta + meta_bytes)` in user space while preserving
+/// `[meta + SC_STACK_BASE_OFF]` and `[meta + SC_META_BYTES_OFF]` and returns `rax = meta`. On miss,
+/// returns `rax = 0`.
+fn emit_sc_shared_ctx_pool_acquire(
+    code: &mut Vec<u8>,
+    patches: &mut AotPatchLists,
+) -> Result<(), AotError> {
+    // lea r8, [rip + pool]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x05, 0, 0, 0, 0]);
+    if is_win64_target() {
+        win64_record_data(
+            code.len() - 4,
+            crate::aot_windows::WinDataKind::SharedCtxPool,
+        );
+    } else {
+        patches.shared_pool_patches.push(code.len() - 4);
+    }
+    // ecx = ((rsp >> 12) ^ (rsp >> 21)) & 63; edx = 64
+    code.extend_from_slice(&[0x48, 0x89, 0xE1]); // mov rcx, rsp
+    code.extend_from_slice(&[0x48, 0xC1, 0xE9, 12]); // shr rcx, 12
+    code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+    code.extend_from_slice(&[0x48, 0xC1, 0xE8, 21]); // shr rax, 21
+    code.extend_from_slice(&[0x31, 0xC1]); // xor ecx, eax
+    code.extend_from_slice(&[0x83, 0xE1, 0x3F]); // and ecx, 63
+    code.extend_from_slice(&[
+        0xBA,
+        crate::aot_windows::SHARED_CTX_POOL_SLOTS as u8,
+        0,
+        0,
+        0,
+    ]); // mov edx, 64
+
+    let probe_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x89, 0xC9]); // mov r9, rcx
+    code.extend_from_slice(&[0x49, 0xC1, 0xE1, 6]); // shl r9, 6 (slot * 64)
+    code.extend_from_slice(&[0x4B, 0x8B, 0x04, 0x08]); // mov rax, [r8 + r9] (load-before-RMW)
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz next_slot
+    let empty_slot = code.len() - 4;
+    code.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+    code.extend_from_slice(&[0x4F, 0x87, 0x14, 0x08]); // xchg [r8 + r9], r10
+    code.extend_from_slice(&[0x4D, 0x85, 0xD2, 0x0F, 0x85, 0, 0, 0, 0]); // test r10, r10; jnz got_ctx
+    let hit_patch = code.len() - 4;
+
+    let next_slot = code.len();
+    patch_rel32(code, empty_slot, next_slot)?;
+    code.extend_from_slice(&[0xFF, 0xC1, 0x83, 0xE1, 0x3F]); // inc ecx; and ecx, 63
+    code.extend_from_slice(&[0xFF, 0xCA, 0x0F, 0x85, 0, 0, 0, 0]); // dec edx; jnz probe_loop
+    let probe_back = code.len() - 4;
+    patch_rel32(code, probe_back, probe_loop)?;
+    code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret (pool miss)
+
+    let got_ctx = code.len();
+    patch_rel32(code, hit_patch, got_ctx)?;
+    // Preserve `SC_STACK_BASE_OFF` in `r8` and `SC_META_BYTES_OFF` in `r9`.
+    code.extend_from_slice(&[0x4D, 0x8B, 0x82]); // mov r8, [r10 + SC_STACK_BASE_OFF]
+    code.extend_from_slice(&SC_STACK_BASE_OFF.to_le_bytes());
+    code.extend_from_slice(&[0x4D, 0x8B, 0x8A]); // mov r9, [r10 + SC_META_BYTES_OFF]
+    code.extend_from_slice(&SC_META_BYTES_OFF.to_le_bytes());
+    // Zero `[r10 .. r10 + r9)` in user space via `rep stosq`.
+    code.extend_from_slice(&[0x4C, 0x89, 0xD7]); // mov rdi, r10
+    code.extend_from_slice(&[0x4C, 0x89, 0xC9]); // mov rcx, r9
+    code.extend_from_slice(&[0x48, 0xC1, 0xE9, 3]); // shr rcx, 3
+    code.extend_from_slice(&[0x31, 0xC0, 0xFC, 0xF3, 0x48, 0xAB]); // xor eax, eax; cld; rep stosq
+                                                                   // Restore preserved `SC_STACK_BASE_OFF` and `SC_META_BYTES_OFF`.
+    code.extend_from_slice(&[0x4D, 0x89, 0x82]); // mov [r10 + SC_STACK_BASE_OFF], r8
+    code.extend_from_slice(&SC_STACK_BASE_OFF.to_le_bytes());
+    code.extend_from_slice(&[0x4D, 0x89, 0x8A]); // mov [r10 + SC_META_BYTES_OFF], r9
+    code.extend_from_slice(&SC_META_BYTES_OFF.to_le_bytes());
+    code.extend_from_slice(&[0x4C, 0x89, 0xD0, 0xC3]); // mov rax, r10; ret
+    Ok(())
+}
+
+/// Emits the Linux `x86_64` `DT_FINI` (`13`) destructor that atomically drains all 64 slots of the
+/// shared context pool and `SYS_munmap`s every cached `(stack_base, meta_base)` mapping on `dlclose`.
+fn emit_sc_shared_ctx_pool_fini(
+    code: &mut Vec<u8>,
+    stack_total_bytes: u64,
+    patches: &mut AotPatchLists,
+) -> Result<(), AotError> {
+    // Save System V callee-saved `rbx`, `r14`, `r15`.
+    code.extend_from_slice(&[0x53, 0x41, 0x56, 0x41, 0x57]);
+    // lea r14, [rip + pool]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x35, 0, 0, 0, 0]);
+    patches.shared_pool_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x31, 0xDB]); // xor ebx, ebx (slot = 0)
+
+    let slot_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x8B, 0x06]); // mov rax, [r14] (load-before-RMW)
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz next_slot
+    let skip_1 = code.len() - 4;
+    code.extend_from_slice(&[0x45, 0x31, 0xFF]); // xor r15d, r15d
+    code.extend_from_slice(&[0x4D, 0x87, 0x3E]); // xchg [r14], r15
+    code.extend_from_slice(&[0x4D, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]); // test r15, r15; jz next_slot
+    let skip_2 = code.len() - 4;
+
+    // Unmap guarded stack if non-zero.
+    emit_load_reg_r15(code, REG_RDI, SC_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]); // test rdi, rdi; jz skip_stack
+    let skip_stack = code.len() - 4;
+    emit_movabs_reg(code, REG_RSI, stack_total_bytes);
+    emit_sc_sys_munmap(code);
+    let skip_stack_pos = code.len();
+    patch_rel32(code, skip_stack, skip_stack_pos)?;
+
+    // Unmap `r15` metadata buffer.
+    code.extend_from_slice(&[0x4C, 0x89, 0xFF]); // mov rdi, r15
+    emit_load_reg_r15(code, REG_RSI, SC_META_BYTES_OFF);
+    emit_sc_sys_munmap(code);
+
+    let next_slot = code.len();
+    patch_rel32(code, skip_1, next_slot)?;
+    patch_rel32(code, skip_2, next_slot)?;
+    code.extend_from_slice(&[
+        0x49,
+        0x83,
+        0xC6,
+        crate::aot_windows::SHARED_CTX_POOL_STRIDE as u8,
+    ]); // add r14, 64
+    code.extend_from_slice(&[0xFF, 0xC3]); // inc ebx
+    code.extend_from_slice(&[
+        0x83,
+        0xFB,
+        crate::aot_windows::SHARED_CTX_POOL_SLOTS as u8,
+        0x0F,
+        0x82,
+        0,
+        0,
+        0,
+        0,
+    ]); // cmp ebx, 64; jb slot_loop
+    let loop_back = code.len() - 4;
+    patch_rel32(code, loop_back, slot_loop)?;
+
+    code.extend_from_slice(&[0x41, 0x5F, 0x41, 0x5E, 0x5B, 0xC3]); // pop r15; pop r14; pop rbx; ret
+    Ok(())
 }
 
 /// Emits the shared trap landing pad (`edi = trap_code`, clears `rdx = 0`) followed immediately by
@@ -21055,7 +21325,73 @@ fn emit_sc_shared_trap_and_epilogue(
         patch_rel32(code, skip_chan, skip_chan_pos)?;
     }
 
-    // 4. Unmap private guarded stack if mapped (`[r15 + SC_STACK_BASE_OFF] != 0`).
+    // 4. Return `(r15, guarded_stack)` to the lock-free context pool whenever `status != 74` and
+    //    `[r15 + SC_STACK_BASE_OFF] != 0`; fall back to `munmap`/`VirtualFree` when full or OOM.
+    code.extend_from_slice(&[
+        0x41,
+        0x83,
+        0xFC,
+        AOT_EXIT_REGION_OOM as u8,
+        0x0F,
+        0x84,
+        0,
+        0,
+        0,
+        0,
+    ]); // cmp r12d, 74; je fallback_unmap
+    let fallback_oom = code.len() - 4;
+    emit_load_reg_r15(code, REG_RAX, SC_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz fallback_unmap
+    let fallback_no_stack = code.len() - 4;
+
+    // lea r8, [rip + pool]
+    code.extend_from_slice(&[0x4C, 0x8D, 0x05, 0, 0, 0, 0]);
+    if is_win64_target() {
+        win64_record_data(
+            code.len() - 4,
+            crate::aot_windows::WinDataKind::SharedCtxPool,
+        );
+    } else {
+        patches.shared_pool_patches.push(code.len() - 4);
+    }
+    // ecx = ((rsp >> 12) ^ (rsp >> 21)) & 63; edx = 64
+    code.extend_from_slice(&[0x48, 0x89, 0xE1]); // mov rcx, rsp
+    code.extend_from_slice(&[0x48, 0xC1, 0xE9, 12]); // shr rcx, 12
+    code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
+    code.extend_from_slice(&[0x48, 0xC1, 0xE8, 21]); // shr rax, 21
+    code.extend_from_slice(&[0x31, 0xC1]); // xor ecx, eax
+    code.extend_from_slice(&[0x83, 0xE1, 0x3F]); // and ecx, 63
+    code.extend_from_slice(&[
+        0xBA,
+        crate::aot_windows::SHARED_CTX_POOL_SLOTS as u8,
+        0,
+        0,
+        0,
+    ]); // mov edx, 64
+
+    let rel_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x89, 0xC9]); // mov r9, rcx
+    code.extend_from_slice(&[0x49, 0xC1, 0xE1, 6]); // shl r9, 6
+    code.extend_from_slice(&[0x4B, 0x8B, 0x04, 0x08]); // mov rax, [r8 + r9] (load-before-CAS)
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz rel_next
+    let occupied_slot = code.len() - 4;
+    // rax is 0; attempt CAS `0 -> r15` into `[r8 + r9]`.
+    code.extend_from_slice(&[0xF0, 0x4F, 0x0F, 0xB1, 0x3C, 0x08]); // lock cmpxchg [r8 + r9], r15
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz pooled_done
+    let pooled_done_patch = code.len() - 4;
+
+    let rel_next = code.len();
+    patch_rel32(code, occupied_slot, rel_next)?;
+    code.extend_from_slice(&[0xFF, 0xC1, 0x83, 0xE1, 0x3F]); // inc ecx; and ecx, 63
+    code.extend_from_slice(&[0xFF, 0xCA, 0x0F, 0x85, 0, 0, 0, 0]); // dec edx; jnz rel_loop
+    let rel_back = code.len() - 4;
+    patch_rel32(code, rel_back, rel_loop)?;
+
+    // Fallback unmap path: unmap private guarded stack if mapped (`[r15 + SC_STACK_BASE_OFF] != 0`)
+    // and unmap `r15` metadata page(s) (`[r15 + SC_META_BYTES_OFF]`).
+    let fallback_pos = code.len();
+    patch_rel32(code, fallback_oom, fallback_pos)?;
+    patch_rel32(code, fallback_no_stack, fallback_pos)?;
     emit_load_reg_r15(code, REG_RDI, SC_STACK_BASE_OFF);
     code.extend_from_slice(&[0x48, 0x85, 0xFF]); // test rdi, rdi
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz skip_stack
@@ -21069,6 +21405,9 @@ fn emit_sc_shared_trap_and_epilogue(
     code.extend_from_slice(&[0x4C, 0x89, 0xFF]); // mov rdi, r15
     emit_load_reg_r15(code, REG_RSI, SC_META_BYTES_OFF);
     emit_sc_sys_munmap(code);
+
+    let pooled_done_pos = code.len();
+    patch_rel32(code, pooled_done_patch, pooled_done_pos)?;
 
     // 6. Populate `rul_abi_result_t`, restore host stack/regs, `ret`.
     if is_win64_target() {
@@ -21095,6 +21434,38 @@ fn emit_sc_shared_trap_and_epilogue(
     Ok(epilogue_off)
 }
 
+/// Returns the verified bitmask of region slots whose `FuncRegionEffect` precondition is `Owned`
+/// at entry to `func_id`. When `func_id` declares no `FuncRegionEffect` proofs, returns `u64::MAX`
+/// (matching the verifier's default of all declared regions owned).
+pub(crate) fn compute_export_pre_owned_mask(program: &RulProgram, func_id: u16) -> u64 {
+    let mut has_any = false;
+    let mut pre_owned: u64 = 0;
+    for proof in &program.proofs {
+        if proof.rule_kind != ProofRuleKind::FuncRegionEffect {
+            continue;
+        }
+        let Some(eff) = proof.decode_func_region_effect() else {
+            continue;
+        };
+        if eff.func_id != func_id {
+            continue;
+        }
+        has_any = true;
+        if let Some(slot) = eff.slot {
+            if eff.pre == crate::bytecode::RegionState::Owned
+                && usize::from(slot) < MAX_REGION_SLOTS
+            {
+                pre_owned |= 1u64 << slot;
+            }
+        }
+    }
+    if has_any {
+        pre_owned
+    } else {
+        u64::MAX
+    }
+}
+
 /// Emits one position-independent System V AMD64 C-ABI export stub for `exp`.
 #[expect(
     clippy::too_many_arguments,
@@ -21103,12 +21474,14 @@ fn emit_sc_shared_trap_and_epilogue(
 )]
 fn emit_sc_shared_export_stub(
     code: &mut Vec<u8>,
+    program: &RulProgram,
     exp: &ExportSymbol,
     regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
     tables: &AotDispatchTables,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
     stack_total_bytes: u64,
+    pool_acquire_off: usize,
     trap_landing_off: usize,
     epilogue_off: usize,
     patches: &mut AotPatchLists,
@@ -21349,7 +21722,14 @@ fn emit_sc_shared_export_stub(
         }
     }
 
-    // 4. Map isolated `r15` metadata page(s) (before `r15` is valid, OOM returns 74 directly on host stack!).
+    // 4. Acquire a cached `(r15, guarded_stack)` context from the lock-free pool, or on miss
+    //    map isolated `r15` metadata page(s) (OOM before `r15` is valid returns 74 on host stack).
+    code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call shared_ctx_pool_acquire
+    let acq_call_patch = code.len() - 4;
+    patch_rel32(code, acq_call_patch, pool_acquire_off)?;
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz pool_hit
+    let pool_hit_patch = code.len() - 4;
+
     let r15_len: u32 = if is_windows {
         if needs_vfd_table {
             crate::aot_windows::WIN_META_BYTES_VFD
@@ -21392,6 +21772,15 @@ fn emit_sc_shared_export_stub(
     code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
     emit_movabs_reg(code, REG_RAX, u64::from(r15_len));
     emit_store_r15_reg(code, REG_RAX, SC_META_BYTES_OFF);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp have_meta
+    let miss_done_patch = code.len() - 4;
+
+    let pool_hit_pos = code.len();
+    patch_rel32(code, pool_hit_patch, pool_hit_pos)?;
+    code.extend_from_slice(&[0x49, 0x89, 0xC7]); // mov r15, rax
+    let have_meta_pos = code.len();
+    patch_rel32(code, miss_done_patch, have_meta_pos)?;
+
     code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
     emit_store_r15_reg(code, REG_RAX, SC_LANDING_SP_OFF);
     if is_windows {
@@ -21415,7 +21804,11 @@ fn emit_sc_shared_export_stub(
         emit_store_r15_reg(code, REG_RAX, SC_VFD_BASE_OFF);
     }
 
-    // 5. Map private guarded execution stack (`8 * MAX_STACK_UNITS + 4096`) + bottom guard page.
+    // 5. Map private guarded execution stack (`8 * MAX_STACK_UNITS + 4096`) + bottom guard page
+    //    (skipped completely on pool hit when `[r15 + SC_STACK_BASE_OFF] != 0`).
+    emit_load_reg_r15(code, REG_RAX, SC_STACK_BASE_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz have_stack
+    let have_stack_patch = code.len() - 4;
     emit_movabs_reg(code, REG_RSI, stack_total_bytes);
     emit_sc_sys_mmap_anon(code);
     emit_store_r15_reg(code, REG_RAX, SC_STACK_BASE_OFF);
@@ -21434,13 +21827,18 @@ fn emit_sc_shared_export_stub(
         code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
         emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
     }
+    let have_stack_pos = code.len();
+    patch_rel32(code, have_stack_patch, have_stack_pos)?;
 
-    // 6. Pre-map unbound `Plain` regions with `min_len > 0` (e.g. linked stdlib internal buffers) and channel arena.
+    // 6. Pre-map unbound `Plain` regions with `min_len > 0` that are actually in `exp.func_id`'s
+    //    verified `pre_owned` footprint (avoiding unnecessary `mmap`/`munmap` on exports that do
+    //    not touch sibling stdlib buffers) and optional channel arena.
+    let exp_pre_owned_mask = compute_export_pre_owned_mask(program, exp.func_id);
     for (slot, decl_opt) in regions.iter().enumerate() {
         let Some(decl) = *decl_opt else {
             continue;
         };
-        if ((pinned_mask >> slot) & 1) != 0 {
+        if ((pinned_mask >> slot) & 1) != 0 || ((exp_pre_owned_mask >> slot) & 1) == 0 {
             continue;
         }
         if decl.role == RegionRole::Plain && decl.min_len > 0 {

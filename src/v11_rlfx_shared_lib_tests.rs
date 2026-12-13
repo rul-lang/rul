@@ -2080,3 +2080,1189 @@ fn test_v11_rlfx_aarch64_et_dyn() -> Result<(), String> {
 
     Ok(())
 }
+
+/// Builds a pure `CAP_NONE` (zero `DT_NEEDED`) multi-export shared library containing:
+/// - `rul_cap_none_scale_sum(buf_ro(0), buf_mut(1), factor)` (caller-pinned buffers, hot-path bench),
+/// - `rul_cap_none_plain_sum(n)` (allocates unpinned `Plain` region slot 2, fills, sums, returns),
+/// - `rul_cap_none_add(a, b)` (scalar-only export with `pinned_mask == 0`, checks zero stale-region bleed),
+/// - `rul_cap_none_trap72(a, b)` (div-by-zero trap 72),
+/// - `rul_cap_none_trap74(buf_mut(1))` (pinned `RegionGrow` trap 74).
+fn build_pure_cap_none_shared_lib() -> Result<RulProgram, String> {
+    let rls = r#"
+cap 0x0
+
+c_export 0 func=0 sym="rul_cap_none_scale_sum" params=buf_ro(0),buf_mut(1),i64 ret=i64
+c_export 1 func=1 sym="rul_cap_none_plain_sum" params=i64 ret=i64
+c_export 2 func=2 sym="rul_cap_none_add" params=i64,i64 ret=i64
+c_export 3 func=3 sym="rul_cap_none_trap72" params=i64,i64 ret=i64
+c_export 4 func=4 sym="rul_cap_none_trap74" params=buf_mut(1) ret=i64
+
+proof 1 rule=loop_bound target=0 lo=0 hi=1024 witness=0
+proof 2 rule=region_decl target=0 lo=0 hi=1024 witness=i64:plain
+proof 3 rule=region_decl target=1 lo=0 hi=1024 witness=i64:plain
+proof 4 rule=region_decl target=2 lo=0 hi=1024 witness=i64:plain
+
+proof 5 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 6 rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof 7 rule=func_sig target=2 lo=2 hi=i64,i64 witness=i64
+proof 8 rule=func_sig target=3 lo=2 hi=i64,i64 witness=i64
+proof 9 rule=func_sig target=4 lo=0 hi=0 witness=i64
+
+proof 10 rule=func_region_effect func=0 slot=0 pre=leased post=leased
+proof 11 rule=func_region_effect func=0 slot=1 pre=owned post=owned
+proof 12 rule=func_region_effect func=1 slot=2 pre=moved post=moved
+proof 13 rule=func_region_effect func=2 slot=none pre=owned post=owned
+proof 14 rule=func_region_effect func=3 slot=none pre=owned post=owned
+proof 15 rule=func_region_effect func=4 slot=1 pre=owned post=owned
+
+# func 0: rul_cap_none_scale_sum(buf_ro(0), buf_mut(1), factor)
+node $f0 = Func i64x1 a=0 b=0
+node $f0_fac = LocalGet i64x1 a=0 b=0
+node $f0_lsrc = RegionLen i64x1 a=0 b=0
+node $f0_ldst = RegionLen i64x1 a=1 b=0
+node $f0_sn0 = LocalSet i64x1 a=3 b=$f0_ldst
+node $f0_cmp = CmpLt maskx1 a=$f0_lsrc b=$f0_ldst
+node $f0_if = If i64x1 a=$f0_cmp b=0
+node $f0_sn1 = LocalSet i64x1 a=3 b=$f0_lsrc
+node $f0_eif = End i64x1 a=0 b=0
+node $f0_n = LocalGet i64x1 a=3 b=0
+node $f0_z = ConstI64 i64x1 const_i64=0
+node $f0_one = ConstI64 i64x1 const_i64=1
+node $f0_si = LocalSet i64x1 a=1 b=$f0_z
+node $f0_sa = LocalSet i64x1 a=2 b=$f0_z
+node $f0_blk = Block i64x1 a=0 b=0
+node $f0_lp = Loop i64x1 proof=1 a=0 b=0
+node $f0_i = LocalGet i64x1 a=1 b=0
+node $f0_lt = CmpLt maskx1 a=$f0_i b=$f0_n
+node $f0_done = MaskNot maskx1 a=$f0_lt b=0
+node $f0_brk = BrIf i64x1 a=$f0_done b=1
+node $f0_x = RegionLoad i64x1 a=0 b=$f0_i
+node $f0_y = Mul i64x1 a=$f0_x b=$f0_fac
+node $f0_st = RegionStore i64x1 a=1 b=$f0_i c=$f0_y
+node $f0_acc = LocalGet i64x1 a=2 b=0
+node $f0_nacc = Add i64x1 a=$f0_acc b=$f0_y
+node $f0_sacc = LocalSet i64x1 a=2 b=$f0_nacc
+node $f0_ni = Add i64x1 a=$f0_i b=$f0_one
+node $f0_si2 = LocalSet i64x1 a=1 b=$f0_ni
+node $f0_cont = Br i64x1 a=0 b=0
+node $f0_el = End i64x1 a=0 b=0
+node $f0_eb = End i64x1 a=0 b=0
+node $f0_ret = LocalGet i64x1 a=2 b=0
+node $f0_end = End i64x1 a=$f0_ret b=1
+
+# func 1: rul_cap_none_plain_sum(n) -> allocates unpinned Plain region(2), fills i+1, sums, drops
+node $f1 = Func i64x1 a=1 b=0
+node $f1_n = LocalGet i64x1 a=0 b=0
+node $f1_rn = RegionNew i64x1 a=2 b=$f1_n
+node $f1_z = ConstI64 i64x1 const_i64=0
+node $f1_one = ConstI64 i64x1 const_i64=1
+node $f1_si = LocalSet i64x1 a=1 b=$f1_z
+node $f1_sa = LocalSet i64x1 a=2 b=$f1_z
+node $f1_blk = Block i64x1 a=0 b=0
+node $f1_lp = Loop i64x1 proof=1 a=0 b=0
+node $f1_i = LocalGet i64x1 a=1 b=0
+node $f1_lt = CmpLt maskx1 a=$f1_i b=$f1_n
+node $f1_done = MaskNot maskx1 a=$f1_lt b=0
+node $f1_brk = BrIf i64x1 a=$f1_done b=1
+node $f1_v = Add i64x1 a=$f1_i b=$f1_one
+node $f1_st = RegionStore i64x1 a=2 b=$f1_i c=$f1_v
+node $f1_ld = RegionLoad i64x1 a=2 b=$f1_i
+node $f1_acc = LocalGet i64x1 a=2 b=0
+node $f1_nacc = Add i64x1 a=$f1_acc b=$f1_ld
+node $f1_sacc = LocalSet i64x1 a=2 b=$f1_nacc
+node $f1_ni = Add i64x1 a=$f1_i b=$f1_one
+node $f1_si2 = LocalSet i64x1 a=1 b=$f1_ni
+node $f1_cont = Br i64x1 a=0 b=0
+node $f1_el = End i64x1 a=0 b=0
+node $f1_eb = End i64x1 a=0 b=0
+node $f1_dr = RegionDrop i64x1 a=2 b=0
+node $f1_ret = LocalGet i64x1 a=2 b=0
+node $f1_end = End i64x1 a=$f1_ret b=1
+
+# func 2: rul_cap_none_add(a, b) -> a + b
+node $f2 = Func i64x1 a=2 b=0
+node $f2_a = LocalGet i64x1 a=0 b=0
+node $f2_b = LocalGet i64x1 a=1 b=0
+node $f2_s = Add i64x1 a=$f2_a b=$f2_b
+node $f2_end = End i64x1 a=$f2_s b=1
+
+# func 3: rul_cap_none_trap72(a, b) -> a / b (traps 72 on b == 0)
+node $f3 = Func i64x1 a=3 b=0
+node $f3_a = LocalGet i64x1 a=0 b=0
+node $f3_b = LocalGet i64x1 a=1 b=0
+node $f3_q = Div i64x1 a=$f3_a b=$f3_b
+node $f3_end = End i64x1 a=$f3_q b=1
+
+# func 4: rul_cap_none_trap74(buf_mut(1)) -> RegionGrow on caller-pinned buffer (traps 74)
+node $f4 = Func i64x1 a=4 b=0
+node $f4_one = ConstI64 i64x1 const_i64=1
+node $f4_g = RegionGrow i64x1 a=1 b=$f4_one
+node $f4_end = End i64x1 a=$f4_g b=1
+
+output $f2
+"#;
+    let prog = assemble_rls(rls).map_err(|e| format!("assemble pure cap_none lib: {e}"))?;
+    verify_shared_library(&prog).map_err(|e| format!("verify pure cap_none lib: {e}"))?;
+    Ok(prog)
+}
+
+/// Builds a `CAP_FFI` shared library whose export sleeps briefly via `libc.so.6` `usleep` while
+/// holding an active `(meta, guarded_stack)` context and writes a caller buffer, enabling
+/// deterministic `> 64` simultaneous active-call pool overflow tests.
+fn build_overflow_sleep_shared_lib() -> Result<RulProgram, String> {
+    let rls = r#"
+cap FFI
+
+ffi 0 lib="libc.so.6" sym="usleep" params=i64 ret=i64
+
+c_export 0 func=0 sym="rul_hold_and_write" params=buf_mut(0),i64,i64 ret=i64
+
+proof 1 rule=region_decl target=0 lo=1 hi=64 witness=i64:plain
+proof 2 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof 3 rule=func_region_effect func=0 slot=0 pre=owned post=owned
+
+# func 0: rul_hold_and_write(buf_mut(0), usec, val) -> usleep(usec), buf[0] = val * 3 + 7, returns buf[0]
+node $f0 = Func i64x1 a=0 b=0
+node $f0_us = LocalGet i64x1 a=0 b=0
+node $f0_val = LocalGet i64x1 a=1 b=0
+node $f0_sl = FfiCall i64x1 a=0 b=$f0_us c=none d=none
+node $f0_three = ConstI64 i64x1 const_i64=3
+node $f0_seven = ConstI64 i64x1 const_i64=7
+node $f0_z = ConstI64 i64x1 const_i64=0
+node $f0_p = Mul i64x1 a=$f0_val b=$f0_three
+node $f0_r = Add i64x1 a=$f0_p b=$f0_seven
+node $f0_st = RegionStore i64x1 a=0 b=$f0_z c=$f0_r
+node $f0_ld = RegionLoad i64x1 a=0 b=$f0_z
+node $f0_end = End i64x1 a=$f0_ld b=1
+
+output $f0
+"#;
+    let prog = assemble_rls(rls).map_err(|e| format!("assemble overflow sleep lib: {e}"))?;
+    verify_shared_library(&prog).map_err(|e| format!("verify overflow sleep lib: {e}"))?;
+    Ok(prog)
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "AC-1 dlopen/dlclose hot-swap zero-VMA-leak integration harness across CAP_NONE and CAP_FFI|CAP_DIVERGE shared libraries"
+)]
+fn test_rlfx_shared_lib_context_pool_dlclose_zero_vma_leak() -> Result<(), String> {
+    let cap_none_prog = build_pure_cap_none_shared_lib()?;
+    let rich_prog = build_comprehensive_shared_lib()?;
+
+    // Verify Tier 0 reference parity for the pure CAP_NONE exports first.
+    let src_bytes: Vec<u8> = [3_i64, 5, 7, 11]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut dst_bytes = vec![0u8; 32];
+    let t0_scale = execute_tier0_export_call(
+        &cap_none_prog,
+        "rul_cap_none_scale_sum",
+        &mut [
+            Tier0ExportArg::BufRo(&src_bytes),
+            Tier0ExportArg::BufMut(&mut dst_bytes),
+            Tier0ExportArg::I64(10),
+        ],
+    )
+    .map_err(|e| format!("tier0 cap_none scale: {e}"))?;
+    assert_eq!(t0_scale.status, RUL_ABI_OK);
+    assert_eq!(t0_scale.bits, 260);
+    let t0_plain = execute_tier0_export_call(
+        &cap_none_prog,
+        "rul_cap_none_plain_sum",
+        &mut [Tier0ExportArg::I64(10)],
+    )
+    .map_err(|e| format!("tier0 cap_none plain: {e}"))?;
+    assert_eq!(t0_plain.status, RUL_ABI_OK);
+    assert_eq!(t0_plain.bits, 55);
+    let (host_rich_bytes, _) =
+        compile_shared_lib_elf64_bytes_for_target(&rich_prog, AotTarget::host())
+            .map_err(|e| format!("compile host rich shared lib: {e}"))?;
+    assert!(!host_rich_bytes.is_empty());
+
+    #[cfg(target_os = "linux")]
+    {
+        let tmp_dir = unique_tmp_dir("ctx_pool_dlclose")?;
+        let cap_none_so = tmp_dir.join("libcap_none_pool.so");
+        let rich_so = tmp_dir.join("librich_pool.so");
+        let _ =
+            compile_shared_lib_elf64_for_target(&cap_none_prog, &cap_none_so, AotTarget::host())
+                .map_err(|e| format!("compile cap_none so: {e}"))?;
+        let _ = compile_shared_lib_elf64_for_target(&rich_prog, &rich_so, AotTarget::host())
+            .map_err(|e| format!("compile rich so: {e}"))?;
+        let cap_none_hdr = tmp_dir.join("cap_none_pool.h");
+        let hdr_src = generate_c_header(&cap_none_prog).map_err(|e| format!("gen hdr: {e}"))?;
+        fs::write(&cap_none_hdr, hdr_src.as_bytes()).map_err(|e| format!("write hdr: {e}"))?;
+
+        let host_c = tmp_dir.join("host_dlclose.c");
+        let host_bin = tmp_dir.join("host_dlclose");
+        let host_src = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cap_none_pool.h"
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "DLCLOSE_LEAK FAIL: %s (line %d)\n", (msg), __LINE__); \
+        return 1; \
+    } \
+} while (0)
+
+typedef struct {
+    int total_maps;
+    int anon_maps;
+    int guarded_8m_stacks;
+} maps_stats_t;
+
+static maps_stats_t read_maps_stats(void) {
+    maps_stats_t st = {0, 0, 0};
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return st;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        st.total_maps++;
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {0};
+        unsigned long long off = 0;
+        unsigned dev_maj = 0, dev_min = 0;
+        unsigned long long inode = 0;
+        int n = sscanf(line, "%llx-%llx %7s %llx %x:%x %llu",
+                       &lo, &hi, perms, &off, &dev_maj, &dev_min, &inode);
+        if (n == 7 && inode == 0 && strchr(line, '/') == NULL && strchr(line, '[') == NULL) {
+            st.anon_maps++;
+            unsigned long long len = hi - lo;
+            /* Private guarded execution stack is exactly 8 MiB (8388608 B) rw-p above its 4 KiB ---p guard. */
+            if (len == 8388608ULL && perms[0] == 'r' && perms[1] == 'w') {
+                st.guarded_8m_stacks++;
+            }
+        }
+    }
+    fclose(f);
+    return st;
+}
+
+typedef rul_abi_result_t (*fn_scale_t)(const rul_slice_t *, rul_slice_mut_t *, int64_t);
+typedef rul_abi_result_t (*fn_i64_1_t)(int64_t);
+typedef rul_abi_result_t (*fn_i64_2_t)(int64_t, int64_t);
+typedef rul_abi_result_t (*fn_mut_t)(rul_slice_mut_t *);
+typedef rul_abi_result_t (*fn_f64_1_t)(double);
+typedef rul_abi_result_t (*fn_vec_t)(const rul_slice_t *, int64_t);
+
+typedef struct {
+    int tid;
+    int mode; /* 0 = cap_none, 1 = rich */
+    fn_scale_t f_scale;
+    fn_i64_1_t f_plain;
+    fn_i64_2_t f_add;
+    fn_i64_2_t f_t72;
+    fn_mut_t f_t74;
+    fn_f64_1_t f_sin;
+    fn_f64_1_t f_t70a;
+    fn_i64_1_t f_t75;
+    fn_vec_t f_vec;
+    pthread_barrier_t *bar;
+    int err;
+} worker_ctx_t;
+
+static void *worker_fn(void *arg) {
+    worker_ctx_t *w = (worker_ctx_t *)arg;
+    int64_t src[4] = {3, 5, 7, 11};
+    int64_t dst[4] = {0, 0, 0, 0};
+    rul_slice_t ro = { src, sizeof(src) };
+    rul_slice_mut_t mut = { dst, sizeof(dst) };
+    pthread_barrier_wait(w->bar);
+    for (int i = 0; i < 64; i++) {
+        if (w->mode == 0) {
+            rul_abi_result_t r = w->f_scale(&ro, &mut, 10);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != 260ULL) { w->err = 1; return NULL; }
+            r = w->f_plain(10);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != 55ULL) { w->err = 2; return NULL; }
+            r = w->f_add(w->tid, i);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != (uint64_t)(w->tid + i)) { w->err = 3; return NULL; }
+            if ((i & 7) == 0) {
+                r = w->f_t72(42, 0);
+                if (r.status != RUL_TRAP_INT_DIV_ERR || r.reserved != 0 || r.bits != 0ULL) { w->err = 4; return NULL; }
+                r = w->f_t74(&mut);
+                if (r.status != RUL_TRAP_REGION_OOM || r.reserved != 0 || r.bits != 0ULL) { w->err = 5; return NULL; }
+            }
+        } else {
+            rul_abi_result_t r = w->f_scale(&ro, &mut, 10);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != 260ULL) { w->err = 11; return NULL; }
+            r = w->f_vec(&ro, i & 7);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != (uint64_t)(26 + 4 * (i & 7))) { w->err = 12; return NULL; }
+            r = w->f_sin(0.5);
+            if (r.status != RUL_ABI_OK || r.reserved != 0) { w->err = 13; return NULL; }
+            r = w->f_add(w->tid, i);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != (uint64_t)(w->tid + i)) { w->err = 14; return NULL; }
+            if ((i & 7) == 0) {
+                r = w->f_t70a(NAN);
+                if (r.status != RUL_TRAP_CONTRACT_FAILED || r.reserved != 0 || r.bits != 0ULL) { w->err = 15; return NULL; }
+                r = w->f_t72(99, 0);
+                if (r.status != RUL_TRAP_INT_DIV_ERR || r.reserved != 0 || r.bits != 0ULL) { w->err = 16; return NULL; }
+                r = w->f_t74(&mut);
+                if (r.status != RUL_TRAP_REGION_OOM || r.reserved != 0 || r.bits != 0ULL) { w->err = 17; return NULL; }
+                r = w->f_t75(4500);
+                if (r.status != RUL_TRAP_STACK_OVERFLOW || r.reserved != 0 || r.bits != 0ULL) { w->err = 18; return NULL; }
+            }
+        }
+    }
+    return NULL;
+}
+
+static int run_hotswap_cycles(const char *so_path, int mode) {
+    /* Warm up once so any glibc/dlopen/pthread internal arenas settle before measuring baseline. */
+    {
+        void *hw = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+        CHECK(hw != NULL, "warmup dlopen");
+        fn_i64_2_t f_add = (fn_i64_2_t)dlsym(hw, mode == 0 ? "rul_cap_none_add" : "rul_add_i64");
+        CHECK(f_add != NULL, "warmup dlsym");
+        rul_abi_result_t r = f_add(1, 2);
+        CHECK(r.status == RUL_ABI_OK && r.bits == 3ULL, "warmup call");
+        CHECK(dlclose(hw) == 0, "warmup dlclose");
+    }
+
+    maps_stats_t base = read_maps_stats();
+    CHECK(base.total_maps > 0, "read baseline maps");
+
+    for (int cycle = 0; cycle < 5; cycle++) {
+        void *h = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+        CHECK(h != NULL, "cycle dlopen");
+
+        pthread_t threads[8];
+        worker_ctx_t ctxs[8];
+        pthread_barrier_t bar;
+        CHECK(pthread_barrier_init(&bar, NULL, 8) == 0, "barrier init");
+
+        for (int t = 0; t < 8; t++) {
+            memset(&ctxs[t], 0, sizeof(ctxs[t]));
+            ctxs[t].tid = t;
+            ctxs[t].mode = mode;
+            ctxs[t].bar = &bar;
+            if (mode == 0) {
+                ctxs[t].f_scale = (fn_scale_t)dlsym(h, "rul_cap_none_scale_sum");
+                ctxs[t].f_plain = (fn_i64_1_t)dlsym(h, "rul_cap_none_plain_sum");
+                ctxs[t].f_add = (fn_i64_2_t)dlsym(h, "rul_cap_none_add");
+                ctxs[t].f_t72 = (fn_i64_2_t)dlsym(h, "rul_cap_none_trap72");
+                ctxs[t].f_t74 = (fn_mut_t)dlsym(h, "rul_cap_none_trap74");
+                CHECK(ctxs[t].f_scale && ctxs[t].f_plain && ctxs[t].f_add && ctxs[t].f_t72 && ctxs[t].f_t74,
+                      "dlsym cap_none exports");
+            } else {
+                ctxs[t].f_scale = (fn_scale_t)dlsym(h, "rul_scale_copy_i64");
+                ctxs[t].f_vec = (fn_vec_t)dlsym(h, "rul_vec_roundtrip");
+                ctxs[t].f_sin = (fn_f64_1_t)dlsym(h, "rul_ffi_sin");
+                ctxs[t].f_add = (fn_i64_2_t)dlsym(h, "rul_add_i64");
+                ctxs[t].f_t70a = (fn_f64_1_t)dlsym(h, "rul_trap_assert70");
+                ctxs[t].f_t72 = (fn_i64_2_t)dlsym(h, "rul_trap_div72");
+                ctxs[t].f_t74 = (fn_mut_t)dlsym(h, "rul_trap_grow74");
+                ctxs[t].f_t75 = (fn_i64_1_t)dlsym(h, "rul_trap_recurse75");
+                CHECK(ctxs[t].f_scale && ctxs[t].f_vec && ctxs[t].f_sin && ctxs[t].f_add &&
+                      ctxs[t].f_t70a && ctxs[t].f_t72 && ctxs[t].f_t74 && ctxs[t].f_t75,
+                      "dlsym rich exports");
+            }
+            CHECK(pthread_create(&threads[t], NULL, worker_fn, &ctxs[t]) == 0, "pthread_create");
+        }
+        for (int t = 0; t < 8; t++) {
+            CHECK(pthread_join(threads[t], NULL) == 0, "pthread_join");
+            CHECK(ctxs[t].err == 0, "worker returned zero error");
+        }
+        pthread_barrier_destroy(&bar);
+
+        /* While loaded, pooled guarded stacks MUST actually be cached in memory! */
+        maps_stats_t during = read_maps_stats();
+        CHECK(during.guarded_8m_stacks > base.guarded_8m_stacks,
+              "context pool must retain cached 8 MiB guarded stacks while library is loaded");
+
+        /* Unload via dlclose: DT_FINI must reclaim 100% of pooled stacks and meta buffers! */
+        CHECK(dlclose(h) == 0, "cycle dlclose");
+        maps_stats_t after = read_maps_stats();
+        if (after.guarded_8m_stacks != base.guarded_8m_stacks) {
+            fprintf(stderr, "STACK VMA LEAK mode=%d cycle=%d: 8M stacks %d -> %d\n",
+                    mode, cycle, base.guarded_8m_stacks, after.guarded_8m_stacks);
+            return 2;
+        }
+        if (after.anon_maps > base.anon_maps + 4) {
+            fprintf(stderr, "ANON VMA LEAK mode=%d cycle=%d: anon maps %d -> %d\n",
+                    mode, cycle, base.anon_maps, after.anon_maps);
+            return 3;
+        }
+    }
+    maps_stats_t end = read_maps_stats();
+    printf("HOTSWAP_OK mode=%d base_8m=%d end_8m=%d base_anon=%d end_anon=%d\n",
+           mode, base.guarded_8m_stacks, end.guarded_8m_stacks, base.anon_maps, end.anon_maps);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    CHECK(argc == 3, "expected cap_none.so and rich.so paths");
+    if (run_hotswap_cycles(argv[1], 0) != 0) return 10;
+    if (run_hotswap_cycles(argv[2], 1) != 0) return 11;
+    return 0;
+}
+"#;
+        fs::write(&host_c, host_src.as_bytes()).map_err(|e| format!("write host_c: {e}"))?;
+        let cc_out = Command::new("cc")
+            .args(["-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-I"])
+            .arg(&tmp_dir)
+            .arg(&host_c)
+            .arg("-o")
+            .arg(&host_bin)
+            .args(["-ldl", "-lm"])
+            .output()
+            .map_err(|e| format!("cc host_dlclose: {e}"))?;
+        if !cc_out.status.success() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "cc host_dlclose failed:\n{}",
+                String::from_utf8_lossy(&cc_out.stderr)
+            ));
+        }
+        let run_out = Command::new(&host_bin)
+            .arg(&cap_none_so)
+            .arg(&rich_so)
+            .output()
+            .map_err(|e| format!("run host_dlclose: {e}"))?;
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if !run_out.status.success() {
+            return Err(format!(
+                "host_dlclose failed (status {:?}):\nstdout: {}\nstderr: {}",
+                run_out.status.code(),
+                String::from_utf8_lossy(&run_out.stdout),
+                String::from_utf8_lossy(&run_out.stderr)
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "AC-2 16-thread throughput scaling, zero steady-state VMA churn, multi-export isolation, and >64 active-call overflow harness"
+)]
+fn test_rlfx_shared_lib_context_pool_multithread_scaling_and_overflow() -> Result<(), String> {
+    let cap_none_prog = build_pure_cap_none_shared_lib()?;
+    let rich_prog = build_comprehensive_shared_lib()?;
+    let overflow_prog = build_overflow_sleep_shared_lib()?;
+
+    // Verify Tier 0 oracle matches `rul_ffi_sin(1.0)` bit-for-bit.
+    let t0_sin =
+        execute_tier0_export_call(&rich_prog, "rul_ffi_sin", &mut [Tier0ExportArg::F64(1.0)])
+            .map_err(|e| format!("tier0 rul_ffi_sin: {e}"))?;
+    assert_eq!(t0_sin.status, RUL_ABI_OK);
+    let expected_sin_bits = t0_sin.bits;
+    assert_ne!(expected_sin_bits, 0);
+    for target in [
+        AotTarget::X86_64Linux,
+        AotTarget::AArch64Linux,
+        AotTarget::AArch64Macos,
+        AotTarget::X86_64Windows,
+    ] {
+        for (label, prog) in [("cap_none", &cap_none_prog), ("overflow", &overflow_prog)] {
+            let (bytes, _) = compile_shared_lib_elf64_bytes_for_target(prog, target)
+                .map_err(|e| format!("compile {label} shared lib for {}: {e}", target.as_str()))?;
+            assert!(!bytes.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let tmp_dir = unique_tmp_dir("ctx_pool_mt")?;
+        let cap_none_so = tmp_dir.join("libcap_none_mt.so");
+        let rich_so = tmp_dir.join("librich_mt.so");
+        let overflow_so = tmp_dir.join("liboverflow_mt.so");
+        let _ =
+            compile_shared_lib_elf64_for_target(&cap_none_prog, &cap_none_so, AotTarget::host())
+                .map_err(|e| format!("compile cap_none so: {e}"))?;
+        let _ = compile_shared_lib_elf64_for_target(&rich_prog, &rich_so, AotTarget::host())
+            .map_err(|e| format!("compile rich so: {e}"))?;
+        let _ =
+            compile_shared_lib_elf64_for_target(&overflow_prog, &overflow_so, AotTarget::host())
+                .map_err(|e| format!("compile overflow so: {e}"))?;
+        let cap_none_hdr = tmp_dir.join("cap_none_mt.h");
+        let hdr_src = generate_c_header(&cap_none_prog).map_err(|e| format!("gen hdr: {e}"))?;
+        fs::write(&cap_none_hdr, hdr_src.as_bytes()).map_err(|e| format!("write hdr: {e}"))?;
+
+        let host_c = tmp_dir.join("host_mt.c");
+        let host_bin = tmp_dir.join("host_mt");
+        let host_src = format!(
+            r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include "cap_none_mt.h"
+
+#define CHECK(cond, msg) do {{ \
+    if (!(cond)) {{ \
+        fprintf(stderr, "MT_POOL FAIL: %s (line %d)\n", (msg), __LINE__); \
+        return 1; \
+    }} \
+}} while (0)
+
+static double now_sec(void) {{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}}
+
+static int count_8m_stacks(void) {{
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return -1;
+    int stacks = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {{
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {{0}};
+        unsigned long long off = 0;
+        unsigned dev_maj = 0, dev_min = 0;
+        unsigned long long inode = 0;
+        if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu",
+                   &lo, &hi, perms, &off, &dev_maj, &dev_min, &inode) == 7 &&
+            inode == 0 && strchr(line, '/') == NULL && strchr(line, '[') == NULL &&
+            (hi - lo) == 8388608ULL && perms[0] == 'r' && perms[1] == 'w') {{
+            stacks++;
+        }}
+    }}
+    fclose(f);
+    return stacks;
+}}
+
+static int count_total_maps(void) {{
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return -1;
+    int lines = 0;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), f)) lines++;
+    fclose(f);
+    return lines;
+}}
+
+typedef rul_abi_result_t (*fn_scale_t)(const rul_slice_t *, rul_slice_mut_t *, int64_t);
+typedef rul_abi_result_t (*fn_sin_t)(double);
+typedef rul_abi_result_t (*fn_add_t)(int64_t, int64_t);
+typedef rul_abi_result_t (*fn_vec_t)(const rul_slice_t *, int64_t);
+typedef rul_abi_result_t (*fn_t70_t)(double);
+typedef rul_abi_result_t (*fn_t71_t)(const rul_slice_t *, int64_t);
+typedef rul_abi_result_t (*fn_t72_t)(int64_t, int64_t);
+typedef rul_abi_result_t (*fn_t73_t)(double);
+typedef rul_abi_result_t (*fn_t74_t)(rul_slice_mut_t *);
+typedef rul_abi_result_t (*fn_t75_t)(int64_t);
+typedef rul_abi_result_t (*fn_hold_t)(rul_slice_mut_t *, int64_t, int64_t);
+
+typedef struct {{
+    int tid;
+    int iters;
+    int kind; /* 0 = cap_none scale, 1 = rich ffi sin, 2 = mixed exports + traps */
+    fn_scale_t f_scale;
+    fn_sin_t f_sin;
+    fn_add_t f_add;
+    fn_vec_t f_vec;
+    fn_t70_t f_t70;
+    fn_t71_t f_t71;
+    fn_t72_t f_t72;
+    fn_t73_t f_t73;
+    fn_t74_t f_t74;
+    fn_t75_t f_t75;
+    pthread_barrier_t *bar;
+    int err;
+}} bench_arg_t;
+
+static void *bench_worker(void *p) {{
+    bench_arg_t *a = (bench_arg_t *)p;
+    int64_t src[4] = {{3, 5, 7, 11}};
+    int64_t dst[4] = {{0, 0, 0, 0}};
+    rul_slice_t ro = {{ src, sizeof(src) }};
+    rul_slice_mut_t mut = {{ dst, sizeof(dst) }};
+    /* Warm up this thread's pool slot before synchronizing start barrier. */
+    if (a->kind == 0) {{
+        for (int w = 0; w < 16; w++) {{
+            rul_abi_result_t r = a->f_scale(&ro, &mut, 10);
+            if (r.status != RUL_ABI_OK || r.bits != 260ULL) {{ a->err = 1; return NULL; }}
+        }}
+    }} else if (a->kind == 1) {{
+        for (int w = 0; w < 16; w++) {{
+            rul_abi_result_t r = a->f_sin(1.0);
+            if (r.status != RUL_ABI_OK || r.bits != {expected_sin_bits}ULL) {{ a->err = 2; return NULL; }}
+        }}
+    }}
+    if (a->bar) pthread_barrier_wait(a->bar);
+
+    if (a->kind == 0) {{
+        for (int i = 0; i < a->iters; i++) {{
+            rul_abi_result_t r = a->f_scale(&ro, &mut, 10);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != 260ULL || dst[3] != 110) {{
+                a->err = 10;
+                return NULL;
+            }}
+        }}
+    }} else if (a->kind == 1) {{
+        for (int i = 0; i < a->iters; i++) {{
+            rul_abi_result_t r = a->f_sin(1.0);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != {expected_sin_bits}ULL) {{
+                a->err = 11;
+                return NULL;
+            }}
+        }}
+    }} else {{
+        /* Interleave pinned buffers, unpinned stdlib/vec, pinned_mask==0 scalar, and traps 70..=75. */
+        for (int i = 0; i < a->iters; i++) {{
+            rul_abi_result_t r = a->f_scale(&ro, &mut, 2);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != 52ULL || dst[0] != 6) {{ a->err = 20; return NULL; }}
+            r = a->f_add(a->tid, i);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != (uint64_t)(a->tid + i)) {{ a->err = 21; return NULL; }}
+            r = a->f_vec(&ro, 1);
+            if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != 30ULL) {{ a->err = 22; return NULL; }}
+            switch (i % 6) {{
+                case 0:
+                    r = a->f_t70(NAN);
+                    if (r.status != RUL_TRAP_CONTRACT_FAILED || r.reserved != 0 || r.bits != 0ULL) {{ a->err = 30; return NULL; }}
+                    break;
+                case 1:
+                    r = a->f_t71(&ro, 99);
+                    if (r.status != RUL_TRAP_BOUNDS_OOB || r.reserved != 0 || r.bits != 0ULL) {{ a->err = 31; return NULL; }}
+                    break;
+                case 2:
+                    r = a->f_t72(10, 0);
+                    if (r.status != RUL_TRAP_INT_DIV_ERR || r.reserved != 0 || r.bits != 0ULL) {{ a->err = 32; return NULL; }}
+                    break;
+                case 3:
+                    r = a->f_t73(NAN);
+                    if (r.status != RUL_TRAP_CAST_ERR || r.reserved != 0 || r.bits != 0ULL) {{ a->err = 33; return NULL; }}
+                    break;
+                case 4:
+                    r = a->f_t74(&mut);
+                    if (r.status != RUL_TRAP_REGION_OOM || r.reserved != 0 || r.bits != 0ULL) {{ a->err = 34; return NULL; }}
+                    break;
+                default:
+                    r = a->f_t75(4500);
+                    if (r.status != RUL_TRAP_STACK_OVERFLOW || r.reserved != 0 || r.bits != 0ULL) {{ a->err = 35; return NULL; }}
+                    break;
+            }}
+        }}
+    }}
+    return NULL;
+}}
+
+typedef struct {{
+    int tid;
+    fn_hold_t f_hold;
+    pthread_barrier_t *bar;
+    int err;
+}} overflow_arg_t;
+
+static void *overflow_worker(void *p) {{
+    overflow_arg_t *a = (overflow_arg_t *)p;
+    int64_t slot_buf[2] = {{0, 0}};
+    rul_slice_mut_t mut = {{ slot_buf, sizeof(slot_buf) }};
+    pthread_barrier_wait(a->bar);
+    /* Hold active context for 40 ms so all 72 threads are simultaneously active (> 64 pool slots!). */
+    rul_abi_result_t r = a->f_hold(&mut, 40000, a->tid + 10);
+    int64_t expected = (a->tid + 10) * 3 + 7;
+    if (r.status != RUL_ABI_OK || r.reserved != 0 || r.bits != (uint64_t)expected || slot_buf[0] != expected) {{
+        a->err = 1;
+    }}
+    return NULL;
+}}
+
+int main(int argc, char **argv) {{
+    CHECK(argc == 4, "expected cap_none.so, rich.so, overflow.so");
+    long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+
+    /* 1. CAP_NONE 1-thread vs 16-thread throughput scaling + steady-state zero VMA churn */
+    void *h_none = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    CHECK(h_none != NULL, "dlopen cap_none");
+    fn_scale_t f_none_scale = (fn_scale_t)dlsym(h_none, "rul_cap_none_scale_sum");
+    CHECK(f_none_scale != NULL, "dlsym rul_cap_none_scale_sum");
+
+    /* Warm up 1 thread, verify zero VMA churn across 10,000 calls */
+    {{
+        int64_t src[4] = {{3, 5, 7, 11}};
+        int64_t dst[4] = {{0}};
+        rul_slice_t ro = {{ src, sizeof(src) }};
+        rul_slice_mut_t mut = {{ dst, sizeof(dst) }};
+        CHECK(f_none_scale(&ro, &mut, 10).status == RUL_ABI_OK, "warmup steady state");
+        int maps_before = count_total_maps();
+        for (int i = 0; i < 10000; i++) {{
+            rul_abi_result_t r = f_none_scale(&ro, &mut, 10);
+            CHECK(r.status == RUL_ABI_OK && r.bits == 260ULL, "steady state call");
+        }}
+        int maps_after = count_total_maps();
+        CHECK(maps_after == maps_before, "steady-state pool hits must cause ZERO VMA churn");
+    }}
+
+    const int iters_1t = 120000;
+    const int iters_16t = 40000;
+    bench_arg_t a1;
+    memset(&a1, 0, sizeof(a1));
+    a1.iters = iters_1t;
+    a1.kind = 0;
+    a1.f_scale = f_none_scale;
+    double t0 = now_sec();
+    bench_worker(&a1);
+    double dt_none_1 = now_sec() - t0;
+    CHECK(a1.err == 0, "cap_none 1t ok");
+    double tput_none_1 = (double)iters_1t / dt_none_1;
+
+    pthread_t th[16];
+    bench_arg_t args[16];
+    pthread_barrier_t bar16;
+    CHECK(pthread_barrier_init(&bar16, NULL, 16) == 0, "bar16 init");
+    for (int t = 0; t < 16; t++) {{
+        memset(&args[t], 0, sizeof(args[t]));
+        args[t].tid = t;
+        args[t].iters = iters_16t;
+        args[t].kind = 0;
+        args[t].f_scale = f_none_scale;
+        args[t].bar = &bar16;
+        CHECK(pthread_create(&th[t], NULL, bench_worker, &args[t]) == 0, "create cap_none 16t");
+    }}
+    t0 = now_sec();
+    for (int t = 0; t < 16; t++) {{
+        CHECK(pthread_join(th[t], NULL) == 0, "join cap_none 16t");
+        CHECK(args[t].err == 0, "cap_none 16t worker ok");
+    }}
+    double dt_none_16 = now_sec() - t0;
+    pthread_barrier_destroy(&bar16);
+    double tput_none_16 = (double)(16 * iters_16t) / dt_none_16;
+    CHECK(dlclose(h_none) == 0, "dlclose cap_none");
+
+    /* 2. CAP_FFI | CAP_DIVERGE 1-thread vs 16-thread scaling + multi-export/trap isolation */
+    void *h_rich = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
+    CHECK(h_rich != NULL, "dlopen rich");
+    fn_sin_t f_sin = (fn_sin_t)dlsym(h_rich, "rul_ffi_sin");
+    fn_scale_t f_rscale = (fn_scale_t)dlsym(h_rich, "rul_scale_copy_i64");
+    fn_add_t f_radd = (fn_add_t)dlsym(h_rich, "rul_add_i64");
+    fn_vec_t f_rvec = (fn_vec_t)dlsym(h_rich, "rul_vec_roundtrip");
+    fn_t70_t f_t70 = (fn_t70_t)dlsym(h_rich, "rul_trap_assert70");
+    fn_t71_t f_t71 = (fn_t71_t)dlsym(h_rich, "rul_trap_oob71");
+    fn_t72_t f_t72 = (fn_t72_t)dlsym(h_rich, "rul_trap_div72");
+    fn_t73_t f_t73 = (fn_t73_t)dlsym(h_rich, "rul_trap_cast73");
+    fn_t74_t f_t74 = (fn_t74_t)dlsym(h_rich, "rul_trap_grow74");
+    fn_t75_t f_t75 = (fn_t75_t)dlsym(h_rich, "rul_trap_recurse75");
+    CHECK(f_sin && f_rscale && f_radd && f_rvec && f_t70 && f_t71 && f_t72 && f_t73 && f_t74 && f_t75,
+          "dlsym rich exports");
+
+    memset(&a1, 0, sizeof(a1));
+    a1.iters = iters_1t;
+    a1.kind = 1;
+    a1.f_sin = f_sin;
+    t0 = now_sec();
+    bench_worker(&a1);
+    double dt_ffi_1 = now_sec() - t0;
+    CHECK(a1.err == 0, "rich ffi 1t ok");
+    double tput_ffi_1 = (double)iters_1t / dt_ffi_1;
+
+    CHECK(pthread_barrier_init(&bar16, NULL, 16) == 0, "bar16 ffi init");
+    for (int t = 0; t < 16; t++) {{
+        memset(&args[t], 0, sizeof(args[t]));
+        args[t].tid = t;
+        args[t].iters = iters_16t;
+        args[t].kind = 1;
+        args[t].f_sin = f_sin;
+        args[t].bar = &bar16;
+        CHECK(pthread_create(&th[t], NULL, bench_worker, &args[t]) == 0, "create ffi 16t");
+    }}
+    t0 = now_sec();
+    for (int t = 0; t < 16; t++) {{
+        CHECK(pthread_join(th[t], NULL) == 0, "join ffi 16t");
+        CHECK(args[t].err == 0, "ffi 16t worker ok");
+    }}
+    double dt_ffi_16 = now_sec() - t0;
+    pthread_barrier_destroy(&bar16);
+    double tput_ffi_16 = (double)(16 * iters_16t) / dt_ffi_16;
+
+    /* 2b. 16-thread mixed multi-export + traps 70..=75 zero-bleed stress */
+    CHECK(pthread_barrier_init(&bar16, NULL, 16) == 0, "bar16 mixed init");
+    for (int t = 0; t < 16; t++) {{
+        memset(&args[t], 0, sizeof(args[t]));
+        args[t].tid = t;
+        args[t].iters = 120;
+        args[t].kind = 2;
+        args[t].f_scale = f_rscale;
+        args[t].f_add = f_radd;
+        args[t].f_vec = f_rvec;
+        args[t].f_t70 = f_t70;
+        args[t].f_t71 = f_t71;
+        args[t].f_t72 = f_t72;
+        args[t].f_t73 = f_t73;
+        args[t].f_t74 = f_t74;
+        args[t].f_t75 = f_t75;
+        args[t].bar = &bar16;
+        CHECK(pthread_create(&th[t], NULL, bench_worker, &args[t]) == 0, "create mixed 16t");
+    }}
+    for (int t = 0; t < 16; t++) {{
+        CHECK(pthread_join(th[t], NULL) == 0, "join mixed 16t");
+        CHECK(args[t].err == 0, "mixed 16t worker ok");
+    }}
+    pthread_barrier_destroy(&bar16);
+    CHECK(dlclose(h_rich) == 0, "dlclose rich");
+
+    /* 3. Barrier-synchronized 72-thread simultaneous active-call overflow (> 64 pool slots!) */
+    int stacks_before_ov = count_8m_stacks();
+    void *h_ov = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL);
+    CHECK(h_ov != NULL, "dlopen overflow");
+    fn_hold_t f_hold = (fn_hold_t)dlsym(h_ov, "rul_hold_and_write");
+    CHECK(f_hold != NULL, "dlsym rul_hold_and_write");
+
+    pthread_t ov_th[72];
+    overflow_arg_t ov_args[72];
+    pthread_barrier_t bar72;
+    CHECK(pthread_barrier_init(&bar72, NULL, 72) == 0, "bar72 init");
+    for (int t = 0; t < 72; t++) {{
+        ov_args[t].tid = t;
+        ov_args[t].f_hold = f_hold;
+        ov_args[t].bar = &bar72;
+        ov_args[t].err = 0;
+        CHECK(pthread_create(&ov_th[t], NULL, overflow_worker, &ov_args[t]) == 0, "create overflow thread");
+    }}
+    for (int t = 0; t < 72; t++) {{
+        CHECK(pthread_join(ov_th[t], NULL) == 0, "join overflow thread");
+        CHECK(ov_args[t].err == 0, "overflow worker result ok");
+    }}
+    pthread_barrier_destroy(&bar72);
+    int stacks_after_72 = count_8m_stacks();
+    CHECK(stacks_after_72 - stacks_before_ov <= 64,
+          "overflow calls beyond 64 slots must fall back to munmap (at most 64 pooled stacks retained)");
+    CHECK(stacks_after_72 - stacks_before_ov >= 1,
+          "pool must retain cached stacks after 72-thread wave");
+    CHECK(dlclose(h_ov) == 0, "dlclose overflow");
+    int stacks_after_close = count_8m_stacks();
+    CHECK(stacks_after_close == stacks_before_ov,
+          "dlclose after 72-thread overflow must reclaim 100% of pooled stacks");
+
+    printf("SCALING_OK ncpus=%ld cap_none_1t=%.0f/s cap_none_16t=%.0f/s (%.2fx) ffi_1t=%.0f/s ffi_16t=%.0f/s (%.2fx) ov_pooled=%d\n",
+           ncpus, tput_none_1, tput_none_16, tput_none_16 / tput_none_1,
+           tput_ffi_1, tput_ffi_16, tput_ffi_16 / tput_ffi_1,
+           stacks_after_72 - stacks_before_ov);
+    if (ncpus >= 2) {{
+        CHECK(tput_none_16 > tput_none_1, "16t CAP_NONE throughput must strictly exceed 1t");
+        CHECK(tput_ffi_16 > tput_ffi_1, "16t CAP_FFI|CAP_DIVERGE throughput must strictly exceed 1t");
+    }}
+    return 0;
+}}
+"#
+        );
+        fs::write(&host_c, host_src.as_bytes()).map_err(|e| format!("write host_mt.c: {e}"))?;
+        let cc_out = Command::new("cc")
+            .args(["-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-I"])
+            .arg(&tmp_dir)
+            .arg(&host_c)
+            .arg("-o")
+            .arg(&host_bin)
+            .args(["-ldl", "-lm"])
+            .output()
+            .map_err(|e| format!("cc host_mt: {e}"))?;
+        if !cc_out.status.success() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(format!(
+                "cc host_mt failed:\n{}",
+                String::from_utf8_lossy(&cc_out.stderr)
+            ));
+        }
+        let run_out = Command::new(&host_bin)
+            .arg(&cap_none_so)
+            .arg(&rich_so)
+            .arg(&overflow_so)
+            .output()
+            .map_err(|e| format!("run host_mt: {e}"))?;
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if !run_out.status.success() {
+            return Err(format!(
+                "host_mt failed (status {:?}):\nstdout: {}\nstderr: {}",
+                run_out.status.code(),
+                String::from_utf8_lossy(&run_out.stdout),
+                String::from_utf8_lossy(&run_out.stderr)
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        assert!(
+            stdout.contains("SCALING_OK"),
+            "expected SCALING_OK marker, got: {stdout}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "AC-3 cross-target binary header inspection across X86_64Linux, AArch64Linux, AArch64Macos, and X86_64Windows"
+)]
+fn test_rlfx_shared_lib_context_pool_cross_target_headers() -> Result<(), String> {
+    let cap_none_prog = build_pure_cap_none_shared_lib()?;
+    let rich_prog = build_comprehensive_shared_lib()?;
+
+    // 1. X86_64Linux & AArch64Linux ET_DYN: DT_FINI (13) inside .text, RW PT_LOAD p_memsz >= p_filesz + 4096,
+    //    64 KiB congruence on AArch64, and ZERO DT_NEEDED for pure CAP_NONE.
+    for (target, expected_machine, expected_align) in [
+        (AotTarget::X86_64Linux, 62u16, 0x1000u64),
+        (AotTarget::AArch64Linux, 183u16, 0x1_0000u64),
+    ] {
+        for (is_cap_none, prog) in [(true, &cap_none_prog), (false, &rich_prog)] {
+            let (elf, report) = compile_shared_lib_elf64_bytes_for_target(prog, target)
+                .map_err(|e| format!("compile {target:?} (cap_none={is_cap_none}): {e}"))?;
+            assert_eq!(report.target, target);
+            assert_eq!(elf.get(0..4), Some(&[0x7F, b'E', b'L', b'F'][..]));
+            assert_eq!(read_u16_le(&elf, 16)?, 3); // ET_DYN
+            assert_eq!(read_u16_le(&elf, 18)?, expected_machine);
+            assert_eq!(read_u64_le(&elf, 24)?, 0); // e_entry == 0
+
+            let phoff = read_u64_le(&elf, 32)? as usize;
+            let phentsize = read_u16_le(&elf, 54)? as usize;
+            let phnum = read_u16_le(&elf, 56)? as usize;
+
+            let mut text_range: Option<(u64, u64)> = None;
+            let mut rw_load_ok = false;
+            let mut dyn_range: Option<(usize, usize)> = None;
+
+            for i in 0..phnum {
+                let off = phoff + i * phentsize;
+                let p_type = read_u32_le(&elf, off)?;
+                let p_flags = read_u32_le(&elf, off + 4)?;
+                let p_offset = read_u64_le(&elf, off + 8)?;
+                let p_vaddr = read_u64_le(&elf, off + 16)?;
+                let p_filesz = read_u64_le(&elf, off + 32)?;
+                let p_memsz = read_u64_le(&elf, off + 40)?;
+                let p_align = read_u64_le(&elf, off + 48)?;
+                if p_type == 1 {
+                    assert_eq!(p_align, expected_align);
+                    assert_eq!(
+                        p_vaddr % expected_align,
+                        p_offset % expected_align,
+                        "{target:?} PT_LOAD congruence violated"
+                    );
+                    if p_flags == 5 {
+                        text_range = Some((p_vaddr, p_vaddr.saturating_add(p_memsz)));
+                    } else if p_flags == 6 {
+                        assert!(
+                            p_memsz
+                                >= p_filesz
+                                    .saturating_add(crate::aot_windows::SHARED_CTX_POOL_BYTES as u64),
+                            "{target:?} RW PT_LOAD p_memsz ({p_memsz}) must cover p_filesz ({p_filesz}) + 4096-byte pool"
+                        );
+                        rw_load_ok = true;
+                    }
+                } else if p_type == 2 {
+                    dyn_range = Some((p_offset as usize, p_filesz as usize));
+                }
+            }
+            let (text_lo, text_hi) =
+                text_range.ok_or_else(|| format!("{target:?} missing RX PT_LOAD"))?;
+            assert!(rw_load_ok, "{target:?} missing RW PT_LOAD");
+            let (dyn_off, dyn_sz) =
+                dyn_range.ok_or_else(|| format!("{target:?} missing PT_DYNAMIC"))?;
+
+            let mut dt_fini: Option<u64> = None;
+            let mut dt_needed_count = 0usize;
+            let mut cur = dyn_off;
+            while cur + 16 <= dyn_off + dyn_sz {
+                let tag = read_u64_le(&elf, cur)?;
+                let val = read_u64_le(&elf, cur + 8)?;
+                cur += 16;
+                match tag {
+                    0 => break,
+                    1 => dt_needed_count += 1,
+                    13 => dt_fini = Some(val),
+                    _ => {}
+                }
+            }
+            let fini_vaddr = dt_fini.ok_or_else(|| format!("{target:?} missing DT_FINI (13)"))?;
+            assert!(
+                fini_vaddr >= text_lo && fini_vaddr < text_hi,
+                "{target:?} DT_FINI ({fini_vaddr:#x}) must point inside .text ({text_lo:#x}..{text_hi:#x})"
+            );
+            if is_cap_none {
+                assert_eq!(
+                    dt_needed_count, 0,
+                    "{target:?} pure CAP_NONE .so must have ZERO DT_NEEDED entries"
+                );
+                if target == AotTarget::AArch64Linux {
+                    let tmp_dir = unique_tmp_dir("a64_pool_disasm")?;
+                    let so_file = tmp_dir.join("libcap_none_a64.so");
+                    fs::write(&so_file, &elf).map_err(|e| format!("write a64 so: {e}"))?;
+                    if let Ok(out) = Command::new("llvm-objdump")
+                        .args(["-d", "--triple=aarch64-unknown-linux-gnu"])
+                        .arg(&so_file)
+                        .output()
+                    {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        if !out.status.success() {
+                            return Err(format!(
+                                "llvm-objdump failed on AArch64 CAP_NONE .so:\n{}",
+                                String::from_utf8_lossy(&out.stderr)
+                            ));
+                        }
+                        let disasm = String::from_utf8_lossy(&out.stdout);
+                        assert!(
+                            !disasm.contains("<unknown>"),
+                            "AArch64 pool disassembly must have zero unknown instructions"
+                        );
+                        assert!(
+                            disasm.contains("ldaxr")
+                                && disasm.contains("stlxr")
+                                && disasm.contains("clrex"),
+                            "AArch64 pool must use ARMv8.0-A ldaxr/stlxr/clrex exclusives"
+                        );
+                        assert!(
+                            !disasm.contains("\tswp")
+                                && !disasm.contains(" swp")
+                                && !disasm.contains("\tcas")
+                                && !disasm.contains(" cas"),
+                            "AArch64 pool must NOT emit ARMv8.1-A LSE swp/cas instructions"
+                        );
+                    } else {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. AArch64Macos MH_DYLIB: valid 16 KiB-aligned SHA-256 signed Mach-O, __DATA covers __got + pool,
+    //    and `___cxa_atexit` bound via ordinal-1 `/usr/lib/libSystem.B.dylib`.
+    for (label, prog) in [
+        ("cap_none_dylib", &cap_none_prog),
+        ("rich_dylib", &rich_prog),
+    ] {
+        let (macho, rep) = compile_shared_lib_elf64_bytes_for_target(prog, AotTarget::AArch64Macos)
+            .map_err(|e| format!("compile {label} macOS: {e}"))?;
+        assert_eq!(rep.target, AotTarget::AArch64Macos);
+        let info = crate::aot_macos::validate_macho64_image(&macho, true, label)?;
+        let min_data = (info.got_slot_count * 8)
+            .saturating_add(crate::aot_windows::SHARED_CTX_POOL_BYTES)
+            .saturating_add(crate::aot_windows::SHARED_CTX_POOL_STRIDE);
+        assert!(
+            info.data_seg_size >= min_data as u64,
+            "{label}: __DATA vmsize {} must cover __got + 4096B pool + 64B guard ({min_data})",
+            info.data_seg_size
+        );
+        assert!(
+            info.bound_symbols
+                .iter()
+                .any(|(ord, sym)| *ord == 1 && sym == "___cxa_atexit"),
+            "{label}: expected ___cxa_atexit bound via ordinal-1 libSystem.B.dylib, got {:?}",
+            info.bound_symbols
+        );
+        // Verify the `ADRP X2 + ADD X2` `dso_handle` argument for `___cxa_atexit` resolves to
+        // `&__mh_dylib_header` (`vmaddr == 0`, inside executable `__TEXT`) rather than `__DATA`,
+        // matching Darwin `dyld` `__cxa_finalize_ranges` (`segExecutable`) `dlclose` requirements.
+        let mut found_dso_hdr_x2 = false;
+        let text_end = usize::try_from(info.text_seg_size)
+            .unwrap_or(0)
+            .min(macho.len());
+        let mut off = 0usize;
+        while off + 8 <= text_end {
+            let w0 = read_u32_le(&macho, off)?;
+            let w1 = read_u32_le(&macho, off + 4)?;
+            // `ADRP X2, #page` (`(w0 & 0x9F00_001F) == 0x9000_0002`) followed by
+            // `ADD X2, X2, #lo12` (`(w1 & 0xFFC0_03FF) == 0x9100_0042`).
+            if (w0 & 0x9F00_001F) == 0x9000_0002 && (w1 & 0xFFC0_03FF) == 0x9100_0042 {
+                let immlo = i64::from((w0 >> 29) & 0x3);
+                let immhi = i64::from((w0 >> 5) & 0x7_FFFF);
+                let raw21 = (immhi << 2) | immlo;
+                let signed21 = (raw21 << 43) >> 43;
+                let lo12 = i64::from((w1 >> 10) & 0xFFF);
+                let pc_page = (off as i64) & !0xFFF;
+                let target_vmaddr = pc_page + (signed21 << 12) + lo12;
+                if target_vmaddr == 0 {
+                    found_dso_hdr_x2 = true;
+                    break;
+                }
+            }
+            off += 4;
+        }
+        assert!(
+            found_dso_hdr_x2,
+            "{label}: expected ADRP+ADD X2 dso_handle targeting &__mh_dylib_header (vmaddr 0 in __TEXT)"
+        );
+        assert!(info.code_slots_verified > 0);
+    }
+
+    // 3. X86_64Windows PE32+ .dll vs standalone .exe:
+    //    - .dll passes validate_pe64_image, has full DllMain teardown at RVA 0x1000, and .data VirtualSize >= 4096
+    //    - standalone .exe keeps .data VirtualSize compact (< 4096, no context pool bloat).
+    let (dll_bytes, dll_rep) =
+        compile_shared_lib_elf64_bytes_for_target(&cap_none_prog, AotTarget::X86_64Windows)
+            .map_err(|e| format!("compile cap_none win64 dll: {e}"))?;
+    assert_eq!(dll_rep.target, AotTarget::X86_64Windows);
+    crate::aot_windows::validate_pe64_image(&dll_bytes, true, "cap_none_ctx_pool_dll")?;
+
+    let minimal_exe_prog = assemble_rls(
+        r#"
+cap 0x0
+node $a = ConstI64 i64x1 const_i64=42
+output $a
+"#,
+    )
+    .map_err(|e| format!("assemble minimal exe: {e}"))?;
+    let (exe_bytes, exe_rep) =
+        crate::aot::compile_to_elf64_bytes_for_target(&minimal_exe_prog, AotTarget::X86_64Windows)
+            .map_err(|e| format!("compile minimal win64 exe: {e}"))?;
+    assert_eq!(exe_rep.target, AotTarget::X86_64Windows);
+    crate::aot_windows::validate_pe64_image(&exe_bytes, false, "minimal_win64_exe")?;
+
+    let pe_data_vsize_and_entry = |pe: &[u8]| -> Result<(u32, u32, [u8; 6]), String> {
+        let lfanew = read_u32_le(pe, 60)? as usize;
+        let num_sections = read_u16_le(pe, lfanew + 6)? as usize;
+        let opt_off = lfanew + 24;
+        let entry_rva = read_u32_le(pe, opt_off + 16)?;
+        let sec_table = opt_off + 240;
+        let mut data_vsize = 0u32;
+        let mut text_head = [0u8; 6];
+        for i in 0..num_sections {
+            let sh = sec_table + i * 40;
+            let name = pe
+                .get(sh..sh + 8)
+                .ok_or_else(|| "PE sec name OOB".to_owned())?;
+            if name.starts_with(b".data\0") {
+                data_vsize = read_u32_le(pe, sh + 8)?;
+            } else if name.starts_with(b".text\0") {
+                let raw_off = read_u32_le(pe, sh + 20)? as usize;
+                let head = pe
+                    .get(raw_off..raw_off + 6)
+                    .ok_or_else(|| "PE .text head OOB".to_owned())?;
+                text_head.copy_from_slice(head);
+            }
+        }
+        Ok((entry_rva, data_vsize, text_head))
+    };
+
+    let (dll_entry, dll_data_vsize, dll_text_head) = pe_data_vsize_and_entry(&dll_bytes)?;
+    assert_eq!(
+        dll_entry, 0x1000,
+        "DLL AddressOfEntryPoint must be RVA 0x1000"
+    );
+    assert!(
+        dll_data_vsize >= crate::aot_windows::SHARED_CTX_POOL_BYTES as u32 + 32,
+        "DLL .data VirtualSize ({dll_data_vsize}) must cover IAT + globals + 4096-byte pool"
+    );
+    assert_ne!(
+        dll_text_head,
+        [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3],
+        "DLL entry at RVA 0x1000 must emit full DllMain pool teardown (not 6-byte stub)"
+    );
+
+    let (_exe_entry, exe_data_vsize, _exe_text_head) = pe_data_vsize_and_entry(&exe_bytes)?;
+    assert!(
+        exe_data_vsize < crate::aot_windows::SHARED_CTX_POOL_BYTES as u32,
+        "standalone .exe .data VirtualSize ({exe_data_vsize}) must remain compact without DLL context pool"
+    );
+
+    Ok(())
+}

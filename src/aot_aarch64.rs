@@ -1038,6 +1038,19 @@ impl Arm64Asm {
         );
     }
 
+    /// `STP Xt1, Xt2, [Xn], #imm7*8` (post-index; `imm_bytes` must be multiple of 8 in `-512..=504`).
+    #[inline]
+    fn stp_post(&mut self, rt1: u8, rt2: u8, rn: u8, imm_bytes: i32) {
+        let imm7 = ((imm_bytes / 8) as u32) & 0x7F;
+        self.emit(
+            0xA880_0000
+                | (imm7 << 15)
+                | (u32::from(rt2 & 31) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt1 & 31),
+        );
+    }
+
     /// `LDP Xt1, Xt2, [SP], #imm7*8` (post-index).
     #[inline]
     fn ldp_post(&mut self, rt1: u8, rt2: u8, rn: u8, imm_bytes: i32) {
@@ -3768,6 +3781,8 @@ fn compile_aarch64_columnar(
             user_ffi_meta: &empty_ffi,
             user_got_patches: &[],
             darwin_got_patches: &asm.darwin_got_patches,
+            shared_pool_relocs: &[],
+            dso_header_relocs: &[],
             exports: &exports,
         })?;
         let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3890,6 +3905,12 @@ struct A64PatchLists {
     pthread_trampoline_adrp_patches: Vec<usize>,
     /// `(adrp_pos, ffi_id)` sites loading `.got[ffi_id]` for `FfiCall` / `pthread_*`.
     got_patches: Vec<(usize, u16)>,
+    /// `adrp_pos` sites loading the shared `(meta, guarded_stack)` context pool base address.
+    shared_pool_adrp_patches: Vec<usize>,
+    /// `adrp_pos` sites loading the shared context pool unload destructor address (macOS `___cxa_atexit`).
+    shared_fini_adrp_patches: Vec<usize>,
+    /// `adrp_pos` sites loading `&__mh_dylib_header` (`base_vmaddr` in `__TEXT`) as `___dso_handle` for `___cxa_atexit`.
+    shared_dso_hdr_adrp_patches: Vec<usize>,
     /// Collected `BrTable`s to serialize into `PF_R` rodata.
     br_tables: Vec<A64PendingBrTable>,
 }
@@ -10608,13 +10629,20 @@ fn prepare_aarch64_shared_lib_elf64_prefix(
 }
 
 /// Finalizes a position-independent `ET_DYN` `ELF64` shared library on `AArch64` (`base_vaddr = 0`,
-/// 64 KiB `PT_LOAD` congruence, populated `.dynsym` + `DT_HASH`, and section headers).
+/// 64 KiB `PT_LOAD` congruence, populated `.dynsym` + `DT_HASH`, `DT_FINI`, `.bss` context pool,
+/// and section headers).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "AArch64 ET_DYN finalization wires dynamic tables, GOT patches, shared context pool .bss, DT_FINI, and exports"
+)]
 fn finalize_aarch64_shared_lib_elf64(
     elf: &mut Vec<u8>,
     prep: &A64DynamicElfPrep,
     text_len: usize,
     rodata_segment: Option<(u64, u64, u64)>,
     got_patches: &[(usize, u16)],
+    shared_pool_adrp_patches: &[usize],
+    fini_code_off: Option<usize>,
     export_stub_spans: &[(usize, usize)],
 ) -> Result<(), AotError> {
     // 1. Patch `.dynsym` export entries M+1..=M+E with `st_value = text_vaddr + stub_start` and `st_size`.
@@ -10634,7 +10662,8 @@ fn finalize_aarch64_shared_lib_elf64(
         sz_dst.copy_from_slice(&(stub_len as u64).to_le_bytes());
     }
 
-    // 2. Append 64 KiB-congruent RW `.dynamic` + `.got` segment (`base_vaddr = 0`).
+    // 2. Append 64 KiB-congruent RW `.dynamic` + `.got` segment (`base_vaddr = 0`) with zero-file-bloat
+    //    64-byte-aligned 4096-byte `.bss` tail for the lock-free `(meta, guarded_stack)` context pool.
     let prev_vaddr_end = if let Some((_, ro_vaddr, ro_len)) = rodata_segment {
         ro_vaddr.saturating_add(ro_len)
     } else {
@@ -10654,6 +10683,10 @@ fn finalize_aarch64_shared_lib_elf64(
     push_a64_elf64_dyn(elf, 6, prep.dynsym_off as u64); // DT_SYMTAB
     push_a64_elf64_dyn(elf, 10, prep.dynstr_sz as u64); // DT_STRSZ
     push_a64_elf64_dyn(elf, 11, 24); // DT_SYMENT
+    if let Some(fini_off) = fini_code_off {
+        push_a64_elf64_dyn(elf, 13, prep.text_vaddr.saturating_add(fini_off as u64));
+        // DT_FINI
+    }
     if prep.rela_count > 0 {
         push_a64_elf64_dyn(elf, 7, prep.rela_off as u64); // DT_RELA
         push_a64_elf64_dyn(elf, 8, (prep.rela_count.saturating_mul(24)) as u64); // DT_RELASZ
@@ -10669,7 +10702,11 @@ fn finalize_aarch64_shared_lib_elf64(
         got_file_offset.saturating_add(prep.rela_count.saturating_mul(8)),
         0,
     );
-    let rw_total_bytes = elf.len().saturating_sub(rw_file_offset);
+    let rw_filesz = elf.len().saturating_sub(rw_file_offset);
+    let pool_rel_off = (rw_filesz.saturating_add(crate::aot_windows::SHARED_CTX_POOL_STRIDE - 1))
+        & !(crate::aot_windows::SHARED_CTX_POOL_STRIDE - 1);
+    let pool_vaddr = rw_vaddr.saturating_add(pool_rel_off as u64);
+    let rw_memsz = pool_rel_off.saturating_add(crate::aot_windows::SHARED_CTX_POOL_BYTES);
 
     // 3. Patch `.rela.dyn` `r_offset` entries (0-based vaddr).
     for k in 0..prep.rela_count {
@@ -10681,7 +10718,7 @@ fn finalize_aarch64_shared_lib_elf64(
         dst.copy_from_slice(&slot_vaddr.to_le_bytes());
     }
 
-    // 4. Patch all `ADRP+ADD` GOT address loads in `.text`.
+    // 4. Patch all `ADRP+ADD` GOT address loads and shared context pool address loads in `.text`.
     for &(adrp_code_off, ffi_id) in got_patches {
         let idx = usize::from(ffi_id);
         if idx >= prep.rela_count {
@@ -10691,6 +10728,11 @@ fn finalize_aarch64_shared_lib_elf64(
         let pc_vaddr = prep.text_vaddr.saturating_add(adrp_code_off as u64);
         let slot_vaddr = got_vaddr.saturating_add((idx.saturating_mul(8)) as u64);
         patch_adrp_add_vaddr(elf, adrp_file_pos, pc_vaddr, slot_vaddr)?;
+    }
+    for &adrp_code_off in shared_pool_adrp_patches {
+        let adrp_file_pos = prep.text_file_offset.saturating_add(adrp_code_off);
+        let pc_vaddr = prep.text_vaddr.saturating_add(adrp_code_off as u64);
+        patch_adrp_add_vaddr(elf, adrp_file_pos, pc_vaddr, pool_vaddr)?;
     }
 
     // 5. Append `.shstrtab` + 7-entry ELF64 Section Header Table for `-l` linking & `readelf`/`llvm-objdump`.
@@ -10787,7 +10829,7 @@ fn finalize_aarch64_shared_lib_elf64(
             },
         );
     }
-    // PT_LOAD RW (.dynamic + .got)
+    // PT_LOAD RW (.dynamic + .got + .bss shared context pool)
     push_a64_elf64_phdr(
         &mut hdr,
         A64ElfPhdrSpec {
@@ -10795,8 +10837,8 @@ fn finalize_aarch64_shared_lib_elf64(
             p_flags: 6,
             p_offset: rw_file_offset as u64,
             p_vaddr: rw_vaddr,
-            p_filesz: rw_total_bytes as u64,
-            p_memsz: rw_total_bytes as u64,
+            p_filesz: rw_filesz as u64,
+            p_memsz: rw_memsz as u64,
             p_align: A64_ELF_PAGE_ALIGN,
         },
     );
@@ -10831,6 +10873,133 @@ fn finalize_aarch64_shared_lib_elf64(
         .get_mut(..hdr_len)
         .ok_or(AotError::UnsupportedGraph("AArch64 shared ELF header OOB"))?;
     dst.copy_from_slice(&hdr);
+    Ok(())
+}
+
+/// Emits the ARMv8.0-A (`ldaxr`/`stlxr`/`clrex`) lock-free `(meta, guarded_stack)` context pool
+/// acquire helper shared by `AArch64Linux` `.so` and `AArch64Macos` `.dylib`.
+///
+/// Probes up to 64 cache-line-padded slots starting at `((sp >> 12) ^ (sp >> 21)) & 63` using
+/// load-before-RMW. On hit, zeroes `[meta .. meta + meta_bytes)` in 16-byte chunks while
+/// preserving `[meta + SC_STACK_BASE_OFF]` and `[meta + SC_META_BYTES_OFF]` and returns `x0 = meta`.
+/// On miss, returns `x0 = 0`. Never touches `x18` or emits ARMv8.1 LSE instructions.
+fn emit_a64_shared_ctx_pool_acquire(
+    asm: &mut Arm64Asm,
+    patches: &mut A64PatchLists,
+) -> Result<(), AotError> {
+    let pool_adrp = asm.adrp_add_placeholder(X9);
+    patches.shared_pool_adrp_patches.push(pool_adrp);
+    // x10 = ((sp >> 12) ^ (sp >> 21)) & 63
+    asm.mov_from_sp(X10);
+    asm.lsr_imm(X11, X10, 12);
+    asm.lsr_imm(X10, X10, 21);
+    asm.eor_x(X10, X11, X10);
+    asm.movz(X11, 63, 0);
+    asm.and_x(X10, X10, X11);
+    asm.movz(X12, crate::aot_windows::SHARED_CTX_POOL_SLOTS as u16, 0);
+
+    let probe_loop = asm.pos();
+    asm.add_x_lsl(X13, X9, X10, 6); // slot_addr = pool_base + slot * 64
+    asm.ldr_x_uoff(X0, X13, 0); // load-before-RMW
+    let empty_slot = asm.cbz_placeholder(X0);
+    let llsc_retry = asm.pos();
+    asm.ldaxr_x(X0, X13);
+    let try_claim = asm.cbnz_placeholder(X0);
+    asm.clrex();
+    let lost_race = asm.b_placeholder();
+    let try_claim_pos = asm.pos();
+    asm.patch_b_cond(try_claim, try_claim_pos)?;
+    asm.stlxr_x(X14, XZR, X13); // w14 status != XZR && != X13
+    let retry_p = asm.cbnz_w_placeholder(X14);
+    asm.patch_b_cond(retry_p, llsc_retry)?;
+
+    // Pool hit: `x0` owns `meta_base`. Preserve `SC_STACK_BASE_OFF` & `SC_META_BYTES_OFF`,
+    // zero `[x0 .. x0 + meta_bytes)` in 16-byte chunks, and restore both fields.
+    asm.ldr_x_uoff(X10, X0, SC_STACK_BASE_OFF as u32);
+    asm.ldr_x_uoff(X11, X0, SC_META_BYTES_OFF as u32);
+    asm.mov_x(X12, X0);
+    asm.add_x(X13, X0, X11);
+    let zero_loop = asm.pos();
+    asm.stp_post(XZR, XZR, X12, 16);
+    asm.cmp_x(X12, X13);
+    let zero_back = asm.b_cond_placeholder(CC_LO);
+    asm.patch_b_cond(zero_back, zero_loop)?;
+    asm.str_x_uoff(X10, X0, SC_STACK_BASE_OFF as u32);
+    asm.str_x_uoff(X11, X0, SC_META_BYTES_OFF as u32);
+    asm.ret();
+
+    let next_slot = asm.pos();
+    asm.patch_b_cond(empty_slot, next_slot)?;
+    asm.patch_b(lost_race, next_slot)?;
+    asm.add_imm(X10, X10, 1);
+    asm.movz(X11, 63, 0);
+    asm.and_x(X10, X10, X11);
+    asm.sub_imm(X12, X12, 1);
+    let probe_back = asm.cbnz_placeholder(X12);
+    asm.patch_b_cond(probe_back, probe_loop)?;
+    asm.movz(X0, 0, 0);
+    asm.ret();
+    Ok(())
+}
+
+/// Emits the ARMv8.0-A library-unload teardown routine invoked via `DT_FINI` (`13`) on
+/// `AArch64Linux` `ET_DYN` `.so` and via `___cxa_atexit` on `AArch64Macos` `MH_DYLIB`.
+///
+/// Atomically swaps all 64 cache-line slots to `0` (`ldaxr`/`stlxr`/`clrex`) and unmaps every
+/// cached `(stack_base, meta_base)` mapping via `SYS_munmap` (Linux) or `_munmap` (macOS).
+fn emit_a64_shared_ctx_pool_fini(
+    asm: &mut Arm64Asm,
+    stack_total_bytes: u64,
+    patches: &mut A64PatchLists,
+) -> Result<(), AotError> {
+    asm.stp_pre(X29_FP, X30_LR, SP, -16);
+    asm.stp_pre(X19, X20, SP, -16);
+    asm.stp_pre(X21, X22, SP, -16);
+    asm.mov_from_sp(X29_FP);
+
+    let pool_adrp = asm.adrp_add_placeholder(X19);
+    patches.shared_pool_adrp_patches.push(pool_adrp);
+    asm.movz(X20, crate::aot_windows::SHARED_CTX_POOL_SLOTS as u16, 0);
+
+    let slot_loop = asm.pos();
+    asm.ldr_x_uoff(X21, X19, 0); // load-before-RMW
+    let empty_slot = asm.cbz_placeholder(X21);
+    let llsc_retry = asm.pos();
+    asm.ldaxr_x(X21, X19);
+    let try_claim = asm.cbnz_placeholder(X21);
+    asm.clrex();
+    let lost_race = asm.b_placeholder();
+    let try_claim_pos = asm.pos();
+    asm.patch_b_cond(try_claim, try_claim_pos)?;
+    asm.stlxr_x(X22, XZR, X19); // w22 status != XZR && != X19
+    let retry_p = asm.cbnz_w_placeholder(X22);
+    asm.patch_b_cond(retry_p, llsc_retry)?;
+
+    // Unmap guarded stack if non-zero.
+    asm.ldr_x_uoff(X0, X21, SC_STACK_BASE_OFF as u32);
+    let skip_stack = asm.cbz_placeholder(X0);
+    asm.mov_imm64(X1, stack_total_bytes);
+    asm.sys_munmap_x0_x1();
+    let skip_stack_pos = asm.pos();
+    asm.patch_b_cond(skip_stack, skip_stack_pos)?;
+
+    // Unmap `x21` metadata buffer.
+    asm.mov_x(X0, X21);
+    asm.ldr_x_uoff(X1, X21, SC_META_BYTES_OFF as u32);
+    asm.sys_munmap_x0_x1();
+
+    let next_slot = asm.pos();
+    asm.patch_b_cond(empty_slot, next_slot)?;
+    asm.patch_b(lost_race, next_slot)?;
+    asm.add_imm(X19, X19, crate::aot_windows::SHARED_CTX_POOL_STRIDE as u16);
+    asm.sub_imm(X20, X20, 1);
+    let loop_back = asm.cbnz_placeholder(X20);
+    asm.patch_b_cond(loop_back, slot_loop)?;
+
+    asm.ldp_post(X21, X22, SP, 16);
+    asm.ldp_post(X19, X20, SP, 16);
+    asm.ldp_post(X29_FP, X30_LR, SP, 16);
+    asm.ret();
     Ok(())
 }
 
@@ -11154,7 +11323,84 @@ fn emit_a64_shared_trap_and_epilogue(
         asm.patch_b_cond(skip_chan, skip_chan_pos)?;
     }
 
-    // 4. Unmap private guarded stack if mapped.
+    // 4. Return `(x28, guarded_stack)` to the lock-free context pool whenever `status != 74` and
+    //    `[x28 + SC_STACK_BASE_OFF] != 0`; fall back to `munmap` when full or OOM.
+    asm.cmp_w_imm(X19, AOT_EXIT_REGION_OOM as u16);
+    let fallback_oom = asm.b_cond_placeholder(CC_EQ);
+    asm.ldr_x_uoff(X9, X28_META, SC_STACK_BASE_OFF as u32);
+    let fallback_no_stack = asm.cbz_placeholder(X9);
+
+    let pool_adrp = asm.adrp_add_placeholder(X9);
+    patches.shared_pool_adrp_patches.push(pool_adrp);
+    // x10 = ((sp >> 12) ^ (sp >> 21)) & 63
+    asm.mov_from_sp(X10);
+    asm.lsr_imm(X11, X10, 12);
+    asm.lsr_imm(X10, X10, 21);
+    asm.eor_x(X10, X11, X10);
+    asm.movz(X11, 63, 0);
+    asm.and_x(X10, X10, X11);
+    asm.movz(X12, crate::aot_windows::SHARED_CTX_POOL_SLOTS as u16, 0);
+
+    let mut pooled_done_patches: Vec<usize> = Vec::new();
+    let mut pooled_done_cond_patches: Vec<usize> = Vec::new();
+    let rel_loop = asm.pos();
+    asm.add_x_lsl(X13, X9, X10, 6); // slot_addr = pool_base + slot * 64
+    asm.ldr_x_uoff(X14, X13, 0); // load-before-RMW
+    let occupied_slot = asm.cbnz_placeholder(X14);
+    let rel_llsc = asm.pos();
+    asm.ldaxr_x(X14, X13);
+    let try_store = asm.cbz_placeholder(X14);
+    asm.clrex();
+    let lost_store_race = asm.b_placeholder();
+    let try_store_pos = asm.pos();
+    asm.patch_b_cond(try_store, try_store_pos)?;
+    asm.stlxr_x(X15, X28_META, X13); // w15 != X28_META && != X13
+    let retry_store = asm.cbnz_w_placeholder(X15);
+    asm.patch_b_cond(retry_store, rel_llsc)?;
+
+    // Inserted into pool! On Apple Silicon macOS `MH_DYLIB`, lazily register `fini_fn` once via
+    // `___cxa_atexit(fini_fn, pool_base, pool_base)` guarded by `[pool_base + 4096]` (`0 -> 1`).
+    if asm.is_macos {
+        asm.add_imm_lsl12(X13, X9, 1); // x13 = pool_base + 4096
+        asm.ldr_w_uoff(X14, X13, 0);
+        pooled_done_cond_patches.push(asm.cbnz_w_placeholder(X14));
+        let atexit_llsc = asm.pos();
+        asm.ldaxr_w(X14, X13);
+        let claim_atexit = asm.cbz_w_placeholder(X14);
+        asm.clrex();
+        pooled_done_patches.push(asm.b_placeholder());
+        let claim_atexit_pos = asm.pos();
+        asm.patch_b_cond(claim_atexit, claim_atexit_pos)?;
+        asm.movz(X15, 1, 0);
+        asm.stlxr_w(X14, X15, X13); // w14 != w15 && != X13
+        let atexit_retry = asm.cbnz_w_placeholder(X14);
+        asm.patch_b_cond(atexit_retry, atexit_llsc)?;
+        let fini_adrp = asm.adrp_add_placeholder(X0);
+        patches.shared_fini_adrp_patches.push(fini_adrp);
+        asm.mov_x(X1, X9);
+        // `___cxa_atexit` `dso_handle` (`X2`) MUST point into the executable `__TEXT` segment
+        // (`&__mh_dylib_header` at `base_vmaddr`), because Darwin `dyld` passes only executable
+        // segment ranges (`segExecutable`) to `__cxa_finalize_ranges` during `dlclose`!
+        let dso_hdr_adrp = asm.adrp_add_placeholder(X2);
+        patches.shared_dso_hdr_adrp_patches.push(dso_hdr_adrp);
+        asm.darwin_call(DarwinSym::CxaAtexit);
+    }
+    pooled_done_patches.push(asm.b_placeholder());
+
+    let rel_next = asm.pos();
+    asm.patch_b_cond(occupied_slot, rel_next)?;
+    asm.patch_b(lost_store_race, rel_next)?;
+    asm.add_imm(X10, X10, 1);
+    asm.movz(X11, 63, 0);
+    asm.and_x(X10, X10, X11);
+    asm.sub_imm(X12, X12, 1);
+    let rel_back = asm.cbnz_placeholder(X12);
+    asm.patch_b_cond(rel_back, rel_loop)?;
+
+    // Fallback unmap path: unmap private guarded stack if mapped, then unmap `x28` metadata page(s).
+    let fallback_pos = asm.pos();
+    asm.patch_b_cond(fallback_oom, fallback_pos)?;
+    asm.patch_b_cond(fallback_no_stack, fallback_pos)?;
     asm.ldr_x_uoff(X0, X28_META, SC_STACK_BASE_OFF as u32);
     let skip_stack = asm.cbz_placeholder(X0);
     asm.mov_imm64(X1, stack_total_bytes);
@@ -11166,6 +11412,14 @@ fn emit_a64_shared_trap_and_epilogue(
     asm.mov_x(X0, X28_META);
     asm.ldr_x_uoff(X1, X28_META, SC_META_BYTES_OFF as u32);
     asm.sys_munmap_x0_x1();
+
+    let pooled_done_pos = asm.pos();
+    for p in pooled_done_patches {
+        asm.patch_b(p, pooled_done_pos)?;
+    }
+    for p in pooled_done_cond_patches {
+        asm.patch_b_cond(p, pooled_done_pos)?;
+    }
 
     // 6. Populate `rul_abi_result_t` (`x0 = zero_ext(w19)`, `x1 = x20`) and restore host state.
     asm.mov_w(X0, X19);
@@ -11182,12 +11436,14 @@ fn emit_a64_shared_trap_and_epilogue(
 )]
 fn emit_a64_shared_export_stub(
     asm: &mut Arm64Asm,
+    program: &RulProgram,
     exp: &ExportSymbol,
     regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
     tables: &AotDispatchTables,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
     stack_total_bytes: u64,
+    pool_acquire_off: usize,
     epilogue_off: usize,
     landing_adrp_patches: &mut Vec<usize>,
     patches: &mut A64PatchLists,
@@ -11334,7 +11590,12 @@ fn emit_a64_shared_export_stub(
         }
     }
 
-    // 4. Map isolated `x28` metadata page(s); on OOM before `x28` is set, return 74 on host stack.
+    // 4. Acquire a cached `(x28, guarded_stack)` context from the lock-free pool, or on miss
+    //    map isolated `x28` metadata page(s) (OOM before `x28` is set returns 74 on host stack).
+    let bl_acq = asm.bl_placeholder();
+    asm.patch_b(bl_acq, pool_acquire_off)?;
+    let pool_hit_patch = asm.cbnz_placeholder(X0);
+
     let x28_len: u64 = if asm.is_macos {
         if needs_vfd_table {
             32768
@@ -11374,6 +11635,14 @@ fn emit_a64_shared_export_stub(
     asm.mov_x(X28_META, X0);
     asm.mov_imm64(X9, x28_len);
     asm.str_x_uoff(X9, X28_META, SC_META_BYTES_OFF as u32);
+    let miss_done_patch = asm.b_placeholder();
+
+    let pool_hit_pos = asm.pos();
+    asm.patch_b_cond(pool_hit_patch, pool_hit_pos)?;
+    asm.mov_x(X28_META, X0);
+    let have_meta_pos = asm.pos();
+    asm.patch_b(miss_done_patch, have_meta_pos)?;
+
     asm.mov_from_sp(X9);
     asm.str_x_uoff(X9, X28_META, SC_LANDING_SP_OFF as u32);
     asm.addr_uoff(X9, X28_META, SC_SHARED_ZERO_ARGC_OFF as u32);
@@ -11388,7 +11657,10 @@ fn emit_a64_shared_export_stub(
         asm.str_x_uoff(X9, X28_META, A64_VFD_BASE_OFF);
     }
 
-    // 5. Map private guarded execution stack + `PROT_NONE` bottom guard page.
+    // 5. Map private guarded execution stack + `PROT_NONE` bottom guard page
+    //    (skipped completely on pool hit when `[x28 + SC_STACK_BASE_OFF] != 0`).
+    asm.ldr_x_uoff(X9, X28_META, SC_STACK_BASE_OFF as u32);
+    let have_stack_patch = asm.cbnz_placeholder(X9);
     let guard_bytes: u16 = if asm.is_macos {
         MACOS_VM_PAGE_SIZE as u16
     } else {
@@ -11411,13 +11683,18 @@ fn emit_a64_shared_export_stub(
         asm.b_cond_insns(CC_LO, 4);
         asm.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
     }
+    let have_stack_pos = asm.pos();
+    asm.patch_b_cond(have_stack_patch, have_stack_pos)?;
 
-    // 6. Pre-map unbound `Plain` regions (`min_len > 0`) and optional channel arena.
+    // 6. Pre-map unbound `Plain` regions (`min_len > 0`) that are in `exp.func_id`'s verified
+    //    `pre_owned` footprint (avoiding unnecessary `mmap`/`munmap` on exports that do not touch
+    //    sibling stdlib buffers) and optional channel arena.
+    let exp_pre_owned_mask = crate::aot::compute_export_pre_owned_mask(program, exp.func_id);
     for (slot, decl_opt) in regions.iter().enumerate() {
         let Some(decl) = *decl_opt else {
             continue;
         };
-        if ((pinned_mask >> slot) & 1) != 0 {
+        if ((pinned_mask >> slot) & 1) != 0 || ((exp_pre_owned_mask >> slot) & 1) == 0 {
             continue;
         }
         if decl.role == RegionRole::Plain && decl.min_len > 0 {
@@ -12569,6 +12846,8 @@ pub(crate) fn compile_aarch64_ffi_bridge_worker_elf64(
             user_ffi_meta: ffi_meta,
             user_got_patches: &got_patches,
             darwin_got_patches: &asm.darwin_got_patches,
+            shared_pool_relocs: &[],
+            dso_header_relocs: &[],
             exports: &exports,
         });
     }
@@ -17188,6 +17467,9 @@ fn compile_aarch64_structured(
         worker_trampoline_patches: Vec::new(),
         pthread_trampoline_adrp_patches: Vec::new(),
         got_patches: Vec::new(),
+        shared_pool_adrp_patches: Vec::new(),
+        shared_fini_adrp_patches: Vec::new(),
+        shared_dso_hdr_adrp_patches: Vec::new(),
         br_tables: Vec::new(),
     };
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
@@ -17226,6 +17508,7 @@ fn compile_aarch64_structured(
     let mut export_stub_spans: Vec<(usize, usize)> = Vec::new();
     let mut landing_adrp_patches: Vec<usize> = Vec::new();
     let mut trap_landing_off: usize = 0;
+    let mut shared_pool_fini_off: Option<usize> = None;
 
     if flags.func_mode {
         let guard_bytes = if is_macos { MACOS_VM_PAGE_SIZE } else { 4096 };
@@ -17233,6 +17516,18 @@ fn compile_aarch64_structured(
             .saturating_mul(8)
             .saturating_add(guard_bytes);
         if let Some(exports) = export_meta {
+            while (asm.pos() & 15) != 0 {
+                asm.nop();
+            }
+            let pool_acquire_off = asm.pos();
+            emit_a64_shared_ctx_pool_acquire(&mut asm, &mut patches)?;
+            while (asm.pos() & 15) != 0 {
+                asm.nop();
+            }
+            let fini_off = asm.pos();
+            emit_a64_shared_ctx_pool_fini(&mut asm, stack_total_bytes, &mut patches)?;
+            shared_pool_fini_off = Some(fini_off);
+
             while (asm.pos() & 15) != 0 {
                 asm.nop();
             }
@@ -17251,12 +17546,14 @@ fn compile_aarch64_structured(
                 let stub_start = asm.pos();
                 emit_a64_shared_export_stub(
                     &mut asm,
+                    program,
                     exp,
                     &regions,
                     &tables,
                     flags.needs_path_scratch,
                     flags.needs_vfd_table,
                     stack_total_bytes,
+                    pool_acquire_off,
                     epilogue_off,
                     &mut landing_adrp_patches,
                     &mut patches,
@@ -17571,6 +17868,11 @@ fn compile_aarch64_structured(
         for adrp_pos in landing_adrp_patches {
             text_self_relocs.push((adrp_pos, trap_landing_off));
         }
+        if let Some(fini_off) = shared_pool_fini_off {
+            for adrp_pos in patches.shared_fini_adrp_patches {
+                text_self_relocs.push((adrp_pos, fini_off));
+            }
+        }
         if let Some((adrp_pos, worker_trap_off)) = worker_trap_patch_pair {
             text_self_relocs.push((adrp_pos, worker_trap_off));
         }
@@ -17686,6 +17988,8 @@ fn compile_aarch64_structured(
             user_ffi_meta: &tables.ffi_meta,
             user_got_patches: &patches.got_patches,
             darwin_got_patches: &asm.darwin_got_patches,
+            shared_pool_relocs: &patches.shared_pool_adrp_patches,
+            dso_header_relocs: &patches.shared_dso_hdr_adrp_patches,
             exports: &exports_list,
         })?;
         let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -17890,6 +18194,8 @@ fn compile_aarch64_structured(
                 machine_code_bytes,
                 rodata_segment,
                 &patches.got_patches,
+                &patches.shared_pool_adrp_patches,
+                shared_pool_fini_off,
                 &export_stub_spans,
             )?;
         } else {
