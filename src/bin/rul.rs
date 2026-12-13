@@ -253,7 +253,10 @@ fn cmd_new(project_arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn format_static_cost_inline(static_cost: Option<StaticCostSummary>) -> String {
+fn format_static_cost_inline(
+    static_cost: Option<StaticCostSummary>,
+    capability_mask: u64,
+) -> String {
     match static_cost {
         Some(c) => format!(
             "Cost(steps={}, depth={}, stack_units={}, stack_bytes={}, region_bytes={})",
@@ -263,7 +266,14 @@ fn format_static_cost_inline(static_cost: Option<StaticCostSummary>) -> String {
             c.max_stack_bytes,
             c.max_region_bytes
         ),
-        None => "Cost=unbounded(CAP_DIVERGE)".to_owned(),
+        // `static_cost` is `None` for two distinct reasons: the verifier
+        // skips cost analysis entirely under `CAP_DIVERGE` (genuinely
+        // unbounded), or it defers the cost of a bounded library / partial
+        // module (unresolved imports, or no 0-arity entry matching
+        // `output_node`) until link time. Only the first may be labelled
+        // `unbounded` — a `CAP_DIVERGE`-free program always terminates.
+        None if (capability_mask & CAP_DIVERGE) != 0 => "Cost=unbounded(CAP_DIVERGE)".to_owned(),
+        None => "Cost=deferred(module)".to_owned(),
     }
 }
 
@@ -450,7 +460,7 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
             )
         );
     } else {
-        let cost_inline = format_static_cost_inline(summary.static_cost);
+        let cost_inline = format_static_cost_inline(summary.static_cost, prog.capability_mask);
         let mode_suffix = if shared_mode {
             " | Mode=shared"
         } else if module_mode {
