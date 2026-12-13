@@ -316,7 +316,17 @@ pub(crate) enum WinDataKind {
     SqliteInitState,
     /// Atomic `u32` active connection count for the Windows `Tier0FfiBridge` worker `.exe`.
     FfiBridgeActiveConns,
+    /// 64-slot, 64-byte cache-line-padded (`4096` B) lock-free `(meta, guarded_stack)` context pool
+    /// embedded in `PE32+` `.dll` `.data` (`is_dll == true` only).
+    SharedCtxPool,
 }
+
+/// Slot count of the per-library lock-free `(meta, guarded_stack)` context pool.
+pub(crate) const SHARED_CTX_POOL_SLOTS: usize = 64;
+/// Cache-line stride (`64` bytes) between pool slots to eliminate cross-core false sharing.
+pub(crate) const SHARED_CTX_POOL_STRIDE: usize = 64;
+/// Total virtual size (`4096` bytes) of the lock-free `(meta, guarded_stack)` context pool.
+pub(crate) const SHARED_CTX_POOL_BYTES: usize = SHARED_CTX_POOL_SLOTS * SHARED_CTX_POOL_STRIDE;
 
 #[inline]
 pub(crate) const fn align_up_u32(val: u32, align: u32) -> u32 {
@@ -1119,6 +1129,15 @@ pub(crate) fn build_pe64_image(input: Pe64BuildInput<'_>) -> Result<Vec<u8>, Aot
     let sqlite_state_data_off = globals_off + 16;
     let bridge_conns_data_off = globals_off + 24;
     data.resize(globals_off + 32, 0);
+    // For RLFX `.dll` images only, reserve the 64-byte-aligned 4096-byte lock-free context pool
+    // inside `.data`, leaving standalone `.exe` `.data` VirtualSize unchanged.
+    let shared_ctx_pool_off = if is_dll {
+        let pool_off = align_up_usize(data.len(), SHARED_CTX_POOL_STRIDE);
+        data.resize(pool_off.saturating_add(SHARED_CTX_POOL_BYTES), 0);
+        Some(pool_off)
+    } else {
+        None
+    };
 
     // Build optional `.dll` `IMAGE_EXPORT_DIRECTORY` inside `.rdata` (lexicographically sorted!).
     let (export_dir_rva, export_dir_size) =
@@ -1298,6 +1317,9 @@ pub(crate) fn build_pe64_image(input: Pe64BuildInput<'_>) -> Result<Vec<u8>, Aot
             WinDataKind::FfiBridgeSessionToken => bridge_token_data_off,
             WinDataKind::SqliteInitState => sqlite_state_data_off,
             WinDataKind::FfiBridgeActiveConns => bridge_conns_data_off,
+            WinDataKind::SharedCtxPool => shared_ctx_pool_off.ok_or(AotError::UnsupportedGraph(
+                "PE32+ SharedCtxPool referenced in non-DLL image",
+            ))?,
         };
         let target_rva = data_rva
             .checked_add(u32::try_from(off).unwrap_or(0))

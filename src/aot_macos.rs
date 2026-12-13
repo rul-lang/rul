@@ -382,6 +382,7 @@ pub(crate) enum DarwinSym {
     PthreadCondDestroy,
     PthreadCondWait,
     PthreadCondBroadcast,
+    CxaAtexit,
 }
 
 impl DarwinSym {
@@ -429,6 +430,7 @@ impl DarwinSym {
             Self::PthreadCondDestroy => "_pthread_cond_destroy",
             Self::PthreadCondWait => "_pthread_cond_wait",
             Self::PthreadCondBroadcast => "_pthread_cond_broadcast",
+            Self::CxaAtexit => "___cxa_atexit",
         }
     }
 }
@@ -947,6 +949,11 @@ pub(crate) struct Macho64BuildInput<'a> {
     pub(crate) user_got_patches: &'a [(usize, u16)],
     /// `(adrp_code_off, DarwinSym)` patches referencing `/usr/lib/libSystem.B.dylib` symbols.
     pub(crate) darwin_got_patches: &'a [(usize, DarwinSym)],
+    /// `adrp_code_off` patches referencing the 64-byte-aligned `__DATA` shared context pool (`is_dylib == true` only).
+    pub(crate) shared_pool_relocs: &'a [usize],
+    /// `adrp_code_off` patches referencing `&__mh_dylib_header` (`base_vmaddr` at offset `0` of executable `__TEXT`,
+    /// required by Darwin `dyld` `__cxa_finalize_ranges` as `___dso_handle` for `___cxa_atexit` on `dlclose`).
+    pub(crate) dso_header_relocs: &'a [usize],
     /// Exported `(macho_sym_name_with_underscore, code_off)` entries (`_main` or `RLFX` exports).
     pub(crate) exports: &'a [(String, usize)],
 }
@@ -1141,11 +1148,24 @@ pub(crate) fn build_macho64_image(input: &Macho64BuildInput<'_>) -> Result<Vec<u
         .map_err(|_e| AotError::UnsupportedGraph("Mach-O __TEXT segment size overflow"))?;
 
     let got_bytes = got_entries.len().saturating_mul(8);
-    let data_seg_size_u64 = align_up_16384(got_bytes.max(8) as u64);
+    // For `MH_DYLIB`, reserve a 64-byte-aligned 4096-byte context pool + 64-byte `___cxa_atexit`
+    // registration guard inside `__DATA` immediately after `__got` (zero pointer rebases needed).
+    let pool_stride = crate::aot_windows::SHARED_CTX_POOL_STRIDE;
+    let pool_data_off =
+        (got_bytes.saturating_add(pool_stride.saturating_sub(1))) & !pool_stride.saturating_sub(1);
+    let data_min_bytes = if is_dylib {
+        pool_data_off
+            .saturating_add(crate::aot_windows::SHARED_CTX_POOL_BYTES)
+            .saturating_add(pool_stride)
+    } else {
+        got_bytes.max(8)
+    };
+    let data_seg_size_u64 = align_up_16384(data_min_bytes as u64);
     let data_seg_size = usize::try_from(data_seg_size_u64)
         .map_err(|_e| AotError::UnsupportedGraph("Mach-O __DATA segment size overflow"))?;
     let data_fileoff = text_seg_size;
     let data_vaddr = base_vmaddr.saturating_add(text_seg_size_u64);
+    let pool_vaddr = data_vaddr.saturating_add(pool_data_off as u64);
 
     let linkedit_fileoff = data_fileoff.saturating_add(data_seg_size);
     let linkedit_vmaddr = data_vaddr.saturating_add(data_seg_size_u64);
@@ -1501,6 +1521,36 @@ pub(crate) fn build_macho64_image(input: &Macho64BuildInput<'_>) -> Result<Vec<u
             text_vaddr.saturating_add(adrp_code_off as u64),
             slot_vaddr,
         )?;
+    }
+    if !input.shared_pool_relocs.is_empty() {
+        if !is_dylib {
+            return Err(AotError::UnsupportedGraph(
+                "Mach-O shared context pool reloc referenced in non-dylib image",
+            ));
+        }
+        for &adrp_code_off in input.shared_pool_relocs {
+            crate::aot_aarch64::patch_adrp_add_vaddr(
+                &mut macho,
+                text_fileoff.saturating_add(adrp_code_off),
+                text_vaddr.saturating_add(adrp_code_off as u64),
+                pool_vaddr,
+            )?;
+        }
+    }
+    if !input.dso_header_relocs.is_empty() {
+        if !is_dylib {
+            return Err(AotError::UnsupportedGraph(
+                "Mach-O dylib header reloc referenced in non-dylib image",
+            ));
+        }
+        for &adrp_code_off in input.dso_header_relocs {
+            crate::aot_aarch64::patch_adrp_add_vaddr(
+                &mut macho,
+                text_fileoff.saturating_add(adrp_code_off),
+                text_vaddr.saturating_add(adrp_code_off as u64),
+                base_vmaddr,
+            )?;
+        }
     }
 
     // 6. Pad `__TEXT` to 16 KiB boundary, append zero-initialized 16 KiB-aligned `__DATA`, and
