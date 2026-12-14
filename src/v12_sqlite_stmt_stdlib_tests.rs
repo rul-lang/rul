@@ -125,8 +125,8 @@ import func sqlitx::column_type 17
 import func sqlitx::changes 18
 export func app::run 19
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
-proof 2 rule=region_decl target=1 lo=0 hi=4096 witness=u8:plain
-proof 3 rule=region_decl target=2 lo=0 hi=65536 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=0 hi=67108864 witness=u8:plain
 proof 4 rule=region_decl target=3 lo=0 hi=16 witness=u8:plain
 proof 5 rule=func_sig target=0 lo=0 hi=0 witness=i64
 proof 6 rule=func_sig target=1 lo=1 hi=i64 witness=i64
@@ -644,8 +644,8 @@ import func sqlitx::changes 20
 import func sqlitx::busy_timeout 21
 export func app::run 22
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
-proof 2 rule=region_decl target=1 lo=0 hi=4096 witness=u8:plain
-proof 3 rule=region_decl target=2 lo=0 hi=65536 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=0 hi=67108864 witness=u8:plain
 proof 4 rule=region_decl target=3 lo=0 hi=16 witness=u8:plain
 proof 5 rule=func_sig target=0 lo=0 hi=0 witness=i64
 proof 6 rule=func_sig target=1 lo=1 hi=i64 witness=i64

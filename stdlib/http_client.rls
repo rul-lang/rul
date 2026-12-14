@@ -5,19 +5,20 @@
 # (TaskSpawn worker-safe and Section 5d RLFX .so/.dylib/.dll shared-library-safe).
 #
 # Regions (all Plain, lo=0):
-#   - httpc.tx      (slot 0, u8:plain,  0..4194304): serialized HTTP/1.1 request bytes
-#   - httpc.rx      (slot 1, u8:plain,  0..4194304): incoming raw HTTP/1.1 response stream
-#   - httpc.body    (slot 2, u8:plain,  0..4194304): request body input / decoded response body output
-#   - httpc.scratch (slot 3, u8:plain,  0..65536):   caller input for path/host/headers/ws-key & resp_find_header output
-#   - httpc.meta    (slot 4, i64:plain, 0..64):      builder cursor & incremental response parser state
+#   - httpc.tx      (slot 0, u8:plain,  0..68157440): serialized HTTP/1.1 request bytes (64 MiB body + 1 MiB header headroom)
+#   - httpc.rx      (slot 1, u8:plain,  0..68157440): incoming raw HTTP/1.1 response stream (65 MiB)
+#   - httpc.body    (slot 2, u8:plain,  0..67108864): request body input / decoded response body output (64 MiB)
+#   - httpc.scratch (slot 3, u8:plain,  0..65536):    caller input for path/host/headers/ws-key & resp_find_header output
+#   - httpc.meta    (slot 4, i64:plain, 0..64):       builder cursor, incremental response parser state & max_body limit
 #
 # Span convention for req_begin / req_ws_upgrade (Rul v1.0 max FuncSig arity = 4):
 #   span = (off << 32) | (len & 0xFFFFFFFF)  (helper: httpc::span(off, len))
 # Method codes: 1=GET, 2=POST, 3=PUT, 4=DELETE, 5=HEAD.
 cap 0x0
 
-const HTTPC_MAX_BYTES = 4194304
-const HTTPC_MAX_BODY = 524288
+const HTTPC_MAX_BYTES = 68157440
+const HTTPC_MAX_BODY = 67108864
+const HTTPC_CHUNK = 4096
 const HTTPC_SCRATCH_MAX = 65536
 const HTTPC_META_WORDS = 64
 const METHOD_GET = 1
@@ -39,6 +40,7 @@ const M_RESP_CHUNKED = 15
 const M_RESP_CONSUMED = 16
 const M_RESP_CHUNK_REM = 17
 const M_RESP_CHUNK_STEPS = 18
+const M_MAX_BODY = 19
 const HTTPC_MAX_CHUNK_STEPS = 999999
 const MASK_32 = 0xffffffff
 
@@ -59,16 +61,17 @@ export func httpc::resp_status 15
 export func httpc::resp_body_len 16
 export func httpc::resp_keep_alive 17
 export func httpc::resp_find_header 18
+export func httpc::set_max_body 19
 
 proof 1 rule=loop_bound target=0 lo=0 hi=32 witness=0
 proof 2 rule=loop_bound target=0 lo=0 hi=65536 witness=0
-proof 3 rule=loop_bound target=0 lo=0 hi=524288 witness=0
+proof 3 rule=loop_bound target=0 lo=0 hi=16385 witness=0
 data seg 0 hex "00000000000000000000000000000000000000000000000000000000000000000001000101010101000001010001010001010101010101010101000000000000000101010101010101010101010101010101010101010101010101000000010101010101010101010101010101010101010101010101010101010100010001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 data seg 1 hex "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f406162636465666768696a6b6c6d6e6f707172737475767778797a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
 data seg 2 hex "47455420504f5354205055542044454c45544520484541442020485454502f312e310d0a486f73743a200d0a3a20436f6e74656e742d4c656e6774683a20436f6e6e656374696f6e3a206b6565702d616c6976650d0a0d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a0d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4b65793a200d0a5365632d576562536f636b65742d56657273696f6e3a2031330d0a0d0a485454502f312e636f6e74656e742d6c656e6774687472616e736665722d656e636f64696e67636f6e6e656374696f6e6368756e6b6564636c6f73656b6565702d616c697665"
 proof 7 rule=region_decl target=0 lo=0 hi=HTTPC_MAX_BYTES witness=u8:plain
 proof 8 rule=region_decl target=1 lo=0 hi=HTTPC_MAX_BYTES witness=u8:plain
-proof 9 rule=region_decl target=2 lo=0 hi=HTTPC_MAX_BYTES witness=u8:plain
+proof 9 rule=region_decl target=2 lo=0 hi=HTTPC_MAX_BODY witness=u8:plain
 proof 10 rule=region_decl target=3 lo=0 hi=HTTPC_SCRATCH_MAX witness=u8:plain
 proof 11 rule=region_decl target=4 lo=0 hi=HTTPC_META_WORDS witness=i64:plain
 proof 12 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
@@ -132,6 +135,9 @@ proof 69 rule=func_region_effect func=18 slot=1 pre=owned post=owned
 proof 70 rule=func_region_effect func=18 slot=3 pre=owned post=owned
 proof 71 rule=func_region_effect func=18 slot=4 pre=owned post=owned
 proof 72 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
+proof 73 rule=loop_bound target=0 lo=0 hi=4096 witness=0
+proof 74 rule=func_sig target=19 lo=1 hi=i64 witness=i64
+proof 75 rule=func_region_effect func=19 slot=4 pre=owned post=owned
 
 # func 0: internal tx_append_const(seg_off, len) -> new_tx_len or -1
 node $fn_0 = Func i64x1 a=0 b=0
@@ -596,6 +602,9 @@ node $f6_st64_33 = RegionStore i64x1 a=4 b=$f6_c_31 c=$f6_c_32
 node $f6_c_34 = ConstI64 i64x1 const_i64=M_RESP_KEEP_ALIVE
 node $f6_c_35 = ConstI64 i64x1 const_i64=1
 node $f6_st64_36 = RegionStore i64x1 a=4 b=$f6_c_34 c=$f6_c_35
+node $f6_c_mb_k = ConstI64 i64x1 const_i64=M_MAX_BODY
+node $f6_c_mb_v = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f6_st64_mb = RegionStore i64x1 a=4 b=$f6_c_mb_k c=$f6_c_mb_v
 node $f6_c_37 = ConstI64 i64x1 const_i64=0
 node $f6_fnend_38 = End i64x1 a=$f6_c_37 b=1
 
@@ -848,7 +857,18 @@ node $f10_c_20 = ConstI64 i64x1 const_i64=0
 node $f10_lt_21 = CmpLt maskx1 a=$f10_boff_1 b=$f10_c_20
 node $f10_c_22 = ConstI64 i64x1 const_i64=0
 node $f10_lt_23 = CmpLt maskx1 a=$f10_blen_2 b=$f10_c_22
-node $f10_c_24 = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f10_mb_max = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f10_mb_k = ConstI64 i64x1 const_i64=M_MAX_BODY
+node $f10_mb_v = RegionLoad i64x1 a=4 b=$f10_mb_k
+node $f10_mb_c1 = ConstI64 i64x1 const_i64=1
+node $f10_mb_lt1 = CmpLt maskx1 a=$f10_mb_v b=$f10_mb_c1
+node $f10_mb_gt = CmpGt maskx1 a=$f10_mb_v b=$f10_mb_max
+node $f10_mb_bad = MaskOr maskx1 a=$f10_mb_lt1 b=$f10_mb_gt
+node $f10_ls_mb0 = LocalSet i64x1 a=6 b=$f10_mb_v
+node $f10_if_mbd = If i64x1 a=$f10_mb_bad b=0
+node $f10_ls_mb1 = LocalSet i64x1 a=6 b=$f10_mb_max
+node $f10_end_mbd = End i64x1 a=0 b=0
+node $f10_c_24 = LocalGet i64x1 a=6 b=0
 node $f10_gt_25 = CmpGt maskx1 a=$f10_blen_2 b=$f10_c_24
 node $f10_rlen_27 = RegionLen i64x1 a=2 b=0
 node $f10_gt_off = CmpGt maskx1 a=$f10_boff_1 b=$f10_rlen_27
@@ -952,18 +972,40 @@ node $f10_ret_122 = Return i64x1 a=$f10_c_121 b=0
 node $f10_end_123 = End i64x1 a=0 b=0
 node $f10_c_124 = ConstI64 i64x1 const_i64=0
 node $f10_ls_125 = LocalSet i64x1 a=5 b=$f10_c_124
+node $f10_c_chunk = ConstI64 i64x1 const_i64=HTTPC_CHUNK
 node $f10_blk_126 = Block i64x1 a=0 b=0
 node $f10_lp_127 = Loop i64x1 proof=3 a=0 b=0
 node $f10_lg_128 = LocalGet i64x1 a=5 b=0
 node $f10_lt_129 = CmpLt maskx1 a=$f10_lg_128 b=$f10_blen_2
 node $f10_not_130 = MaskNot maskx1 a=$f10_lt_129 b=0
 node $f10_brif_131 = BrIf i64x1 a=$f10_not_130 b=1
-node $f10_add_132 = Add i64x1 a=$f10_boff_1 b=$f10_lg_128
+node $f10_sub_rem = Sub i64x1 a=$f10_blen_2 b=$f10_lg_128
+node $f10_ls_cn0 = LocalSet i64x1 a=6 b=$f10_sub_rem
+node $f10_gt_cn = CmpGt maskx1 a=$f10_sub_rem b=$f10_c_chunk
+node $f10_if_cn = If i64x1 a=$f10_gt_cn b=0
+node $f10_ls_cn1 = LocalSet i64x1 a=6 b=$f10_c_chunk
+node $f10_end_cn = End i64x1 a=0 b=0
+node $f10_lg_cn = LocalGet i64x1 a=6 b=0
+node $f10_c_j0 = ConstI64 i64x1 const_i64=0
+node $f10_ls_j0 = LocalSet i64x1 a=7 b=$f10_c_j0
+node $f10_blk_in = Block i64x1 a=0 b=0
+node $f10_lp_in = Loop i64x1 proof=73 a=0 b=0
+node $f10_lg_j = LocalGet i64x1 a=7 b=0
+node $f10_lt_j = CmpLt maskx1 a=$f10_lg_j b=$f10_lg_cn
+node $f10_not_j = MaskNot maskx1 a=$f10_lt_j b=0
+node $f10_brif_j = BrIf i64x1 a=$f10_not_j b=1
+node $f10_idx_cur = Add i64x1 a=$f10_lg_128 b=$f10_lg_j
+node $f10_add_132 = Add i64x1 a=$f10_boff_1 b=$f10_idx_cur
 node $f10_ld8_133 = RegionLoad u8x1 a=2 b=$f10_add_132
-node $f10_add_134 = Add i64x1 a=$f10_ld64_86 b=$f10_lg_128
+node $f10_add_134 = Add i64x1 a=$f10_ld64_86 b=$f10_idx_cur
 node $f10_st8_135 = RegionStore u8x1 a=0 b=$f10_add_134 c=$f10_ld8_133
 node $f10_c_136 = ConstI64 i64x1 const_i64=1
-node $f10_add_137 = Add i64x1 a=$f10_lg_128 b=$f10_c_136
+node $f10_add_j = Add i64x1 a=$f10_lg_j b=$f10_c_136
+node $f10_ls_j1 = LocalSet i64x1 a=7 b=$f10_add_j
+node $f10_br_in = Br i64x1 a=0 b=0
+node $f10_end_lpin = End i64x1 a=0 b=0
+node $f10_end_blkin = End i64x1 a=0 b=0
+node $f10_add_137 = Add i64x1 a=$f10_lg_128 b=$f10_lg_cn
 node $f10_ls_138 = LocalSet i64x1 a=5 b=$f10_add_137
 node $f10_br_139 = Br i64x1 a=0 b=0
 node $f10_end_140 = End i64x1 a=0 b=0
@@ -1463,7 +1505,18 @@ node $f13_mul_328 = Mul i64x1 a=$f13_lg_326 b=$f13_c_327
 node $f13_c_329 = ConstI64 i64x1 const_i64=48
 node $f13_sub_330 = Sub i64x1 a=$f13_ci64_313 b=$f13_c_329
 node $f13_add_331 = Add i64x1 a=$f13_mul_328 b=$f13_sub_330
-node $f13_c_332 = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f13_mb_max = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f13_mb_k = ConstI64 i64x1 const_i64=M_MAX_BODY
+node $f13_mb_v = RegionLoad i64x1 a=4 b=$f13_mb_k
+node $f13_mb_c1 = ConstI64 i64x1 const_i64=1
+node $f13_mb_lt1 = CmpLt maskx1 a=$f13_mb_v b=$f13_mb_c1
+node $f13_mb_gt = CmpGt maskx1 a=$f13_mb_v b=$f13_mb_max
+node $f13_mb_bad = MaskOr maskx1 a=$f13_mb_lt1 b=$f13_mb_gt
+node $f13_ls_mb0 = LocalSet i64x1 a=22 b=$f13_mb_v
+node $f13_if_mbd = If i64x1 a=$f13_mb_bad b=0
+node $f13_ls_mb1 = LocalSet i64x1 a=22 b=$f13_mb_max
+node $f13_end_mbd = End i64x1 a=0 b=0
+node $f13_c_332 = LocalGet i64x1 a=22 b=0
 node $f13_gt_333 = CmpGt maskx1 a=$f13_add_331 b=$f13_c_332
 node $f13_if_334 = If i64x1 a=$f13_gt_333 b=0
 node $f13_c_335 = ConstI64 i64x1 const_i64=-4
@@ -1912,10 +1965,21 @@ node $f14_c_179 = ConstI64 i64x1 const_i64=0
 node $f14_gt_180 = CmpGt maskx1 a=$f14_lg_178 b=$f14_c_179
 node $f14_if_181 = If i64x1 a=$f14_gt_180 b=0
 node $f14_add_182 = Add i64x1 a=$f14_ld64_168 b=$f14_lg_178
-node $f14_c_183 = ConstI64 i64x1 const_i64=HTTPC_MAX_BYTES
+node $f14_c_183 = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f14_cl_mbk = ConstI64 i64x1 const_i64=M_MAX_BODY
+node $f14_cl_mbv = RegionLoad i64x1 a=4 b=$f14_cl_mbk
+node $f14_cl_mb1 = ConstI64 i64x1 const_i64=1
+node $f14_cl_mblt = CmpLt maskx1 a=$f14_cl_mbv b=$f14_cl_mb1
+node $f14_cl_mbgt = CmpGt maskx1 a=$f14_cl_mbv b=$f14_c_183
+node $f14_cl_mbbad = MaskOr maskx1 a=$f14_cl_mblt b=$f14_cl_mbgt
+node $f14_cl_ls0 = LocalSet i64x1 a=24 b=$f14_cl_mbv
+node $f14_cl_ifd = If i64x1 a=$f14_cl_mbbad b=0
+node $f14_cl_ls1 = LocalSet i64x1 a=24 b=$f14_c_183
+node $f14_cl_endd = End i64x1 a=0 b=0
+node $f14_cl_mb = LocalGet i64x1 a=24 b=0
 node $f14_c_184 = ConstI64 i64x1 const_i64=1
 node $f14_ls_185 = LocalSet i64x1 a=5 b=$f14_c_184
-node $f14_gt_186 = CmpGt maskx1 a=$f14_add_182 b=$f14_c_183
+node $f14_gt_186 = CmpGt maskx1 a=$f14_add_182 b=$f14_cl_mb
 node $f14_if_187 = If i64x1 a=$f14_gt_186 b=0
 node $f14_c_188 = ConstI64 i64x1 const_i64=0
 node $f14_ls_189 = LocalSet i64x1 a=5 b=$f14_c_188
@@ -1953,18 +2017,40 @@ node $f14_ret_220 = Return i64x1 a=$f14_c_219 b=0
 node $f14_end_221 = End i64x1 a=0 b=0
 node $f14_c_222 = ConstI64 i64x1 const_i64=0
 node $f14_ls_223 = LocalSet i64x1 a=7 b=$f14_c_222
+node $f14_c_chunk1 = ConstI64 i64x1 const_i64=HTTPC_CHUNK
 node $f14_blk_224 = Block i64x1 a=0 b=0
 node $f14_lp_225 = Loop i64x1 proof=3 a=0 b=0
 node $f14_lg_226 = LocalGet i64x1 a=7 b=0
 node $f14_lt_227 = CmpLt maskx1 a=$f14_lg_226 b=$f14_lg_178
 node $f14_not_228 = MaskNot maskx1 a=$f14_lt_227 b=0
 node $f14_brif_229 = BrIf i64x1 a=$f14_not_228 b=1
-node $f14_add_230 = Add i64x1 a=$f14_ld64_170 b=$f14_lg_226
+node $f14_sub_rem1 = Sub i64x1 a=$f14_lg_178 b=$f14_lg_226
+node $f14_ls_cn10 = LocalSet i64x1 a=22 b=$f14_sub_rem1
+node $f14_gt_cn1 = CmpGt maskx1 a=$f14_sub_rem1 b=$f14_c_chunk1
+node $f14_if_cn1 = If i64x1 a=$f14_gt_cn1 b=0
+node $f14_ls_cn11 = LocalSet i64x1 a=22 b=$f14_c_chunk1
+node $f14_end_cn1 = End i64x1 a=0 b=0
+node $f14_lg_cn1 = LocalGet i64x1 a=22 b=0
+node $f14_c_j10 = ConstI64 i64x1 const_i64=0
+node $f14_ls_j10 = LocalSet i64x1 a=23 b=$f14_c_j10
+node $f14_blk_in1 = Block i64x1 a=0 b=0
+node $f14_lp_in1 = Loop i64x1 proof=73 a=0 b=0
+node $f14_lg_j1 = LocalGet i64x1 a=23 b=0
+node $f14_lt_j1 = CmpLt maskx1 a=$f14_lg_j1 b=$f14_lg_cn1
+node $f14_not_j1 = MaskNot maskx1 a=$f14_lt_j1 b=0
+node $f14_brif_j1 = BrIf i64x1 a=$f14_not_j1 b=1
+node $f14_idx_c1 = Add i64x1 a=$f14_lg_226 b=$f14_lg_j1
+node $f14_add_230 = Add i64x1 a=$f14_ld64_170 b=$f14_idx_c1
 node $f14_ld8_231 = RegionLoad u8x1 a=1 b=$f14_add_230
-node $f14_add_232 = Add i64x1 a=$f14_ld64_168 b=$f14_lg_226
+node $f14_add_232 = Add i64x1 a=$f14_ld64_168 b=$f14_idx_c1
 node $f14_st8_233 = RegionStore u8x1 a=2 b=$f14_add_232 c=$f14_ld8_231
 node $f14_c_234 = ConstI64 i64x1 const_i64=1
-node $f14_add_235 = Add i64x1 a=$f14_lg_226 b=$f14_c_234
+node $f14_add_j1 = Add i64x1 a=$f14_lg_j1 b=$f14_c_234
+node $f14_ls_j11 = LocalSet i64x1 a=23 b=$f14_add_j1
+node $f14_br_in1 = Br i64x1 a=0 b=0
+node $f14_end_lpin1 = End i64x1 a=0 b=0
+node $f14_end_blkin1 = End i64x1 a=0 b=0
+node $f14_add_235 = Add i64x1 a=$f14_lg_226 b=$f14_lg_cn1
 node $f14_ls_236 = LocalSet i64x1 a=7 b=$f14_add_235
 node $f14_br_237 = Br i64x1 a=0 b=0
 node $f14_end_238 = End i64x1 a=0 b=0
@@ -2168,7 +2254,7 @@ node $f14_c_389 = ConstI64 i64x1 const_i64=0
 node $f14_lt_390 = CmpLt maskx1 a=$f14_lg_388 b=$f14_c_389
 node $f14_brif_391 = BrIf i64x1 a=$f14_lt_390 b=1
 node $f14_lg_392 = LocalGet i64x1 a=10 b=0
-node $f14_c_393 = ConstI64 i64x1 const_i64=65536
+node $f14_c_393 = ConstI64 i64x1 const_i64=4194304
 node $f14_gt_394 = CmpGt maskx1 a=$f14_lg_392 b=$f14_c_393
 node $f14_if_395 = If i64x1 a=$f14_gt_394 b=0
 node $f14_c_396 = ConstI64 i64x1 const_i64=M_RESP_STATE
@@ -2180,7 +2266,18 @@ node $f14_end_401 = End i64x1 a=0 b=0
 node $f14_c_402 = ConstI64 i64x1 const_i64=4
 node $f14_shl_403 = Shl i64x1 a=$f14_lg_392 b=$f14_c_402
 node $f14_add_404 = Add i64x1 a=$f14_shl_403 b=$f14_lg_388
-node $f14_c_405 = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f14_ch1_max = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f14_ch1_k = ConstI64 i64x1 const_i64=M_MAX_BODY
+node $f14_ch1_v = RegionLoad i64x1 a=4 b=$f14_ch1_k
+node $f14_ch1_1 = ConstI64 i64x1 const_i64=1
+node $f14_ch1_lt = CmpLt maskx1 a=$f14_ch1_v b=$f14_ch1_1
+node $f14_ch1_gt = CmpGt maskx1 a=$f14_ch1_v b=$f14_ch1_max
+node $f14_ch1_bad = MaskOr maskx1 a=$f14_ch1_lt b=$f14_ch1_gt
+node $f14_ch1_ls0 = LocalSet i64x1 a=24 b=$f14_ch1_v
+node $f14_ch1_if = If i64x1 a=$f14_ch1_bad b=0
+node $f14_ch1_ls1 = LocalSet i64x1 a=24 b=$f14_ch1_max
+node $f14_ch1_end = End i64x1 a=0 b=0
+node $f14_c_405 = LocalGet i64x1 a=24 b=0
 node $f14_gt_406 = CmpGt maskx1 a=$f14_add_404 b=$f14_c_405
 node $f14_if_407 = If i64x1 a=$f14_gt_406 b=0
 node $f14_c_408 = ConstI64 i64x1 const_i64=M_RESP_STATE
@@ -2319,7 +2416,18 @@ node $f14_lg_540 = LocalGet i64x1 a=4 b=0
 node $f14_c_541 = ConstI64 i64x1 const_i64=M_RESP_BODY_LEN
 node $f14_ld64_542 = RegionLoad i64x1 a=4 b=$f14_c_541
 node $f14_add_543 = Add i64x1 a=$f14_ld64_542 b=$f14_lg_540
-node $f14_c_544 = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f14_ch2_max = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f14_ch2_k = ConstI64 i64x1 const_i64=M_MAX_BODY
+node $f14_ch2_v = RegionLoad i64x1 a=4 b=$f14_ch2_k
+node $f14_ch2_1 = ConstI64 i64x1 const_i64=1
+node $f14_ch2_lt = CmpLt maskx1 a=$f14_ch2_v b=$f14_ch2_1
+node $f14_ch2_gt = CmpGt maskx1 a=$f14_ch2_v b=$f14_ch2_max
+node $f14_ch2_bad = MaskOr maskx1 a=$f14_ch2_lt b=$f14_ch2_gt
+node $f14_ch2_ls0 = LocalSet i64x1 a=24 b=$f14_ch2_v
+node $f14_ch2_if = If i64x1 a=$f14_ch2_bad b=0
+node $f14_ch2_ls1 = LocalSet i64x1 a=24 b=$f14_ch2_max
+node $f14_ch2_end = End i64x1 a=0 b=0
+node $f14_c_544 = LocalGet i64x1 a=24 b=0
 node $f14_gt_545 = CmpGt maskx1 a=$f14_add_543 b=$f14_c_544
 node $f14_if_546 = If i64x1 a=$f14_gt_545 b=0
 node $f14_c_547 = ConstI64 i64x1 const_i64=M_RESP_STATE
@@ -2328,7 +2436,7 @@ node $f14_st64_549 = RegionStore i64x1 a=4 b=$f14_c_547 c=$f14_c_548
 node $f14_c_550 = ConstI64 i64x1 const_i64=-15
 node $f14_ret_551 = Return i64x1 a=$f14_c_550 b=0
 node $f14_end_552 = End i64x1 a=0 b=0
-node $f14_c_553 = ConstI64 i64x1 const_i64=HTTPC_MAX_BYTES
+node $f14_c_553 = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
 node $f14_c_554 = ConstI64 i64x1 const_i64=1
 node $f14_ls_555 = LocalSet i64x1 a=14 b=$f14_c_554
 node $f14_gt_556 = CmpGt maskx1 a=$f14_add_543 b=$f14_c_553
@@ -2369,18 +2477,40 @@ node $f14_ret_590 = Return i64x1 a=$f14_c_589 b=0
 node $f14_end_591 = End i64x1 a=0 b=0
 node $f14_c_592 = ConstI64 i64x1 const_i64=0
 node $f14_ls_593 = LocalSet i64x1 a=7 b=$f14_c_592
+node $f14_c_chunk2 = ConstI64 i64x1 const_i64=HTTPC_CHUNK
 node $f14_blk_594 = Block i64x1 a=0 b=0
 node $f14_lp_595 = Loop i64x1 proof=3 a=0 b=0
 node $f14_lg_596 = LocalGet i64x1 a=7 b=0
 node $f14_lt_597 = CmpLt maskx1 a=$f14_lg_596 b=$f14_lg_540
 node $f14_not_598 = MaskNot maskx1 a=$f14_lt_597 b=0
 node $f14_brif_599 = BrIf i64x1 a=$f14_not_598 b=1
-node $f14_add_600 = Add i64x1 a=$f14_ld64_265 b=$f14_lg_596
+node $f14_sub_rem2 = Sub i64x1 a=$f14_lg_540 b=$f14_lg_596
+node $f14_ls_cn20 = LocalSet i64x1 a=22 b=$f14_sub_rem2
+node $f14_gt_cn2 = CmpGt maskx1 a=$f14_sub_rem2 b=$f14_c_chunk2
+node $f14_if_cn2 = If i64x1 a=$f14_gt_cn2 b=0
+node $f14_ls_cn21 = LocalSet i64x1 a=22 b=$f14_c_chunk2
+node $f14_end_cn2 = End i64x1 a=0 b=0
+node $f14_lg_cn2 = LocalGet i64x1 a=22 b=0
+node $f14_c_j20 = ConstI64 i64x1 const_i64=0
+node $f14_ls_j20 = LocalSet i64x1 a=23 b=$f14_c_j20
+node $f14_blk_in2 = Block i64x1 a=0 b=0
+node $f14_lp_in2 = Loop i64x1 proof=73 a=0 b=0
+node $f14_lg_j2 = LocalGet i64x1 a=23 b=0
+node $f14_lt_j2 = CmpLt maskx1 a=$f14_lg_j2 b=$f14_lg_cn2
+node $f14_not_j2 = MaskNot maskx1 a=$f14_lt_j2 b=0
+node $f14_brif_j2 = BrIf i64x1 a=$f14_not_j2 b=1
+node $f14_idx_c2 = Add i64x1 a=$f14_lg_596 b=$f14_lg_j2
+node $f14_add_600 = Add i64x1 a=$f14_ld64_265 b=$f14_idx_c2
 node $f14_ld8_601 = RegionLoad u8x1 a=1 b=$f14_add_600
-node $f14_add_602 = Add i64x1 a=$f14_ld64_542 b=$f14_lg_596
+node $f14_add_602 = Add i64x1 a=$f14_ld64_542 b=$f14_idx_c2
 node $f14_st8_603 = RegionStore u8x1 a=2 b=$f14_add_602 c=$f14_ld8_601
 node $f14_c_604 = ConstI64 i64x1 const_i64=1
-node $f14_add_605 = Add i64x1 a=$f14_lg_596 b=$f14_c_604
+node $f14_add_j2 = Add i64x1 a=$f14_lg_j2 b=$f14_c_604
+node $f14_ls_j21 = LocalSet i64x1 a=23 b=$f14_add_j2
+node $f14_br_in2 = Br i64x1 a=0 b=0
+node $f14_end_lpin2 = End i64x1 a=0 b=0
+node $f14_end_blkin2 = End i64x1 a=0 b=0
+node $f14_add_605 = Add i64x1 a=$f14_lg_596 b=$f14_lg_cn2
 node $f14_ls_606 = LocalSet i64x1 a=7 b=$f14_add_605
 node $f14_br_607 = Br i64x1 a=0 b=0
 node $f14_end_608 = End i64x1 a=0 b=0
@@ -2853,5 +2983,34 @@ node $f18_end_202 = End i64x1 a=0 b=0
 node $f18_end_203 = End i64x1 a=0 b=0
 node $f18_c_204 = ConstI64 i64x1 const_i64=-1
 node $f18_fnend_205 = End i64x1 a=$f18_c_204 b=1
+
+# func 19: httpc::set_max_body(limit) -> 0 on ok, -1 if limit not in 1..=HTTPC_MAX_BODY
+node $fn_19 = Func i64x1 a=19 b=0
+node $f19_lim = LocalGet i64x1 a=0 b=0
+node $f19_c1 = ConstI64 i64x1 const_i64=1
+node $f19_cmax = ConstI64 i64x1 const_i64=HTTPC_MAX_BODY
+node $f19_lt = CmpLt maskx1 a=$f19_lim b=$f19_c1
+node $f19_gt = CmpGt maskx1 a=$f19_lim b=$f19_cmax
+node $f19_bad = MaskOr maskx1 a=$f19_lt b=$f19_gt
+node $f19_if_bad = If i64x1 a=$f19_bad b=0
+node $f19_cn1 = ConstI64 i64x1 const_i64=-1
+node $f19_ret_bad = Return i64x1 a=$f19_cn1 b=0
+node $f19_end_bad = End i64x1 a=0 b=0
+node $f19_rlen = RegionLen i64x1 a=4 b=0
+node $f19_mw = ConstI64 i64x1 const_i64=HTTPC_META_WORDS
+node $f19_ltm = CmpLt maskx1 a=$f19_rlen b=$f19_mw
+node $f19_if_m = If i64x1 a=$f19_ltm b=0
+node $f19_rnew = RegionNew i64x1 a=4 b=$f19_mw
+node $f19_cl_k = ConstI64 i64x1 const_i64=M_RESP_CL
+node $f19_cl_v = ConstI64 i64x1 const_i64=-1
+node $f19_cl_st = RegionStore i64x1 a=4 b=$f19_cl_k c=$f19_cl_v
+node $f19_ka_k = ConstI64 i64x1 const_i64=M_RESP_KEEP_ALIVE
+node $f19_ka_v = ConstI64 i64x1 const_i64=1
+node $f19_ka_st = RegionStore i64x1 a=4 b=$f19_ka_k c=$f19_ka_v
+node $f19_end_m = End i64x1 a=0 b=0
+node $f19_mb_k = ConstI64 i64x1 const_i64=M_MAX_BODY
+node $f19_mb_st = RegionStore i64x1 a=4 b=$f19_mb_k c=$f19_lim
+node $f19_c0 = ConstI64 i64x1 const_i64=0
+node $f19_fnend = End i64x1 a=$f19_c0 b=1
 
 output $fn_6

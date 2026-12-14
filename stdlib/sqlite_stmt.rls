@@ -17,10 +17,12 @@
 # Handle & safety model:
 #   - sqlitx.handles[0]     = the sqlite3* connection handle (set by `open`)
 #   - sqlitx.handles[slot]  = a prepared sqlite3_stmt* for slot in 1..64
-#   - sqlitx.sql            = caller-writable SQL text (0..=4095 bytes for `exec`/`open`
-#                             which reserve 1 trailing NUL byte; 0..=4096 for `prepare`)
+#   - sqlitx.sql            = caller-writable SQL text (0..=1048575 bytes for `exec`/`open`
+#                             which reserve 1 trailing NUL byte; 0..=1048576 for `prepare`;
+#                             init allocates 4096 B, callers may RegionGrow up to 1 MiB)
 #   - sqlitx.buf            = bind_text/bind_blob source bytes and
-#                             column_text/column_blob destination buffer (up to 65536 B)
+#                             column_text/column_blob destination buffer (init allocates 64 KiB,
+#                             auto-grows via RegionGrow up to 64 MiB on demand)
 #   - Fail-closed handle guards: invalid statement slots (slot < 1 or >= len(handles)),
 #     unprepared statement slots (handles[slot] == 0), uninitialized/closed DB handles
 #     (handles[0] == 0), duplicate open without close, or out-of-range sql/buf lengths
@@ -28,8 +30,9 @@
 #     inside libsqlite3. Re-preparing into an active slot automatically finalizes the
 #     previous statement handle first.
 #   - column_text / column_blob distinguish SQL NULL (-1, via sqlite3_column_type == 5)
-#     from zero-length TEXT "" and zero-length BLOB X'' (0 bytes copied), and return -2
-#     without trapping if the column exceeds len(sqlitx.buf).
+#     from zero-length TEXT "" and zero-length BLOB X'' (0 bytes copied), auto-grow
+#     sqlitx.buf on demand up to 64 MiB, and return -2 without trapping if the column
+#     exceeds 64 MiB (67108864 B).
 #
 # Cross-OS library naming: imports declare the canonical Linux soname
 # `libsqlite3.so.0`; the AOT backends map it per target
@@ -90,8 +93,8 @@ ffi 19 lib="libsqlite3.so.0" sym="sqlite3_busy_timeout" params=i64,i64 ret=i64 w
 ffi 20 lib="libsqlite3.so.0" sym="sqlite3_changes" params=i64 ret=i64 worker_safe=true
 ffi 21 lib="libc.so.6" sym="memcpy" params=ptr_mut,i64,i64 ret=i64 worker_safe=true
 proof 2 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
-proof 3 rule=region_decl target=1 lo=0 hi=4096 witness=u8:plain
-proof 4 rule=region_decl target=2 lo=0 hi=65536 witness=u8:plain
+proof 3 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain
+proof 4 rule=region_decl target=2 lo=0 hi=67108864 witness=u8:plain
 proof 5 rule=region_decl target=3 lo=0 hi=16 witness=u8:plain
 proof 6 rule=func_sig target=0 lo=1 hi=i64 witness=i64
 proof 7 rule=func_sig target=1 lo=0 hi=0 witness=i64
@@ -590,7 +593,7 @@ node $end_15_z = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $fc_15_fin = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=$rld_15_stmt c=none d=none
 node $rst_15_slot = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$lg_15_slot c=$ci_15_0
 node $end_15_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_15_fin b=1
-# sqlitx::column_text(slot, col) -> bytes copied into sqlitx.buf, -1 for SQL NULL/misuse, -2 if > len(sqlitx.buf)
+# sqlitx::column_text(slot, col) -> bytes copied into sqlitx.buf (auto-grows up to 64 MiB), -1 for SQL NULL/misuse, -2 if > 64 MiB
 node $fn_16 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=16 b=0
 node $lg_16_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $lg_16_col = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
@@ -631,14 +634,20 @@ node $cmp_16_pnull = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_16_ptr b=$c
 node $if_16_pnull = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_16_pnull b=0
 node $ret_16_pnull = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_16_n1 b=0
 node $end_16_pnull = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
-node $cmp_16_big = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_16_bytes b=$blen_16
-node $if_16_big = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_16_big b=0
+node $ci_16_maxbuf = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=67108864
+node $cmp_16_max = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_16_bytes b=$ci_16_maxbuf
+node $if_16_max = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_16_max b=0
 node $ret_16_big = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_16_n2 b=0
-node $end_16_big = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_16_max = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $cmp_16_grow = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_16_bytes b=$blen_16
+node $if_16_grow = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_16_grow b=0
+node $sub_16_delta = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_16_bytes b=$blen_16
+node $rg_16_buf = RegionGrow i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$sub_16_delta
+node $end_16_grow = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $fb_16_dst = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=ptr_mut c=$ci_16_0 d=$fc_16_bytes
 node $fc_16_copy = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$fb_16_dst c=$fc_16_ptr d=$fc_16_bytes
 node $end_16_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_16_bytes b=1
-# sqlitx::column_blob(slot, col) -> bytes copied into sqlitx.buf (0 for X''), -1 for SQL NULL/misuse, -2 if > len(sqlitx.buf)
+# sqlitx::column_blob(slot, col) -> bytes copied into sqlitx.buf (0 for X'', auto-grows up to 64 MiB), -1 for SQL NULL/misuse, -2 if > 64 MiB
 node $fn_17 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=17 b=0
 node $lg_17_slot = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $lg_17_col = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
@@ -679,10 +688,16 @@ node $cmp_17_pnull = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_17_ptr b=$c
 node $if_17_pnull = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_17_pnull b=0
 node $ret_17_pnull = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_17_n1 b=0
 node $end_17_pnull = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
-node $cmp_17_big = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_17_bytes b=$blen_17
-node $if_17_big = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_17_big b=0
+node $ci_17_maxbuf = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=67108864
+node $cmp_17_max = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_17_bytes b=$ci_17_maxbuf
+node $if_17_max = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_17_max b=0
 node $ret_17_big = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_17_n2 b=0
-node $end_17_big = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $end_17_max = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $cmp_17_grow = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$fc_17_bytes b=$blen_17
+node $if_17_grow = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$cmp_17_grow b=0
+node $sub_17_delta = Sub i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_17_bytes b=$blen_17
+node $rg_17_buf = RegionGrow i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$sub_17_delta
+node $end_17_grow = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $fb_17_dst = FfiBuf i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=ptr_mut c=$ci_17_0 d=$fc_17_bytes
 node $fc_17_copy = FfiCall i64x1 fg=0 pol=l1 proof=0 tok=pure a=21 b=$fb_17_dst c=$fc_17_ptr d=$fc_17_bytes
 node $end_17_final = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$fc_17_bytes b=1

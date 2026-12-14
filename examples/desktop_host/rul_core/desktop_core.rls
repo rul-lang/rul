@@ -74,14 +74,14 @@ proof 6 rule=region_decl target=2 lo=0 hi=4194304 witness=u8:plain
 proof 7 rule=region_decl target=3 lo=0 hi=4194304 witness=i64:plain
 proof 8 rule=region_decl target=4 lo=0 hi=256 witness=i64:plain
 proof 9 rule=region_decl target=5 lo=0 hi=4194304 witness=u8:plain
-proof 10 rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
-proof 11 rule=region_decl target=7 lo=0 hi=4194304 witness=u8:plain
-proof 12 rule=region_decl target=8 lo=0 hi=4194304 witness=u8:plain
+proof 10 rule=region_decl target=6 lo=0 hi=68157440 witness=u8:plain
+proof 11 rule=region_decl target=7 lo=0 hi=68157440 witness=u8:plain
+proof 12 rule=region_decl target=8 lo=0 hi=67108864 witness=u8:plain
 proof 13 rule=region_decl target=9 lo=0 hi=65536 witness=u8:plain
 proof 14 rule=region_decl target=10 lo=0 hi=64 witness=i64:plain
-proof 15 rule=region_decl target=11 lo=0 hi=4194304 witness=u8:plain
-proof 16 rule=region_decl target=12 lo=0 hi=4194304 witness=u8:plain
-proof 17 rule=region_decl target=13 lo=0 hi=4194304 witness=u8:plain
+proof 15 rule=region_decl target=11 lo=0 hi=67108880 witness=u8:plain
+proof 16 rule=region_decl target=12 lo=0 hi=67108880 witness=u8:plain
+proof 17 rule=region_decl target=13 lo=0 hi=67108864 witness=u8:plain
 proof 18 rule=region_decl target=14 lo=0 hi=16 witness=i64:plain
 proof 19 rule=region_decl target=15 lo=0 hi=MAX_BUF witness=u8:plain
 proof 20 rule=region_decl target=16 lo=0 hi=MAX_BUF witness=u8:plain
@@ -200,6 +200,7 @@ proof 132 rule=func_region_effect func=29 slot=13 pre=owned post=owned
 proof 133 rule=func_region_effect func=29 slot=14 pre=owned post=owned
 proof 134 rule=func_region_effect func=29 slot=16 pre=owned post=owned
 proof 135 rule=func_region_effect func=29 slot=15 pre=leased post=leased
+proof 136 rule=func_region_effect func=24 slot=14 pre=owned post=owned
 
 # func 27: rul_core_apply_json_cmd(buf_ro(15), buf_mut(16)) -> total_cents
 node $fn_27 = Func i64x1 a=27 b=0
