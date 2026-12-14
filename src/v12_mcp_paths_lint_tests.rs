@@ -9,7 +9,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::mcp::{escape_json_string, RulMcpServer, MAX_MCP_RLS_FILE_BYTES};
+use crate::mcp::{
+    escape_json_string, resolve_canonical_workspace_root_with_env, RulMcpServer,
+    MAX_MCP_RLS_FILE_BYTES,
+};
 use crate::optimizer::{estimate_bpe_tokens, lint_program};
 use crate::suite10::load_rl_file;
 use crate::transpiler::assemble_rls;
@@ -359,8 +362,8 @@ fn mcp_call_json(
 
 #[test]
 fn mcp_file_path_inputs_40_module_link_and_compact_errors() -> Result<(), String> {
-    let server = RulMcpServer::new();
     let dir = tmp_dir("ac1")?;
+    let server = RulMcpServer::with_workspace_root(&dir);
 
     // 1. Simple scalar `.rls` and columnar `.rls` files on disk.
     let scalar_rls = "\
@@ -891,8 +894,8 @@ output $f
 
 #[test]
 fn mcp_lint_and_optimize_all_five_advisors_and_rewrite() -> Result<(), String> {
-    let server = RulMcpServer::new();
     let dir = tmp_dir("ac2")?;
+    let server = RulMcpServer::with_workspace_root(&dir);
 
     // Verified executable combining ALL 5 lint categories:
     // - Func 0 (`helper::leaf_pressure`): leaf function with 11 live GPR locals (> 10 budget),
@@ -1736,5 +1739,543 @@ output $f0
         }
     }
 
+    Ok(())
+}
+
+// ============================================================================
+// Security Regression: Workspace Confinement, `.rls` Extension Enforcement & Secret Redaction
+// ============================================================================
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end security regression suite exercising extension checks, traversal, symlinks, output_rls_path, and snippet/issue secret redaction across all MCP tools"
+)]
+fn mcp_rls_path_workspace_confinement_and_extension_security() -> Result<(), String> {
+    // Verify `pub const fn new() -> Self` remains usable in const context without signature changes.
+    const DEFAULT_SERVER: RulMcpServer = RulMcpServer::new();
+    assert_eq!(DEFAULT_SERVER.workspace_root(), None);
+
+    let root = tmp_dir("sec_root")?;
+    let ws = root.join("workspace");
+    let outside = root.join("outside");
+    let sub = ws.join("sub");
+    let fake_dir_rls = ws.join("dir_named.rls");
+    fs::create_dir_all(&sub).map_err(|e| format!("create ws/sub: {e}"))?;
+    fs::create_dir_all(&outside).map_err(|e| format!("create outside: {e}"))?;
+    fs::create_dir_all(&fake_dir_rls).map_err(|e| format!("create dir_named.rls: {e}"))?;
+
+    let valid_rls = "\
+cap NONE
+node $a = ConstI64 i64x1 const_i64=10
+node $b = ConstI64 i64x1 const_i64=32
+node $s = Add i64x1 a=$a b=$b
+output $s
+";
+    let in_ws_rls = sub.join("ok.rls");
+    let in_ws_upper_rls = sub.join("UPPER.RLS");
+    let outside_rls = outside.join("secret_outside.rls");
+    fs::write(&in_ws_rls, valid_rls).map_err(|e| format!("write ok.rls: {e}"))?;
+    fs::write(&in_ws_upper_rls, valid_rls).map_err(|e| format!("write UPPER.RLS: {e}"))?;
+    fs::write(&outside_rls, valid_rls).map_err(|e| format!("write outside.rls: {e}"))?;
+
+    // Create sensitive non-.rls files BOTH inside workspace and outside workspace.
+    let ws_env = ws.join(".env");
+    let ws_pem = ws.join("cert.pem");
+    let ws_key = ws.join("server.key");
+    let ws_ssh = ws.join("id_ed25519");
+    let ws_noext = ws.join("credentials");
+    let outside_env = outside.join(".env");
+    let env_secret_body = "OPENAI_API_KEY=sk-proj-DO_NOT_LEAK_999\nDB_PASSWORD=top_secret_pw_42\n";
+    let pem_secret_body =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\n-----END OPENSSH PRIVATE KEY-----\n";
+    for (p, content) in [
+        (&ws_env, env_secret_body),
+        (&ws_pem, pem_secret_body),
+        (&ws_key, pem_secret_body),
+        (&ws_ssh, pem_secret_body),
+        (&ws_noext, env_secret_body),
+        (&outside_env, env_secret_body),
+    ] {
+        fs::write(p, content).map_err(|e| format!("write {}: {e}", p.display()))?;
+    }
+
+    let server = RulMcpServer::with_workspace_root(&ws);
+    assert_eq!(server.workspace_root(), Some(ws.as_path()));
+
+    // 0. Workspace root precedence: explicit `with_workspace_root` > non-empty env > empty env -> cwd.
+    let canon_ws = fs::canonicalize(&ws).map_err(|e| format!("canon ws: {e}"))?;
+    let canon_outside = fs::canonicalize(&outside).map_err(|e| format!("canon outside: {e}"))?;
+    let canon_cwd =
+        fs::canonicalize(std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?)
+            .map_err(|e| format!("canon cwd: {e}"))?;
+    assert_eq!(
+        resolve_canonical_workspace_root_with_env(Some(&ws), Some(outside.as_os_str()))?,
+        canon_ws
+    );
+    assert_eq!(
+        resolve_canonical_workspace_root_with_env(None, Some(outside.as_os_str()))?,
+        canon_outside
+    );
+    assert_eq!(
+        resolve_canonical_workspace_root_with_env(None, Some(std::ffi::OsStr::new("   ")))?,
+        canon_cwd
+    );
+    assert_eq!(
+        resolve_canonical_workspace_root_with_env(None, None)?,
+        canon_cwd
+    );
+
+    // 1. Legitimate in-workspace `.rls` (absolute, relative, and case-insensitive `.RLS`) succeed.
+    for valid_arg in [
+        in_ws_rls.display().to_string(),
+        "sub/ok.rls".to_owned(),
+        in_ws_upper_rls.display().to_string(),
+        "sub/UPPER.RLS".to_owned(),
+    ] {
+        let esc = escape_json_string(&valid_arg);
+        let (is_err, json) = mcp_call_json(
+            &server,
+            1,
+            "rul_assemble_and_verify",
+            &format!(r#"{{"rls_path":"{esc}","format":"json"}}"#),
+        )?;
+        assert!(
+            !is_err && json.field("status")?.as_str()? == "VERIFIED_OK",
+            "expected in-workspace '{valid_arg}' to succeed, got: {json:?}"
+        );
+    }
+
+    // 2. Reject non-`.rls` extensions (`.env`, `.pem`, `.key`, `id_ed25519`, extensionless) and
+    //    directories (including a directory named `dir_named.rls` and trailing slash) across ALL tools.
+    let forbidden_read_paths = [
+        ws_env.display().to_string(),
+        ws_pem.display().to_string(),
+        ws_key.display().to_string(),
+        ws_ssh.display().to_string(),
+        ws_noext.display().to_string(),
+        ws.display().to_string(),
+        fake_dir_rls.display().to_string(),
+        format!("{}/", fake_dir_rls.display()),
+        ".env".to_owned(),
+        "id_ed25519".to_owned(),
+    ];
+
+    for bad_path in &forbidden_read_paths {
+        let bad_esc = escape_json_string(bad_path);
+
+        // Single-program tools returning text/JSON
+        for (tool, args) in [
+            (
+                "rul_assemble_and_verify",
+                format!(r#"{{"rls_path":"{bad_esc}","format":"json"}}"#),
+            ),
+            (
+                "rul_diagnose_and_repair_hint",
+                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+            ),
+            (
+                "rul_link_modules",
+                format!(r#"{{"module_paths":["{bad_esc}"],"format":"json"}}"#),
+            ),
+            (
+                "rul_decompile_and_inspect",
+                format!(r#"{{"rls_path":"{bad_esc}","format":"json"}}"#),
+            ),
+            (
+                "rul_lint_and_optimize",
+                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+            ),
+            (
+                "rul_test_differential",
+                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+            ),
+            (
+                "rul_autotune_schedule",
+                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+            ),
+            (
+                "rul_compile_standalone",
+                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+            ),
+            ("rul_trace", format!(r#"{{"rls_path":"{bad_esc}"}}"#)),
+            (
+                "rul_report_issue",
+                format!(
+                    r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Probe","summary":"Probe","rls_path":"{bad_esc}"}}"#
+                ),
+            ),
+        ] {
+            let (is_err, txt) = mcp_call_text(&server, 2, tool, &args)?;
+            assert!(
+                is_err && txt.contains("RLS_LOAD_ERROR"),
+                "{tool} must reject '{bad_path}' with RLS_LOAD_ERROR, got is_err={is_err}: {txt}"
+            );
+            for secret in ["DO_NOT_LEAK_999", "top_secret_pw_42", "b3BlbnNzaC1rZXktdjE"] {
+                assert!(
+                    !txt.contains(secret),
+                    "{tool} leaked '{secret}' when rejecting '{bad_path}': {txt}"
+                );
+            }
+        }
+    }
+
+    // 3. Reject `../` traversal and absolute paths outside workspace root across tools.
+    let escape_read_paths = [
+        outside_rls.display().to_string(),
+        "../outside/secret_outside.rls".to_owned(),
+        "sub/../../outside/secret_outside.rls".to_owned(),
+    ];
+    for esc_path in &escape_read_paths {
+        let p_esc = escape_json_string(esc_path);
+        for (tool, args) in [
+            (
+                "rul_assemble_and_verify",
+                format!(r#"{{"rls_path":"{p_esc}","format":"json"}}"#),
+            ),
+            (
+                "rul_link_modules",
+                format!(r#"{{"module_paths":["{p_esc}"],"format":"json"}}"#),
+            ),
+            (
+                "rul_lint_and_optimize",
+                format!(r#"{{"rls_path":"{p_esc}"}}"#),
+            ),
+            (
+                "rul_report_issue",
+                format!(
+                    r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Escape","summary":"Escape","rls_path":"{p_esc}"}}"#
+                ),
+            ),
+        ] {
+            let (is_err, txt) = mcp_call_text(&server, 3, tool, &args)?;
+            assert!(
+                is_err && txt.contains("RLS_LOAD_ERROR"),
+                "{tool} must block workspace escape '{esc_path}', got is_err={is_err}: {txt}"
+            );
+        }
+
+        // Default `RulMcpServer::new()` (confined to cwd) must also reject temp outside `.rls`.
+        let (def_err, def_txt) = mcp_call_text(
+            &DEFAULT_SERVER,
+            30,
+            "rul_assemble_and_verify",
+            &format!(r#"{{"rls_path":"{p_esc}","format":"json"}}"#),
+        )?;
+        assert!(
+            def_err && def_txt.contains("RLS_LOAD_ERROR"),
+            "default RulMcpServer::new() must reject '{esc_path}': {def_txt}"
+        );
+    }
+
+    // 4. `output_rls_path` confinement & extension enforcement in `rul_lint_and_optimize`.
+    let in_ws_rls_esc = escape_json_string(&in_ws_rls.display().to_string());
+
+    // 4a. Valid nested in-workspace `output_rls_path` succeeds.
+    let nested_out_rls = ws.join("nested_out").join("rewritten.rls");
+    let (ok_w_err, ok_w_json) = mcp_call_json(
+        &server,
+        40,
+        "rul_lint_and_optimize",
+        &format!(
+            r#"{{"rls_path":"{in_ws_rls_esc}","output_rls_path":"{}"}}"#,
+            escape_json_string(&nested_out_rls.display().to_string())
+        ),
+    )?;
+    assert!(!ok_w_err && ok_w_json.field("status")?.as_str()? == "LINT_OK");
+    assert!(nested_out_rls.exists());
+
+    // 4b. Forbidden extensions, directories, traversal, and outside paths fail with `RLS_WRITE_ERROR`.
+    let outside_write = outside.join("pwned.rls");
+    let outside_nested_write = outside.join("new_dir").join("pwned.rls");
+    let bad_write_paths = [
+        ws.join(".env").display().to_string(),
+        ws.join("out.pem").display().to_string(),
+        ws.join("out.key").display().to_string(),
+        ws.join("id_ed25519").display().to_string(),
+        ws.join("no_extension").display().to_string(),
+        fake_dir_rls.display().to_string(),
+        format!("{}/", fake_dir_rls.display()),
+        "../outside/pwned.rls".to_owned(),
+        "nonexistent/../../outside/pwned.rls".to_owned(),
+        outside_write.display().to_string(),
+        outside_nested_write.display().to_string(),
+    ];
+    for bad_out in &bad_write_paths {
+        let out_esc = escape_json_string(bad_out);
+        let (w_err, w_json) = mcp_call_json(
+            &server,
+            41,
+            "rul_lint_and_optimize",
+            &format!(r#"{{"rls_path":"{in_ws_rls_esc}","output_rls_path":"{out_esc}"}}"#),
+        )?;
+        assert!(
+            w_err && w_json.field("error")?.as_str()?.contains("RLS_WRITE_ERROR"),
+            "output_rls_path '{bad_out}' must fail with RLS_WRITE_ERROR, got: {w_json:?}"
+        );
+    }
+    assert!(!outside_write.exists(), "must not create outside pwned.rls");
+    assert!(
+        !outside.join("new_dir").exists(),
+        "must not create directories outside workspace"
+    );
+
+    // 5. Unix symlink escapes (read + write + intra-workspace symlink to non-`.rls` + dangling symlink).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let link_escape_rls = ws.join("escape_file.rls");
+        let link_escape_env = ws.join("escape_env.rls");
+        let link_local_env = ws.join("local_env.rls");
+        let link_escape_dir = ws.join("escape_dir");
+        let link_dangling_escape = ws.join("dangling_escape.rls");
+        let never_create_outside = outside.join("never_create.rls");
+
+        symlink(&outside_rls, &link_escape_rls).map_err(|e| format!("symlink escape_file: {e}"))?;
+        symlink(&outside_env, &link_escape_env).map_err(|e| format!("symlink escape_env: {e}"))?;
+        symlink(&ws_env, &link_local_env).map_err(|e| format!("symlink local_env: {e}"))?;
+        symlink(&outside, &link_escape_dir).map_err(|e| format!("symlink escape_dir: {e}"))?;
+        symlink(&never_create_outside, &link_dangling_escape)
+            .map_err(|e| format!("symlink dangling_escape: {e}"))?;
+
+        for sym_read in [
+            link_escape_rls.display().to_string(),
+            link_escape_env.display().to_string(),
+            link_local_env.display().to_string(),
+            link_escape_dir
+                .join("secret_outside.rls")
+                .display()
+                .to_string(),
+        ] {
+            let sym_esc = escape_json_string(&sym_read);
+            for (tool, args) in [
+                (
+                    "rul_assemble_and_verify",
+                    format!(r#"{{"rls_path":"{sym_esc}","format":"json"}}"#),
+                ),
+                (
+                    "rul_link_modules",
+                    format!(r#"{{"module_paths":["{sym_esc}"],"format":"json"}}"#),
+                ),
+                (
+                    "rul_report_issue",
+                    format!(
+                        r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Sym","summary":"Sym","rls_path":"{sym_esc}"}}"#
+                    ),
+                ),
+            ] {
+                let (s_err, s_txt) = mcp_call_text(&server, 50, tool, &args)?;
+                assert!(
+                    s_err && s_txt.contains("RLS_LOAD_ERROR"),
+                    "{tool} must reject symlink '{sym_read}' with RLS_LOAD_ERROR, got: {s_txt}"
+                );
+            }
+        }
+
+        for sym_write in [
+            link_escape_rls.display().to_string(),
+            link_local_env.display().to_string(),
+            link_dangling_escape.display().to_string(),
+            link_escape_dir
+                .join("new_sub")
+                .join("out.rls")
+                .display()
+                .to_string(),
+        ] {
+            let sw_esc = escape_json_string(&sym_write);
+            let (sw_err, sw_json) = mcp_call_json(
+                &server,
+                51,
+                "rul_lint_and_optimize",
+                &format!(r#"{{"rls_path":"{in_ws_rls_esc}","output_rls_path":"{sw_esc}"}}"#),
+            )?;
+            assert!(
+                sw_err && sw_json.field("error")?.as_str()?.contains("RLS_WRITE_ERROR"),
+                "output_rls_path symlink '{sym_write}' must fail with RLS_WRITE_ERROR, got: {sw_json:?}"
+            );
+        }
+        assert!(
+            !never_create_outside.exists(),
+            "dangling symlink output_rls_path must not create outside target"
+        );
+        assert!(
+            !outside.join("new_sub").exists(),
+            "symlinked parent dir output_rls_path must not create outside subdirectory"
+        );
+    }
+
+    // 6. AC-2: Secret sanitization in `extract_line_snippet`, parse diagnostics, and `rul_report_issue`
+    //    including raw unparsed non-comment `KEY=VALUE`, tokens, URL credentials, home paths, and PEM keys,
+    //    while preserving legitimate `$token = ...` / `$password = ...` Rul SSA bindings.
+    let secret_rls = concat!(
+        "cap NONE\n",
+        "node $token = ConstI64 i64x1 const_i64=40\n",
+        "node $password = ConstI64 i64x1 const_i64=2\n",
+        "DATABASE_PASSWORD=raw_db_secret_val_888\n",
+        "OPENAI_API_KEY=\"quoted_raw_api_secret_777\"\n",
+        "AWS_SECRET_ACCESS_KEY=raw_aws_secret_666\n",
+        "Authorization: Bearer jwt_raw_bearer_555\n",
+        "https://alice:url_pass_444@db.internal.example/prod\n",
+        "ghp_RawGitHubToken333333 sk-RawOpenAiKey222222 AKIAIOSFODNN7EXAMPLE\n",
+        "# path /home/alice/secrets/prod.rls and /Users/bob/.ssh/id_ed25519\n",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+        "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\n",
+        "-----END OPENSSH PRIVATE KEY-----\n",
+    );
+    let secret_rls_path = ws.join("leaky_repro.rls");
+    fs::write(&secret_rls_path, secret_rls).map_err(|e| format!("write leaky_repro.rls: {e}"))?;
+    let secret_rls_esc = escape_json_string(&secret_rls_path.display().to_string());
+
+    let forbidden_secrets = [
+        "raw_db_secret_val_888",
+        "quoted_raw_api_secret_777",
+        "raw_aws_secret_666",
+        "jwt_raw_bearer_555",
+        "url_pass_444",
+        "ghp_RawGitHubToken333333",
+        "sk-RawOpenAiKey222222",
+        "AKIAIOSFODNN7EXAMPLE",
+        "/home/alice/",
+        "/Users/bob/",
+        "b3BlbnNzaC1rZXktdjE",
+    ];
+
+    // 6a. `rul_assemble_and_verify` (JSON + text) & `rul_diagnose_and_repair_hint` & `rul_link_modules`
+    let (asm_j_err, asm_j_txt) = mcp_call_text(
+        &server,
+        60,
+        "rul_assemble_and_verify",
+        &format!(r#"{{"rls_path":"{secret_rls_esc}","format":"json"}}"#),
+    )?;
+    assert!(asm_j_err);
+    let asm_j = parse_json(&asm_j_txt)?;
+    let asm_snip = asm_j.field("line_snippet")?.as_str()?;
+    assert!(
+        asm_snip.contains("node $token = ConstI64")
+            && asm_snip.contains("node $password = ConstI64")
+            && asm_snip.contains("DATABASE_PASSWORD=[REDACTED_SECRET]")
+            && asm_snip.contains("OPENAI_API_KEY=\"[REDACTED_SECRET]\""),
+        "snippet must preserve Rul $token/$password bindings while redacting raw KV secrets:\n{asm_snip}"
+    );
+    for leaked in forbidden_secrets {
+        assert!(
+            !asm_j_txt.contains(leaked),
+            "rul_assemble_and_verify(json) leaked '{leaked}':\n{asm_j_txt}"
+        );
+    }
+
+    let (asm_t_err, asm_t_txt) = mcp_call_text(
+        &server,
+        61,
+        "rul_assemble_and_verify",
+        &format!(r#"{{"rls_path":"{secret_rls_esc}","format":"text"}}"#),
+    )?;
+    assert!(asm_t_err);
+    for leaked in forbidden_secrets {
+        assert!(
+            !asm_t_txt.contains(leaked),
+            "rul_assemble_and_verify(text) leaked '{leaked}':\n{asm_t_txt}"
+        );
+    }
+
+    let (_diag_err, diag_txt) = mcp_call_text(
+        &server,
+        62,
+        "rul_diagnose_and_repair_hint",
+        &format!(r#"{{"rls_path":"{secret_rls_esc}"}}"#),
+    )?;
+    for leaked in forbidden_secrets {
+        assert!(
+            !diag_txt.contains(leaked),
+            "rul_diagnose_and_repair_hint leaked '{leaked}':\n{diag_txt}"
+        );
+    }
+
+    let (lnk_err, lnk_txt) = mcp_call_text(
+        &server,
+        63,
+        "rul_link_modules",
+        &format!(r#"{{"module_paths":["{secret_rls_esc}"],"format":"json"}}"#),
+    )?;
+    assert!(lnk_err);
+    for leaked in forbidden_secrets {
+        assert!(
+            !lnk_txt.contains(leaked),
+            "rul_link_modules leaked '{leaked}':\n{lnk_txt}"
+        );
+    }
+
+    // 6b. Verify PEM body redaction even when error line falls inside a PEM block.
+    let pem_err_rls = concat!(
+        "cap NONE\n",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+        "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\n",
+        "-----END OPENSSH PRIVATE KEY-----\n",
+    );
+    let pem_rls_path = ws.join("pem_in_rls.rls");
+    fs::write(&pem_rls_path, pem_err_rls).map_err(|e| format!("write pem_in_rls.rls: {e}"))?;
+    let (pem_err, pem_txt) = mcp_call_text(
+        &server,
+        64,
+        "rul_assemble_and_verify",
+        &format!(
+            r#"{{"rls_path":"{}","format":"json"}}"#,
+            escape_json_string(&pem_rls_path.display().to_string())
+        ),
+    )?;
+    assert!(pem_err);
+    assert!(
+        !pem_txt.contains("b3BlbnNzaC1rZXktdjE") && pem_txt.contains("[REDACTED_PRIVATE_KEY]"),
+        "PEM block in .rls snippet must be redacted:\n{pem_txt}"
+    );
+
+    // 6c. `rul_report_issue` ingesting `rls_path` (current_project preview + rul_upstream rejected triage).
+    let (rep_err, rep_txt) = mcp_call_text(
+        &server,
+        65,
+        "rul_report_issue",
+        &format!(
+            r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Secret repro","summary":"Check redaction","rls_path":"{secret_rls_esc}"}}"#
+        ),
+    )?;
+    assert!(!rep_err, "rul_report_issue preview failed: {rep_txt}");
+    let rep_json = parse_json(&rep_txt)?;
+    let body = rep_json.field("markdown_body")?.as_str()?;
+    assert!(
+        body.contains("node $token = ConstI64")
+            && body.contains("node $password = ConstI64")
+            && body.contains("DATABASE_PASSWORD=[REDACTED_SECRET]")
+            && body.contains("OPENAI_API_KEY=\"[REDACTED_SECRET]\"")
+            && body.contains("AWS_SECRET_ACCESS_KEY=[REDACTED_SECRET]")
+            && body.contains("https://[REDACTED_CREDENTIALS]@db.internal.example/prod")
+            && body.contains("<HOME>/secrets/prod.rls")
+            && body.contains("[REDACTED_PRIVATE_KEY]"),
+        "rul_report_issue markdown_body missing expected redactions or preserved bindings:\n{body}"
+    );
+    for leaked in forbidden_secrets {
+        assert!(
+            !rep_txt.contains(leaked),
+            "rul_report_issue(current_project) leaked '{leaked}':\n{rep_txt}"
+        );
+    }
+
+    let (up_err, up_txt) = mcp_call_text(
+        &server,
+        66,
+        "rul_report_issue",
+        &format!(
+            r#"{{"action":"preview","target":"rul_upstream","category":"differential_mismatch","title":"Upstream unverified","summary":"Check upstream redaction","rls_path":"{secret_rls_esc}"}}"#
+        ),
+    )?;
+    assert!(up_err, "unverified upstream reproducer must be rejected");
+    for leaked in forbidden_secrets {
+        assert!(
+            !up_txt.contains(leaked),
+            "rul_report_issue(rul_upstream rejected diagnostic) leaked '{leaked}':\n{up_txt}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
     Ok(())
 }

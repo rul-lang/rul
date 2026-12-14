@@ -6,10 +6,11 @@
 //! `rul_decompile_and_inspect`), custom `stdin`/`args` differential execution, and uniform
 //! `RUL-E001..RUL-E093` structured repair diagnostics.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read as _};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -35,8 +36,8 @@ use crate::engine::{
     Tier0IoEnv,
 };
 use crate::issue_report::{
-    execute_issue_report, IssueAction, IssueCategory, IssueReportEnv, IssueReportError,
-    IssueReportRequest, IssueTarget, MAX_ISSUE_RLS_SOURCE_BYTES,
+    execute_issue_report, redact_rls_reproducer, redact_sensitive_text, IssueAction, IssueCategory,
+    IssueReportEnv, IssueReportError, IssueReportRequest, IssueTarget, MAX_ISSUE_RLS_SOURCE_BYTES,
 };
 use crate::linker::{link_modules, link_shared_modules, LinkError, LinkOptions, LinkReport};
 use crate::mcp_catalog::{
@@ -87,28 +88,54 @@ pub const MAX_MCP_ARGS_TOTAL_BYTES: usize = 65_536;
 /// Default node-count threshold below which `rul_link_modules` includes `linked_rls` inline.
 const DEFAULT_INLINE_LINKED_RLS_MAX_NODES: usize = 4096;
 
-/// Stateless MCP server configuration and request handler.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RulMcpServer;
+/// Environment variable overriding the default workspace confinement root for `RulMcpServer::new()`.
+pub const RUL_MCP_WORKSPACE_ROOT_ENV: &str = "RUL_MCP_WORKSPACE_ROOT";
+
+/// In-memory MCP server configuration and request handler.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RulMcpServer {
+    workspace_root: Option<PathBuf>,
+}
 
 impl RulMcpServer {
-    /// Creates a new in-memory `RulMcpServer`.
+    /// Creates a new in-memory `RulMcpServer` confining `.rls` file operations to
+    /// `RUL_MCP_WORKSPACE_ROOT` (when set and non-empty) or `std::env::current_dir()`.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            workspace_root: None,
+        }
+    }
+
+    /// Creates a new in-memory `RulMcpServer` confining `.rls` file operations to `root`.
+    #[must_use]
+    pub fn with_workspace_root(root: impl AsRef<Path>) -> Self {
+        Self {
+            workspace_root: Some(root.as_ref().to_path_buf()),
+        }
+    }
+
+    /// Returns the explicitly configured workspace root, if any.
+    #[must_use]
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
     }
 
     /// Processes a single JSON-RPC 2.0 line and returns a JSON-RPC 2.0 response line
     /// (or an empty string for JSON-RPC notifications).
     #[must_use]
     pub fn handle_line(&self, line: &str) -> String {
-        handle_mcp_request(line)
+        handle_mcp_request_with_root(line, self.workspace_root.as_deref())
     }
 }
 
 /// Processes a single JSON-RPC 2.0 request string and returns the JSON-RPC 2.0 response.
 #[must_use]
 pub fn handle_mcp_request(json_line: &str) -> String {
+    handle_mcp_request_with_root(json_line, None)
+}
+
+fn handle_mcp_request_with_root(json_line: &str, workspace_root: Option<&Path>) -> String {
     let trimmed = json_line.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -149,7 +176,7 @@ pub fn handle_mcp_request(json_line: &str) -> String {
             let Some(tool_name) = extract_tool_call_name(trimmed) else {
                 return json_rpc_error(&req_id, -32602, "Missing tool 'name' in tools/call");
             };
-            match dispatch_tool_call(&tool_name, trimmed) {
+            match dispatch_tool_call(&tool_name, trimmed, workspace_root) {
                 Ok(text_payload) => build_tool_call_response(&req_id, &text_payload, false),
                 Err(err_payload) => build_tool_call_response(&req_id, &err_payload, true),
             }
@@ -283,7 +310,11 @@ impl McpInspectMode {
     }
 }
 
-fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String> {
+fn dispatch_tool_call(
+    tool_name: &str,
+    raw_json: &str,
+    workspace_root: Option<&Path>,
+) -> Result<String, String> {
     let args_slice = extract_arguments_slice(raw_json).unwrap_or("{}");
     match tool_name {
         "rul_isa_reference" => {
@@ -308,7 +339,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             let include_rl_hex =
                 extract_json_bool_field(args_slice, "include_rl_hex")?.unwrap_or(false);
             let perf_hints = extract_json_bool_field(args_slice, "perf_hints")?.unwrap_or(false);
-            let rls = match resolve_rls_text_input(args_slice) {
+            let rls = match resolve_rls_text_input(args_slice, workspace_root) {
                 Ok(src) => src,
                 Err(msg) => {
                     return match format {
@@ -331,7 +362,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
         "rul_diagnose_and_repair_hint" => {
             let mode_raw = extract_json_string_field(args_slice, "mode");
             let mode = McpVerifyMode::parse(mode_raw.as_deref())?;
-            let rls = match resolve_rls_text_input(args_slice) {
+            let rls = match resolve_rls_text_input(args_slice, workspace_root) {
                 Ok(src) => src,
                 Err(msg) => {
                     return Err(format_mcp_verify_err_json(mode, &msg, None, None));
@@ -390,6 +421,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
                 include_linked_rls,
                 output_rl_path.as_deref(),
                 shared,
+                workspace_root,
             )
         }
         "rul_decompile_and_inspect" => {
@@ -407,7 +439,14 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
                     compact_flag,
                 ),
             };
-            tool_decompile_and_inspect(args_slice, mode, verify_mode, format, compact)
+            tool_decompile_and_inspect(
+                args_slice,
+                mode,
+                verify_mode,
+                format,
+                compact,
+                workspace_root,
+            )
         }
         "rul_lint_and_optimize" => {
             let mode_raw = extract_json_string_field(args_slice, "mode");
@@ -424,10 +463,11 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
                 output_rls_path.as_deref(),
                 emit_compact_rls,
                 optimize_flag,
+                workspace_root,
             )
         }
         "rul_test_differential" => {
-            let loaded = load_mcp_program_input(args_slice)?;
+            let loaded = load_mcp_program_input(args_slice, workspace_root)?;
             let sample_size = extract_json_u64_field(args_slice, "sample_size")
                 .and_then(|v| u32::try_from(v).ok());
             let stdin_utf8 = extract_json_string_field(args_slice, "stdin_utf8");
@@ -444,13 +484,13 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             )
         }
         "rul_autotune_schedule" => {
-            let loaded = load_mcp_program_input(args_slice)?;
+            let loaded = load_mcp_program_input(args_slice, workspace_root)?;
             let sample_size = extract_json_u64_field(args_slice, "sample_size")
                 .and_then(|v| u32::try_from(v).ok());
             tool_autotune_schedule(loaded.program, loaded.original_rls.as_deref(), sample_size)
         }
         "rul_compile_standalone" => {
-            let loaded = load_mcp_program_input(args_slice)?;
+            let loaded = load_mcp_program_input(args_slice, workspace_root)?;
             let shared = extract_json_bool_field(args_slice, "shared")?.unwrap_or(false);
             let header_path = extract_json_string_field(args_slice, "header_path");
             let target = match extract_json_string_field(args_slice, "target") {
@@ -486,44 +526,384 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             )
         }
         "rul_trace" => {
-            let loaded = load_mcp_program_input(args_slice)?;
+            let loaded = load_mcp_program_input(args_slice, workspace_root)?;
             let sample_size = extract_json_u64_field(args_slice, "sample_size")
                 .and_then(|v| u32::try_from(v).ok());
             tool_trace(loaded.program, loaded.original_rls.as_deref(), sample_size)
         }
         "rul_cas_intrinsics" => Ok(tool_cas_intrinsics()),
-        "rul_report_issue" => tool_report_issue(args_slice),
+        "rul_report_issue" => tool_report_issue(args_slice, workspace_root),
         _ => Err(format!("Unknown Rul MCP tool: {tool_name}")),
     }
 }
 
-/// Reads a UTF-8 `.rls` file with a strict byte ceiling (`max_bytes`) using `Read::take(max + 1)`
-/// so oversized or non-UTF-8 files fail closed cleanly without unbounded memory allocation.
-fn read_rls_file_bounded(path: &str, max_bytes: usize) -> Result<String, String> {
-    if path.trim().is_empty() {
-        return Err("RLS_LOAD_ERROR: file path must not be empty".to_owned());
+fn has_rls_extension(path: &Path) -> bool {
+    path.file_name().is_some()
+        && path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rls"))
+}
+
+fn validate_raw_rls_path_syntax(raw_path: &str, err_prefix: &str) -> Result<(), String> {
+    if raw_path.trim().is_empty() {
+        return Err(format!("{err_prefix}: file path must not be empty"));
     }
-    let file =
-        File::open(path).map_err(|e| format!("RLS_LOAD_ERROR ({path}): failed to open: {e}"))?;
+    if raw_path.contains('\0') {
+        return Err(format!(
+            "{err_prefix}: file path must not contain NUL bytes"
+        ));
+    }
+    let display_path = redact_sensitive_text(raw_path);
+    if raw_path.ends_with('/') || raw_path.ends_with('\\') {
+        return Err(format!(
+            "{err_prefix} ({display_path}): directory paths are not allowed; expected a .rls file"
+        ));
+    }
+    let path = Path::new(raw_path);
+    if !has_rls_extension(path) {
+        return Err(format!(
+            "{err_prefix} ({display_path}): only files with a .rls extension are allowed"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_raw_workspace_root(
+    configured: Option<&Path>,
+    env_override: Option<&OsStr>,
+    err_prefix: &str,
+) -> Result<PathBuf, String> {
+    if let Some(root) = configured {
+        if root.as_os_str().is_empty() {
+            return Err(format!(
+                "{err_prefix}: configured workspace root must not be empty"
+            ));
+        }
+        return Ok(root.to_path_buf());
+    }
+    if let Some(env_val) = env_override {
+        let non_empty = match env_val.to_str() {
+            Some(s) => !s.trim().is_empty(),
+            None => !env_val.is_empty(),
+        };
+        if non_empty {
+            return Ok(PathBuf::from(env_val));
+        }
+    }
+    std::env::current_dir()
+        .map_err(|e| format!("{err_prefix}: failed to determine current working directory: {e}"))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_canonical_workspace_root_with_env(
+    configured: Option<&Path>,
+    env_override: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    let raw_root = resolve_raw_workspace_root(configured, env_override, "RLS_LOAD_ERROR")?;
+    let canon_root = std::fs::canonicalize(&raw_root).map_err(|e| {
+        format!(
+            "RLS_LOAD_ERROR: failed to canonicalize workspace root '{}': {e}",
+            redact_sensitive_text(&raw_root.display().to_string())
+        )
+    })?;
+    if !canon_root.is_dir() {
+        return Err(format!(
+            "RLS_LOAD_ERROR: workspace root '{}' is not a directory",
+            redact_sensitive_text(&canon_root.display().to_string())
+        ));
+    }
+    Ok(canon_root)
+}
+
+fn resolve_canonical_workspace_root(
+    configured: Option<&Path>,
+    err_prefix: &str,
+) -> Result<PathBuf, String> {
+    let env_val = std::env::var_os(RUL_MCP_WORKSPACE_ROOT_ENV);
+    let raw_root = resolve_raw_workspace_root(configured, env_val.as_deref(), err_prefix)?;
+    let canon_root = std::fs::canonicalize(&raw_root).map_err(|e| {
+        format!(
+            "{err_prefix}: failed to canonicalize workspace root '{}': {e}",
+            redact_sensitive_text(&raw_root.display().to_string())
+        )
+    })?;
+    if !canon_root.is_dir() {
+        return Err(format!(
+            "{err_prefix}: workspace root '{}' is not a directory",
+            redact_sensitive_text(&canon_root.display().to_string())
+        ));
+    }
+    Ok(canon_root)
+}
+
+fn resolve_confined_rls_read_path(
+    raw_path: &str,
+    workspace_root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    const PREFIX: &str = "RLS_LOAD_ERROR";
+    validate_raw_rls_path_syntax(raw_path, PREFIX)?;
+    let display_path = redact_sensitive_text(raw_path);
+    let canon_root = resolve_canonical_workspace_root(workspace_root, PREFIX)?;
+
+    let requested = Path::new(raw_path);
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        canon_root.join(requested)
+    };
+
+    let canon_target = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("{PREFIX} ({display_path}): failed to resolve path: {e}"))?;
+
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "{PREFIX} ({display_path}): path escapes workspace root"
+        ));
+    }
+    if canon_target.is_dir() {
+        return Err(format!(
+            "{PREFIX} ({display_path}): path is a directory, expected a .rls file"
+        ));
+    }
+    if !has_rls_extension(&canon_target) {
+        return Err(format!(
+            "{PREFIX} ({display_path}): resolved path must have a .rls extension"
+        ));
+    }
+    Ok(canon_target)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "fail-closed canonical parent-dir and symlink confinement for output_rls_path"
+)]
+fn resolve_confined_rls_write_path(
+    raw_path: &str,
+    workspace_root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    const PREFIX: &str = "RLS_WRITE_ERROR";
+    validate_raw_rls_path_syntax(raw_path, PREFIX)?;
+    let display_path = redact_sensitive_text(raw_path);
+    let canon_root = resolve_canonical_workspace_root(workspace_root, PREFIX)?;
+
+    let requested = Path::new(raw_path);
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        canon_root.join(requested)
+    };
+
+    let Some(file_name) = candidate.file_name().map(OsStr::to_os_string) else {
+        return Err(format!("{PREFIX} ({display_path}): invalid .rls file name"));
+    };
+    let parent = candidate.parent().unwrap_or(canon_root.as_path());
+    let effective_parent = if parent.as_os_str().is_empty() {
+        canon_root.as_path()
+    } else {
+        parent
+    };
+
+    let resolved_parent = match std::fs::canonicalize(effective_parent) {
+        Ok(canon_parent) => {
+            if !canon_parent.is_dir() {
+                return Err(format!(
+                    "{PREFIX} ({display_path}): parent path is not a directory"
+                ));
+            }
+            if !canon_parent.starts_with(&canon_root) {
+                return Err(format!(
+                    "{PREFIX} ({display_path}): path escapes workspace root"
+                ));
+            }
+            canon_parent
+        }
+        Err(_) => {
+            let mut tail_segments: Vec<OsString> = Vec::new();
+            let mut cur = effective_parent;
+            let canon_ancestor = loop {
+                match std::fs::symlink_metadata(cur) {
+                    Ok(meta) => {
+                        let canon = std::fs::canonicalize(cur).map_err(|e| {
+                            format!(
+                                "{PREFIX} ({display_path}): failed to resolve ancestor directory (possible dangling symlink): {e}"
+                            )
+                        })?;
+                        if (!meta.file_type().is_symlink() && !meta.is_dir()) || !canon.is_dir() {
+                            return Err(format!(
+                                "{PREFIX} ({display_path}): parent component is not a directory"
+                            ));
+                        }
+                        if !canon.starts_with(&canon_root) {
+                            return Err(format!(
+                                "{PREFIX} ({display_path}): path escapes workspace root"
+                            ));
+                        }
+                        break canon;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        let Some(last_comp) = cur.components().next_back() else {
+                            return Err(format!(
+                                "{PREFIX} ({display_path}): parent directory cannot be resolved within workspace root"
+                            ));
+                        };
+                        match last_comp {
+                            Component::Normal(seg) => {
+                                tail_segments.push(seg.to_os_string());
+                            }
+                            Component::CurDir => {}
+                            _ => {
+                                return Err(format!(
+                                    "{PREFIX} ({display_path}): path escapes workspace root or contains invalid traversal"
+                                ));
+                            }
+                        }
+                        let Some(next_parent) = cur.parent() else {
+                            return Err(format!(
+                                "{PREFIX} ({display_path}): parent directory cannot be resolved within workspace root"
+                            ));
+                        };
+                        cur = next_parent;
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "{PREFIX} ({display_path}): failed to inspect parent directory: {err}"
+                        ));
+                    }
+                }
+            };
+            let mut rebuilt = canon_ancestor;
+            for seg in tail_segments.into_iter().rev() {
+                rebuilt.push(seg);
+            }
+            if !rebuilt.starts_with(&canon_root) {
+                return Err(format!(
+                    "{PREFIX} ({display_path}): path escapes workspace root"
+                ));
+            }
+            rebuilt
+        }
+    };
+
+    let target_path = resolved_parent.join(&file_name);
+
+    match std::fs::symlink_metadata(&target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let canon_dest = std::fs::canonicalize(&target_path).map_err(|_e| {
+                    format!("{PREFIX} ({display_path}): refuses to write through dangling symlink")
+                })?;
+                if !canon_dest.starts_with(&canon_root) {
+                    return Err(format!(
+                        "{PREFIX} ({display_path}): symlink target escapes workspace root"
+                    ));
+                }
+                if canon_dest.is_dir() {
+                    return Err(format!(
+                        "{PREFIX} ({display_path}): path is a directory, expected a .rls file"
+                    ));
+                }
+                if !has_rls_extension(&canon_dest) {
+                    return Err(format!(
+                        "{PREFIX} ({display_path}): symlink target must have a .rls extension"
+                    ));
+                }
+                Ok(canon_dest)
+            } else if meta.is_dir() {
+                Err(format!(
+                    "{PREFIX} ({display_path}): path is a directory, expected a .rls file"
+                ))
+            } else if !meta.is_file() {
+                Err(format!(
+                    "{PREFIX} ({display_path}): target must be a regular .rls file"
+                ))
+            } else {
+                Ok(target_path)
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(target_path),
+        Err(err) => Err(format!(
+            "{PREFIX} ({display_path}): failed to inspect target path: {err}"
+        )),
+    }
+}
+
+/// Reads a UTF-8 `.rls` file confined to the active workspace root with a strict byte ceiling
+/// (`max_bytes`) using `Read::take(max + 1)` so oversized, escaping, non-`.rls`, or non-UTF-8
+/// files fail closed cleanly without unbounded memory allocation.
+fn read_rls_file_bounded(
+    path: &str,
+    max_bytes: usize,
+    workspace_root: Option<&Path>,
+) -> Result<String, String> {
+    let canon_path = resolve_confined_rls_read_path(path, workspace_root)?;
+    let display_path = redact_sensitive_text(path);
+    let file = File::open(&canon_path)
+        .map_err(|e| format!("RLS_LOAD_ERROR ({display_path}): failed to open: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("RLS_LOAD_ERROR ({display_path}): failed to inspect metadata: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!(
+            "RLS_LOAD_ERROR ({display_path}): path is a directory, expected a .rls file"
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "RLS_LOAD_ERROR ({display_path}): path must be a regular .rls file"
+        ));
+    }
     let mut buf = Vec::new();
     let cap_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     file.take(cap_u64.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|e| format!("RLS_LOAD_ERROR ({path}): failed to read: {e}"))?;
+        .map_err(|e| format!("RLS_LOAD_ERROR ({display_path}): failed to read: {e}"))?;
     if buf.len() > max_bytes {
         return Err(format!(
-            "RLS_LOAD_ERROR ({path}): file exceeds {max_bytes}-byte limit"
+            "RLS_LOAD_ERROR ({display_path}): file exceeds {max_bytes}-byte limit"
         ));
     }
     String::from_utf8(buf)
-        .map_err(|e| format!("RLS_LOAD_ERROR ({path}): invalid UTF-8 content: {e}"))
+        .map_err(|e| format!("RLS_LOAD_ERROR ({display_path}): invalid UTF-8 content: {e}"))
 }
 
-/// Extracts a compact `[line - 2 ..= line + 2]` source snippet around a 1-based `error_line`.
-/// Individual lines are clipped to 160 chars so error payloads stay well under 500 tokens even on
-/// 10,000-line `.rls` files.
+fn sanitize_rls_diagnostic(mut sdiag: StructuredDiagnostic) -> StructuredDiagnostic {
+    sdiag.message = redact_rls_reproducer(&sdiag.message);
+    sdiag.repair_hint = redact_rls_reproducer(&sdiag.repair_hint);
+    sdiag.expected = sdiag.expected.map(|v| redact_rls_reproducer(&v));
+    sdiag.actual = sdiag.actual.map(|v| redact_rls_reproducer(&v));
+    sdiag
+}
+
+fn is_pem_private_key_begin_line(line: &str) -> bool {
+    if let Some(begin_idx) = line.find("-----BEGIN ") {
+        let rest = line.get(begin_idx + "-----BEGIN ".len()..).unwrap_or("");
+        if let Some(end_idx) = rest.find("-----") {
+            let label = rest.get(..end_idx).unwrap_or("");
+            return label.to_ascii_uppercase().contains("PRIVATE KEY");
+        }
+    }
+    false
+}
+
+fn is_pem_private_key_end_line(line: &str) -> bool {
+    if let Some(end_marker_idx) = line.find("-----END ") {
+        let rest = line.get(end_marker_idx + "-----END ".len()..).unwrap_or("");
+        if let Some(end_idx) = rest.find("-----") {
+            let label = rest.get(..end_idx).unwrap_or("");
+            return label.to_ascii_uppercase().contains("PRIVATE KEY");
+        }
+    }
+    false
+}
+
+/// Extracts a compact, secret-redacted `[line - 2 ..= line + 2]` source snippet around a 1-based
+/// `error_line`. Individual lines are sanitized against credential/token/home-path/PEM leakage
+/// before clipping to 160 chars so error payloads stay well under 500 tokens even on 10,000-line
+/// `.rls` files.
 fn extract_line_snippet(source: &str, error_line: usize) -> Option<String> {
     const MAX_LINE_CHARS: usize = 160;
+    const MAX_SCAN_CHARS: usize = 1024;
     if error_line == 0 {
         return None;
     }
@@ -531,22 +911,50 @@ fn extract_line_snippet(source: &str, error_line: usize) -> Option<String> {
     let end = error_line.saturating_add(2);
     let mut out = String::new();
     let mut found = false;
+    let mut in_pem_private_key = false;
     for (idx, raw_line) in source.lines().enumerate() {
         let line_no = idx + 1;
-        if line_no < start {
-            continue;
-        }
         if line_no > end {
             break;
+        }
+        let pem_begin = !in_pem_private_key
+            && raw_line.contains("-----BEGIN ")
+            && is_pem_private_key_begin_line(raw_line);
+        let pem_end = in_pem_private_key
+            && raw_line.contains("-----END ")
+            && is_pem_private_key_end_line(raw_line);
+        let line_is_pem = pem_begin || in_pem_private_key;
+        if pem_begin {
+            in_pem_private_key = !is_pem_private_key_end_line(raw_line);
+        } else if pem_end {
+            in_pem_private_key = false;
+        }
+        if line_no < start {
+            continue;
         }
         if found {
             out.push('\n');
         }
         found = true;
         let marker = if line_no == error_line { "> " } else { "  " };
+        let (sanitized_line, pre_truncated) = if line_is_pem {
+            ("[REDACTED_PRIVATE_KEY]".to_owned(), false)
+        } else {
+            let mut scan_end_byte = raw_line.len();
+            let mut exceeded_scan = false;
+            for (count, (byte_idx, _ch)) in raw_line.char_indices().enumerate() {
+                if count >= MAX_SCAN_CHARS {
+                    scan_end_byte = byte_idx;
+                    exceeded_scan = true;
+                    break;
+                }
+            }
+            let scan_slice = raw_line.get(..scan_end_byte).unwrap_or(raw_line);
+            (redact_rls_reproducer(scan_slice), exceeded_scan)
+        };
         let mut clipped = String::new();
-        let mut truncated = false;
-        for (count, ch) in raw_line.chars().enumerate() {
+        let mut truncated = pre_truncated;
+        for (count, ch) in sanitized_line.chars().enumerate() {
             if count >= MAX_LINE_CHARS {
                 truncated = true;
                 break;
@@ -598,9 +1006,10 @@ fn write_file_with_parent_dirs(path: &Path, bytes: &[u8], label: &str) -> Result
 }
 
 fn format_rls_assemble_error_text(err: &RlsError, snippet: Option<&str>) -> String {
-    let sdiag = diagnose_rls_error(err);
+    let sdiag = sanitize_rls_diagnostic(diagnose_rls_error(err));
+    let safe_err = redact_rls_reproducer(&format!("{err:?}"));
     let mut out = format!(
-        "RLS_ASSEMBLE_ERROR: {err:?}\n[{}] HINT: {}\nFIX: {}",
+        "RLS_ASSEMBLE_ERROR: {safe_err}\n[{}] HINT: {}\nFIX: {}",
         sdiag.code, sdiag.repair_hint, sdiag.example_fix
     );
     if let Some(snip) = snippet {
@@ -633,7 +1042,10 @@ fn format_verify_error_text(
     out
 }
 
-fn resolve_rls_text_input(args_slice: &str) -> Result<String, String> {
+fn resolve_rls_text_input(
+    args_slice: &str,
+    workspace_root: Option<&Path>,
+) -> Result<String, String> {
     let rls_source = extract_json_string_field(args_slice, "rls_source");
     let rls_path = extract_json_string_field(args_slice, "rls_path");
     let rl_path = extract_json_string_field(args_slice, "rl_path");
@@ -651,7 +1063,7 @@ fn resolve_rls_text_input(args_slice: &str) -> Result<String, String> {
     if let Some(src) = rls_source {
         Ok(src)
     } else if let Some(path_str) = rls_path {
-        read_rls_file_bounded(&path_str, MAX_MCP_RLS_FILE_BYTES)
+        read_rls_file_bounded(&path_str, MAX_MCP_RLS_FILE_BYTES, workspace_root)
     } else {
         Err("Provide exactly one .rls input source: 'rls_source' or 'rls_path'".to_owned())
     }
@@ -685,9 +1097,9 @@ impl ProgramLoadError {
         match self {
             Self::InvalidInput(msg) | Self::Io(msg) => (msg.clone(), None, None),
             Self::RlsAssemble { err, source } => {
-                let sdiag = diagnose_rls_error(err);
+                let sdiag = sanitize_rls_diagnostic(diagnose_rls_error(err));
                 let snip = extract_rls_error_snippet(source, err);
-                (err.to_string(), Some(sdiag), snip)
+                (redact_rls_reproducer(&err.to_string()), Some(sdiag), snip)
             }
             Self::RlFormat(fmt_err) => {
                 let sdiag = diagnose_format_error(fmt_err);
@@ -697,7 +1109,10 @@ impl ProgramLoadError {
     }
 }
 
-fn resolve_program_input(args_slice: &str) -> Result<LoadedMcpProgram, ProgramLoadError> {
+fn resolve_program_input(
+    args_slice: &str,
+    workspace_root: Option<&Path>,
+) -> Result<LoadedMcpProgram, ProgramLoadError> {
     let rls_source = extract_json_string_field(args_slice, "rls_source");
     let rls_path = extract_json_string_field(args_slice, "rls_path");
     let rl_path = extract_json_string_field(args_slice, "rl_path");
@@ -721,7 +1136,7 @@ fn resolve_program_input(args_slice: &str) -> Result<LoadedMcpProgram, ProgramLo
             Err(err) => Err(ProgramLoadError::RlsAssemble { err, source: src }),
         }
     } else if let Some(path_str) = rls_path {
-        let src = read_rls_file_bounded(&path_str, MAX_MCP_RLS_FILE_BYTES)
+        let src = read_rls_file_bounded(&path_str, MAX_MCP_RLS_FILE_BYTES, workspace_root)
             .map_err(ProgramLoadError::Io)?;
         match assemble_rls(&src) {
             Ok(program) => Ok(LoadedMcpProgram {
@@ -757,8 +1172,11 @@ fn resolve_program_input(args_slice: &str) -> Result<LoadedMcpProgram, ProgramLo
     }
 }
 
-fn load_mcp_program_input(args_slice: &str) -> Result<LoadedMcpProgram, String> {
-    resolve_program_input(args_slice).map_err(|e| e.to_text())
+fn load_mcp_program_input(
+    args_slice: &str,
+    workspace_root: Option<&Path>,
+) -> Result<LoadedMcpProgram, String> {
+    resolve_program_input(args_slice, workspace_root).map_err(|e| e.to_text())
 }
 
 fn format_mcp_static_cost_json(static_cost: Option<StaticCostSummary>) -> String {
@@ -1014,6 +1432,7 @@ fn tool_link_modules(
     include_linked_rls: Option<bool>,
     output_rl_path: Option<&str>,
     shared: bool,
+    workspace_root: Option<&Path>,
 ) -> Result<String, String> {
     if shared && entry_export.is_some() {
         let msg = "Arguments 'shared: true' and 'entry' are mutually exclusive in rul_link_modules";
@@ -1098,13 +1517,14 @@ fn tool_link_modules(
         let mod_idx = path_offset + p_idx;
         let remaining_budget = MAX_MCP_LINK_TOTAL_RLS_BYTES.saturating_sub(aggregate_rls_bytes);
         let per_file_cap = MAX_MCP_RLS_FILE_BYTES.min(remaining_budget);
-        let rls_src = match read_rls_file_bounded(path_str, per_file_cap) {
+        let display_path = redact_sensitive_text(path_str);
+        let rls_src = match read_rls_file_bounded(path_str, per_file_cap, workspace_root) {
             Ok(s) => s,
             Err(io_err) => {
                 let msg = if remaining_budget < MAX_MCP_RLS_FILE_BYTES && io_err.contains("exceeds")
                 {
                     format!(
-                        "Aggregate .rls input across module_paths/modules exceeds {MAX_MCP_LINK_TOTAL_RLS_BYTES}-byte (64 MiB) limit at '{path_str}'"
+                        "Aggregate .rls input across module_paths/modules exceeds {MAX_MCP_LINK_TOTAL_RLS_BYTES}-byte (64 MiB) limit at '{display_path}'"
                     )
                 } else {
                     io_err
@@ -1119,18 +1539,20 @@ fn tool_link_modules(
         };
         aggregate_rls_bytes = aggregate_rls_bytes.saturating_add(rls_src.len());
         let prog = assemble_rls(&rls_src).map_err(|e| {
-            let sdiag = diagnose_rls_error(&e);
+            let sdiag = sanitize_rls_diagnostic(diagnose_rls_error(&e));
             let snip = extract_rls_error_snippet(&rls_src, &e);
+            let safe_err_disp = redact_rls_reproducer(&e.to_string());
+            let safe_err_dbg = redact_rls_reproducer(&format!("{e:?}"));
             match format {
                 McpOutputFormat::Json => format_mcp_link_err_json(
                     Some(mod_idx),
-                    &format!("{} ({path_str})", e),
+                    &format!("{safe_err_disp} ({display_path})"),
                     Some(&sdiag),
                     snip.as_deref(),
                 ),
                 McpOutputFormat::Text => {
                     let mut txt = format!(
-                        "RLS_ASSEMBLE_ERROR (module_index={mod_idx}, path='{path_str}'): {e:?}\n[{}] HINT: {}\nFIX: {}",
+                        "RLS_ASSEMBLE_ERROR (module_index={mod_idx}, path='{display_path}'): {safe_err_dbg}\n[{}] HINT: {}\nFIX: {}",
                         sdiag.code, sdiag.repair_hint, sdiag.example_fix
                     );
                     if let Some(s) = snip {
@@ -1171,18 +1593,20 @@ fn tool_link_modules(
             };
         }
         let prog = assemble_rls(rls_src).map_err(|e| {
-            let sdiag = diagnose_rls_error(&e);
+            let sdiag = sanitize_rls_diagnostic(diagnose_rls_error(&e));
             let snip = extract_rls_error_snippet(rls_src, &e);
+            let safe_err_disp = redact_rls_reproducer(&e.to_string());
+            let safe_err_dbg = redact_rls_reproducer(&format!("{e:?}"));
             match format {
                 McpOutputFormat::Json => format_mcp_link_err_json(
                     Some(mod_idx),
-                    &e.to_string(),
+                    &safe_err_disp,
                     Some(&sdiag),
                     snip.as_deref(),
                 ),
                 McpOutputFormat::Text => {
                     let mut txt = format!(
-                        "RLS_ASSEMBLE_ERROR (module_index={mod_idx}): {e:?}\n[{}] HINT: {}\nFIX: {}",
+                        "RLS_ASSEMBLE_ERROR (module_index={mod_idx}): {safe_err_dbg}\n[{}] HINT: {}\nFIX: {}",
                         sdiag.code, sdiag.repair_hint, sdiag.example_fix
                     );
                     if let Some(s) = snip {
@@ -1296,8 +1720,9 @@ fn tool_decompile_and_inspect(
     verify_mode: McpVerifyMode,
     format: McpOutputFormat,
     compact: bool,
+    workspace_root: Option<&Path>,
 ) -> Result<String, String> {
-    let loaded = match resolve_program_input(args_slice) {
+    let loaded = match resolve_program_input(args_slice, workspace_root) {
         Ok(l) => l,
         Err(err) => {
             return match format {
@@ -1450,12 +1875,13 @@ fn tool_assemble_and_verify(
     let program = match assemble_rls(rls_source) {
         Ok(p) => p,
         Err(e) => {
-            let sdiag = diagnose_rls_error(&e);
+            let sdiag = sanitize_rls_diagnostic(diagnose_rls_error(&e));
             let snip = extract_rls_error_snippet(rls_source, &e);
+            let safe_err = redact_rls_reproducer(&e.to_string());
             return match format {
                 McpOutputFormat::Json => Err(format_mcp_verify_err_json(
                     mode,
-                    &e.to_string(),
+                    &safe_err,
                     Some(&sdiag),
                     snip.as_deref(),
                 )),
@@ -1560,9 +1986,10 @@ fn tool_diagnose_and_repair_hint(rls_source: &str, mode: McpVerifyMode) -> Strin
     let program = match assemble_rls(rls_source) {
         Ok(p) => p,
         Err(e) => {
-            let sdiag = diagnose_rls_error(&e);
+            let sdiag = sanitize_rls_diagnostic(diagnose_rls_error(&e));
             let snip = extract_rls_error_snippet(rls_source, &e);
-            return format_mcp_verify_err_json(mode, &e.to_string(), Some(&sdiag), snip.as_deref());
+            let safe_err = redact_rls_reproducer(&e.to_string());
+            return format_mcp_verify_err_json(mode, &safe_err, Some(&sdiag), snip.as_deref());
         }
     };
     let assemble_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1634,8 +2061,9 @@ fn tool_lint_and_optimize(
     output_rls_path: Option<&str>,
     emit_compact_rls: bool,
     optimize_flag: bool,
+    workspace_root: Option<&Path>,
 ) -> Result<String, String> {
-    let loaded = match resolve_program_input(args_slice) {
+    let loaded = match resolve_program_input(args_slice, workspace_root) {
         Ok(l) => l,
         Err(err) => {
             let (msg, sdiag, snip) = err.diagnostic_and_snippet();
@@ -1667,6 +2095,14 @@ fn tool_lint_and_optimize(
     let should_rewrite = output_rl_path.is_some() || output_rls_path.is_some() || optimize_flag;
 
     let rewrite_json = if should_rewrite {
+        let resolved_rls_out = match output_rls_path {
+            Some(rls_out) => match resolve_confined_rls_write_path(rls_out, workspace_root) {
+                Ok(p) => Some(p),
+                Err(msg) => return Err(format_mcp_verify_err_json(mode, &msg, None, None)),
+            },
+            None => None,
+        };
+
         let (optimized, opt_report, _summary) =
             match optimize_program_with_mode(&program, mode.to_verify_mode()) {
                 Ok(res) => res,
@@ -1703,7 +2139,7 @@ fn tool_lint_and_optimize(
             }
         }
         let mut out_rls_bytes: Option<usize> = None;
-        if let Some(rls_out) = output_rls_path {
+        if let Some(ref resolved_out) = resolved_rls_out {
             let rendered = if emit_compact_rls {
                 program_to_compact_rls(&optimized)
             } else {
@@ -1711,9 +2147,11 @@ fn tool_lint_and_optimize(
             };
             out_rls_bytes = Some(rendered.len());
             if let Err(msg) =
-                write_file_with_parent_dirs(Path::new(rls_out), rendered.as_bytes(), ".rls file")
+                write_file_with_parent_dirs(resolved_out, rendered.as_bytes(), ".rls file")
             {
-                return Err(format_mcp_verify_err_json(mode, &msg, None, None));
+                let display_path = output_rls_path.map_or_else(String::new, redact_sensitive_text);
+                let write_err = format!("RLS_WRITE_ERROR ({display_path}): {msg}");
+                return Err(format_mcp_verify_err_json(mode, &write_err, None, None));
             }
         }
         let rl_bytes_len = rl_bytes.len();
@@ -2316,7 +2754,7 @@ fn tool_cas_intrinsics() -> String {
     out
 }
 
-fn tool_report_issue(args_slice: &str) -> Result<String, String> {
+fn tool_report_issue(args_slice: &str, workspace_root: Option<&Path>) -> Result<String, String> {
     let action_raw = extract_json_string_field(args_slice, "action");
     let action = IssueAction::parse(action_raw.as_deref())
         .map_err(|e| IssueReportError::simple("INVALID_REQUEST", e).to_json())?;
@@ -2377,10 +2815,9 @@ fn tool_report_issue(args_slice: &str) -> Result<String, String> {
         .to_json());
     }
     let rls_source = if let Some(path_str) = rls_path_raw {
-        Some(
-            read_rls_file_bounded(&path_str, MAX_ISSUE_RLS_SOURCE_BYTES)
-                .map_err(|e| IssueReportError::simple("INVALID_REQUEST", e).to_json())?,
-        )
+        let raw_rls = read_rls_file_bounded(&path_str, MAX_ISSUE_RLS_SOURCE_BYTES, workspace_root)
+            .map_err(|e| IssueReportError::simple("INVALID_REQUEST", e).to_json())?;
+        Some(redact_rls_reproducer(&raw_rls))
     } else {
         rls_source_raw
     };
