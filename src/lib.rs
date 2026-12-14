@@ -32,6 +32,7 @@ mod kani_proofs;
 pub mod linker;
 pub mod mcp;
 pub mod mcp_catalog;
+pub mod optimizer;
 pub mod suite10;
 pub mod transpiler;
 pub mod verifier;
@@ -96,6 +97,8 @@ mod v11_worker_ffi_pthread_tests;
 mod v12_client_protocols_tls_tests;
 #[cfg(test)]
 mod v12_macos_macho_kqueue_tests;
+#[cfg(test)]
+mod v12_optimizer_bulk_tests;
 #[cfg(test)]
 mod v12_sqlite_stmt_stdlib_tests;
 #[cfg(test)]

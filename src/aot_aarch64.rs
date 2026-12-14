@@ -23,11 +23,12 @@ use std::time::Instant;
 
 use crate::aot::{
     align_up_4096, analyze_columnar_program, append_shared_lib_section_headers,
-    build_pthread_augmented_ffi_meta, build_sysv_dt_hash, sc_analyze_unit, sc_region_off,
-    AotBrTable, AotCallTable, AotChanDecl, AotColMeta, AotCompileReport, AotConstSeg,
-    AotDispatchTables, AotError, AotNodePhase, AotReduction, AotRegionDecl, AotTarget,
-    ColumnarAnalysis, ScHome, ScLocalHome, ScProgramFlags, ScUnitMeta, ScUnitScratch,
-    AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
+    build_pthread_augmented_ffi_meta, build_sysv_dt_hash, detect_bulk_u8_loop, sc_analyze_unit,
+    sc_region_off, AotBrTable, AotCallTable, AotChanDecl, AotColMeta, AotCompileReport,
+    AotConstSeg, AotDispatchTables, AotError, AotNodePhase, AotReduction, AotRegionDecl, AotTarget,
+    BulkByteSrc, BulkLoopVal, BulkU8LoopInfo, BulkU8LoopKind, ColumnarAnalysis, ScHome,
+    ScLocalHome, ScProgramFlags, ScUnitMeta, ScUnitScratch, AOT_EXIT_CAST_ERR,
+    AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
     AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW, ELF_BASE_VADDR,
     ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT, MATH_CONST_TABLE,
     MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3, MATH_EXP_C4, MATH_EXP_C5,
@@ -303,6 +304,7 @@ const CC_NE: u8 = 0x1;
 const CC_HS: u8 = 0x2; // unsigned >= (CS)
 const CC_LO: u8 = 0x3; // unsigned <  (CC)
 const CC_MI: u8 = 0x4; // N == 1 (negative / FP ordered <)
+const CC_VS: u8 = 0x6; // V == 1 (signed overflow)
 const CC_HI: u8 = 0x8; // unsigned >
 const CC_LS: u8 = 0x9; // unsigned <=
 const CC_GE: u8 = 0xA; // signed >= (or FP ordered >=)
@@ -3872,9 +3874,11 @@ enum A64StubKind {
     ChanTryRecvRegion = 15,
     ChanBindEventfd = 16,
     ChanClose = 17,
+    BulkCopyU8 = 18,
+    BulkEqU8 = 19,
 }
 
-const A64_STUB_COUNT: usize = 18;
+const A64_STUB_COUNT: usize = 20;
 
 enum A64BrTableEntry {
     /// Already-resolved target byte offset inside `asm.code` (e.g. `Loop` header).
@@ -4589,6 +4593,406 @@ fn emit_a64_shift(
         }
     }
     a64_store_gpr_home(asm, dst_home, dr, spill_base);
+}
+
+fn a64_load_bulk_val(
+    asm: &mut Arm64Asm,
+    dst: u8,
+    val: BulkLoopVal,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    spill_base_slot: u32,
+) {
+    match val {
+        BulkLoopVal::Zero => asm.movz(dst, 0, 0),
+        BulkLoopVal::ConstI64(c) => asm.mov_imm64(dst, c.cast_unsigned()),
+        BulkLoopVal::Local(slot) => {
+            match local_home.get(slot).copied().unwrap_or(ScLocalHome::Unused) {
+                ScLocalHome::Gpr(r) => asm.mov_x(dst, r),
+                ScLocalHome::Slot(off) => asm.ldr_x_uoff(dst, SP, off.cast_unsigned()),
+                ScLocalHome::Xmm(d) => asm.fmov_x_d(dst, d),
+                ScLocalHome::Unused => asm.movz(dst, 0, 0),
+            }
+        }
+        BulkLoopVal::PreNode(v) => {
+            let home = scratch.get_home(v, unit_nodes);
+            a64_load_home_gpr(asm, dst, home, spill_base_slot);
+        }
+    }
+}
+
+fn a64_store_gpr_into_local(asm: &mut Arm64Asm, lh: ScLocalHome, src: u8) {
+    match lh {
+        ScLocalHome::Gpr(r) => asm.mov_x(r, src),
+        ScLocalHome::Slot(off) => asm.str_x_uoff(src, SP, off.cast_unsigned()),
+        ScLocalHome::Xmm(d) => asm.fmov_d_x(d, src),
+        ScLocalHome::Unused => {}
+    }
+}
+
+/// Emits the `AArch64` NEON 32B/8B/1B bulk copy or 8B/1B bulk equality fast path right before the
+/// original scalar `Loop` using exclusively unallocated scratch registers (`x4, x5, x6, x8, x13,
+/// x15, x16, x17, q0, q1`), touching zero live GPRs and zero stack pointer slots.
+///
+/// Shared out-of-line AArch64 NEON 32B/8B/1B bulk `u8x1` copy loop (`A64StubKind::BulkCopyU8`).
+///
+/// Inputs: `X6 = src_ptr`, `X8 = dst_ptr`, `X13 = trips`.
+/// Preserves `X5` (`limit`), `X15` (caller's saved `LR`), and `SP`.
+fn emit_a64_bulk_copy_u8_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    // 32-byte unrolled NEON copy loop (`q0`/`q1` are reserved scratch registers).
+    asm.cmp_imm(X13, 32);
+    let skip32_patch = asm.b_cond_placeholder(CC_LO);
+    let loop32_pos = asm.pos();
+    asm.ldr_q_uoff(0, X6, 0);
+    asm.ldr_q_uoff(1, X6, 16);
+    asm.str_q_uoff(0, X8, 0);
+    asm.str_q_uoff(1, X8, 16);
+    asm.add_imm(X6, X6, 32);
+    asm.add_imm(X8, X8, 32);
+    asm.sub_imm(X13, X13, 32);
+    asm.cmp_imm(X13, 32);
+    asm.b_cond_to(CC_HS, loop32_pos)?;
+    let skip32_pos = asm.pos();
+    asm.patch_b_cond(skip32_patch, skip32_pos)?;
+
+    // 8-byte word copy loop.
+    asm.cmp_imm(X13, 8);
+    let skip8_patch = asm.b_cond_placeholder(CC_LO);
+    let loop8_pos = asm.pos();
+    asm.ldr_x_uoff(X16, X6, 0);
+    asm.str_x_uoff(X16, X8, 0);
+    asm.add_imm(X6, X6, 8);
+    asm.add_imm(X8, X8, 8);
+    asm.sub_imm(X13, X13, 8);
+    asm.cmp_imm(X13, 8);
+    asm.b_cond_to(CC_HS, loop8_pos)?;
+    let skip8_pos = asm.pos();
+    asm.patch_b_cond(skip8_patch, skip8_pos)?;
+
+    // 1-byte tail copy loop.
+    let skip1_patch = asm.cbz_placeholder(X13);
+    let loop1_pos = asm.pos();
+    asm.ldrb_uoff(X16, X6, 0);
+    asm.strb_uoff(X16, X8, 0);
+    asm.add_imm(X6, X6, 1);
+    asm.add_imm(X8, X8, 1);
+    asm.sub_imm(X13, X13, 1);
+    asm.cmp_imm(X13, 0);
+    asm.b_cond_to(CC_NE, loop1_pos)?;
+    let done_pos = asm.pos();
+    asm.patch_b_cond(skip1_patch, done_pos)?;
+
+    asm.ret();
+    Ok(())
+}
+
+/// Shared out-of-line AArch64 8B/1B bulk `u8x1` equality loop (`A64StubKind::BulkEqU8`).
+///
+/// Inputs: `X6 = ptr_a`, `X8 = ptr_b`, `X13 = trips`, `X4 = i_cur` (`i_init`).
+/// Returns: `X13 == 0` if all bytes matched; `X13 != 0` with `X4 = chunk_start` on mismatch.
+/// Preserves `X5` (`limit`), `X15` (caller's saved `LR`), and `SP`.
+fn emit_a64_bulk_eq_u8_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    let mut mismatch_patches: Vec<usize> = Vec::new();
+
+    // 8-byte word compare loop.
+    asm.cmp_imm(X13, 8);
+    let skip8_patch = asm.b_cond_placeholder(CC_LO);
+    let loop8_pos = asm.pos();
+    asm.ldr_x_uoff(X16, X6, 0);
+    asm.ldr_x_uoff(X17, X8, 0);
+    asm.cmp_x(X16, X17);
+    mismatch_patches.push(asm.b_cond_placeholder(CC_NE));
+    asm.add_imm(X6, X6, 8);
+    asm.add_imm(X8, X8, 8);
+    asm.add_imm(X4, X4, 8);
+    asm.sub_imm(X13, X13, 8);
+    asm.cmp_imm(X13, 8);
+    asm.b_cond_to(CC_HS, loop8_pos)?;
+    let skip8_pos = asm.pos();
+    asm.patch_b_cond(skip8_patch, skip8_pos)?;
+
+    // 1-byte tail compare loop.
+    let skip1_patch = asm.cbz_placeholder(X13);
+    let loop1_pos = asm.pos();
+    asm.ldrb_uoff(X16, X6, 0);
+    asm.ldrb_uoff(X17, X8, 0);
+    asm.cmp_x(X16, X17);
+    mismatch_patches.push(asm.b_cond_placeholder(CC_NE));
+    asm.add_imm(X6, X6, 1);
+    asm.add_imm(X8, X8, 1);
+    asm.add_imm(X4, X4, 1);
+    asm.sub_imm(X13, X13, 1);
+    asm.cmp_imm(X13, 0);
+    asm.b_cond_to(CC_NE, loop1_pos)?;
+    let eq_done_pos = asm.pos();
+    asm.patch_b_cond(skip1_patch, eq_done_pos)?;
+    for p in mismatch_patches {
+        asm.patch_b_cond(p, eq_done_pos)?;
+    }
+
+    asm.ret();
+    Ok(())
+}
+
+/// Returns `(patch_pos, is_cond)` jump patches targeting the enclosing `Block`'s `End`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "AArch64 bulk u8x1 fast-path emitter needs asm buffer, tables, homes, and patch list"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear AArch64 machine-code sequence for bulk u8x1 copy and equality fast paths"
+)]
+fn emit_a64_bulk_u8_loop(
+    asm: &mut Arm64Asm,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    tables: &AotDispatchTables,
+    spill_base_slot: u32,
+    patches: &mut A64PatchLists,
+    info: BulkU8LoopInfo,
+) -> Result<Vec<(usize, bool)>, AotError> {
+    let i_lh = local_home
+        .get(info.i_slot)
+        .copied()
+        .unwrap_or(ScLocalHome::Unused);
+    if !matches!(i_lh, ScLocalHome::Gpr(_) | ScLocalHome::Slot(_)) {
+        return Ok(Vec::new());
+    }
+
+    let (base_a, base_b, src_a_kind, src_b_kind) = match info.kind {
+        BulkU8LoopKind::Copy {
+            src,
+            src_base,
+            dst_slot,
+            dst_base,
+        } => (src_base, dst_base, src, BulkByteSrc::Region(dst_slot)),
+        BulkU8LoopKind::Eq {
+            src_a,
+            a_base,
+            src_b,
+            b_base,
+        } => (a_base, b_base, src_a, src_b),
+    };
+
+    // Load operands into unallocated scratch registers:
+    // X4 = i_init, X5 = limit, X6 = base_a, X8 = base_b.
+    a64_load_bulk_val(
+        asm,
+        X4,
+        BulkLoopVal::Local(info.i_slot),
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    a64_load_bulk_val(
+        asm,
+        X5,
+        info.limit,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    a64_load_bulk_val(
+        asm,
+        X6,
+        base_a,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    a64_load_bulk_val(
+        asm,
+        X8,
+        base_b,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+
+    let mut fallback_patches: Vec<usize> = Vec::new();
+    let mut block_exit_patches: Vec<(usize, bool)> = Vec::new();
+
+    // If i_init >= limit -> 0 trips, exit enclosing Block immediately without modifying local[i].
+    asm.cmp_x(X4, X5);
+    block_exit_patches.push((asm.b_cond_placeholder(CC_GE), true));
+
+    // X13 = trips = limit - i_init (fallback on signed overflow).
+    asm.subs_x(X13, X5, X4);
+    fallback_patches.push(asm.b_cond_placeholder(CC_VS));
+
+    // LoopBound guard: if trips > bound_hi -> fallback so scalar loop hits exact first trap.
+    if let Some(bound_hi) = info.loop_bound {
+        asm.mov_imm64(X16, u64::from(bound_hi));
+        asm.cmp_x(X13, X16);
+        fallback_patches.push(asm.b_cond_placeholder(CC_HI));
+    }
+
+    // Validate [a_start .. a_start + trips) <= src_a_len.
+    asm.adds_x(X6, X6, X4);
+    fallback_patches.push(asm.b_cond_placeholder(CC_VS));
+    fallback_patches.push(asm.b_cond_placeholder(CC_MI));
+    asm.adds_x(X16, X6, X13);
+    fallback_patches.push(asm.b_cond_placeholder(CC_HS)); // unsigned carry = overflow
+    match src_a_kind {
+        BulkByteSrc::ConstData(seg_id) => {
+            let seg = tables
+                .const_segs
+                .get(seg_id)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+            asm.mov_imm64(X17, u64::from(seg.len));
+        }
+        BulkByteSrc::Region(slot) => {
+            asm.ldr_x_uoff(X17, X28_META, sc_region_off(slot, 8).cast_unsigned());
+        }
+    }
+    asm.cmp_x(X16, X17);
+    fallback_patches.push(asm.b_cond_placeholder(CC_HI));
+
+    // Validate [b_start .. b_start + trips) <= src_b_len.
+    asm.adds_x(X8, X8, X4);
+    fallback_patches.push(asm.b_cond_placeholder(CC_VS));
+    fallback_patches.push(asm.b_cond_placeholder(CC_MI));
+    asm.adds_x(X16, X8, X13);
+    fallback_patches.push(asm.b_cond_placeholder(CC_HS));
+    match src_b_kind {
+        BulkByteSrc::ConstData(seg_id) => {
+            let seg = tables
+                .const_segs
+                .get(seg_id)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+            asm.mov_imm64(X17, u64::from(seg.len));
+        }
+        BulkByteSrc::Region(slot) => {
+            asm.ldr_x_uoff(X17, X28_META, sc_region_off(slot, 8).cast_unsigned());
+        }
+    }
+    asm.cmp_x(X16, X17);
+    fallback_patches.push(asm.b_cond_placeholder(CC_HI));
+
+    match info.kind {
+        BulkU8LoopKind::Copy { src, dst_slot, .. } => {
+            // Same-slot aliasing guard: fall back to scalar byte loop on overlapping forward shifts.
+            if src == BulkByteSrc::Region(dst_slot) {
+                asm.cmp_x(X8, X6);
+                let no_overlap_patch = asm.b_cond_placeholder(CC_LS);
+                asm.add_x(X16, X6, X13);
+                asm.cmp_x(X16, X8);
+                fallback_patches.push(asm.b_cond_placeholder(CC_HI));
+                let no_overlap_pos = asm.pos();
+                asm.patch_b_cond(no_overlap_patch, no_overlap_pos)?;
+            }
+
+            // Compute raw pointers: X6 = src_ptr, X8 = dst_ptr.
+            match src {
+                BulkByteSrc::ConstData(seg_id) => {
+                    let seg = tables
+                        .const_segs
+                        .get(seg_id)
+                        .copied()
+                        .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+                    let adrp_pos = asm.adrp_add_placeholder(X17);
+                    patches.const_data_patches.push((adrp_pos, seg.offset));
+                    asm.add_x(X6, X6, X17);
+                }
+                BulkByteSrc::Region(src_slot) => {
+                    asm.ldr_x_uoff(X17, X28_META, sc_region_off(src_slot, 0).cast_unsigned());
+                    asm.add_x(X6, X6, X17);
+                }
+            }
+            asm.ldr_x_uoff(X17, X28_META, sc_region_off(dst_slot, 0).cast_unsigned());
+            asm.add_x(X8, X8, X17);
+
+            // Delegate 32B NEON + 8B + 1B copy to shared out-of-line stub (saving LR in scratch X15).
+            asm.mov_x(X15, X30_LR);
+            let bl_pos = asm.bl_placeholder();
+            patches
+                .stub_patches
+                .push((bl_pos, A64StubKind::BulkCopyU8, false));
+            asm.mov_x(X30_LR, X15);
+
+            // Update local[i] = limit (X5) and jump to enclosing Block End.
+            a64_store_gpr_into_local(asm, i_lh, X5);
+            block_exit_patches.push((asm.b_placeholder(), false));
+
+            // Fallback path lands right here and falls through into scalar loop.
+            let fallback_pos = asm.pos();
+            for p in fallback_patches {
+                asm.patch_b_cond(p, fallback_pos)?;
+            }
+        }
+        BulkU8LoopKind::Eq { src_a, src_b, .. } => {
+            // Compute raw pointers: X6 = ptr_a, X8 = ptr_b, X4 = i_cur (starts at i_init).
+            match src_a {
+                BulkByteSrc::ConstData(seg_id) => {
+                    let seg = tables
+                        .const_segs
+                        .get(seg_id)
+                        .copied()
+                        .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+                    let adrp_pos = asm.adrp_add_placeholder(X17);
+                    patches.const_data_patches.push((adrp_pos, seg.offset));
+                    asm.add_x(X6, X6, X17);
+                }
+                BulkByteSrc::Region(slot) => {
+                    asm.ldr_x_uoff(X17, X28_META, sc_region_off(slot, 0).cast_unsigned());
+                    asm.add_x(X6, X6, X17);
+                }
+            }
+            match src_b {
+                BulkByteSrc::ConstData(seg_id) => {
+                    let seg = tables
+                        .const_segs
+                        .get(seg_id)
+                        .copied()
+                        .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+                    let adrp_pos = asm.adrp_add_placeholder(X17);
+                    patches.const_data_patches.push((adrp_pos, seg.offset));
+                    asm.add_x(X8, X8, X17);
+                }
+                BulkByteSrc::Region(slot) => {
+                    asm.ldr_x_uoff(X17, X28_META, sc_region_off(slot, 0).cast_unsigned());
+                    asm.add_x(X8, X8, X17);
+                }
+            }
+
+            // Delegate 8B + 1B compare to shared out-of-line stub (saving LR in scratch X15).
+            asm.mov_x(X15, X30_LR);
+            let bl_pos = asm.bl_placeholder();
+            patches
+                .stub_patches
+                .push((bl_pos, A64StubKind::BulkEqU8, false));
+            asm.mov_x(X30_LR, X15);
+
+            // X13 != 0 -> mismatch found at chunk/byte start X4.
+            let mismatch_patch = asm.cbnz_placeholder(X13);
+
+            // All bytes equal: update local[i] = limit (X5) and jump to enclosing Block End.
+            a64_store_gpr_into_local(asm, i_lh, X5);
+            block_exit_patches.push((asm.b_placeholder(), false));
+
+            // Mismatch path: set local[i] = X4 (chunk start) and fall into scalar loop.
+            let mismatch_pos = asm.pos();
+            asm.patch_b_cond(mismatch_patch, mismatch_pos)?;
+            a64_store_gpr_into_local(asm, i_lh, X4);
+
+            // Guard fallback path lands right here and falls through into scalar loop.
+            let fallback_pos = asm.pos();
+            for p in fallback_patches {
+                asm.patch_b_cond(p, fallback_pos)?;
+            }
+        }
+    }
+
+    Ok(block_exit_patches)
 }
 
 fn emit_a64_loop_backedge_jump(
@@ -13654,6 +14058,32 @@ fn sc_emit_unit_aarch64(
             }
             Opcode::Loop => {
                 let end_idx = scratch.nodes.get(idx).map_or(0, |n| n.aux as usize);
+                let enclosing_block_no_result = ctrl_stack.last().is_some_and(|f| {
+                    matches!(
+                        f.kind,
+                        A64CtrlKind::Block { end_node_idx }
+                            if unit_nodes.get(end_node_idx).is_some_and(|ef| ef.in_b == 0)
+                    )
+                });
+                if enclosing_block_no_result {
+                    if let Some(bulk_info) = detect_bulk_u8_loop(
+                        unit_nodes, scratch, regions, program, tables, cur_sig, idx, end_idx,
+                    ) {
+                        let block_exit_patches = emit_a64_bulk_u8_loop(
+                            &mut body,
+                            unit_nodes,
+                            scratch,
+                            &local_home,
+                            tables,
+                            spill_base_slot,
+                            patches,
+                            bulk_info,
+                        )?;
+                        if let Some(enclosing) = ctrl_stack.last_mut() {
+                            enclosing.end_patches.extend_from_slice(&block_exit_patches);
+                        }
+                    }
+                }
                 let bounded = if frame.proof_idx > 0 {
                     let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
                     let (proof_base, window_len) = cur_sig
@@ -17761,6 +18191,8 @@ fn compile_aarch64_structured(
         A64StubKind::ChanTryRecvRegion,
         A64StubKind::ChanBindEventfd,
         A64StubKind::ChanClose,
+        A64StubKind::BulkCopyU8,
+        A64StubKind::BulkEqU8,
     ];
     for kind in all_stubs {
         if !used_stubs.get(kind as usize).copied().unwrap_or(false) {
@@ -17835,6 +18267,12 @@ fn compile_aarch64_structured(
             A64StubKind::ChanClose => {
                 emit_a64_chan_close_body(&mut asm)?;
                 asm.ret();
+            }
+            A64StubKind::BulkCopyU8 => {
+                emit_a64_bulk_copy_u8_stub(&mut asm)?;
+            }
+            A64StubKind::BulkEqU8 => {
+                emit_a64_bulk_eq_u8_stub(&mut asm)?;
             }
         }
     }
