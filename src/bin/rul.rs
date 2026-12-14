@@ -9,7 +9,7 @@
 //! - `rul autotune [path]`: Sweep hardware schedules (`AutoL1Tile`, `SimdStream`, `MultiCore`) for max reward
 //! - `rul trace [path]`   : Run white-box node-by-node execution trace (`min`, `max`, `sum`, `NaN/Inf`, samples)
 //! - `rul inspect <path>` : Disassemble a `.rl` or `.rls` program into a 128-bit `NodeFrame` table
-//! - `rul decompile <rl>` : Decompile a `.rl` binary into lossless flat symbolic `.rls` text
+//! - `rul decompile [--compact] <rl>` : Decompile a `.rl` binary into lossless flat symbolic (or Compact) `.rls` text
 //! - `rul graph <path>`   : Export the program DAG (nodes/edges) as JSON, Graphviz DOT, or Mermaid
 //! - `rul report-issue`   : Draft, sanitize, deduplicate, and confirmation-gate GitHub issue reports
 
@@ -57,7 +57,7 @@ use rul::issue_report::{
 };
 use rul::linker::{link_modules, link_shared_modules, LinkError, LinkOptions, LinkReport};
 use rul::suite10::{load_rl_file, save_rl_file, SuiteError, MAX_RL_FILE_BYTES};
-use rul::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use rul::transpiler::{assemble_rls, disassemble_rl, program_to_compact_rls, program_to_rls};
 use rul::verifier::{
     verify_module, verify_program, verify_shared_library, StaticCostSummary, VerifiedSummary,
 };
@@ -103,7 +103,8 @@ COMMANDS:
     autotune [file]     Autotune hardware ScheduleHint (AutoL1Tile, SimdStream, MultiCore)
     trace [file]        Execute in white-box trace mode (inspect per-node min/max/sum/NaN/samples)
     inspect <file>      Disassemble a .rl or .rls file into a 128-bit NodeFrame table
-    decompile <file.rl> Decompile a binary .rl graph into lossless .rls symbolic text
+    decompile [--compact] <file.rl>
+                        Decompile a binary .rl graph into lossless canonical (or --compact) .rls symbolic text
     graph [--format dot|mermaid|json] [--output <path>] [file]
                         Export the program DAG (nodes/edges) as JSON (default), Graphviz DOT, or Mermaid
     report-issue [OPTS] Draft, deduplicate, sanitize, and confirmation-gate GitHub issue reports (preview by default; requires --submit --confirm-token <tok> --yes to create)
@@ -2004,6 +2005,40 @@ fn cmd_report_issue(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+fn cmd_decompile(args: &[String]) -> Result<ExitCode, String> {
+    let mut compact = false;
+    let mut file_path: Option<&str> = None;
+
+    for arg in args {
+        match arg.as_str() {
+            "--compact" | "-c" => {
+                compact = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag `{other}` (usage: rul decompile [--compact] <file.rl>)"
+                ));
+            }
+            path_str => {
+                if file_path.is_some() {
+                    return Err("usage: rul decompile [--compact] <file.rl>".to_owned());
+                }
+                file_path = Some(path_str);
+            }
+        }
+    }
+
+    let path_str =
+        file_path.ok_or_else(|| "usage: rul decompile [--compact] <file.rl>".to_owned())?;
+    let prog = load_rl_file(path_str).map_err(|e| e.to_string())?;
+    if compact {
+        print!("{}", program_to_compact_rls(&prog));
+    } else {
+        print!("{}", program_to_rls(&prog));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
@@ -2031,15 +2066,7 @@ fn main() -> ExitCode {
                 print!("{}", disassemble_rl(&prog));
                 ExitCode::SUCCESS
             }),
-        "decompile" => args
-            .get(2)
-            .map(String::as_str)
-            .ok_or_else(|| "usage: rul decompile <file.rl>".to_owned())
-            .and_then(|path_str| load_rl_file(path_str).map_err(|e| e.to_string()))
-            .map(|prog| {
-                print!("{}", program_to_rls(&prog));
-                ExitCode::SUCCESS
-            }),
+        "decompile" => cmd_decompile(args.get(2..).unwrap_or(&[])),
         "graph" => cmd_graph(args.get(2..).unwrap_or(&[])),
         "report-issue" => cmd_report_issue(args.get(2..).unwrap_or(&[])),
         "version" | "--version" | "-V" => {

@@ -53,7 +53,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "rul-mcp is the in-memory compiler, O(N) verifier, linker, differential tester, and ",
     "x86_64/aarch64 Linux ELF64, aarch64-macos Apple Silicon Mach-O 64 & x86_64-windows PE32+ AOT server for Rul (.rls/.rl v1.0/v1.1, 105 frozen opcodes, 14 ProofRuleKinds including FuncProofBase). ",
     "Recommended cold-start workflow: ",
-    "(1) Read the embedded ISA reference via `rul_isa_reference` (accepts `topic` aliases `overview`/`quickstart`/`intro`/`summary`/`all` -> `isa_card`, ",
+    "(1) Read the embedded ISA reference via `rul_isa_reference` (accepts `topic` aliases `overview`/`quickstart`/`intro`/`summary`/`all` -> `isa_card` including Compact `.rls` shorthand grammar, ",
     "`stdlib_module` with ready-to-paste caller import templates, or MCP resources `rul://spec/isa-card`, `rul://stdlib/catalog`, `rul://spec/diagnostics`, ",
     "or prompt `write_verified_rul_program`) before authoring .rls; ",
     "(2) Validate and iteratively repair .rls using `rul_diagnose_and_repair_hint` (`mode`: \"executable\" or \"module\") ",
@@ -61,7 +61,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "(3) Link multi-module programs and built-in stdlib (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) in memory ",
     "via `rul_link_modules` using zero-token-copy `.rl` binary handoff (`include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
     "(4) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path` (or `rl_hex` / `rls_source`) to `rul_test_differential` ",
-    "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`; ",
+    "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect` (pass `compact: true` or `format: \"compact_rls\"` for lossless Compact `.rls`), `rul_trace`, or `rul_autotune_schedule`; ",
     "(5) Emit standalone native binaries (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rl_hex` / `rls_source`) via `rul_compile_standalone`; ",
     "(6) If you encounter a genuine Rul toolchain/stdlib defect (on a verified program, `RUL-E088`, or `stdlib_bug`) or an application bug in the active project, call `rul_report_issue` in `action: \"preview\"` mode first, show `target_repo`, `title`, `duplicate_issues`, and `markdown_body` to the user, and ONLY call `action: \"submit\"` with `user_confirmed: true` and the exact `confirm_token` after explicit user approval."
 );

@@ -39,6 +39,8 @@ pub mod verifier;
 pub use crate::aot::AotTarget;
 
 #[cfg(test)]
+mod compact_rls_tests;
+#[cfg(test)]
 mod tc_core3_tests;
 #[cfg(test)]
 mod tc_core4_tests;
