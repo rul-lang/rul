@@ -1,6 +1,6 @@
 //! Embedded Cold-Start Onboarding Catalog, Resources, Prompts, and ISA Lookup for `rul-mcp`.
 //!
-//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all thirteen zero-new-opcode
+//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all sixteen zero-new-opcode
 //! Rul standard library modules (`stdlib/*.rls`) at compile time via `include_str!` so a standalone
 //! `rul-mcp` binary installed via `install.sh` in an empty directory can onboard any AI model or
 //! agent with zero repository checkout on disk.
@@ -39,6 +39,12 @@ pub const STDLIB_HTTP_CLIENT_RLS: &str = include_str!("../stdlib/http_client.rls
 pub const STDLIB_WS_FRAME_RLS: &str = include_str!("../stdlib/ws_frame.rls");
 /// Verbatim embedded `stdlib/tls.rls` module source.
 pub const STDLIB_TLS_RLS: &str = include_str!("../stdlib/tls.rls");
+/// Verbatim embedded `stdlib/hex.rls` module source.
+pub const STDLIB_HEX_RLS: &str = include_str!("../stdlib/hex.rls");
+/// Verbatim embedded `stdlib/base64.rls` module source.
+pub const STDLIB_BASE64_RLS: &str = include_str!("../stdlib/base64.rls");
+/// Verbatim embedded `stdlib/sha256.rls` module source.
+pub const STDLIB_SHA256_RLS: &str = include_str!("../stdlib/sha256.rls");
 
 /// Concise MCP `2024-11-05` `initialize` instructions teaching cold-start AI agents
 /// how to discover the Rul `.rls` ISA, repair diagnostics, link stdlib modules,
@@ -52,7 +58,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "or prompt `write_verified_rul_program`) before authoring .rls; ",
     "(2) Validate and iteratively repair .rls using `rul_diagnose_and_repair_hint` (`mode`: \"executable\" or \"module\") ",
     "which returns structured `RUL-E001..RUL-E093` diagnostics with `repair_hint` and `example_fix`; ",
-    "(3) Link multi-module programs and built-in stdlib (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`) in memory ",
+    "(3) Link multi-module programs and built-in stdlib (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) in memory ",
     "via `rul_link_modules` using zero-token-copy `.rl` binary handoff (`include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
     "(4) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path` (or `rl_hex` / `rls_source`) to `rul_test_differential` ",
     "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`; ",
@@ -101,7 +107,7 @@ Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$
 /// Built-in zero-new-opcode standard library catalog served by `rul://stdlib/catalog` and `rul_isa_reference`.
 pub const STDLIB_CATALOG_MD: &str = r#"# Rul v1.2 Embedded Standard Library Catalog
 
-All thirteen standard library modules are written in pure Rul (`.rls`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
+All sixteen standard library modules are written in pure Rul (`.rls`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["hex", "base64", "sha256"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
 
 | Module | Cap | Regions (Export / Import) | Key Exported Functions |
 | :--- | :--- | :--- | :--- |
@@ -112,12 +118,15 @@ All thirteen standard library modules are written in pure Rul (`.rls`) with zero
 | `io` | `STDIO\|DIVERGE` (`0x108`) | exports `io.buf`, `io.out`, `io.path` (each `u8:plain` 65536..65536) | `io::write_all_buf(fd,off,len)->i64` (leased `io.buf`), `io::write_all_out(fd,off,len)->i64`, `io::fmt_u64_out(val,off)->i64`, `io::fmt_cents_out(cents,off)->i64`, `io::finish_errno_stderr(po,pl,err,code)->i64` |
 | `http` | `NONE` (`0x0`) | exports 16 `Plain` `min_len==0` worker-safe regions: `http.rx`, `http.tx`, `http.req`, `http.env`, `http.env_meta`, `http.kv_*` | `http::parse_req`, `http::fmt_resp_fixed`, `http::fmt_resp_rx_body`, `http::key_shard`, `http::pack_shard_req`, `http::unpack_shard_req`, `http::unpack_shard_resp`, `http::fmt_resp_env`, `http::kv_init`, `http::kv_put`, `http::kv_get`, `http::kv_del`, `http::pack_shard_resp`, `http::kv_put_rx`, `http::kv_get_rx`, `http::kv_del_rx`, `http::fmt_resp_kv`, `http::kv_count`, `http::kv_cap` |
 | `sqlite` | `FFI\|DIVERGE` (`0x408`) | exports `sqlite.handles` (`i64:plain` 0..16), `sqlite.sql` (`u8:plain` 0..512), `sqlite.key` (`u8:plain` 0..512), `sqlite.val` (`u8:plain` 0..65536), `sqlite.hex` (`u8:plain` 0..128), `sqlite.null` (`u8:plain` 0..16) | `sqlite::init()->i64`, `sqlite::open(path_len)->i64`, `sqlite::ledger_init()->i64`, `sqlite::ledger_put(klen,vlen)->i64`, `sqlite::ledger_get(klen)->i64`, `sqlite::ledger_del(klen)->i64`, `sqlite::ledger_stats()->i64`, `sqlite::close()->i64` |
-| `sqlite_stmt` | `FFI\|DIVERGE` (`0x408`) | exports `sqlitx.handles` (`i64:plain` 0..64), `sqlitx.sql` (`u8:plain` 0..4096), `sqlitx.buf` (`u8:plain` 0..65536), `sqlitx.null` (`u8:plain` 0..16) (all imports `RLFF` v2 `worker_safe=true`) | `sqlitx::init()->i64`, `sqlitx::open(path_len)->i64`, `sqlitx::close()->i64`, `sqlitx::exec(sql_len)->i64`, `sqlitx::wal_enable()->i64`, `sqlitx::prepare(sql_len,slot)->i64`, `sqlitx::bind_text/blob(slot,idx,len)->i64`, `sqlitx::bind_int64(slot,idx,v)->i64`, `sqlitx::bind_double(slot,idx,v)->i64`, `sqlitx::bind_null(slot,idx)->i64`, `sqlitx::step/reset/clear_bindings/finalize(slot)->i64`, `sqlitx::column_text/blob(slot,col)->i64`, `sqlitx::column_int64/bytes/type(slot,col)->i64`, `sqlitx::column_double(slot,col)->f64`, `sqlitx::changes()->i64`, `sqlitx::busy_timeout(ms)->i64` |
+| `sqlite_stmt` | `FFI\|DIVERGE` (`0x408`) | exports `sqlitx.handles` (`i64:plain` 0..64), `sqlitx.sql` (`u8:plain` 0..1M), `sqlitx.buf` (`u8:plain` 0..64M), `sqlitx.null` (`u8:plain` 0..16) (all imports `RLFF` v2 `worker_safe=true`) | `sqlitx::init()->i64`, `sqlitx::open(path_len)->i64`, `sqlitx::close()->i64`, `sqlitx::exec(sql_len)->i64`, `sqlitx::wal_enable()->i64`, `sqlitx::prepare(sql_len,slot)->i64`, `sqlitx::bind_text/blob(slot,idx,len)->i64`, `sqlitx::bind_int64(slot,idx,v)->i64`, `sqlitx::bind_double(slot,idx,v)->i64`, `sqlitx::bind_null(slot,idx)->i64`, `sqlitx::step/reset/clear_bindings/finalize(slot)->i64`, `sqlitx::column_text/blob(slot,col)->i64`, `sqlitx::column_int64/bytes/type(slot,col)->i64`, `sqlitx::column_double(slot,col)->f64`, `sqlitx::changes()->i64`, `sqlitx::busy_timeout(ms)->i64` |
 | `slab` | `NONE` (`0x0`) | exports `slab.meta` (`i64:plain` 0..4194304), `slab.data` (`u8:plain` 0..268435456) (`TaskSpawn` & `ET_DYN` safe, zero loops) | `slab::init(stride,init_slots)->i64`, `slab::alloc()->GenHandle`, `slab::free(h)->i64`, `slab::offset(h)->i64`, `slab::live_count()->i64`, `slab::get_u8(h,off)->u8`, `slab::set_u8(h,off,v)->i64`, `slab::get_i64(h,off)->i64`, `slab::set_i64(h,off,v)->i64` |
 | `json_tape` | `NONE` (`0x0`) | exports `json.src` (`u8:plain` 0..4M), `json.tape` (`i64:plain` 0..4M), `json.stack` (`i64:plain` 0..256), `json.out` (`u8:plain` 0..4M) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `json::init()->i64`, `json::parse(len)->i64`, `json::node_count()->i64`, `json::node_kind/off/len/size/next(idx)->i64`, `json::obj_find_key(obj,ko,kl)->i64`, `json::arr_get(arr,nth)->i64`, `json::read_i64(idx)->i64`, `json::last_status()->i64`, `json::unescape_str(idx,doff)->i64` |
-| `http_client` | `NONE` (`0x0`) | exports `httpc.tx`, `httpc.rx`, `httpc.body` (`u8:plain` 0..4M), `httpc.scratch` (`u8:plain` 0..64K), `httpc.meta` (`i64:plain` 0..64) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `httpc::init()->i64`, `httpc::span(off,len)->i64`, `httpc::req_begin(m,pspan,hspan)->i64`, `httpc::req_add_header(no,nl,vo,vl)->i64`, `httpc::req_finish(bo,bl,ka)->i64`, `httpc::req_ws_upgrade(ps,hs,ks)->i64`, `httpc::resp_reset()->i64`, `httpc::resp_parse(rx_len,is_head)->i64`, `httpc::resp_status/body_len/keep_alive()->i64`, `httpc::resp_find_header(no,nl,doff)->i64` |
-| `ws_frame` | `NONE` (`0x0`) | exports `ws.rx`, `ws.tx`, `ws.payload` (`u8:plain` 0..4M), `ws.meta` (`i64:plain` 0..16) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `ws::init()->i64`, `ws::encode_frame(hdr_flags,poff,plen,mask_u32)->i64`, `ws::decode_frame(roff,rlen,req_unmasked)->i64`, `ws::frame_fin()->i64`, `ws::frame_opcode()->i64`, `ws::frame_payload_len()->i64`, `ws::frame_close_code()->i64` |
+| `http_client` | `NONE` (`0x0`) | exports `httpc.tx`, `httpc.rx` (`u8:plain` 0..65M), `httpc.body` (`u8:plain` 0..64M), `httpc.scratch` (`u8:plain` 0..64K), `httpc.meta` (`i64:plain` 0..64) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `httpc::init()->i64`, `httpc::span(off,len)->i64`, `httpc::req_begin(m,pspan,hspan)->i64`, `httpc::req_add_header(no,nl,vo,vl)->i64`, `httpc::req_finish(bo,bl,ka)->i64`, `httpc::req_ws_upgrade(ps,hs,ks)->i64`, `httpc::resp_reset()->i64`, `httpc::resp_parse(rx_len,is_head)->i64`, `httpc::resp_status/body_len/keep_alive()->i64`, `httpc::resp_find_header(no,nl,doff)->i64`, `httpc::set_max_body(limit)->i64` |
+| `ws_frame` | `NONE` (`0x0`) | exports `ws.rx`, `ws.tx` (`u8:plain` 0..67108880), `ws.payload` (`u8:plain` 0..64M), `ws.meta` (`i64:plain` 0..16) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `ws::init()->i64`, `ws::encode_frame(hdr_flags,poff,plen,mask_u32)->i64`, `ws::decode_frame(roff,rlen,req_unmasked)->i64`, `ws::frame_fin()->i64`, `ws::frame_opcode()->i64`, `ws::frame_payload_len()->i64`, `ws::frame_close_code()->i64`, `ws::set_max_payload(limit)->i64` |
 | `tls` | `FFI\|DIVERGE` (`0x408`) | exports `tls.slots` (`i64:plain` 0..256), `tls.cipher` (`u8:plain` 0..1M), `tls.plain` (`u8:plain` 0..1M), `tls.str` (`u8:plain` 0..8K) (all OpenSSL 3 imports `RLFF` v2 `worker_safe=true`) | `tls::init()->i64`, `tls::ctx_client_new(vp)->i64`, `tls::ctx_load_ca_file(c,po,pl)->i64`, `tls::ctx_server_new_der(co,cl,ko,kl)->i64`, `tls::ctx_server_new_pem(co,cl,ko,kl)->i64`, `tls::ctx_free(c)->i64`, `tls::session_new(c,srv,ho,hl)->i64`, `tls::feed_ciphertext(s,o,l)->i64`, `tls::drain_ciphertext(s,do,ml)->i64`, `tls::handshake_step(s)->i64`, `tls::write_plain(s,o,l)->i64`, `tls::read_plain(s,do,ml)->i64`, `tls::shutdown(s)->i64`, `tls::session_free(s)->i64` |
+| `hex` | `NONE` (`0x0`) | exports `hex.in` (`u8:plain` 0..64M), `hex.out` (`u8:plain` 0..64M) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `hex::init()->i64`, `hex::encode(io,il,oo)->i64`, `hex::encode_upper(io,il,oo)->i64`, `hex::decode(io,il,oo)->i64` |
+| `base64` | `NONE` (`0x0`) | exports `base64.in` (`u8:plain` 0..64M), `base64.out` (`u8:plain` 0..64M) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `base64::init()->i64`, `base64::encode(io,il,oo)->i64`, `base64::encode_url(io,il,oo,pad)->i64`, `base64::decode(io,il,oo)->i64`, `base64::decode_url(io,il,oo)->i64` |
+| `sha256` | `NONE` (`0x0`) | exports `sha256.msg` (`u8:plain` 0..64M), `sha256.key` (`u8:plain` 0..64K), `sha256.out` (`u8:plain` 0..4K), `sha256.state` (`i64:plain` 0..256) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `sha256::init()->i64`, `sha256::digest(mo,ml,oo)->i64`, `sha256::digest_hex(mo,ml,oo)->i64`, `sha256::hmac(ko,kl,mo,ml)->i64`, `sha256::hmac_hex(ko,kl,mo,ml)->i64` |
 
 ## Linking Notes
 
@@ -130,7 +139,7 @@ All thirteen standard library modules are written in pure Rul (`.rls`) with zero
 /// Metadata describing an embedded stdlib module.
 #[derive(Debug, Clone, Copy)]
 pub struct StdlibModuleInfo {
-    /// Short module name (`"vec"`, `"string"`, `"str_buf"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`, `"sqlite_stmt"`, `"slab"`, `"json_tape"`, `"http_client"`, `"ws_frame"`, `"tls"`).
+    /// Short module name (`"vec"`, `"string"`, `"str_buf"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`, `"sqlite_stmt"`, `"slab"`, `"json_tape"`, `"http_client"`, `"ws_frame"`, `"tls"`, `"hex"`, `"base64"`, `"sha256"`).
     pub name: &'static str,
     /// MCP resource URI (`"rul://stdlib/<name>"`).
     pub uri: &'static str,
@@ -142,7 +151,7 @@ pub struct StdlibModuleInfo {
     pub source: &'static str,
 }
 
-/// All 13 embedded zero-new-opcode Rul standard library modules.
+/// All 16 embedded zero-new-opcode Rul standard library modules.
 pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
     StdlibModuleInfo {
         name: "vec",
@@ -500,8 +509,8 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
         summary: concat!(
             "# stdlib/sqlite_stmt (`cap FFI|DIVERGE` / `0x408`)\n",
             "Generic parameterized SQLite3 statement wrapper (companion to the ledger-specific `stdlib/sqlite`): full prepare / bind / step / column lifecycle for arbitrary multi-table schemas, `sqlite3_exec`, WAL setup, and `changes` / `busy_timeout` helpers. All 22 `libsqlite3.so.0` + `libc.so.6` `memcpy` imports are `RLFF` v2 `worker_safe=true` (serialized-mode libsqlite3), and the canonical soname is auto-mapped per target (macOS `/usr/lib/libsqlite3.dylib`, Windows `sqlite3.dll`).\n",
-            "Exported regions: `sqlitx.handles` (`i64:plain` 0..64; [0]=connection, [slot]=statement), `sqlitx.sql` (`u8:plain` 0..4096), ",
-            "`sqlitx.buf` (`u8:plain` 0..65536), `sqlitx.null` (`u8:plain` 0..16).\n",
+            "Exported regions: `sqlitx.handles` (`i64:plain` 0..64; [0]=connection, [slot]=statement), `sqlitx.sql` (`u8:plain` 0..1048576), ",
+            "`sqlitx.buf` (`u8:plain` 0..67108864, auto-grows on `column_text`/`column_blob`), `sqlitx.null` (`u8:plain` 0..16).\n",
             "Exported functions (23): `sqlitx::init() -> i64`, `sqlitx::open(path_len) -> i64`, `sqlitx::close() -> i64`, `sqlitx::exec(sql_len) -> i64`, ",
             "`sqlitx::wal_enable() -> i64`, `sqlitx::prepare(sql_len, slot) -> i64`, `sqlitx::bind_text(slot, idx, len) -> i64`, `sqlitx::bind_blob(slot, idx, len) -> i64`, ",
             "`sqlitx::bind_int64(slot, idx, v) -> i64`, `sqlitx::bind_double(slot, idx, v: f64) -> i64`, `sqlitx::bind_null(slot, idx) -> i64`, `sqlitx::step(slot) -> i64`, ",
@@ -541,8 +550,8 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "import func sqlitx::busy_timeout 22\n",
             "export func app::entry 23\n",
             "proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain\n",
-            "proof 2 rule=region_decl target=1 lo=0 hi=4096 witness=u8:plain\n",
-            "proof 3 rule=region_decl target=2 lo=0 hi=65536 witness=u8:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain\n",
+            "proof 3 rule=region_decl target=2 lo=0 hi=67108864 witness=u8:plain\n",
             "proof 4 rule=region_decl target=3 lo=0 hi=16 witness=u8:plain\n",
             "proof 5 rule=func_sig target=0 lo=0 hi=0 witness=i64\n",
             "proof 6 rule=func_sig target=1 lo=1 hi=i64 witness=i64\n",
@@ -762,13 +771,13 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "# stdlib/http_client (`cap NONE` / `0x0`, bounded `LoopBound`, `TaskSpawn` & `RLFX` safe)\n",
             "Zero-copy HTTP/1.1 client request serializer, WebSocket Upgrade handshake builder, and incremental streaming response + `Transfer-Encoding: chunked` state machine.\n",
             "Exported `lo=0` `Plain` regions:\n",
-            "- `export region httpc.tx 0` (`lo=0 hi=4194304 witness=u8:plain`)\n",
-            "- `export region httpc.rx 1` (`lo=0 hi=4194304 witness=u8:plain`)\n",
-            "- `export region httpc.body 2` (`lo=0 hi=4194304 witness=u8:plain`)\n",
+            "- `export region httpc.tx 0` (`lo=0 hi=68157440 witness=u8:plain`)\n",
+            "- `export region httpc.rx 1` (`lo=0 hi=68157440 witness=u8:plain`)\n",
+            "- `export region httpc.body 2` (`lo=0 hi=67108864 witness=u8:plain`)\n",
             "- `export region httpc.scratch 3` (`lo=0 hi=65536 witness=u8:plain`)\n",
             "- `export region httpc.meta 4` (`lo=0 hi=64 witness=i64:plain`)\n",
             "Exported functions (`span = (off << 32) | (len & 0xFFFFFFFF)` via `httpc::span`):\n",
-            "- `httpc::init() -> i64`, `httpc::span(off, len) -> i64`\n",
+            "- `httpc::init() -> i64`, `httpc::span(off, len) -> i64`, `httpc::set_max_body(limit) -> i64` (`1..=67108864`, default `64 MiB`)\n",
             "- `httpc::req_begin(method_code, path_span, host_span) -> i64` (`1=GET, 2=POST, 3=PUT, 4=DELETE, 5=HEAD`), `httpc::req_add_header(no, nl, vo, vl) -> i64`, `httpc::req_finish(bo, bl, keep_alive) -> i64`, `httpc::req_ws_upgrade(path_span, host_span, key_span) -> i64`\n",
             "- `httpc::resp_reset() -> i64`, `httpc::resp_parse(rx_len, is_head_req) -> i64` (`0=NEED_MORE`, `>0=consumed`, `<0=smuggling/syntax err`)\n",
             "- `httpc::resp_status()`, `httpc::resp_body_len()`, `httpc::resp_keep_alive()`, `httpc::resp_find_header(no, nl, dst_off) -> i64`\n\n",
@@ -788,10 +797,11 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "import func httpc::resp_parse 5\n",
             "import func httpc::resp_status 6\n",
             "import func httpc::resp_body_len 7\n",
-            "export func app::entry 8\n",
-            "proof 1 rule=region_decl target=0 lo=0 hi=4194304 witness=u8:plain\n",
-            "proof 2 rule=region_decl target=1 lo=0 hi=4194304 witness=u8:plain\n",
-            "proof 3 rule=region_decl target=2 lo=0 hi=4194304 witness=u8:plain\n",
+            "import func httpc::set_max_body 8\n",
+            "export func app::entry 9\n",
+            "proof 1 rule=region_decl target=0 lo=0 hi=68157440 witness=u8:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=68157440 witness=u8:plain\n",
+            "proof 3 rule=region_decl target=2 lo=0 hi=67108864 witness=u8:plain\n",
             "proof 4 rule=region_decl target=3 lo=0 hi=65536 witness=u8:plain\n",
             "proof 5 rule=region_decl target=4 lo=0 hi=64 witness=i64:plain\n",
             "proof 6 rule=func_sig target=0 lo=0 hi=0 witness=i64\n",
@@ -802,30 +812,32 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 11 rule=func_sig target=5 lo=2 hi=i64,i64 witness=i64\n",
             "proof 12 rule=func_sig target=6 lo=0 hi=0 witness=i64\n",
             "proof 13 rule=func_sig target=7 lo=0 hi=0 witness=i64\n",
-            "proof 14 rule=func_sig target=8 lo=0 hi=0 witness=i64\n",
-            "proof 15 rule=func_region_effect func=0 slot=0 pre=owned post=owned\n",
-            "proof 16 rule=func_region_effect func=0 slot=1 pre=owned post=owned\n",
-            "proof 17 rule=func_region_effect func=0 slot=2 pre=owned post=owned\n",
-            "proof 18 rule=func_region_effect func=0 slot=3 pre=owned post=owned\n",
-            "proof 19 rule=func_region_effect func=0 slot=4 pre=owned post=owned\n",
-            "proof 20 rule=func_region_effect func=1 slot=none pre=owned post=owned\n",
-            "proof 21 rule=func_region_effect func=2 slot=0 pre=owned post=owned\n",
-            "proof 22 rule=func_region_effect func=2 slot=3 pre=owned post=owned\n",
-            "proof 23 rule=func_region_effect func=2 slot=4 pre=owned post=owned\n",
-            "proof 24 rule=func_region_effect func=3 slot=0 pre=owned post=owned\n",
-            "proof 25 rule=func_region_effect func=3 slot=2 pre=owned post=owned\n",
-            "proof 26 rule=func_region_effect func=3 slot=4 pre=owned post=owned\n",
-            "proof 27 rule=func_region_effect func=4 slot=4 pre=owned post=owned\n",
-            "proof 28 rule=func_region_effect func=5 slot=1 pre=owned post=owned\n",
-            "proof 29 rule=func_region_effect func=5 slot=2 pre=owned post=owned\n",
-            "proof 30 rule=func_region_effect func=5 slot=4 pre=owned post=owned\n",
-            "proof 31 rule=func_region_effect func=6 slot=4 pre=owned post=owned\n",
-            "proof 32 rule=func_region_effect func=7 slot=4 pre=owned post=owned\n",
-            "proof 33 rule=func_region_effect func=8 slot=0 pre=owned post=owned\n",
-            "proof 34 rule=func_region_effect func=8 slot=1 pre=owned post=owned\n",
-            "proof 35 rule=func_region_effect func=8 slot=2 pre=owned post=owned\n",
-            "proof 36 rule=func_region_effect func=8 slot=3 pre=owned post=owned\n",
-            "proof 37 rule=func_region_effect func=8 slot=4 pre=owned post=owned\n",
+            "proof 14 rule=func_sig target=8 lo=1 hi=i64 witness=i64\n",
+            "proof 15 rule=func_sig target=9 lo=0 hi=0 witness=i64\n",
+            "proof 16 rule=func_region_effect func=0 slot=0 pre=owned post=owned\n",
+            "proof 17 rule=func_region_effect func=0 slot=1 pre=owned post=owned\n",
+            "proof 18 rule=func_region_effect func=0 slot=2 pre=owned post=owned\n",
+            "proof 19 rule=func_region_effect func=0 slot=3 pre=owned post=owned\n",
+            "proof 20 rule=func_region_effect func=0 slot=4 pre=owned post=owned\n",
+            "proof 21 rule=func_region_effect func=1 slot=none pre=owned post=owned\n",
+            "proof 22 rule=func_region_effect func=2 slot=0 pre=owned post=owned\n",
+            "proof 23 rule=func_region_effect func=2 slot=3 pre=owned post=owned\n",
+            "proof 24 rule=func_region_effect func=2 slot=4 pre=owned post=owned\n",
+            "proof 25 rule=func_region_effect func=3 slot=0 pre=owned post=owned\n",
+            "proof 26 rule=func_region_effect func=3 slot=2 pre=owned post=owned\n",
+            "proof 27 rule=func_region_effect func=3 slot=4 pre=owned post=owned\n",
+            "proof 28 rule=func_region_effect func=4 slot=4 pre=owned post=owned\n",
+            "proof 29 rule=func_region_effect func=5 slot=1 pre=owned post=owned\n",
+            "proof 30 rule=func_region_effect func=5 slot=2 pre=owned post=owned\n",
+            "proof 31 rule=func_region_effect func=5 slot=4 pre=owned post=owned\n",
+            "proof 32 rule=func_region_effect func=6 slot=4 pre=owned post=owned\n",
+            "proof 33 rule=func_region_effect func=7 slot=4 pre=owned post=owned\n",
+            "proof 34 rule=func_region_effect func=8 slot=4 pre=owned post=owned\n",
+            "proof 35 rule=func_region_effect func=9 slot=0 pre=owned post=owned\n",
+            "proof 36 rule=func_region_effect func=9 slot=1 pre=owned post=owned\n",
+            "proof 37 rule=func_region_effect func=9 slot=2 pre=owned post=owned\n",
+            "proof 38 rule=func_region_effect func=9 slot=3 pre=owned post=owned\n",
+            "proof 39 rule=func_region_effect func=9 slot=4 pre=owned post=owned\n",
             "```\n"
         ),
         source: STDLIB_HTTP_CLIENT_RLS,
@@ -838,12 +850,12 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "# stdlib/ws_frame (`cap NONE` / `0x0`, bounded `LoopBound`, `TaskSpawn` & `RLFX` safe)\n",
             "RFC 6455 WebSocket frame encoder, streaming decoder, and 32-bit XOR payload masker/unmasker.\n",
             "Exported `lo=0` `Plain` regions:\n",
-            "- `export region ws.rx 0` (`lo=0 hi=4194304 witness=u8:plain`)\n",
-            "- `export region ws.tx 1` (`lo=0 hi=4194304 witness=u8:plain`)\n",
-            "- `export region ws.payload 2` (`lo=0 hi=4194304 witness=u8:plain`)\n",
+            "- `export region ws.rx 0` (`lo=0 hi=67108880 witness=u8:plain`)\n",
+            "- `export region ws.tx 1` (`lo=0 hi=67108880 witness=u8:plain`)\n",
+            "- `export region ws.payload 2` (`lo=0 hi=67108864 witness=u8:plain`)\n",
             "- `export region ws.meta 3` (`lo=0 hi=16 witness=i64:plain`)\n",
             "Exported functions (`hdr_flags = (fin << 7) | (mask_flag << 8) | (opcode & 0xF)`):\n",
-            "- `ws::init() -> i64`\n",
+            "- `ws::init() -> i64`, `ws::set_max_payload(limit) -> i64` (`1..=67108864`, default `64 MiB`)\n",
             "- `ws::encode_frame(hdr_flags, payload_off, payload_len, mask_key_u32) -> i64` (wire bytes in `ws.tx`)\n",
             "- `ws::decode_frame(rx_off, rx_len, require_unmasked) -> i64` (`0=NEED_MORE`, `>0=consumed`, `<0=RFC 6455 violation`; unmasked payload in `ws.payload`)\n",
             "- `ws::frame_fin()`, `ws::frame_opcode()`, `ws::frame_payload_len()`, `ws::frame_close_code()`\n\n",
@@ -860,10 +872,11 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "import func ws::frame_opcode 3\n",
             "import func ws::frame_payload_len 4\n",
             "import func ws::frame_close_code 5\n",
-            "export func app::entry 6\n",
-            "proof 1 rule=region_decl target=0 lo=0 hi=4194304 witness=u8:plain\n",
-            "proof 2 rule=region_decl target=1 lo=0 hi=4194304 witness=u8:plain\n",
-            "proof 3 rule=region_decl target=2 lo=0 hi=4194304 witness=u8:plain\n",
+            "import func ws::set_max_payload 6\n",
+            "export func app::entry 7\n",
+            "proof 1 rule=region_decl target=0 lo=0 hi=67108880 witness=u8:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=67108880 witness=u8:plain\n",
+            "proof 3 rule=region_decl target=2 lo=0 hi=67108864 witness=u8:plain\n",
             "proof 4 rule=region_decl target=3 lo=0 hi=16 witness=i64:plain\n",
             "proof 5 rule=func_sig target=0 lo=0 hi=0 witness=i64\n",
             "proof 6 rule=func_sig target=1 lo=4 hi=i64,i64,i64,i64 witness=i64\n",
@@ -871,23 +884,26 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 8 rule=func_sig target=3 lo=0 hi=0 witness=i64\n",
             "proof 9 rule=func_sig target=4 lo=0 hi=0 witness=i64\n",
             "proof 10 rule=func_sig target=5 lo=0 hi=0 witness=i64\n",
-            "proof 11 rule=func_sig target=6 lo=0 hi=0 witness=i64\n",
-            "proof 12 rule=func_region_effect func=0 slot=0 pre=owned post=owned\n",
-            "proof 13 rule=func_region_effect func=0 slot=1 pre=owned post=owned\n",
-            "proof 14 rule=func_region_effect func=0 slot=2 pre=owned post=owned\n",
-            "proof 15 rule=func_region_effect func=0 slot=3 pre=owned post=owned\n",
-            "proof 16 rule=func_region_effect func=1 slot=1 pre=owned post=owned\n",
-            "proof 17 rule=func_region_effect func=1 slot=2 pre=owned post=owned\n",
-            "proof 18 rule=func_region_effect func=2 slot=0 pre=owned post=owned\n",
-            "proof 19 rule=func_region_effect func=2 slot=2 pre=owned post=owned\n",
-            "proof 20 rule=func_region_effect func=2 slot=3 pre=owned post=owned\n",
-            "proof 21 rule=func_region_effect func=3 slot=3 pre=owned post=owned\n",
-            "proof 22 rule=func_region_effect func=4 slot=3 pre=owned post=owned\n",
-            "proof 23 rule=func_region_effect func=5 slot=3 pre=owned post=owned\n",
-            "proof 24 rule=func_region_effect func=6 slot=0 pre=owned post=owned\n",
-            "proof 25 rule=func_region_effect func=6 slot=1 pre=owned post=owned\n",
-            "proof 26 rule=func_region_effect func=6 slot=2 pre=owned post=owned\n",
-            "proof 27 rule=func_region_effect func=6 slot=3 pre=owned post=owned\n",
+            "proof 11 rule=func_sig target=6 lo=1 hi=i64 witness=i64\n",
+            "proof 12 rule=func_sig target=7 lo=0 hi=0 witness=i64\n",
+            "proof 13 rule=func_region_effect func=0 slot=0 pre=owned post=owned\n",
+            "proof 14 rule=func_region_effect func=0 slot=1 pre=owned post=owned\n",
+            "proof 15 rule=func_region_effect func=0 slot=2 pre=owned post=owned\n",
+            "proof 16 rule=func_region_effect func=0 slot=3 pre=owned post=owned\n",
+            "proof 17 rule=func_region_effect func=1 slot=1 pre=owned post=owned\n",
+            "proof 18 rule=func_region_effect func=1 slot=2 pre=owned post=owned\n",
+            "proof 19 rule=func_region_effect func=1 slot=3 pre=owned post=owned\n",
+            "proof 20 rule=func_region_effect func=2 slot=0 pre=owned post=owned\n",
+            "proof 21 rule=func_region_effect func=2 slot=2 pre=owned post=owned\n",
+            "proof 22 rule=func_region_effect func=2 slot=3 pre=owned post=owned\n",
+            "proof 23 rule=func_region_effect func=3 slot=3 pre=owned post=owned\n",
+            "proof 24 rule=func_region_effect func=4 slot=3 pre=owned post=owned\n",
+            "proof 25 rule=func_region_effect func=5 slot=3 pre=owned post=owned\n",
+            "proof 26 rule=func_region_effect func=6 slot=3 pre=owned post=owned\n",
+            "proof 27 rule=func_region_effect func=7 slot=0 pre=owned post=owned\n",
+            "proof 28 rule=func_region_effect func=7 slot=1 pre=owned post=owned\n",
+            "proof 29 rule=func_region_effect func=7 slot=2 pre=owned post=owned\n",
+            "proof 30 rule=func_region_effect func=7 slot=3 pre=owned post=owned\n",
             "```\n"
         ),
         source: STDLIB_WS_FRAME_RLS,
@@ -963,9 +979,173 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
         ),
         source: STDLIB_TLS_RLS,
     },
+    StdlibModuleInfo {
+        name: "hex",
+        uri: "rul://stdlib/hex",
+        cap: "NONE (0x0)",
+        summary: concat!(
+            "# stdlib/hex (`cap NONE` / `0x0`, bounded `LoopBound`, `TaskSpawn` & `RLFX` safe)\n",
+            "Zero-syscall RFC 4648 hexadecimal encoder (lowercase/uppercase) and strict decoder.\n",
+            "Exported `lo=0` `Plain` regions:\n",
+            "- `export region hex.in 0` (`lo=0 hi=67108864 witness=u8:plain`)\n",
+            "- `export region hex.out 1` (`lo=0 hi=67108864 witness=u8:plain`, auto-grown via `RegionGrow`)\n",
+            "Exported functions (all `owned->owned` on `hex.in`, `hex.out`):\n",
+            "- `hex::init() -> i64`\n",
+            "- `hex::encode(in_off, in_len, out_off) -> i64` (`2*in_len` or `<0`)\n",
+            "- `hex::encode_upper(in_off, in_len, out_off) -> i64` (`2*in_len` or `<0`)\n",
+            "- `hex::decode(in_off, in_len, out_off) -> i64` (`in_len/2` or `<0` on odd length, non-hex byte, or OOB)\n\n",
+            "## Caller Import Header Template (`.rls`)\n",
+            "```rls\n",
+            "cap NONE\n",
+            "import region hex.in 0\n",
+            "import region hex.out 1\n",
+            "import func hex::init 0\n",
+            "import func hex::encode 1\n",
+            "import func hex::encode_upper 2\n",
+            "import func hex::decode 3\n",
+            "export func app::entry 4\n",
+            "proof 1 rule=region_decl target=0 lo=0 hi=67108864 witness=u8:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=67108864 witness=u8:plain\n",
+            "proof 3 rule=func_sig target=0 lo=0 hi=0 witness=i64\n",
+            "proof 4 rule=func_sig target=1 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 5 rule=func_sig target=2 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 6 rule=func_sig target=3 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 7 rule=func_sig target=4 lo=0 hi=0 witness=i64\n",
+            "proof 8 rule=func_region_effect func=0 slot=0 pre=owned post=owned\n",
+            "proof 9 rule=func_region_effect func=0 slot=1 pre=owned post=owned\n",
+            "proof 10 rule=func_region_effect func=1 slot=0 pre=owned post=owned\n",
+            "proof 11 rule=func_region_effect func=1 slot=1 pre=owned post=owned\n",
+            "proof 12 rule=func_region_effect func=2 slot=0 pre=owned post=owned\n",
+            "proof 13 rule=func_region_effect func=2 slot=1 pre=owned post=owned\n",
+            "proof 14 rule=func_region_effect func=3 slot=0 pre=owned post=owned\n",
+            "proof 15 rule=func_region_effect func=3 slot=1 pre=owned post=owned\n",
+            "proof 16 rule=func_region_effect func=4 slot=0 pre=owned post=owned\n",
+            "proof 17 rule=func_region_effect func=4 slot=1 pre=owned post=owned\n",
+            "```\n"
+        ),
+        source: STDLIB_HEX_RLS,
+    },
+    StdlibModuleInfo {
+        name: "base64",
+        uri: "rul://stdlib/base64",
+        cap: "NONE (0x0)",
+        summary: concat!(
+            "# stdlib/base64 (`cap NONE` / `0x0`, bounded `LoopBound`, `TaskSpawn` & `RLFX` safe)\n",
+            "Zero-syscall RFC 4648 standard Base64 (`+`/`/` with `=`) and URL-safe Base64URL (`-`/`_`, selectable padding, strict canonical bit & padding validation).\n",
+            "Exported `lo=0` `Plain` regions:\n",
+            "- `export region base64.in 0` (`lo=0 hi=67108864 witness=u8:plain`)\n",
+            "- `export region base64.out 1` (`lo=0 hi=67108864 witness=u8:plain`, auto-grown via `RegionGrow`)\n",
+            "Exported functions (all `owned->owned` on `base64.in`, `base64.out`):\n",
+            "- `base64::init() -> i64`\n",
+            "- `base64::encode(in_off, in_len, out_off) -> i64`\n",
+            "- `base64::encode_url(in_off, in_len, out_off, pad) -> i64` (`pad != 0` emits `=`)\n",
+            "- `base64::decode(in_off, in_len, out_off) -> i64` (standard `+`/`/`, strict padded)\n",
+            "- `base64::decode_url(in_off, in_len, out_off) -> i64` (URL-safe `-`/`_`, padded or unpadded)\n\n",
+            "## Caller Import Header Template (`.rls`)\n",
+            "```rls\n",
+            "cap NONE\n",
+            "import region base64.in 0\n",
+            "import region base64.out 1\n",
+            "import func base64::init 0\n",
+            "import func base64::encode 1\n",
+            "import func base64::encode_url 2\n",
+            "import func base64::decode 3\n",
+            "import func base64::decode_url 4\n",
+            "export func app::entry 5\n",
+            "proof 1 rule=region_decl target=0 lo=0 hi=67108864 witness=u8:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=67108864 witness=u8:plain\n",
+            "proof 3 rule=func_sig target=0 lo=0 hi=0 witness=i64\n",
+            "proof 4 rule=func_sig target=1 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 5 rule=func_sig target=2 lo=4 hi=i64,i64,i64,i64 witness=i64\n",
+            "proof 6 rule=func_sig target=3 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 7 rule=func_sig target=4 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 8 rule=func_sig target=5 lo=0 hi=0 witness=i64\n",
+            "proof 9 rule=func_region_effect func=0 slot=0 pre=owned post=owned\n",
+            "proof 10 rule=func_region_effect func=0 slot=1 pre=owned post=owned\n",
+            "proof 11 rule=func_region_effect func=1 slot=0 pre=owned post=owned\n",
+            "proof 12 rule=func_region_effect func=1 slot=1 pre=owned post=owned\n",
+            "proof 13 rule=func_region_effect func=2 slot=0 pre=owned post=owned\n",
+            "proof 14 rule=func_region_effect func=2 slot=1 pre=owned post=owned\n",
+            "proof 15 rule=func_region_effect func=3 slot=0 pre=owned post=owned\n",
+            "proof 16 rule=func_region_effect func=3 slot=1 pre=owned post=owned\n",
+            "proof 17 rule=func_region_effect func=4 slot=0 pre=owned post=owned\n",
+            "proof 18 rule=func_region_effect func=4 slot=1 pre=owned post=owned\n",
+            "proof 19 rule=func_region_effect func=5 slot=0 pre=owned post=owned\n",
+            "proof 20 rule=func_region_effect func=5 slot=1 pre=owned post=owned\n",
+            "```\n"
+        ),
+        source: STDLIB_BASE64_RLS,
+    },
+    StdlibModuleInfo {
+        name: "sha256",
+        uri: "rul://stdlib/sha256",
+        cap: "NONE (0x0)",
+        summary: concat!(
+            "# stdlib/sha256 (`cap NONE` / `0x0`, bounded `LoopBound`, `TaskSpawn` & `RLFX` safe)\n",
+            "Zero-syscall FIPS 180-4 SHA-256 and RFC 2104 / RFC 4231 HMAC-SHA256 in pure Rul.\n",
+            "Exported `lo=0` `Plain` regions:\n",
+            "- `export region sha256.msg 0` (`lo=0 hi=67108864 witness=u8:plain`)\n",
+            "- `export region sha256.key 1` (`lo=0 hi=65536 witness=u8:plain`)\n",
+            "- `export region sha256.out 2` (`lo=0 hi=4096 witness=u8:plain`)\n",
+            "- `export region sha256.state 3` (`lo=0 hi=256 witness=i64:plain`)\n",
+            "Exported functions:\n",
+            "- `sha256::init() -> i64` (touches slots 0, 1, 2, 3)\n",
+            "- `sha256::digest(msg_off, msg_len, out_off) -> 32` (touches slots 0, 2, 3)\n",
+            "- `sha256::digest_hex(msg_off, msg_len, out_off) -> 64` (touches slots 0, 2, 3)\n",
+            "- `sha256::hmac(key_off, key_len, msg_off, msg_len) -> 32` (writes `sha256.out[0..32]`; touches slots 0, 1, 2, 3)\n",
+            "- `sha256::hmac_hex(key_off, key_len, msg_off, msg_len) -> 64` (writes `sha256.out[0..64]`; touches slots 0, 1, 2, 3)\n\n",
+            "## Caller Import Header Template (`.rls`)\n",
+            "```rls\n",
+            "cap NONE\n",
+            "import region sha256.msg 0\n",
+            "import region sha256.key 1\n",
+            "import region sha256.out 2\n",
+            "import region sha256.state 3\n",
+            "import func sha256::init 0\n",
+            "import func sha256::digest 1\n",
+            "import func sha256::digest_hex 2\n",
+            "import func sha256::hmac 3\n",
+            "import func sha256::hmac_hex 4\n",
+            "export func app::entry 5\n",
+            "proof 1 rule=region_decl target=0 lo=0 hi=67108864 witness=u8:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=65536 witness=u8:plain\n",
+            "proof 3 rule=region_decl target=2 lo=0 hi=4096 witness=u8:plain\n",
+            "proof 4 rule=region_decl target=3 lo=0 hi=256 witness=i64:plain\n",
+            "proof 5 rule=func_sig target=0 lo=0 hi=0 witness=i64\n",
+            "proof 6 rule=func_sig target=1 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 7 rule=func_sig target=2 lo=3 hi=i64,i64,i64 witness=i64\n",
+            "proof 8 rule=func_sig target=3 lo=4 hi=i64,i64,i64,i64 witness=i64\n",
+            "proof 9 rule=func_sig target=4 lo=4 hi=i64,i64,i64,i64 witness=i64\n",
+            "proof 10 rule=func_sig target=5 lo=0 hi=0 witness=i64\n",
+            "proof 11 rule=func_region_effect func=0 slot=0 pre=owned post=owned\n",
+            "proof 12 rule=func_region_effect func=0 slot=1 pre=owned post=owned\n",
+            "proof 13 rule=func_region_effect func=0 slot=2 pre=owned post=owned\n",
+            "proof 14 rule=func_region_effect func=0 slot=3 pre=owned post=owned\n",
+            "proof 15 rule=func_region_effect func=1 slot=0 pre=owned post=owned\n",
+            "proof 16 rule=func_region_effect func=1 slot=2 pre=owned post=owned\n",
+            "proof 17 rule=func_region_effect func=1 slot=3 pre=owned post=owned\n",
+            "proof 18 rule=func_region_effect func=2 slot=0 pre=owned post=owned\n",
+            "proof 19 rule=func_region_effect func=2 slot=2 pre=owned post=owned\n",
+            "proof 20 rule=func_region_effect func=2 slot=3 pre=owned post=owned\n",
+            "proof 21 rule=func_region_effect func=3 slot=0 pre=owned post=owned\n",
+            "proof 22 rule=func_region_effect func=3 slot=1 pre=owned post=owned\n",
+            "proof 23 rule=func_region_effect func=3 slot=2 pre=owned post=owned\n",
+            "proof 24 rule=func_region_effect func=3 slot=3 pre=owned post=owned\n",
+            "proof 25 rule=func_region_effect func=4 slot=0 pre=owned post=owned\n",
+            "proof 26 rule=func_region_effect func=4 slot=1 pre=owned post=owned\n",
+            "proof 27 rule=func_region_effect func=4 slot=2 pre=owned post=owned\n",
+            "proof 28 rule=func_region_effect func=4 slot=3 pre=owned post=owned\n",
+            "proof 29 rule=func_region_effect func=5 slot=0 pre=owned post=owned\n",
+            "proof 30 rule=func_region_effect func=5 slot=1 pre=owned post=owned\n",
+            "proof 31 rule=func_region_effect func=5 slot=2 pre=owned post=owned\n",
+            "proof 32 rule=func_region_effect func=5 slot=3 pre=owned post=owned\n",
+            "```\n"
+        ),
+        source: STDLIB_SHA256_RLS,
+    },
 ];
 
-/// Looks up an embedded standard library module by short name (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`).
+/// Looks up an embedded standard library module by short name (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`).
 #[must_use]
 pub fn lookup_stdlib_module(name: &str) -> Option<&'static StdlibModuleInfo> {
     STDLIB_MODULES.iter().find(|m| m.name == name)
@@ -989,7 +1169,7 @@ pub fn resources_list_json() -> String {
         r#"{"uri":"rul://spec/diagnostics","name":"Rul RUL-E001..RUL-E093 Diagnostics Guide","description":"Structured JSON diagnostic code table and single-turn AI repair loop across format, assemble, verify, and link stages.","mimeType":"text/markdown"},"#,
     );
     out.push_str(
-        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 13 embedded zero-new-opcode Rul stdlib modules (vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
+        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 16 embedded zero-new-opcode Rul stdlib modules (vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls, hex, base64, sha256), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
     );
     for m in STDLIB_MODULES {
         let _ = write!(
@@ -1010,7 +1190,7 @@ pub fn resources_list_json() -> String {
 pub const fn resource_templates_list_json() -> &'static str {
     concat!(
         r#"{"resourceTemplates":["#,
-        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rls source for a built-in stdlib module: vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, or tls.","mimeType":"text/plain"}"#,
+        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rls source for a built-in stdlib module: vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls, hex, base64, or sha256.","mimeType":"text/plain"}"#,
         r#"]}"#
     )
 }
@@ -1061,7 +1241,7 @@ pub fn get_prompt_json(name: &str, goal: Option<&str>) -> Result<String, String>
         "## Required Agent Workflow\n\
 1. Follow the frozen Rul `v1.0` `.rls` ISA Reference Card below strictly (forward SSA order, explicit `cap`, correct `proof` numbering).\n\
 2. Verify your `.rls` with `rul_diagnose_and_repair_hint` (`mode: \"executable\"` for single-file programs or `mode: \"module\"` for linkable libraries). If an error occurs, apply the returned `RUL-E*` `repair_hint` and `example_fix`.\n\
-3. If using built-in `stdlib` (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`) or multiple modules, copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link in memory with `rul_link_modules` using zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
+3. If using built-in `stdlib` (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) or multiple modules, copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link in memory with `rul_link_modules` using zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
 4. Prove semantic equivalence (`Tier 0 == native ELF64 AOT`) by passing `rl_path: \"/tmp/app.rl\"` (or `rl_hex` / `rls_source`) to `rul_test_differential` with realistic `stdin_utf8`/`stdin_hex`/`args` (or `sample_size` for columnar pipelines).\n\
 5. Emit a standalone native binary (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rl_hex` / `rls_source`) using `rul_compile_standalone`, and optionally inspect/trace/autotune `.rl` output with `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`.\n\
 6. If you discover a genuine Rul toolchain/stdlib defect or an application bug in the active project, draft a sanitized report with `rul_report_issue` (`action: \"preview\"`), present `target_repo`, `title`, `duplicate_issues`, and `markdown_body` to the user, and ONLY call `action: \"submit\"` with `user_confirmed: true` and the returned `confirm_token` after explicit user confirmation.\n\n",
@@ -1266,7 +1446,7 @@ pub fn query_isa_reference(
         let trimmed = mod_name.trim();
         let Some(info) = lookup_stdlib_module(trimmed) else {
             return Err(format!(
-                "Unknown stdlib_module '{mod_name}' (valid modules: 'vec', 'string', 'str_buf', 'hashmap', 'io', 'http', 'sqlite', 'sqlite_stmt', 'slab', 'json_tape', 'http_client', 'ws_frame', 'tls')"
+                "Unknown stdlib_module '{mod_name}' (valid modules: 'vec', 'string', 'str_buf', 'hashmap', 'io', 'http', 'sqlite', 'sqlite_stmt', 'slab', 'json_tape', 'http_client', 'ws_frame', 'tls', 'hex', 'base64', 'sha256')"
             ));
         };
         let mut buf = String::with_capacity(

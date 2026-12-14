@@ -922,14 +922,14 @@ export func test::main 23
 
 proof 1 rule=loop_bound target=0 lo=0 hi=80000 witness=0
 data seg 0 hex "{}"
-proof 3 rule=region_decl target=0 lo=0 hi=4194304 witness=u8:plain
-proof 4 rule=region_decl target=1 lo=0 hi=4194304 witness=u8:plain
-proof 5 rule=region_decl target=2 lo=0 hi=4194304 witness=u8:plain
+proof 3 rule=region_decl target=0 lo=0 hi=68157440 witness=u8:plain
+proof 4 rule=region_decl target=1 lo=0 hi=68157440 witness=u8:plain
+proof 5 rule=region_decl target=2 lo=0 hi=67108864 witness=u8:plain
 proof 6 rule=region_decl target=3 lo=0 hi=65536 witness=u8:plain
 proof 7 rule=region_decl target=4 lo=0 hi=64 witness=i64:plain
-proof 8 rule=region_decl target=5 lo=0 hi=4194304 witness=u8:plain
-proof 9 rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
-proof 10 rule=region_decl target=7 lo=0 hi=4194304 witness=u8:plain
+proof 8 rule=region_decl target=5 lo=0 hi=67108880 witness=u8:plain
+proof 9 rule=region_decl target=6 lo=0 hi=67108880 witness=u8:plain
+proof 10 rule=region_decl target=7 lo=0 hi=67108864 witness=u8:plain
 proof 11 rule=region_decl target=8 lo=0 hi=16 witness=i64:plain
 proof 12 rule=region_decl target=9 lo=0 hi=65536 witness=u8:output
 proof 13 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -1015,6 +1015,7 @@ proof 92 rule=func_region_effect func=23 slot=6 pre=owned post=owned
 proof 93 rule=func_region_effect func=23 slot=7 pre=owned post=owned
 proof 94 rule=func_region_effect func=23 slot=8 pre=owned post=owned
 proof 95 rule=func_region_effect func=23 slot=9 pre=owned post=owned
+proof 96 rule=func_region_effect func=13 slot=8 pre=owned post=owned
 
 # func 19: copy_to_scratch(seg_off, len, dst_off) -> span(dst_off, len)
 node $fn_19 = Func i64x1 a=19 b=0
@@ -1669,14 +1670,14 @@ import func ws::decode_frame 7
 
 proof 1 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
 proof 2 rule=loop_bound target=0 lo=0 hi=16 witness=0
-proof 3 rule=region_decl target=0 lo=0 hi=4194304 witness=u8:plain
-proof 4 rule=region_decl target=1 lo=0 hi=4194304 witness=u8:plain
-proof 5 rule=region_decl target=2 lo=0 hi=4194304 witness=u8:plain
+proof 3 rule=region_decl target=0 lo=0 hi=68157440 witness=u8:plain
+proof 4 rule=region_decl target=1 lo=0 hi=68157440 witness=u8:plain
+proof 5 rule=region_decl target=2 lo=0 hi=67108864 witness=u8:plain
 proof 6 rule=region_decl target=3 lo=0 hi=65536 witness=u8:plain
 proof 7 rule=region_decl target=4 lo=0 hi=64 witness=i64:plain
-proof 8 rule=region_decl target=5 lo=0 hi=4194304 witness=u8:plain
-proof 9 rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
-proof 10 rule=region_decl target=7 lo=0 hi=4194304 witness=u8:plain
+proof 8 rule=region_decl target=5 lo=0 hi=67108880 witness=u8:plain
+proof 9 rule=region_decl target=6 lo=0 hi=67108880 witness=u8:plain
+proof 10 rule=region_decl target=7 lo=0 hi=67108864 witness=u8:plain
 proof 11 rule=region_decl target=8 lo=0 hi=16 witness=i64:plain
 proof 12 rule=region_decl target=9 lo=0 hi=4194304 witness=u8:input
 proof 13 rule=region_decl target=10 lo=0 hi=128 witness=u8:output
@@ -2149,14 +2150,14 @@ proof 2 rule=region_decl target=0 lo=0 hi=256 witness=i64:plain
 proof 3 rule=region_decl target=1 lo=0 hi=1048576 witness=u8:plain
 proof 4 rule=region_decl target=2 lo=0 hi=1048576 witness=u8:plain
 proof 5 rule=region_decl target=3 lo=0 hi=8192 witness=u8:plain
-proof 6 rule=region_decl target=4 lo=0 hi=4194304 witness=u8:plain
-proof 7 rule=region_decl target=5 lo=0 hi=4194304 witness=u8:plain
-proof 8 rule=region_decl target=6 lo=0 hi=4194304 witness=u8:plain
+proof 6 rule=region_decl target=4 lo=0 hi=68157440 witness=u8:plain
+proof 7 rule=region_decl target=5 lo=0 hi=68157440 witness=u8:plain
+proof 8 rule=region_decl target=6 lo=0 hi=67108864 witness=u8:plain
 proof 9 rule=region_decl target=7 lo=0 hi=65536 witness=u8:plain
 proof 10 rule=region_decl target=8 lo=0 hi=64 witness=i64:plain
-proof 11 rule=region_decl target=9 lo=0 hi=4194304 witness=u8:plain
-proof 12 rule=region_decl target=10 lo=0 hi=4194304 witness=u8:plain
-proof 13 rule=region_decl target=11 lo=0 hi=4194304 witness=u8:plain
+proof 11 rule=region_decl target=9 lo=0 hi=67108880 witness=u8:plain
+proof 12 rule=region_decl target=10 lo=0 hi=67108880 witness=u8:plain
+proof 13 rule=region_decl target=11 lo=0 hi=67108864 witness=u8:plain
 proof 14 rule=region_decl target=12 lo=0 hi=16 witness=i64:plain
 proof 15 rule=region_decl target=13 lo=0 hi=4194304 witness=u8:plain
 proof 16 rule=region_decl target=14 lo=0 hi=4194304 witness=i64:plain
@@ -2309,6 +2310,7 @@ proof 150 rule=func_region_effect func=35 slot=15 pre=owned post=owned
 proof 151 rule=func_region_effect func=35 slot=16 pre=owned post=owned
 proof 152 rule=func_region_effect func=35 slot=17 pre=owned post=owned
 proof 153 rule=func_region_effect func=35 slot=18 pre=owned post=owned
+proof 154 rule=func_region_effect func=22 slot=12 pre=owned post=owned
 
 # func 29: cd_to_plain(seg_off, len, dst_off) -> len
 node $fn_29 = Func i64x1 a=29 b=0

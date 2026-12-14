@@ -452,7 +452,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "public MCP schema must not expose git_bin"
     );
 
-    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 13 stdlib modules.
+    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 16 stdlib modules.
     let expected_stdlib_enum = [
         "vec",
         "string",
@@ -467,6 +467,9 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "http_client",
         "ws_frame",
         "tls",
+        "hex",
+        "base64",
+        "sha256",
     ];
     let isa_tool = tools
         .iter()
@@ -513,8 +516,8 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     let resources = rlist.field("result")?.field("resources")?.as_arr()?;
     assert_eq!(
         resources.len(),
-        16,
-        "expected 3 spec/catalog + 13 stdlib resources"
+        19,
+        "expected 3 spec/catalog + 16 stdlib resources"
     );
 
     let rtpl_raw =
@@ -629,7 +632,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         assert!(text.contains(needle), "resource {uri} missing '{needle}'");
     }
 
-    // 6. All 13 embedded `rul://stdlib/*` sources assemble & verify_module!
+    // 6. All 16 embedded `rul://stdlib/*` sources assemble & verify_module!
     for name in [
         "vec",
         "string",
@@ -644,6 +647,9 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "http_client",
         "ws_frame",
         "tls",
+        "hex",
+        "base64",
+        "sha256",
     ] {
         let uri = format!("rul://stdlib/{name}");
         let req = format!(
@@ -1566,7 +1572,7 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
 
     // 2. Stdlib caller import header templates in default (`include_source: false`) summaries
     //    for all caller-template stdlib modules assemble, verify_module, and link cleanly!
-    let template_cases: [(&str, u32, &str); 12] = [
+    let template_cases: [(&str, u32, &str); 15] = [
         ("vec", 4, "NONE"),
         ("string", 3, "NONE"),
         ("str_buf", 3, "NONE"),
@@ -1576,9 +1582,12 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
         ("sqlite_stmt", 23, "FFI|DIVERGE"),
         ("slab", 9, "NONE"),
         ("json_tape", 7, "NONE"),
-        ("http_client", 8, "NONE"),
-        ("ws_frame", 6, "NONE"),
+        ("http_client", 9, "NONE"),
+        ("ws_frame", 7, "NONE"),
         ("tls", 9, "FFI|DIVERGE"),
+        ("hex", 4, "NONE"),
+        ("base64", 5, "NONE"),
+        ("sha256", 5, "NONE"),
     ];
     for (mod_name, entry_fid, cap_str) in template_cases {
         let (is_err, txt) = mcp_call_text(
