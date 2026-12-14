@@ -1690,8 +1690,2438 @@ pub fn program_to_rls(program: &RulProgram) -> String {
     out
 }
 
-/// Assembles a flat `.rls` symbolic text source directly into a binary [`RulProgram`]
-/// in a single $O(N)$ pass without invoking `rustc`.
+#[derive(Clone, Copy)]
+enum CompactArg {
+    Ref(usize),
+    Imm(i64),
+    Local(u32),
+}
+
+enum CompactExprPlan {
+    Canonical,
+    ConstF64(f64),
+    ConstI64(i64),
+    NoOperands,
+    OneImm(u32),
+    TwoImm(u32, u32),
+    CallParens {
+        func_id: u32,
+        args: Vec<CompactArg>,
+    },
+    Positional {
+        prefix_imms: Vec<String>,
+        args: Vec<Option<CompactArg>>,
+        suffix_imms: Vec<String>,
+        // For ops where imm sits between args (e.g. SysRead: a, slot, c, d; SysStat: a, b_slot, c_slot, d)
+        interleaved: Option<CompactInterleaved>,
+    },
+}
+
+enum CompactInterleaved {
+    /// `<a> <slot> <c> <d>` (SysArgv, SysRead, SysWrite, SysBind, SysConnect, SysGetsockname, SysSendTo, SysRecvFrom)
+    ValSlotValVal(CompactArg, u32, CompactArg, CompactArg),
+    /// `<a> <slot> <c>` (SysEpollWait)
+    ValSlotVal(CompactArg, u32, CompactArg),
+    /// `<fd> <slot|none> <off|none> <flags>` (SysAccept)
+    Accept(CompactArg, Option<u32>, Option<CompactArg>, CompactArg),
+    /// `<fd> <path_slot|none> <out_slot> <out_off>` (SysStat)
+    Stat(CompactArg, Option<u32>, u32, CompactArg),
+}
+
+enum CompactStmtPlan {
+    Normal(CompactExprPlan),
+    LocalSetImm { slot: u32, val: i64 },
+    LocalSetLocal { slot: u32, src_slot: u32 },
+    LocalSetRef { slot: u32, val_abs: usize },
+    LocalSetExpr { slot: u32, expr_idx: usize },
+}
+
+fn pick_default_schedule(nodes: &[NodeFrame]) -> ScheduleHint {
+    let default_hint = ScheduleHint {
+        fusion_group: 1,
+        policy: ExecPolicy::SimdStream,
+    };
+    if nodes.is_empty() {
+        return default_hint;
+    }
+    let mut counts: Vec<(ScheduleHint, usize)> = Vec::new();
+    for f in nodes {
+        let key = ScheduleHint {
+            fusion_group: f.schedule.fusion_group & 0x0F,
+            policy: f.schedule.policy,
+        };
+        if let Some((_, c)) = counts.iter_mut().find(|(k, _)| *k == key) {
+            *c += 1;
+        } else {
+            counts.push((key, 1));
+        }
+    }
+    let mut best = default_hint;
+    let mut best_count = 0usize;
+    for (hint, count) in counts {
+        if count > best_count || (count == best_count && hint == default_hint) {
+            best = hint;
+            best_count = count;
+        }
+    }
+    best
+}
+
+fn format_compact_slot_list(slots: &[u32]) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < slots.len() {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        let Some(&start) = slots.get(i) else {
+            break;
+        };
+        let mut end = start;
+        let mut j = i + 1;
+        while let Some(&next) = slots.get(j) {
+            if next == end.saturating_add(1) {
+                end = next;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let run_len = j - i;
+        if run_len >= 3 {
+            let _ = write!(out, "{start}..={end}");
+            i = j;
+        } else {
+            let _ = write!(out, "{start}");
+            i += 1;
+        }
+    }
+    out
+}
+
+fn resolve_abs_node_ref(fn_start: Option<u32>, raw: u32, cur_idx: usize) -> Option<usize> {
+    let abs = if let Some(start) = fn_start {
+        if raw == 0 {
+            return None;
+        }
+        start.checked_add(raw)? as usize
+    } else {
+        raw as usize
+    };
+    if abs < cur_idx {
+        Some(abs)
+    } else {
+        None
+    }
+}
+
+fn record_ssa_use(
+    fn_start: Option<u32>,
+    raw: u32,
+    cur_idx: usize,
+    use_count: &mut [u32],
+    pinned: &mut [bool],
+) {
+    let abs_opt = if let Some(start) = fn_start {
+        if raw == 0 {
+            None
+        } else {
+            start.checked_add(raw).map(|v| v as usize)
+        }
+    } else {
+        Some(raw as usize)
+    };
+    if let Some(abs) = abs_opt {
+        if let Some(cnt) = use_count.get_mut(abs) {
+            *cnt = cnt.saturating_add(1);
+        }
+        if abs >= cur_idx {
+            if let Some(p) = pinned.get_mut(abs) {
+                *p = true;
+            }
+        }
+    }
+}
+
+fn count_frame_ssa_uses(
+    program: &RulProgram,
+    idx: usize,
+    fn_start: Option<u32>,
+    chan_is_scalar: &[bool; MAX_CHAN_SLOTS],
+    use_count: &mut [u32],
+    pinned: &mut [bool],
+) {
+    let Some(frame) = program.nodes.get(idx) else {
+        return;
+    };
+    let sentinel = u32::from(CALL_ARG_SENTINEL);
+    match frame.opcode {
+        Opcode::ConstF64
+        | Opcode::ConstI64
+        | Opcode::ArenaInput
+        | Opcode::LocalGet
+        | Opcode::ConstDataLen
+        | Opcode::Block
+        | Opcode::Loop
+        | Opcode::Br
+        | Opcode::RegionLen
+        | Opcode::RegionFree
+        | Opcode::RegionLease
+        | Opcode::RegionEndLease
+        | Opcode::RegionMove
+        | Opcode::RegionDrop
+        | Opcode::Func
+        | Opcode::SysArgc
+        | Opcode::ChanRecv
+        | Opcode::ChanTryRecv
+        | Opcode::ChanRecvVal
+        | Opcode::ChanClose
+        | Opcode::TaskSelf
+        | Opcode::SysCpuCount => {}
+        Opcode::Fma => {
+            let (b, c) = frame.decode_fma_bc();
+            record_ssa_use(fn_start, frame.in_a, idx, use_count, pinned);
+            record_ssa_use(fn_start, b, idx, use_count, pinned);
+            record_ssa_use(fn_start, c, idx, use_count, pinned);
+        }
+        Opcode::RegionStore => {
+            let (b, c) = frame.decode_u16_pair();
+            record_ssa_use(fn_start, b, idx, use_count, pinned);
+            record_ssa_use(fn_start, c, idx, use_count, pinned);
+        }
+        Opcode::RegionColumn => {
+            if frame.in_b != sentinel {
+                record_ssa_use(fn_start, frame.in_b, idx, use_count, pinned);
+            }
+        }
+        Opcode::RegionColumnStore => {
+            let (_slot, len_raw) = frame.decode_in_a_u16_pair();
+            if len_raw != sentinel {
+                record_ssa_use(fn_start, len_raw, idx, use_count, pinned);
+            }
+            record_ssa_use(fn_start, frame.in_b, idx, use_count, pinned);
+        }
+        Opcode::Call | Opcode::TaskSpawn => {
+            let (arg0, arg1) = frame.decode_u16_pair();
+            if arg0 != sentinel {
+                record_ssa_use(fn_start, arg0, idx, use_count, pinned);
+            }
+            if arg1 != sentinel {
+                record_ssa_use(fn_start, arg1, idx, use_count, pinned);
+            }
+        }
+        Opcode::CallIndirect => {
+            let (_table, idx_node) = frame.decode_in_a_u16_pair();
+            let (arg0, arg1) = frame.decode_u16_pair();
+            record_ssa_use(fn_start, idx_node, idx, use_count, pinned);
+            if arg0 != sentinel {
+                record_ssa_use(fn_start, arg0, idx, use_count, pinned);
+            }
+            if arg1 != sentinel {
+                record_ssa_use(fn_start, arg1, idx, use_count, pinned);
+            }
+        }
+        Opcode::CallArg => {
+            if frame.proof_idx == 1 {
+                let (a3, a4) = frame.decode_in_a_u16_pair();
+                let (a5, a6) = frame.decode_u16_pair();
+                for r in [a3, a4, a5, a6] {
+                    if r != sentinel {
+                        record_ssa_use(fn_start, r, idx, use_count, pinned);
+                    }
+                }
+            } else {
+                match program.nodes.get(idx + 1).map(|f| f.opcode) {
+                    Some(Opcode::SysOpenAt) => {
+                        let (a, b) = frame.decode_in_a_u16_pair();
+                        let (c, d) = frame.decode_u16_pair();
+                        for r in [a, b, c, d] {
+                            record_ssa_use(fn_start, r, idx, use_count, pinned);
+                        }
+                    }
+                    Some(Opcode::SysStat) => {
+                        let (a, b) = frame.decode_in_a_u16_pair();
+                        for r in [a, b, frame.in_b] {
+                            if r != sentinel {
+                                record_ssa_use(fn_start, r, idx, use_count, pinned);
+                            }
+                        }
+                    }
+                    Some(Opcode::SysSendTo | Opcode::SysRecvFrom) => {
+                        let (_addr_slot, addr_off) = frame.decode_in_a_u16_pair();
+                        if addr_off != sentinel {
+                            record_ssa_use(fn_start, addr_off, idx, use_count, pinned);
+                        }
+                        if frame.in_b != sentinel {
+                            record_ssa_use(fn_start, frame.in_b, idx, use_count, pinned);
+                        }
+                    }
+                    _ => {
+                        if frame.in_a != sentinel {
+                            record_ssa_use(fn_start, frame.in_a, idx, use_count, pinned);
+                        }
+                        if frame.in_b != sentinel {
+                            record_ssa_use(fn_start, frame.in_b, idx, use_count, pinned);
+                        }
+                    }
+                }
+            }
+        }
+        Opcode::FfiBuf => {
+            let (off_node, len_node) = frame.decode_u16_pair();
+            record_ssa_use(fn_start, off_node, idx, use_count, pinned);
+            record_ssa_use(fn_start, len_node, idx, use_count, pinned);
+        }
+        Opcode::FfiCall => {
+            let (_ffi_id, arg0) = frame.decode_in_a_u16_pair();
+            let (arg1, arg2) = frame.decode_u16_pair();
+            for r in [arg0, arg1, arg2] {
+                if r != sentinel {
+                    record_ssa_use(fn_start, r, idx, use_count, pinned);
+                }
+            }
+        }
+        Opcode::SysArgv
+        | Opcode::SysRead
+        | Opcode::SysWrite
+        | Opcode::SysBind
+        | Opcode::SysConnect
+        | Opcode::SysGetsockname
+        | Opcode::SysSendTo
+        | Opcode::SysRecvFrom => {
+            let (n_a, _slot) = frame.decode_in_a_u16_pair();
+            let (n_c, n_d) = frame.decode_u16_pair();
+            record_ssa_use(fn_start, n_a, idx, use_count, pinned);
+            record_ssa_use(fn_start, n_c, idx, use_count, pinned);
+            record_ssa_use(fn_start, n_d, idx, use_count, pinned);
+        }
+        Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl => {
+            let (n_a, n_b) = frame.decode_in_a_u16_pair();
+            record_ssa_use(fn_start, n_a, idx, use_count, pinned);
+            record_ssa_use(fn_start, n_b, idx, use_count, pinned);
+            record_ssa_use(fn_start, frame.in_b, idx, use_count, pinned);
+        }
+        Opcode::SysAccept => {
+            let (fd_node, _addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off, flags_node) = frame.decode_u16_pair();
+            record_ssa_use(fn_start, fd_node, idx, use_count, pinned);
+            if addr_off != sentinel {
+                record_ssa_use(fn_start, addr_off, idx, use_count, pinned);
+            }
+            record_ssa_use(fn_start, flags_node, idx, use_count, pinned);
+        }
+        Opcode::SysEpollWait => {
+            let (epfd_node, _out_slot) = frame.decode_in_a_u16_pair();
+            record_ssa_use(fn_start, epfd_node, idx, use_count, pinned);
+            record_ssa_use(fn_start, frame.in_b, idx, use_count, pinned);
+        }
+        Opcode::SysStat => {
+            let (fd_node, _path_slot) = frame.decode_in_a_u16_pair();
+            let (_out_slot, out_off) = frame.decode_u16_pair();
+            record_ssa_use(fn_start, fd_node, idx, use_count, pinned);
+            record_ssa_use(fn_start, out_off, idx, use_count, pinned);
+        }
+        Opcode::Return => {
+            if frame.in_a != 0 {
+                record_ssa_use(fn_start, frame.in_a, idx, use_count, pinned);
+            }
+        }
+        Opcode::ArenaMutate
+        | Opcode::LocalSet
+        | Opcode::ConstDataLoad
+        | Opcode::RegionNew
+        | Opcode::RegionGrow
+        | Opcode::RegionLoad
+        | Opcode::ChanBindEventfd => {
+            record_ssa_use(fn_start, frame.in_b, idx, use_count, pinned);
+        }
+        Opcode::ChanSend | Opcode::ChanTrySend => {
+            let is_scalar = chan_is_scalar
+                .get(frame.in_a as usize)
+                .copied()
+                .unwrap_or(false);
+            if is_scalar {
+                record_ssa_use(fn_start, frame.in_b, idx, use_count, pinned);
+            }
+        }
+        Opcode::ArenaSlice
+        | Opcode::Abs
+        | Opcode::Sqrt
+        | Opcode::Floor
+        | Opcode::Ceil
+        | Opcode::Ln
+        | Opcode::Exp
+        | Opcode::ReduceSum
+        | Opcode::ReduceMax
+        | Opcode::ReduceMin
+        | Opcode::MaskNot
+        | Opcode::Cast
+        | Opcode::RingEnqueue
+        | Opcode::AssertContract
+        | Opcode::If
+        | Opcode::BrIf
+        | Opcode::BrTable
+        | Opcode::SysOpenAt
+        | Opcode::SysClose
+        | Opcode::SysClockGettime
+        | Opcode::SysExit
+        | Opcode::SysEpollCreate
+        | Opcode::TaskJoin => {
+            record_ssa_use(fn_start, frame.in_a, idx, use_count, pinned);
+        }
+        Opcode::Else | Opcode::End => {
+            if frame.in_b != 0 {
+                record_ssa_use(fn_start, frame.in_a, idx, use_count, pinned);
+            }
+        }
+        _ => {
+            record_ssa_use(fn_start, frame.in_a, idx, use_count, pinned);
+            record_ssa_use(fn_start, frame.in_b, idx, use_count, pinned);
+        }
+    }
+}
+
+struct CompactDecompileCtx<'a> {
+    program: &'a RulProgram,
+    default_schedule: ScheduleHint,
+    node_func_start: &'a [Option<u32>],
+    expected_local_lane_at: &'a [Option<TypeLane>],
+    chan_is_scalar: &'a [bool; MAX_CHAN_SLOTS],
+    use_count: &'a [u32],
+    pinned: &'a [bool],
+}
+
+fn check_inlineable_operand(
+    ctx: &CompactDecompileCtx<'_>,
+    c_idx: usize,
+    parent_idx: usize,
+    consumed: &[bool],
+) -> Option<CompactArg> {
+    if c_idx >= parent_idx {
+        return None;
+    }
+    if consumed.get(c_idx).copied().unwrap_or(true)
+        || ctx.pinned.get(c_idx).copied().unwrap_or(true)
+        || ctx.use_count.get(c_idx).copied().unwrap_or(0) != 1
+    {
+        return None;
+    }
+    if ctx.node_func_start.get(c_idx).copied().flatten()
+        != ctx.node_func_start.get(parent_idx).copied().flatten()
+    {
+        return None;
+    }
+    let frame = ctx.program.nodes.get(c_idx)?;
+    let norm_sched = ScheduleHint {
+        fusion_group: frame.schedule.fusion_group & 0x0F,
+        policy: frame.schedule.policy,
+    };
+    if norm_sched != ctx.default_schedule || frame.proof_idx != 0 || frame.token_op != TokenOp::PURE
+    {
+        return None;
+    }
+    if frame.opcode == Opcode::ConstI64 && frame.type_lane == I64_SCALAR_LANE {
+        return Some(CompactArg::Imm(frame.decode_const_i64()));
+    }
+    if frame.opcode == Opcode::LocalGet
+        && (frame.in_a as usize) < MAX_LOCAL_SLOTS
+        && frame.in_b == 0
+        && ctx.expected_local_lane_at.get(c_idx).copied().flatten() == Some(frame.type_lane)
+    {
+        return Some(CompactArg::Local(frame.in_a));
+    }
+    None
+}
+
+fn inline_args_backward(
+    ctx: &CompactDecompileCtx<'_>,
+    parent_idx: usize,
+    start_cursor: Option<usize>,
+    raw_refs: &[usize],
+    consumed: &mut [bool],
+) -> Vec<CompactArg> {
+    let mut out: Vec<CompactArg> = raw_refs.iter().map(|&r| CompactArg::Ref(r)).collect();
+    let mut cursor = start_cursor;
+    for pos in (0..raw_refs.len()).rev() {
+        let Some(&target_abs) = raw_refs.get(pos) else {
+            continue;
+        };
+        if cursor == Some(target_abs) {
+            if let Some(inlined) = check_inlineable_operand(ctx, target_abs, parent_idx, consumed) {
+                if let Some(dst) = out.get_mut(pos) {
+                    *dst = inlined;
+                }
+                if let Some(flag) = consumed.get_mut(target_abs) {
+                    *flag = true;
+                }
+                cursor = target_abs.checked_sub(1);
+            }
+        }
+    }
+    out
+}
+
+fn plan_compact_expr_node(
+    ctx: &CompactDecompileCtx<'_>,
+    idx: usize,
+    consumed: &mut [bool],
+) -> CompactExprPlan {
+    let program = ctx.program;
+    let default_schedule = ctx.default_schedule;
+    let node_func_start = ctx.node_func_start;
+    let chan_is_scalar = ctx.chan_is_scalar;
+    let use_count = ctx.use_count;
+    let pinned = ctx.pinned;
+    let Some(frame) = program.nodes.get(idx) else {
+        return CompactExprPlan::Canonical;
+    };
+    let fn_start = node_func_start.get(idx).copied().flatten();
+    let sentinel = u32::from(CALL_ARG_SENTINEL);
+    let start_cursor = idx.checked_sub(1);
+
+    match frame.opcode {
+        Opcode::ConstF64 => CompactExprPlan::ConstF64(frame.decode_const_f64()),
+        Opcode::ConstI64 => CompactExprPlan::ConstI64(frame.decode_const_i64()),
+        Opcode::Block
+        | Opcode::Loop
+        | Opcode::SysArgc
+        | Opcode::ChanRecvVal
+        | Opcode::TaskSelf
+        | Opcode::SysCpuCount => {
+            if frame.in_a == 0 && frame.in_b == 0 {
+                CompactExprPlan::NoOperands
+            } else {
+                CompactExprPlan::Canonical
+            }
+        }
+        Opcode::ArenaInput
+        | Opcode::LocalGet
+        | Opcode::ConstDataLen
+        | Opcode::Br
+        | Opcode::RegionLen
+        | Opcode::RegionFree
+        | Opcode::RegionLease
+        | Opcode::RegionEndLease
+        | Opcode::RegionDrop
+        | Opcode::Func
+        | Opcode::ChanClose => {
+            if frame.in_b == 0 {
+                CompactExprPlan::OneImm(frame.in_a)
+            } else {
+                CompactExprPlan::Canonical
+            }
+        }
+        Opcode::RegionMove => CompactExprPlan::TwoImm(frame.in_a, frame.in_b),
+        Opcode::ChanRecv | Opcode::ChanTryRecv => {
+            if frame.in_b == 0 {
+                CompactExprPlan::OneImm(frame.in_a)
+            } else {
+                CompactExprPlan::TwoImm(frame.in_a, frame.in_b)
+            }
+        }
+        Opcode::Return => {
+            if frame.in_b != 0 {
+                CompactExprPlan::Canonical
+            } else if frame.in_a == 0 {
+                CompactExprPlan::NoOperands
+            } else if let Some(a_abs) = resolve_abs_node_ref(fn_start, frame.in_a, idx) {
+                let args = inline_args_backward(ctx, idx, start_cursor, &[a_abs], consumed);
+                CompactExprPlan::Positional {
+                    prefix_imms: Vec::new(),
+                    args: args.into_iter().map(Some).collect(),
+                    suffix_imms: Vec::new(),
+                    interleaved: None,
+                }
+            } else {
+                CompactExprPlan::Canonical
+            }
+        }
+        Opcode::Else | Opcode::End => {
+            if frame.in_b == 0 && frame.in_a == 0 {
+                CompactExprPlan::NoOperands
+            } else if frame.in_b == 1 {
+                if let Some(a_abs) = resolve_abs_node_ref(fn_start, frame.in_a, idx) {
+                    let args = inline_args_backward(ctx, idx, start_cursor, &[a_abs], consumed);
+                    CompactExprPlan::Positional {
+                        prefix_imms: Vec::new(),
+                        args: args.into_iter().map(Some).collect(),
+                        suffix_imms: Vec::new(),
+                        interleaved: None,
+                    }
+                } else {
+                    CompactExprPlan::Canonical
+                }
+            } else {
+                CompactExprPlan::Canonical
+            }
+        }
+        Opcode::Call | Opcode::TaskSpawn => {
+            let (arg0, arg1) = frame.decode_u16_pair();
+            if arg0 == sentinel && arg1 != sentinel {
+                return CompactExprPlan::Canonical;
+            }
+            let mut raw_refs: Vec<usize> = Vec::with_capacity(4);
+            if arg0 != sentinel {
+                let Some(a0) = resolve_abs_node_ref(fn_start, arg0, idx) else {
+                    return CompactExprPlan::Canonical;
+                };
+                raw_refs.push(a0);
+                if arg1 != sentinel {
+                    let Some(a1) = resolve_abs_node_ref(fn_start, arg1, idx) else {
+                        return CompactExprPlan::Canonical;
+                    };
+                    raw_refs.push(a1);
+                }
+            }
+            let mut arg_cursor = start_cursor;
+            if raw_refs.len() == 2 {
+                if let Some(prev_idx) = idx.checked_sub(1) {
+                    if let Some(prev) = program.nodes.get(prev_idx) {
+                        let prev_sched = ScheduleHint {
+                            fusion_group: prev.schedule.fusion_group & 0x0F,
+                            policy: prev.schedule.policy,
+                        };
+                        if prev.opcode == Opcode::CallArg
+                            && prev.type_lane == I64_SCALAR_LANE
+                            && prev_sched == default_schedule
+                            && prev.proof_idx == 0
+                            && prev.token_op == TokenOp::PURE
+                            && !consumed.get(prev_idx).copied().unwrap_or(true)
+                            && !pinned.get(prev_idx).copied().unwrap_or(true)
+                            && use_count.get(prev_idx).copied().unwrap_or(0) == 0
+                            && node_func_start.get(prev_idx).copied().flatten() == fn_start
+                            && prev.in_a != sentinel
+                        {
+                            let a2_opt = resolve_abs_node_ref(fn_start, prev.in_a, prev_idx);
+                            let a3_ok = if prev.in_b == sentinel {
+                                Some(None)
+                            } else {
+                                resolve_abs_node_ref(fn_start, prev.in_b, prev_idx).map(Some)
+                            };
+                            if let (Some(a2), Some(a3_opt)) = (a2_opt, a3_ok) {
+                                if let Some(flag) = consumed.get_mut(prev_idx) {
+                                    *flag = true;
+                                }
+                                raw_refs.push(a2);
+                                if let Some(a3) = a3_opt {
+                                    raw_refs.push(a3);
+                                }
+                                arg_cursor = prev_idx.checked_sub(1);
+                            }
+                        }
+                    }
+                }
+            }
+            let args = inline_args_backward(ctx, idx, arg_cursor, &raw_refs, consumed);
+            CompactExprPlan::CallParens {
+                func_id: frame.in_a,
+                args,
+            }
+        }
+        Opcode::Fma => {
+            let (b, c) = frame.decode_fma_bc();
+            let (Some(a_abs), Some(b_abs), Some(c_abs)) = (
+                resolve_abs_node_ref(fn_start, frame.in_a, idx),
+                resolve_abs_node_ref(fn_start, b, idx),
+                resolve_abs_node_ref(fn_start, c, idx),
+            ) else {
+                return CompactExprPlan::Canonical;
+            };
+            let args =
+                inline_args_backward(ctx, idx, start_cursor, &[a_abs, b_abs, c_abs], consumed);
+            CompactExprPlan::Positional {
+                prefix_imms: Vec::new(),
+                args: args.into_iter().map(Some).collect(),
+                suffix_imms: Vec::new(),
+                interleaved: None,
+            }
+        }
+        Opcode::RegionStore => {
+            let (b, c) = frame.decode_u16_pair();
+            let (Some(b_abs), Some(c_abs)) = (
+                resolve_abs_node_ref(fn_start, b, idx),
+                resolve_abs_node_ref(fn_start, c, idx),
+            ) else {
+                return CompactExprPlan::Canonical;
+            };
+            let args = inline_args_backward(ctx, idx, start_cursor, &[b_abs, c_abs], consumed);
+            CompactExprPlan::Positional {
+                prefix_imms: vec![frame.in_a.to_string()],
+                args: args.into_iter().map(Some).collect(),
+                suffix_imms: Vec::new(),
+                interleaved: None,
+            }
+        }
+        Opcode::RegionColumn => {
+            if frame.in_b == sentinel {
+                CompactExprPlan::OneImm(frame.in_a)
+            } else if let Some(b_abs) = resolve_abs_node_ref(fn_start, frame.in_b, idx) {
+                let args = inline_args_backward(ctx, idx, start_cursor, &[b_abs], consumed);
+                CompactExprPlan::Positional {
+                    prefix_imms: vec![frame.in_a.to_string()],
+                    args: args.into_iter().map(Some).collect(),
+                    suffix_imms: Vec::new(),
+                    interleaved: None,
+                }
+            } else {
+                CompactExprPlan::Canonical
+            }
+        }
+        Opcode::RegionColumnStore => {
+            let (slot, len_raw) = frame.decode_in_a_u16_pair();
+            let Some(c_abs) = resolve_abs_node_ref(fn_start, frame.in_b, idx) else {
+                return CompactExprPlan::Canonical;
+            };
+            if len_raw == sentinel {
+                let args = inline_args_backward(ctx, idx, start_cursor, &[c_abs], consumed);
+                CompactExprPlan::Positional {
+                    prefix_imms: vec![slot.to_string()],
+                    args: vec![None, args.first().copied()],
+                    suffix_imms: Vec::new(),
+                    interleaved: None,
+                }
+            } else if let Some(b_abs) = resolve_abs_node_ref(fn_start, len_raw, idx) {
+                let args = inline_args_backward(ctx, idx, start_cursor, &[b_abs, c_abs], consumed);
+                CompactExprPlan::Positional {
+                    prefix_imms: vec![slot.to_string()],
+                    args: args.into_iter().map(Some).collect(),
+                    suffix_imms: Vec::new(),
+                    interleaved: None,
+                }
+            } else {
+                CompactExprPlan::Canonical
+            }
+        }
+        Opcode::CallIndirect => {
+            let (table_id, idx_node) = frame.decode_in_a_u16_pair();
+            let (arg0, arg1) = frame.decode_u16_pair();
+            let Some(i_abs) = resolve_abs_node_ref(fn_start, idx_node, idx) else {
+                return CompactExprPlan::Canonical;
+            };
+            let mut raw_refs = vec![i_abs];
+            let mut has_arg0 = false;
+            let mut has_arg1 = false;
+            if arg0 != sentinel {
+                let Some(a0) = resolve_abs_node_ref(fn_start, arg0, idx) else {
+                    return CompactExprPlan::Canonical;
+                };
+                raw_refs.push(a0);
+                has_arg0 = true;
+            }
+            if arg1 != sentinel {
+                let Some(a1) = resolve_abs_node_ref(fn_start, arg1, idx) else {
+                    return CompactExprPlan::Canonical;
+                };
+                raw_refs.push(a1);
+                has_arg1 = true;
+            }
+            let inlined = inline_args_backward(ctx, idx, start_cursor, &raw_refs, consumed);
+            let mut out_args = vec![inlined.first().copied()];
+            let mut pos = 1usize;
+            if has_arg0 {
+                out_args.push(inlined.get(pos).copied());
+                pos += 1;
+            } else if has_arg1 {
+                out_args.push(None);
+            }
+            if has_arg1 {
+                out_args.push(inlined.get(pos).copied());
+            }
+            CompactExprPlan::Positional {
+                prefix_imms: vec![table_id.to_string()],
+                args: out_args,
+                suffix_imms: Vec::new(),
+                interleaved: None,
+            }
+        }
+        Opcode::FfiBuf => {
+            let (slot, mode_raw) = frame.decode_in_a_u16_pair();
+            let (off_node, len_node) = frame.decode_u16_pair();
+            let (Some(o_abs), Some(l_abs)) = (
+                resolve_abs_node_ref(fn_start, off_node, idx),
+                resolve_abs_node_ref(fn_start, len_node, idx),
+            ) else {
+                return CompactExprPlan::Canonical;
+            };
+            let mode_s = u16::try_from(mode_raw)
+                .ok()
+                .and_then(FfiBufMode::from_u16)
+                .map_or_else(
+                    || mode_raw.to_string(),
+                    |m| format_ffi_buf_mode(m).to_owned(),
+                );
+            let args = inline_args_backward(ctx, idx, start_cursor, &[o_abs, l_abs], consumed);
+            CompactExprPlan::Positional {
+                prefix_imms: vec![slot.to_string(), mode_s],
+                args: args.into_iter().map(Some).collect(),
+                suffix_imms: Vec::new(),
+                interleaved: None,
+            }
+        }
+        Opcode::FfiCall => {
+            let (ffi_id, arg0) = frame.decode_in_a_u16_pair();
+            let (arg1, arg2) = frame.decode_u16_pair();
+            let mut raw_refs = Vec::with_capacity(3);
+            let mut present = [false; 3];
+            for (slot_i, raw) in [arg0, arg1, arg2].into_iter().enumerate() {
+                if raw != sentinel {
+                    let Some(abs) = resolve_abs_node_ref(fn_start, raw, idx) else {
+                        return CompactExprPlan::Canonical;
+                    };
+                    raw_refs.push(abs);
+                    if let Some(p) = present.get_mut(slot_i) {
+                        *p = true;
+                    }
+                }
+            }
+            let inlined = inline_args_backward(ctx, idx, start_cursor, &raw_refs, consumed);
+            let last_present = if present[2] {
+                3
+            } else if present[1] {
+                2
+            } else if present[0] {
+                1
+            } else {
+                0
+            };
+            let mut out_args = Vec::with_capacity(last_present);
+            let mut pos = 0usize;
+            for &is_p in present.iter().take(last_present) {
+                if is_p {
+                    out_args.push(inlined.get(pos).copied());
+                    pos += 1;
+                } else {
+                    out_args.push(None);
+                }
+            }
+            CompactExprPlan::Positional {
+                prefix_imms: vec![ffi_id.to_string()],
+                args: out_args,
+                suffix_imms: Vec::new(),
+                interleaved: None,
+            }
+        }
+        Opcode::SysArgv
+        | Opcode::SysRead
+        | Opcode::SysWrite
+        | Opcode::SysBind
+        | Opcode::SysConnect
+        | Opcode::SysGetsockname
+        | Opcode::SysSendTo
+        | Opcode::SysRecvFrom => {
+            let (n_a, slot) = frame.decode_in_a_u16_pair();
+            let (n_c, n_d) = frame.decode_u16_pair();
+            let (Some(a_abs), Some(c_abs), Some(d_abs)) = (
+                resolve_abs_node_ref(fn_start, n_a, idx),
+                resolve_abs_node_ref(fn_start, n_c, idx),
+                resolve_abs_node_ref(fn_start, n_d, idx),
+            ) else {
+                return CompactExprPlan::Canonical;
+            };
+            let inlined =
+                inline_args_backward(ctx, idx, start_cursor, &[a_abs, c_abs, d_abs], consumed);
+            let (Some(&ia), Some(&ic), Some(&id)) =
+                (inlined.first(), inlined.get(1), inlined.get(2))
+            else {
+                return CompactExprPlan::Canonical;
+            };
+            CompactExprPlan::Positional {
+                prefix_imms: Vec::new(),
+                args: Vec::new(),
+                suffix_imms: Vec::new(),
+                interleaved: Some(CompactInterleaved::ValSlotValVal(ia, slot, ic, id)),
+            }
+        }
+        Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl => {
+            let (n_a, n_b) = frame.decode_in_a_u16_pair();
+            let (Some(a_abs), Some(b_abs), Some(c_abs)) = (
+                resolve_abs_node_ref(fn_start, n_a, idx),
+                resolve_abs_node_ref(fn_start, n_b, idx),
+                resolve_abs_node_ref(fn_start, frame.in_b, idx),
+            ) else {
+                return CompactExprPlan::Canonical;
+            };
+            let args =
+                inline_args_backward(ctx, idx, start_cursor, &[a_abs, b_abs, c_abs], consumed);
+            CompactExprPlan::Positional {
+                prefix_imms: Vec::new(),
+                args: args.into_iter().map(Some).collect(),
+                suffix_imms: Vec::new(),
+                interleaved: None,
+            }
+        }
+        Opcode::SysEpollWait => {
+            let (epfd_node, out_slot) = frame.decode_in_a_u16_pair();
+            let (Some(a_abs), Some(c_abs)) = (
+                resolve_abs_node_ref(fn_start, epfd_node, idx),
+                resolve_abs_node_ref(fn_start, frame.in_b, idx),
+            ) else {
+                return CompactExprPlan::Canonical;
+            };
+            let inlined = inline_args_backward(ctx, idx, start_cursor, &[a_abs, c_abs], consumed);
+            let (Some(&ia), Some(&ic)) = (inlined.first(), inlined.get(1)) else {
+                return CompactExprPlan::Canonical;
+            };
+            CompactExprPlan::Positional {
+                prefix_imms: Vec::new(),
+                args: Vec::new(),
+                suffix_imms: Vec::new(),
+                interleaved: Some(CompactInterleaved::ValSlotVal(ia, out_slot, ic)),
+            }
+        }
+        Opcode::SysAccept => {
+            let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+            let (addr_off, flags_node) = frame.decode_u16_pair();
+            let (Some(fd_abs), Some(fl_abs)) = (
+                resolve_abs_node_ref(fn_start, fd_node, idx),
+                resolve_abs_node_ref(fn_start, flags_node, idx),
+            ) else {
+                return CompactExprPlan::Canonical;
+            };
+            let opt_slot = (addr_slot != sentinel).then_some(addr_slot);
+            if addr_off == sentinel {
+                let inlined =
+                    inline_args_backward(ctx, idx, start_cursor, &[fd_abs, fl_abs], consumed);
+                let (Some(&ifd), Some(&ifl)) = (inlined.first(), inlined.get(1)) else {
+                    return CompactExprPlan::Canonical;
+                };
+                CompactExprPlan::Positional {
+                    prefix_imms: Vec::new(),
+                    args: Vec::new(),
+                    suffix_imms: Vec::new(),
+                    interleaved: Some(CompactInterleaved::Accept(ifd, opt_slot, None, ifl)),
+                }
+            } else if let Some(off_abs) = resolve_abs_node_ref(fn_start, addr_off, idx) {
+                let inlined = inline_args_backward(
+                    ctx,
+                    idx,
+                    start_cursor,
+                    &[fd_abs, off_abs, fl_abs],
+                    consumed,
+                );
+                let (Some(&ifd), Some(&ioff), Some(&ifl)) =
+                    (inlined.first(), inlined.get(1), inlined.get(2))
+                else {
+                    return CompactExprPlan::Canonical;
+                };
+                CompactExprPlan::Positional {
+                    prefix_imms: Vec::new(),
+                    args: Vec::new(),
+                    suffix_imms: Vec::new(),
+                    interleaved: Some(CompactInterleaved::Accept(ifd, opt_slot, Some(ioff), ifl)),
+                }
+            } else {
+                CompactExprPlan::Canonical
+            }
+        }
+        Opcode::SysStat => {
+            let (fd_node, path_slot) = frame.decode_in_a_u16_pair();
+            let (out_slot, out_off) = frame.decode_u16_pair();
+            let (Some(fd_abs), Some(off_abs)) = (
+                resolve_abs_node_ref(fn_start, fd_node, idx),
+                resolve_abs_node_ref(fn_start, out_off, idx),
+            ) else {
+                return CompactExprPlan::Canonical;
+            };
+            let opt_path = (path_slot != sentinel).then_some(path_slot);
+            let inlined =
+                inline_args_backward(ctx, idx, start_cursor, &[fd_abs, off_abs], consumed);
+            let (Some(&ifd), Some(&ioff)) = (inlined.first(), inlined.get(1)) else {
+                return CompactExprPlan::Canonical;
+            };
+            CompactExprPlan::Positional {
+                prefix_imms: Vec::new(),
+                args: Vec::new(),
+                suffix_imms: Vec::new(),
+                interleaved: Some(CompactInterleaved::Stat(ifd, opt_path, out_slot, ioff)),
+            }
+        }
+        Opcode::CallArg => CompactExprPlan::Canonical,
+        Opcode::ArenaMutate
+        | Opcode::LocalSet
+        | Opcode::ConstDataLoad
+        | Opcode::RegionNew
+        | Opcode::RegionGrow
+        | Opcode::RegionLoad
+        | Opcode::ChanBindEventfd => {
+            let Some(b_abs) = resolve_abs_node_ref(fn_start, frame.in_b, idx) else {
+                return CompactExprPlan::Canonical;
+            };
+            let args = inline_args_backward(ctx, idx, start_cursor, &[b_abs], consumed);
+            CompactExprPlan::Positional {
+                prefix_imms: vec![frame.in_a.to_string()],
+                args: args.into_iter().map(Some).collect(),
+                suffix_imms: Vec::new(),
+                interleaved: None,
+            }
+        }
+        Opcode::ChanSend | Opcode::ChanTrySend => {
+            let is_scalar = chan_is_scalar
+                .get(frame.in_a as usize)
+                .copied()
+                .unwrap_or(false);
+            if is_scalar {
+                let Some(b_abs) = resolve_abs_node_ref(fn_start, frame.in_b, idx) else {
+                    return CompactExprPlan::Canonical;
+                };
+                let args = inline_args_backward(ctx, idx, start_cursor, &[b_abs], consumed);
+                CompactExprPlan::Positional {
+                    prefix_imms: vec![frame.in_a.to_string()],
+                    args: args.into_iter().map(Some).collect(),
+                    suffix_imms: Vec::new(),
+                    interleaved: None,
+                }
+            } else {
+                CompactExprPlan::TwoImm(frame.in_a, frame.in_b)
+            }
+        }
+        Opcode::BrIf | Opcode::BrTable | Opcode::SysOpenAt => {
+            let Some(a_abs) = resolve_abs_node_ref(fn_start, frame.in_a, idx) else {
+                return CompactExprPlan::Canonical;
+            };
+            let args = inline_args_backward(ctx, idx, start_cursor, &[a_abs], consumed);
+            CompactExprPlan::Positional {
+                prefix_imms: Vec::new(),
+                args: args.into_iter().map(Some).collect(),
+                suffix_imms: vec![frame.in_b.to_string()],
+                interleaved: None,
+            }
+        }
+        Opcode::ArenaSlice
+        | Opcode::Abs
+        | Opcode::Sqrt
+        | Opcode::Floor
+        | Opcode::Ceil
+        | Opcode::Ln
+        | Opcode::Exp
+        | Opcode::ReduceSum
+        | Opcode::ReduceMax
+        | Opcode::ReduceMin
+        | Opcode::MaskNot
+        | Opcode::Cast
+        | Opcode::RingEnqueue
+        | Opcode::AssertContract
+        | Opcode::If
+        | Opcode::SysClose
+        | Opcode::SysClockGettime
+        | Opcode::SysExit
+        | Opcode::SysEpollCreate
+        | Opcode::TaskJoin => {
+            if frame.in_b != 0 {
+                return CompactExprPlan::Canonical;
+            }
+            let Some(a_abs) = resolve_abs_node_ref(fn_start, frame.in_a, idx) else {
+                return CompactExprPlan::Canonical;
+            };
+            let args = inline_args_backward(ctx, idx, start_cursor, &[a_abs], consumed);
+            CompactExprPlan::Positional {
+                prefix_imms: Vec::new(),
+                args: args.into_iter().map(Some).collect(),
+                suffix_imms: Vec::new(),
+                interleaved: None,
+            }
+        }
+        _ => {
+            let (Some(a_abs), Some(b_abs)) = (
+                resolve_abs_node_ref(fn_start, frame.in_a, idx),
+                resolve_abs_node_ref(fn_start, frame.in_b, idx),
+            ) else {
+                return CompactExprPlan::Canonical;
+            };
+            let args = inline_args_backward(ctx, idx, start_cursor, &[a_abs, b_abs], consumed);
+            CompactExprPlan::Positional {
+                prefix_imms: Vec::new(),
+                args: args.into_iter().map(Some).collect(),
+                suffix_imms: Vec::new(),
+                interleaved: None,
+            }
+        }
+    }
+}
+
+const fn is_foldable_into_local_set(op: Opcode) -> bool {
+    !matches!(
+        op,
+        Opcode::Func
+            | Opcode::Block
+            | Opcode::Loop
+            | Opcode::If
+            | Opcode::Else
+            | Opcode::End
+            | Opcode::Br
+            | Opcode::BrIf
+            | Opcode::BrTable
+            | Opcode::Return
+            | Opcode::LocalSet
+            | Opcode::RegionStore
+            | Opcode::RegionColumnStore
+            | Opcode::RegionFree
+            | Opcode::RegionLease
+            | Opcode::RegionEndLease
+            | Opcode::RegionMove
+            | Opcode::RegionDrop
+            | Opcode::CallArg
+            | Opcode::ArenaMutate
+            | Opcode::RingEnqueue
+            | Opcode::AssertContract
+            | Opcode::SysExit
+            | Opcode::ChanClose
+    )
+}
+
+fn format_compact_arg(arg: CompactArg, labels: &[Option<String>]) -> String {
+    match arg {
+        CompactArg::Imm(v) => v.to_string(),
+        CompactArg::Local(slot) => format!("%{slot}"),
+        CompactArg::Ref(abs) => labels
+            .get(abs)
+            .and_then(Option::as_deref)
+            .map_or_else(|| format!("$n{abs}"), str::to_owned),
+    }
+}
+
+fn write_compact_node_attrs(
+    out: &mut String,
+    frame: &NodeFrame,
+    default_schedule: ScheduleHint,
+    include_lane_if_non_default: bool,
+) {
+    if include_lane_if_non_default && frame.type_lane != default_type_lane_for_opcode(frame.opcode)
+    {
+        let _ = write!(out, " {}", format_type_lane(frame.type_lane));
+    }
+    let fg = frame.schedule.fusion_group & 0x0F;
+    if fg != (default_schedule.fusion_group & 0x0F) {
+        let _ = write!(out, " fg={fg}");
+    }
+    if frame.schedule.policy != default_schedule.policy {
+        let _ = write!(out, " pol={}", format_policy(frame.schedule.policy));
+    }
+    if frame.proof_idx != 0 {
+        let _ = write!(out, " proof={}", frame.proof_idx);
+    }
+    if frame.token_op != default_token_op_for_opcode(frame.opcode, frame.in_a) {
+        let _ = write!(out, " tok={}", format_token_op(frame.token_op));
+    }
+}
+
+fn write_compact_expr_rhs(
+    out: &mut String,
+    ctx: &CompactDecompileCtx<'_>,
+    idx: usize,
+    plan: &CompactExprPlan,
+    labels: &[Option<String>],
+) {
+    let program = ctx.program;
+    let default_schedule = ctx.default_schedule;
+    let node_func_start = ctx.node_func_start;
+    let chan_is_scalar = ctx.chan_is_scalar;
+    let Some(frame) = program.nodes.get(idx) else {
+        return;
+    };
+    let op_str = format_opcode(frame.opcode);
+    match plan {
+        CompactExprPlan::ConstF64(val) => {
+            out.push_str(op_str);
+            write_compact_node_attrs(out, frame, default_schedule, true);
+            let _ = write!(out, " {val:?}");
+        }
+        CompactExprPlan::ConstI64(val) => {
+            out.push_str(op_str);
+            write_compact_node_attrs(out, frame, default_schedule, true);
+            let _ = write!(out, " {val}");
+        }
+        CompactExprPlan::NoOperands => {
+            out.push_str(op_str);
+            write_compact_node_attrs(out, frame, default_schedule, true);
+        }
+        CompactExprPlan::OneImm(a) => {
+            out.push_str(op_str);
+            write_compact_node_attrs(out, frame, default_schedule, true);
+            let _ = write!(out, " {a}");
+        }
+        CompactExprPlan::TwoImm(a, b) => {
+            out.push_str(op_str);
+            write_compact_node_attrs(out, frame, default_schedule, true);
+            let _ = write!(out, " {a} {b}");
+        }
+        CompactExprPlan::CallParens { func_id, args } => {
+            out.push_str(op_str);
+            write_compact_node_attrs(out, frame, default_schedule, true);
+            let _ = write!(out, " {func_id}(");
+            for (i, &arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format_compact_arg(arg, labels));
+            }
+            out.push(')');
+        }
+        CompactExprPlan::Positional {
+            prefix_imms,
+            args,
+            suffix_imms,
+            interleaved,
+        } => {
+            out.push_str(op_str);
+            write_compact_node_attrs(out, frame, default_schedule, true);
+            if let Some(inter) = interleaved {
+                match inter {
+                    CompactInterleaved::ValSlotValVal(a, slot, c, d) => {
+                        let _ = write!(
+                            out,
+                            " {} {slot} {} {}",
+                            format_compact_arg(*a, labels),
+                            format_compact_arg(*c, labels),
+                            format_compact_arg(*d, labels)
+                        );
+                    }
+                    CompactInterleaved::ValSlotVal(a, slot, c) => {
+                        let _ = write!(
+                            out,
+                            " {} {slot} {}",
+                            format_compact_arg(*a, labels),
+                            format_compact_arg(*c, labels)
+                        );
+                    }
+                    CompactInterleaved::Accept(fd, opt_slot, opt_off, fl) => {
+                        let slot_s = opt_slot.map_or_else(|| "none".to_owned(), |s| s.to_string());
+                        let off_s = opt_off
+                            .map_or_else(|| "none".to_owned(), |a| format_compact_arg(a, labels));
+                        let _ = write!(
+                            out,
+                            " {} {slot_s} {off_s} {}",
+                            format_compact_arg(*fd, labels),
+                            format_compact_arg(*fl, labels)
+                        );
+                    }
+                    CompactInterleaved::Stat(fd, opt_path, out_slot, off) => {
+                        let path_s = opt_path.map_or_else(|| "none".to_owned(), |s| s.to_string());
+                        let _ = write!(
+                            out,
+                            " {} {path_s} {out_slot} {}",
+                            format_compact_arg(*fd, labels),
+                            format_compact_arg(*off, labels)
+                        );
+                    }
+                }
+            } else {
+                for imm in prefix_imms {
+                    let _ = write!(out, " {imm}");
+                }
+                for opt_arg in args {
+                    match opt_arg {
+                        Some(arg) => {
+                            let _ = write!(out, " {}", format_compact_arg(*arg, labels));
+                        }
+                        None => out.push_str(" none"),
+                    }
+                }
+                for imm in suffix_imms {
+                    let _ = write!(out, " {imm}");
+                }
+            }
+        }
+        CompactExprPlan::Canonical => {
+            write_compact_canonical_fallback(
+                out,
+                program,
+                idx,
+                default_schedule,
+                node_func_start.get(idx).copied().flatten(),
+                chan_is_scalar,
+                labels,
+            );
+        }
+    }
+}
+
+fn format_compact_ref_or_raw(
+    fn_start: Option<u32>,
+    total_nodes: usize,
+    raw: u32,
+    labels: &[Option<String>],
+) -> String {
+    let abs_opt = if let Some(start) = fn_start {
+        if raw == 0 {
+            return "0".to_owned();
+        }
+        start.checked_add(raw).map(|v| v as usize)
+    } else {
+        Some(raw as usize)
+    };
+    if let Some(abs) = abs_opt {
+        if abs < total_nodes {
+            if let Some(lbl) = labels.get(abs).and_then(Option::as_deref) {
+                return lbl.to_owned();
+            }
+        }
+    }
+    raw.to_string()
+}
+
+fn write_compact_canonical_fallback(
+    out: &mut String,
+    program: &RulProgram,
+    idx: usize,
+    default_schedule: ScheduleHint,
+    fn_start: Option<u32>,
+    chan_is_scalar: &[bool; MAX_CHAN_SLOTS],
+    labels: &[Option<String>],
+) {
+    let Some(frame) = program.nodes.get(idx) else {
+        return;
+    };
+    let total_nodes = program.nodes.len();
+    let sentinel = u32::from(CALL_ARG_SENTINEL);
+    out.push_str(format_opcode(frame.opcode));
+    write_compact_node_attrs(out, frame, default_schedule, true);
+
+    let ref_or_none = |r: u32| -> String {
+        if r == sentinel {
+            "none".to_owned()
+        } else {
+            format_compact_ref_or_raw(fn_start, total_nodes, r, labels)
+        }
+    };
+
+    if frame.opcode == Opcode::ConstF64 {
+        let _ = write!(out, " const={:?}", frame.decode_const_f64());
+    } else if frame.opcode == Opcode::ConstI64 {
+        let _ = write!(out, " const_i64={}", frame.decode_const_i64());
+    } else if frame.opcode == Opcode::Fma {
+        let (b, c) = frame.decode_fma_bc();
+        let _ = write!(
+            out,
+            " a={} b={} c={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, frame.in_a, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, b, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, c, labels),
+        );
+    } else if frame.opcode == Opcode::RegionStore {
+        let (b, c) = frame.decode_u16_pair();
+        let _ = write!(
+            out,
+            " a={} b={} c={}",
+            frame.in_a,
+            format_compact_ref_or_raw(fn_start, total_nodes, b, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, c, labels),
+        );
+    } else if frame.opcode == Opcode::RegionColumn {
+        let _ = write!(out, " a={} b={}", frame.in_a, ref_or_none(frame.in_b));
+    } else if frame.opcode == Opcode::RegionColumnStore {
+        let (slot, len_raw) = frame.decode_in_a_u16_pair();
+        let _ = write!(
+            out,
+            " a={slot} b={} c={}",
+            ref_or_none(len_raw),
+            format_compact_ref_or_raw(fn_start, total_nodes, frame.in_b, labels),
+        );
+    } else if matches!(frame.opcode, Opcode::Call | Opcode::TaskSpawn) {
+        let (arg0, arg1) = frame.decode_u16_pair();
+        let _ = write!(
+            out,
+            " a={} b={} c={}",
+            frame.in_a,
+            ref_or_none(arg0),
+            ref_or_none(arg1),
+        );
+    } else if frame.opcode == Opcode::CallIndirect {
+        let (table_id, idx_node) = frame.decode_in_a_u16_pair();
+        let (arg0, arg1) = frame.decode_u16_pair();
+        let _ = write!(
+            out,
+            " table={table_id} idx={} b={} c={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, idx_node, labels),
+            ref_or_none(arg0),
+            ref_or_none(arg1),
+        );
+    } else if frame.opcode == Opcode::CallArg {
+        if frame.proof_idx == 1 {
+            let (a3, a4) = frame.decode_in_a_u16_pair();
+            let (a5, extra) = frame.decode_u16_pair();
+            if extra == sentinel {
+                let _ = write!(
+                    out,
+                    " a={} b={} c={}",
+                    ref_or_none(a3),
+                    ref_or_none(a4),
+                    ref_or_none(a5),
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    " a={} b={} c={} d={}",
+                    ref_or_none(a3),
+                    ref_or_none(a4),
+                    ref_or_none(a5),
+                    format_compact_ref_or_raw(fn_start, total_nodes, extra, labels),
+                );
+            }
+        } else {
+            match program.nodes.get(idx + 1).map(|f| f.opcode) {
+                Some(Opcode::SysOpenAt) => {
+                    let (a, b) = frame.decode_in_a_u16_pair();
+                    let (c, d) = frame.decode_u16_pair();
+                    let _ = write!(
+                        out,
+                        " a={} b={} c={} d={}",
+                        format_compact_ref_or_raw(fn_start, total_nodes, a, labels),
+                        format_compact_ref_or_raw(fn_start, total_nodes, b, labels),
+                        format_compact_ref_or_raw(fn_start, total_nodes, c, labels),
+                        format_compact_ref_or_raw(fn_start, total_nodes, d, labels),
+                    );
+                }
+                Some(Opcode::SysStat) => {
+                    let (a, b) = frame.decode_in_a_u16_pair();
+                    let _ = write!(
+                        out,
+                        " a={} b={} c={}",
+                        ref_or_none(a),
+                        ref_or_none(b),
+                        ref_or_none(frame.in_b),
+                    );
+                }
+                Some(Opcode::SysSendTo | Opcode::SysRecvFrom) => {
+                    let (addr_slot, addr_off) = frame.decode_in_a_u16_pair();
+                    let a_str = if addr_slot == sentinel {
+                        "none".to_owned()
+                    } else {
+                        addr_slot.to_string()
+                    };
+                    let _ = write!(
+                        out,
+                        " a={a_str} b={} c={}",
+                        ref_or_none(addr_off),
+                        ref_or_none(frame.in_b),
+                    );
+                }
+                _ => {
+                    let _ = write!(
+                        out,
+                        " a={} b={}",
+                        ref_or_none(frame.in_a),
+                        ref_or_none(frame.in_b),
+                    );
+                }
+            }
+        }
+    } else if frame.opcode == Opcode::FfiBuf {
+        let (slot, mode_raw) = frame.decode_in_a_u16_pair();
+        let (off_node, len_node) = frame.decode_u16_pair();
+        let mode_s = u16::try_from(mode_raw)
+            .ok()
+            .and_then(FfiBufMode::from_u16)
+            .map_or_else(
+                || mode_raw.to_string(),
+                |m| format_ffi_buf_mode(m).to_owned(),
+            );
+        let _ = write!(
+            out,
+            " a={slot} b={mode_s} c={} d={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, off_node, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, len_node, labels),
+        );
+    } else if frame.opcode == Opcode::FfiCall {
+        let (ffi_id, arg0) = frame.decode_in_a_u16_pair();
+        let (arg1, arg2) = frame.decode_u16_pair();
+        let _ = write!(
+            out,
+            " a={ffi_id} b={} c={} d={}",
+            ref_or_none(arg0),
+            ref_or_none(arg1),
+            ref_or_none(arg2),
+        );
+    } else if matches!(
+        frame.opcode,
+        Opcode::SysArgv
+            | Opcode::SysRead
+            | Opcode::SysWrite
+            | Opcode::SysBind
+            | Opcode::SysConnect
+            | Opcode::SysGetsockname
+            | Opcode::SysSendTo
+            | Opcode::SysRecvFrom
+    ) {
+        let (n_a, slot) = frame.decode_in_a_u16_pair();
+        let (n_c, n_d) = frame.decode_u16_pair();
+        let _ = write!(
+            out,
+            " a={} b={slot} c={} d={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, n_a, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, n_c, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, n_d, labels),
+        );
+    } else if matches!(
+        frame.opcode,
+        Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl
+    ) {
+        let (n_a, n_b) = frame.decode_in_a_u16_pair();
+        let _ = write!(
+            out,
+            " a={} b={} c={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, n_a, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, n_b, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, frame.in_b, labels),
+        );
+    } else if frame.opcode == Opcode::SysAccept {
+        let (fd_node, addr_slot) = frame.decode_in_a_u16_pair();
+        let (addr_off, flags_node) = frame.decode_u16_pair();
+        let b_str = if addr_slot == sentinel {
+            "none".to_owned()
+        } else {
+            addr_slot.to_string()
+        };
+        let _ = write!(
+            out,
+            " a={} b={b_str} c={} d={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, fd_node, labels),
+            ref_or_none(addr_off),
+            format_compact_ref_or_raw(fn_start, total_nodes, flags_node, labels),
+        );
+    } else if frame.opcode == Opcode::SysEpollWait {
+        let (epfd_node, out_slot) = frame.decode_in_a_u16_pair();
+        let _ = write!(
+            out,
+            " a={} b={out_slot} c={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, epfd_node, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, frame.in_b, labels),
+        );
+    } else if frame.opcode == Opcode::SysStat {
+        let (fd_node, path_slot) = frame.decode_in_a_u16_pair();
+        let (out_slot, out_off) = frame.decode_u16_pair();
+        let b_str = if path_slot == sentinel {
+            "none".to_owned()
+        } else {
+            path_slot.to_string()
+        };
+        let _ = write!(
+            out,
+            " a={} b={b_str} c={out_slot} d={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, fd_node, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, out_off, labels),
+        );
+    } else if frame.opcode == Opcode::Return {
+        let a_str = if frame.in_a == 0 {
+            "0".to_owned()
+        } else {
+            format_compact_ref_or_raw(fn_start, total_nodes, frame.in_a, labels)
+        };
+        let _ = write!(out, " a={a_str} b={}", frame.in_b);
+    } else if matches!(
+        frame.opcode,
+        Opcode::ArenaMutate
+            | Opcode::LocalSet
+            | Opcode::ConstDataLoad
+            | Opcode::RegionNew
+            | Opcode::RegionGrow
+            | Opcode::RegionLoad
+            | Opcode::ChanBindEventfd
+    ) {
+        let b_str = format_compact_ref_or_raw(fn_start, total_nodes, frame.in_b, labels);
+        let _ = write!(out, " a={} b={b_str}", frame.in_a);
+    } else if matches!(frame.opcode, Opcode::ChanSend | Opcode::ChanTrySend) {
+        let is_scalar = chan_is_scalar
+            .get(frame.in_a as usize)
+            .copied()
+            .unwrap_or(false);
+        if is_scalar {
+            let _ = write!(
+                out,
+                " a={} b={}",
+                frame.in_a,
+                format_compact_ref_or_raw(fn_start, total_nodes, frame.in_b, labels),
+            );
+        } else {
+            let _ = write!(out, " a={} b={}", frame.in_a, frame.in_b);
+        }
+    } else if matches!(
+        frame.opcode,
+        Opcode::ArenaInput
+            | Opcode::LocalGet
+            | Opcode::ConstDataLen
+            | Opcode::Block
+            | Opcode::Loop
+            | Opcode::Br
+            | Opcode::RegionLen
+            | Opcode::RegionFree
+            | Opcode::RegionLease
+            | Opcode::RegionEndLease
+            | Opcode::RegionMove
+            | Opcode::RegionDrop
+            | Opcode::Func
+            | Opcode::SysArgc
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose
+            | Opcode::TaskSelf
+            | Opcode::SysCpuCount
+    ) {
+        let _ = write!(out, " a={} b={}", frame.in_a, frame.in_b);
+    } else if matches!(
+        frame.opcode,
+        Opcode::ArenaSlice
+            | Opcode::Abs
+            | Opcode::Sqrt
+            | Opcode::Floor
+            | Opcode::Ceil
+            | Opcode::Ln
+            | Opcode::Exp
+            | Opcode::ReduceSum
+            | Opcode::ReduceMax
+            | Opcode::ReduceMin
+            | Opcode::MaskNot
+            | Opcode::Cast
+            | Opcode::RingEnqueue
+            | Opcode::AssertContract
+            | Opcode::If
+            | Opcode::BrIf
+            | Opcode::BrTable
+            | Opcode::SysOpenAt
+            | Opcode::SysClose
+            | Opcode::SysClockGettime
+            | Opcode::SysExit
+            | Opcode::SysEpollCreate
+            | Opcode::TaskJoin
+    ) {
+        let _ = write!(
+            out,
+            " a={} b={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, frame.in_a, labels),
+            frame.in_b,
+        );
+    } else if matches!(frame.opcode, Opcode::Else | Opcode::End) {
+        let a_str = if frame.in_b == 0 {
+            frame.in_a.to_string()
+        } else {
+            format_compact_ref_or_raw(fn_start, total_nodes, frame.in_a, labels)
+        };
+        let _ = write!(out, " a={a_str} b={}", frame.in_b);
+    } else {
+        let _ = write!(
+            out,
+            " a={} b={}",
+            format_compact_ref_or_raw(fn_start, total_nodes, frame.in_a, labels),
+            format_compact_ref_or_raw(fn_start, total_nodes, frame.in_b, labels),
+        );
+    }
+}
+
+/// Decompiles a binary [`RulProgram`] into lossless Compact `.rls` shorthand text.
+///
+/// Re-assembling the returned text via [`assemble_rls`] reproduces the exact same `NodeFrame`,
+/// `ProofEntry`, and binary `.rl` image byte-for-byte (`to_rl_bytes()` and `compute_graph_hash()`),
+/// while reducing character and token footprint by >= 55-75% on structured programs.
+#[must_use]
+pub fn program_to_compact_rls(program: &RulProgram) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "cap {:#x}", program.capability_mask);
+
+    let default_schedule = pick_default_schedule(&program.nodes);
+    let builtin_default = ScheduleHint {
+        fusion_group: 1,
+        policy: ExecPolicy::SimdStream,
+    };
+    if default_schedule != builtin_default {
+        let _ = writeln!(
+            out,
+            "default fg={} pol={}",
+            default_schedule.fusion_group,
+            format_policy(default_schedule.policy)
+        );
+    }
+
+    for arena in &program.arenas {
+        let _ = write!(out, "arena {} len={}", arena.arena_id, arena.element_count);
+        if arena.type_lane != TypeLane::F64X8 {
+            let _ = write!(out, " lane={}", format_type_lane(arena.type_lane));
+        }
+        if arena.mutable {
+            out.push_str(" mut=true");
+        }
+        if arena.alignment != 64 {
+            let _ = write!(out, " align={}", arena.alignment);
+        }
+        if arena.initial_version != 1 {
+            let _ = write!(out, " ver={}", arena.initial_version);
+        }
+        out.push('\n');
+    }
+
+    let contiguous_const = const_data_is_contiguous_partition(program);
+    if !program.const_data.is_empty() && !contiguous_const {
+        let _ = writeln!(
+            out,
+            "const_data hex \"{}\"",
+            encode_hex(&program.const_data)
+        );
+    }
+    if !program.link_meta.is_empty() {
+        let emitted_structured = LinkMetadata::from_bytes(&program.link_meta)
+            .ok()
+            .filter(|meta| {
+                !meta.entries.is_empty()
+                    && meta.to_bytes().ok().as_deref() == Some(program.link_meta.as_slice())
+            })
+            .map(|meta| {
+                for sym in &meta.entries {
+                    let dir_s = match sym.direction {
+                        LinkDirection::Export => "export",
+                        LinkDirection::Import => "import",
+                    };
+                    let kind_s = match sym.kind {
+                        LinkSymbolKind::Func => "func",
+                        LinkSymbolKind::Region => "region",
+                        LinkSymbolKind::Chan => "chan",
+                    };
+                    let _ = writeln!(out, "{dir_s} {kind_s} {} {}", sym.name, sym.local_id);
+                }
+            })
+            .is_some();
+        if !emitted_structured {
+            let _ = writeln!(out, "link_meta hex \"{}\"", encode_hex(&program.link_meta));
+        }
+    }
+    if !program.ffi_meta.is_empty() {
+        let emitted_structured = FfiMetadata::from_bytes(&program.ffi_meta)
+            .ok()
+            .filter(|meta| {
+                !meta.imports.is_empty()
+                    && ffi_libs_in_first_seen_order(meta)
+                    && meta.to_bytes().ok().as_deref() == Some(program.ffi_meta.as_slice())
+            })
+            .map(|meta| {
+                for (id, imp) in meta.imports.iter().enumerate() {
+                    if let Some(lib) = meta.libs.get(usize::from(imp.lib_idx)) {
+                        let params_s = format_ffi_params(imp.arity, &imp.params);
+                        let ret_s = format_ffi_ret(imp.ret);
+                        let ws_s = if imp.is_worker_safe() {
+                            " worker_safe=true"
+                        } else {
+                            ""
+                        };
+                        let _ = writeln!(
+                            out,
+                            "ffi {id} lib=\"{lib}\" sym=\"{}\" params={params_s} ret={ret_s}{ws_s}",
+                            imp.sym
+                        );
+                    }
+                }
+            })
+            .is_some();
+        if !emitted_structured {
+            let _ = writeln!(out, "ffi_meta hex \"{}\"", encode_hex(&program.ffi_meta));
+        }
+    }
+    if !program.export_meta.is_empty() {
+        let emitted_structured = ExportMetadata::from_bytes(&program.export_meta)
+            .ok()
+            .filter(|meta| {
+                !meta.exports.is_empty()
+                    && meta.to_bytes().ok().as_deref() == Some(program.export_meta.as_slice())
+            })
+            .map(|meta| {
+                for (id, exp) in meta.exports.iter().enumerate() {
+                    let params_s =
+                        format_c_export_params(exp.c_arity, &exp.params, &exp.bound_slots);
+                    let ret_s = format_c_export_ret(exp.ret);
+                    let _ = writeln!(
+                        out,
+                        "c_export {id} func={} sym=\"{}\" params={params_s} ret={ret_s}",
+                        exp.func_id, exp.sym
+                    );
+                }
+            })
+            .is_some();
+        if !emitted_structured {
+            let _ = writeln!(
+                out,
+                "export_meta hex \"{}\"",
+                encode_hex(&program.export_meta)
+            );
+        }
+    }
+
+    let mut chan_is_scalar = [false; MAX_CHAN_SLOTS];
+    let mut func_sig_params: HashMap<u16, Vec<ElemType>> = HashMap::new();
+    for proof in &program.proofs {
+        if let Some(info) = proof.decode_chan_decl() {
+            if let Some(slot_flag) = chan_is_scalar.get_mut(usize::from(info.slot)) {
+                *slot_flag = info.kind == ChanKind::Scalar;
+            }
+        }
+        if let Some(sig) = proof.decode_func_sig() {
+            let mut params = Vec::with_capacity(usize::from(sig.arity));
+            for p_idx in 0..usize::from(sig.arity) {
+                if let Some(&el) = sig.params.get(p_idx) {
+                    params.push(el);
+                }
+            }
+            func_sig_params.insert(sig.func_id, params);
+        }
+    }
+
+    let mut p_idx = 0usize;
+    while p_idx < program.proofs.len() {
+        let Some(proof) = program.proofs.get(p_idx) else {
+            break;
+        };
+        if contiguous_const {
+            match proof.rule_kind {
+                ProofRuleKind::ConstDataSeg => {
+                    let lo = proof.bound_lo as usize;
+                    let hi = lo.saturating_add(proof.bound_hi as usize);
+                    if let Some(slice) = program.const_data.get(lo..hi) {
+                        if is_printable_rls_string(slice) {
+                            let _ = writeln!(
+                                out,
+                                "data seg {} \"{}\"",
+                                proof.target_arena,
+                                escape_rls_string(slice)
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "data seg {} hex \"{}\"",
+                                proof.target_arena,
+                                encode_hex(slice)
+                            );
+                        }
+                        p_idx += 1;
+                        continue;
+                    }
+                }
+                ProofRuleKind::BrTableSpec => {
+                    let lo = proof.bound_lo as usize;
+                    let byte_len = (proof.bound_hi as usize).saturating_mul(4);
+                    if let Some(slice) = program.const_data.get(lo..lo.saturating_add(byte_len)) {
+                        let mut targets = String::new();
+                        for (i, chunk) in slice.as_chunks::<4>().0.iter().enumerate() {
+                            if i > 0 {
+                                targets.push(',');
+                            }
+                            let d = u32::from_le_bytes(*chunk);
+                            let _ = write!(targets, "{d}");
+                        }
+                        let _ = writeln!(
+                            out,
+                            "br_table {} default={} targets={targets}",
+                            proof.witness_node, proof.target_arena
+                        );
+                        p_idx += 1;
+                        continue;
+                    }
+                }
+                ProofRuleKind::CallTable => {
+                    let lo = proof.bound_lo as usize;
+                    let byte_len = (proof.bound_hi as usize).saturating_mul(4);
+                    if let Some(slice) = program.const_data.get(lo..lo.saturating_add(byte_len)) {
+                        let mut funcs = String::new();
+                        for (i, chunk) in slice.as_chunks::<4>().0.iter().enumerate() {
+                            if i > 0 {
+                                funcs.push(',');
+                            }
+                            let fid = u32::from_le_bytes(*chunk);
+                            let _ = write!(funcs, "{fid}");
+                        }
+                        let _ = writeln!(out, "call_table {} funcs={funcs}", proof.target_arena);
+                        p_idx += 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if proof.rule_kind == ProofRuleKind::FuncRegionEffect {
+            if let Some(eff) = proof.decode_func_region_effect() {
+                let pre_s = format_region_state(eff.pre);
+                let post_s = format_region_state(eff.post);
+                if let Some(first_slot) = eff.slot {
+                    let mut slots = vec![u32::from(first_slot)];
+                    let mut next_idx = p_idx + 1;
+                    while let Some(next_p) = program.proofs.get(next_idx) {
+                        if next_p.rule_kind != ProofRuleKind::FuncRegionEffect {
+                            break;
+                        }
+                        let Some(next_eff) = next_p.decode_func_region_effect() else {
+                            break;
+                        };
+                        let Some(next_slot) = next_eff.slot else {
+                            break;
+                        };
+                        if next_eff.func_id == eff.func_id
+                            && next_eff.pre == eff.pre
+                            && next_eff.post == eff.post
+                        {
+                            slots.push(u32::from(next_slot));
+                            next_idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if slots.len() == 1 {
+                        let _ = writeln!(
+                            out,
+                            "func_region_effect func={} slot={first_slot} pre={pre_s} post={post_s}",
+                            eff.func_id
+                        );
+                    } else {
+                        let slots_s = format_compact_slot_list(&slots);
+                        let _ = writeln!(
+                            out,
+                            "func_region_effect func={} slots={slots_s} pre={pre_s} post={post_s}",
+                            eff.func_id
+                        );
+                    }
+                    p_idx = next_idx;
+                    continue;
+                }
+                let _ = writeln!(
+                    out,
+                    "func_region_effect func={} slot=none pre={pre_s} post={post_s}",
+                    eff.func_id
+                );
+                p_idx += 1;
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "proof {} rule=func_region_effect target={} lo={} hi={} witness={}",
+                p_idx + 1,
+                proof.target_arena,
+                proof.bound_lo,
+                proof.bound_hi,
+                proof.witness_node,
+            );
+            p_idx += 1;
+            continue;
+        }
+
+        if proof.rule_kind == ProofRuleKind::ChanDecl {
+            if let Some(info) = proof.decode_chan_decl() {
+                if info.kind == ChanKind::Scalar
+                    && info.elem == ElemType::I64
+                    && info.region_max_len == 0
+                {
+                    let _ = writeln!(out, "chan {} cap={} kind=i64", info.slot, info.capacity);
+                    p_idx += 1;
+                    continue;
+                }
+                if info.kind == ChanKind::Region {
+                    let elem_s = match info.elem {
+                        ElemType::F64 => "f64",
+                        ElemType::I64 => "i64",
+                        ElemType::BoolMask => "mask",
+                        ElemType::U8 => "u8",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "chan {} cap={} kind=region:{elem_s} max={}",
+                        info.slot, info.capacity, info.region_max_len
+                    );
+                    p_idx += 1;
+                    continue;
+                }
+            }
+            let _ = writeln!(
+                out,
+                "proof {} rule=chan_decl target={} lo={} hi={} witness={}",
+                p_idx + 1,
+                proof.target_arena,
+                proof.bound_lo,
+                proof.bound_hi,
+                proof.witness_node,
+            );
+            p_idx += 1;
+            continue;
+        }
+
+        let rule_str = match proof.rule_kind {
+            ProofRuleKind::SliceBounds => "slice_bounds",
+            ProofRuleKind::GatherIndexInBounds => "gather_bounds",
+            ProofRuleKind::BlockSig => "block_sig",
+            ProofRuleKind::LoopBound => "loop_bound",
+            ProofRuleKind::FuncSig => "func_sig",
+            ProofRuleKind::RegionDecl => "region_decl",
+            ProofRuleKind::RegionIndexInBounds => "region_index_in_bounds",
+            ProofRuleKind::FuncRegionEffect => "func_region_effect",
+            ProofRuleKind::ConstDataSeg => "const_data_seg",
+            ProofRuleKind::ConstDataInBounds => "const_data_in_bounds",
+            ProofRuleKind::BrTableSpec => "br_table_spec",
+            ProofRuleKind::CallTable => "call_table",
+            ProofRuleKind::ChanDecl => "chan_decl",
+            ProofRuleKind::FuncProofBase => "func_proof_base",
+        };
+        let (hi_str, witness_str) = if proof.rule_kind == ProofRuleKind::FuncSig {
+            if let Some(sig) = proof.decode_func_sig() {
+                let hi = if sig.arity == 0 {
+                    "0".to_owned()
+                } else {
+                    let mut s = String::new();
+                    for i in 0..usize::from(sig.arity) {
+                        if i > 0 {
+                            s.push(',');
+                        }
+                        if let Some(&el) = sig.params.get(i) {
+                            s.push_str(format_elem_short(el));
+                        }
+                    }
+                    s
+                };
+                let wit = sig
+                    .ret_elem
+                    .map_or_else(|| "void".to_owned(), |el| format_elem_short(el).to_owned());
+                (hi, wit)
+            } else {
+                (proof.bound_hi.to_string(), proof.witness_node.to_string())
+            }
+        } else if proof.rule_kind == ProofRuleKind::RegionDecl {
+            let wit = if let Some((elem, role)) =
+                ProofEntry::decode_region_decl_witness(proof.witness_node)
+            {
+                let elem_s = format_elem_short(elem);
+                let role_s = match role {
+                    RegionRole::Plain => "plain",
+                    RegionRole::Input => "input",
+                    RegionRole::Output => "output",
+                };
+                format!("{elem_s}:{role_s}")
+            } else {
+                proof.witness_node.to_string()
+            };
+            (proof.bound_hi.to_string(), wit)
+        } else {
+            (proof.bound_hi.to_string(), proof.witness_node.to_string())
+        };
+        let _ = writeln!(
+            out,
+            "proof {} rule={} target={} lo={} hi={hi_str} witness={witness_str}",
+            p_idx + 1,
+            rule_str,
+            proof.target_arena,
+            proof.bound_lo,
+        );
+        p_idx += 1;
+    }
+
+    let total_nodes = program.nodes.len();
+    let mut node_func_start: Vec<Option<u32>> = vec![None; total_nodes];
+    let mut expected_local_lane_at: Vec<Option<TypeLane>> = vec![None; total_nodes];
+    let mut use_count: Vec<u32> = vec![0; total_nodes];
+    let mut pinned: Vec<bool> = vec![false; total_nodes];
+    if let Some(p) = pinned.get_mut(program.output_node as usize) {
+        *p = true;
+    }
+
+    // Pass 1: track function scopes, inferred local slot lanes, and per-node SSA use counts.
+    let mut current_func_start: Option<u32> = None;
+    let mut ctrl_depth: usize = 0;
+    let mut local_slot_lanes: [Option<TypeLane>; MAX_LOCAL_SLOTS] = [None; MAX_LOCAL_SLOTS];
+
+    for (idx, frame) in program.nodes.iter().enumerate() {
+        if frame.opcode == Opcode::Func && ctrl_depth == 0 {
+            current_func_start = Some(u32::try_from(idx).unwrap_or(0));
+            ctrl_depth = 1;
+            local_slot_lanes = [None; MAX_LOCAL_SLOTS];
+            if let Ok(fid) = u16::try_from(frame.in_a) {
+                if let Some(params) = func_sig_params.get(&fid) {
+                    for (slot_i, &elem) in params.iter().enumerate() {
+                        if let Some(dst) = local_slot_lanes.get_mut(slot_i) {
+                            *dst = Some(TypeLane {
+                                elem,
+                                width: SimdWidth::Scalar,
+                            });
+                        }
+                    }
+                }
+            }
+        } else if current_func_start.is_some()
+            && matches!(
+                frame.opcode,
+                Opcode::Func | Opcode::Block | Opcode::Loop | Opcode::If
+            )
+        {
+            ctrl_depth = ctrl_depth.saturating_add(1);
+        }
+
+        if let Some(dst) = node_func_start.get_mut(idx) {
+            *dst = current_func_start;
+        }
+        if frame.opcode == Opcode::LocalGet {
+            let expected = local_slot_lanes
+                .get(frame.in_a as usize)
+                .copied()
+                .flatten()
+                .unwrap_or(I64_SCALAR_LANE);
+            if let Some(dst) = expected_local_lane_at.get_mut(idx) {
+                *dst = Some(expected);
+            }
+        }
+        count_frame_ssa_uses(
+            program,
+            idx,
+            current_func_start,
+            &chan_is_scalar,
+            &mut use_count,
+            &mut pinned,
+        );
+        if frame.opcode == Opcode::LocalSet {
+            if let Some(dst) = local_slot_lanes.get_mut(frame.in_a as usize) {
+                *dst = Some(frame.type_lane);
+            }
+        }
+
+        if frame.opcode == Opcode::End && current_func_start.is_some() {
+            ctrl_depth = ctrl_depth.saturating_sub(1);
+            if ctrl_depth == 0 {
+                current_func_start = None;
+                local_slot_lanes = [None; MAX_LOCAL_SLOTS];
+            }
+        }
+    }
+
+    // Pass 2: backward topological folding & inlining pass.
+    let decompile_ctx = CompactDecompileCtx {
+        program,
+        default_schedule,
+        node_func_start: &node_func_start,
+        expected_local_lane_at: &expected_local_lane_at,
+        chan_is_scalar: &chan_is_scalar,
+        use_count: &use_count,
+        pinned: &pinned,
+    };
+    let mut consumed: Vec<bool> = vec![false; total_nodes];
+    let mut expr_plans: Vec<Option<CompactExprPlan>> = (0..total_nodes).map(|_| None).collect();
+    let mut stmt_plans: Vec<Option<CompactStmtPlan>> = (0..total_nodes).map(|_| None).collect();
+
+    for idx in (0..total_nodes).rev() {
+        if consumed.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(frame) = program.nodes.get(idx) else {
+            continue;
+        };
+        let fn_start = node_func_start.get(idx).copied().flatten();
+        let norm_sched = ScheduleHint {
+            fusion_group: frame.schedule.fusion_group & 0x0F,
+            policy: frame.schedule.policy,
+        };
+
+        // Check `%slot = ...` shorthand for LocalSet.
+        if frame.opcode == Opcode::LocalSet
+            && (frame.in_a as usize) < MAX_LOCAL_SLOTS
+            && norm_sched == default_schedule
+            && frame.proof_idx == 0
+            && frame.token_op == TokenOp::PURE
+            && !pinned.get(idx).copied().unwrap_or(true)
+            && use_count.get(idx).copied().unwrap_or(0) == 0
+        {
+            if let Some(val_abs) = resolve_abs_node_ref(fn_start, frame.in_b, idx) {
+                if Some(val_abs) == idx.checked_sub(1)
+                    && !consumed.get(val_abs).copied().unwrap_or(true)
+                    && !pinned.get(val_abs).copied().unwrap_or(true)
+                    && use_count.get(val_abs).copied().unwrap_or(0) == 1
+                    && node_func_start.get(val_abs).copied().flatten() == fn_start
+                {
+                    if let Some(prev) = program.nodes.get(val_abs) {
+                        if let Some(inlined) =
+                            check_inlineable_operand(&decompile_ctx, val_abs, idx, &consumed)
+                        {
+                            if prev.type_lane == frame.type_lane {
+                                if let Some(flag) = consumed.get_mut(val_abs) {
+                                    *flag = true;
+                                }
+                                let plan = match inlined {
+                                    CompactArg::Imm(v) => CompactStmtPlan::LocalSetImm {
+                                        slot: frame.in_a,
+                                        val: v,
+                                    },
+                                    CompactArg::Local(src_slot) => CompactStmtPlan::LocalSetLocal {
+                                        slot: frame.in_a,
+                                        src_slot,
+                                    },
+                                    CompactArg::Ref(r) => CompactStmtPlan::LocalSetRef {
+                                        slot: frame.in_a,
+                                        val_abs: r,
+                                    },
+                                };
+                                if let Some(dst) = stmt_plans.get_mut(idx) {
+                                    *dst = Some(plan);
+                                }
+                                continue;
+                            }
+                        } else if prev.type_lane == frame.type_lane
+                            && is_foldable_into_local_set(prev.opcode)
+                        {
+                            let expr_plan =
+                                plan_compact_expr_node(&decompile_ctx, val_abs, &mut consumed);
+                            if !matches!(expr_plan, CompactExprPlan::Canonical) {
+                                if let Some(flag) = consumed.get_mut(val_abs) {
+                                    *flag = true;
+                                }
+                                if let Some(dst) = expr_plans.get_mut(val_abs) {
+                                    *dst = Some(expr_plan);
+                                }
+                                if let Some(dst) = stmt_plans.get_mut(idx) {
+                                    *dst = Some(CompactStmtPlan::LocalSetExpr {
+                                        slot: frame.in_a,
+                                        expr_idx: val_abs,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if program
+                    .nodes
+                    .get(val_abs)
+                    .is_some_and(|vf| vf.type_lane == frame.type_lane)
+                {
+                    if let Some(dst) = stmt_plans.get_mut(idx) {
+                        *dst = Some(CompactStmtPlan::LocalSetRef {
+                            slot: frame.in_a,
+                            val_abs,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let expr_plan = plan_compact_expr_node(&decompile_ctx, idx, &mut consumed);
+        if let Some(dst) = stmt_plans.get_mut(idx) {
+            *dst = Some(CompactStmtPlan::Normal(expr_plan));
+        }
+    }
+
+    // Pass 3: assign compact per-scope labels and emit lines forward.
+    let mut labels: Vec<Option<String>> = vec![None; total_nodes];
+    let mut next_global_lbl: u32 = 0;
+    let mut next_func_lbl: u32 = 0;
+    let mut prev_fn_start: Option<u32> = None;
+
+    for (idx, frame) in program.nodes.iter().enumerate() {
+        let fn_start = node_func_start.get(idx).copied().flatten();
+        if fn_start != prev_fn_start {
+            next_func_lbl = 0;
+            prev_fn_start = fn_start;
+        }
+        if consumed.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let needs_label = use_count.get(idx).copied().unwrap_or(0) > 0
+            || pinned.get(idx).copied().unwrap_or(false);
+        if needs_label {
+            let lbl = if idx == program.output_node as usize && frame.opcode == Opcode::Func {
+                format!("$f{}", frame.in_a)
+            } else if fn_start.is_some() && frame.opcode != Opcode::Func {
+                let id = next_func_lbl;
+                next_func_lbl = next_func_lbl.saturating_add(1);
+                format!("${id}")
+            } else {
+                let id = next_global_lbl;
+                next_global_lbl = next_global_lbl.saturating_add(1);
+                format!("${id}")
+            };
+            if let Some(dst) = labels.get_mut(idx) {
+                *dst = Some(lbl);
+            }
+        }
+    }
+
+    for idx in 0..total_nodes {
+        if consumed.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(plan) = stmt_plans.get(idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        match plan {
+            CompactStmtPlan::LocalSetImm { slot, val } => {
+                let _ = writeln!(out, "%{slot} = {val}");
+            }
+            CompactStmtPlan::LocalSetLocal { slot, src_slot } => {
+                let _ = writeln!(out, "%{slot} = %{src_slot}");
+            }
+            CompactStmtPlan::LocalSetRef { slot, val_abs } => {
+                let lbl = labels
+                    .get(*val_abs)
+                    .and_then(Option::as_deref)
+                    .unwrap_or("$0");
+                let _ = writeln!(out, "%{slot} = {lbl}");
+            }
+            CompactStmtPlan::LocalSetExpr { slot, expr_idx } => {
+                let _ = write!(out, "%{slot} = ");
+                if let Some(expr_plan) = expr_plans.get(*expr_idx).and_then(Option::as_ref) {
+                    write_compact_expr_rhs(&mut out, &decompile_ctx, *expr_idx, expr_plan, &labels);
+                }
+                out.push('\n');
+            }
+            CompactStmtPlan::Normal(expr_plan) => {
+                if let Some(lbl) = labels.get(idx).and_then(Option::as_deref) {
+                    let _ = write!(out, "{lbl} = ");
+                }
+                write_compact_expr_rhs(&mut out, &decompile_ctx, idx, expr_plan, &labels);
+                out.push('\n');
+            }
+        }
+    }
+
+    let out_idx = program.output_node as usize;
+    let output_in_func_body = node_func_start.get(out_idx).copied().flatten().is_some()
+        && program
+            .nodes
+            .get(out_idx)
+            .is_some_and(|f| f.opcode != Opcode::Func);
+    if output_in_func_body {
+        let _ = writeln!(out, "output {}", program.output_node);
+    } else if let Some(lbl) = labels.get(out_idx).and_then(Option::as_deref) {
+        let _ = writeln!(out, "output {lbl}");
+    } else {
+        let _ = writeln!(out, "output {}", program.output_node);
+    }
+
+    out
+}
+
+const MAX_LOCAL_SLOTS: usize = 64;
+
+const I64_SCALAR_LANE: TypeLane = TypeLane {
+    elem: ElemType::I64,
+    width: SimdWidth::Scalar,
+};
+
+const MASK_SCALAR_LANE: TypeLane = TypeLane {
+    elem: ElemType::BoolMask,
+    width: SimdWidth::Scalar,
+};
+
+const fn default_type_lane_for_opcode(opcode: Opcode) -> TypeLane {
+    match opcode {
+        Opcode::CmpGt
+        | Opcode::CmpLt
+        | Opcode::CmpLtU
+        | Opcode::CmpEq
+        | Opcode::MaskAnd
+        | Opcode::MaskOr
+        | Opcode::MaskNot => MASK_SCALAR_LANE,
+        Opcode::ConstF64 => TypeLane::F64_SCALAR,
+        _ => I64_SCALAR_LANE,
+    }
+}
+
+fn default_token_op_for_opcode(opcode: Opcode, in_a: u32) -> TokenOp {
+    let arena_u16 = u16::try_from(in_a).unwrap_or(0);
+    match opcode {
+        Opcode::ArenaInput => TokenOp::read_lease(arena_u16, 1),
+        Opcode::ArenaMutate => TokenOp::affine_consume(arena_u16, 1),
+        _ => TokenOp::PURE,
+    }
+}
+
+struct ActiveDataSegBuilder {
+    seg_id: u16,
+    start_line: usize,
+    bytes: Vec<u8>,
+    seen_entries: HashSet<String>,
+}
+
+struct AssembleState {
+    nodes: Vec<NodeFrame>,
+    global_symbols: HashMap<String, u32>,
+    func_symbols: HashMap<String, u32>,
+    seg_symbols: HashMap<String, u16>,
+    func_name_to_id: HashMap<String, u16>,
+    func_sig_params: HashMap<u16, Vec<ElemType>>,
+    const_symbols: HashMap<String, i64>,
+    local_aliases: HashMap<String, u32>,
+    local_slot_lanes: [Option<TypeLane>; MAX_LOCAL_SLOTS],
+    chan_is_scalar: [bool; MAX_CHAN_SLOTS],
+    default_schedule: ScheduleHint,
+    current_func_start: Option<u32>,
+    ctrl_depth: usize,
+}
+
+impl AssembleState {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            global_symbols: HashMap::new(),
+            func_symbols: HashMap::new(),
+            seg_symbols: HashMap::new(),
+            func_name_to_id: HashMap::new(),
+            func_sig_params: HashMap::new(),
+            const_symbols: HashMap::new(),
+            local_aliases: HashMap::new(),
+            local_slot_lanes: [None; MAX_LOCAL_SLOTS],
+            chan_is_scalar: [false; MAX_CHAN_SLOTS],
+            default_schedule: ScheduleHint {
+                fusion_group: 1,
+                policy: ExecPolicy::SimdStream,
+            },
+            current_func_start: None,
+            ctrl_depth: 0,
+        }
+    }
+
+    fn active_symbols(&self) -> &HashMap<String, u32> {
+        if self.current_func_start.is_some() {
+            &self.func_symbols
+        } else {
+            &self.global_symbols
+        }
+    }
+
+    fn push_synthetic_frame(&mut self, frame: NodeFrame) -> u32 {
+        let abs_idx = u32::try_from(self.nodes.len()).unwrap_or(0);
+        self.nodes.push(frame);
+        if let Some(fn_start) = self.current_func_start {
+            abs_idx.saturating_sub(fn_start)
+        } else {
+            abs_idx
+        }
+    }
+
+    fn lookup_node_lane(&self, node_ref: u32) -> Option<TypeLane> {
+        let abs = if let Some(fn_start) = self.current_func_start {
+            fn_start.checked_add(node_ref)? as usize
+        } else {
+            node_ref as usize
+        };
+        self.nodes.get(abs).map(|f| f.type_lane)
+    }
+
+    fn expected_local_lane(&self, slot: u32) -> TypeLane {
+        self.local_slot_lanes
+            .get(slot as usize)
+            .copied()
+            .flatten()
+            .unwrap_or(I64_SCALAR_LANE)
+    }
+
+    fn record_proof_metadata(&mut self, proof: &ProofEntry) {
+        if let Some(info) = proof.decode_chan_decl() {
+            if let Some(slot_flag) = self.chan_is_scalar.get_mut(usize::from(info.slot)) {
+                *slot_flag = info.kind == ChanKind::Scalar;
+            }
+        }
+        if let Some(sig) = proof.decode_func_sig() {
+            let mut params = Vec::with_capacity(usize::from(sig.arity));
+            for i in 0..usize::from(sig.arity) {
+                if let Some(&el) = sig.params.get(i) {
+                    params.push(el);
+                }
+            }
+            self.func_sig_params.insert(sig.func_id, params);
+        }
+    }
+}
+
+/// Assembles a flat `.rls` symbolic text source (canonical or Compact `.rls` shorthand)
+/// directly into a binary [`RulProgram`] in a single $O(N)$ pass without invoking `rustc`.
 ///
 /// # Errors
 /// Returns [`RlsError`] if any directive, opcode, type lane, or symbol reference is invalid.
@@ -1699,7 +4129,6 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
     let mut capability_mask: u64 = 0;
     let mut arenas: Vec<ArenaDescriptor> = Vec::new();
     let mut proofs: Vec<ProofEntry> = Vec::new();
-    let mut nodes: Vec<NodeFrame> = Vec::new();
     let mut const_data: Vec<u8> = Vec::new();
     let mut link_meta: Vec<u8> = Vec::new();
     let mut link_entries: Vec<LinkSymbol> = Vec::new();
@@ -1712,15 +4141,11 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
     let mut export_meta: Vec<u8> = Vec::new();
     let mut c_exports: Vec<ExportSymbol> = Vec::new();
     let mut has_raw_export_meta = false;
-    let mut seg_symbols: HashMap<String, u16> = HashMap::new();
     let mut next_seg_id: u16 = 0;
-    let mut const_symbols: HashMap<String, i64> = HashMap::new();
     let mut declared_records: HashSet<String> = HashSet::new();
     let mut active_record: Option<ActiveRecordBuilder> = None;
-    let mut global_symbols: HashMap<String, u32> = HashMap::new();
-    let mut func_symbols: HashMap<String, u32> = HashMap::new();
-    let mut current_func_start: Option<u32> = None;
-    let mut ctrl_depth: usize = 0;
+    let mut active_data_seg: Option<ActiveDataSegBuilder> = None;
+    let mut state = AssembleState::new();
     let mut explicit_output: Option<String> = None;
 
     for (line_idx, raw_line) in source.lines().enumerate() {
@@ -1742,57 +4167,104 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
                         ),
                     });
                 }
-                parse_record_fields_chunk(line_no, before_close, &mut rec, &mut const_symbols)?;
-                finalize_record_builder(line_no, rec, &mut const_symbols, &mut declared_records)?;
+                parse_record_fields_chunk(
+                    line_no,
+                    before_close,
+                    &mut rec,
+                    &mut state.const_symbols,
+                )?;
+                finalize_record_builder(
+                    line_no,
+                    rec,
+                    &mut state.const_symbols,
+                    &mut declared_records,
+                )?;
             } else {
-                parse_record_fields_chunk(line_no, line, &mut rec, &mut const_symbols)?;
+                parse_record_fields_chunk(line_no, line, &mut rec, &mut state.const_symbols)?;
                 active_record = Some(rec);
             }
             continue;
         }
 
-        let mut parts = line.split_whitespace();
-        let Some(directive) = parts.next() else {
+        if let Some(mut seg_builder) = active_data_seg.take() {
+            let closed = parse_data_seg_entries_chunk(
+                line_no,
+                line,
+                &mut seg_builder,
+                &mut state.const_symbols,
+                &declared_records,
+            )?;
+            if closed {
+                let proof = finalize_data_seg_builder(line_no, seg_builder, &mut const_data)?;
+                proofs.push(proof);
+            } else {
+                active_data_seg = Some(seg_builder);
+            }
+            continue;
+        }
+
+        let Some((directive, rest)) = split_first_token(line) else {
             continue;
         };
 
         match directive {
             "const" => {
-                parse_const_line(line_no, line, &mut const_symbols, &declared_records)?;
+                parse_const_line(line_no, line, &mut state.const_symbols, &declared_records)?;
             }
             "record" => {
                 if let Some(rec) = parse_record_start_line(
                     line_no,
                     line,
-                    &mut const_symbols,
+                    &mut state.const_symbols,
                     &mut declared_records,
                 )? {
                     active_record = Some(rec);
                 }
             }
+            "default" => {
+                parse_default_schedule_line(line_no, rest, &mut state.default_schedule)?;
+            }
+            "local" => {
+                parse_local_alias_line(
+                    line_no,
+                    rest,
+                    &mut state.local_aliases,
+                    &state.const_symbols,
+                )?;
+            }
             "cap" => {
-                let raw_val = parts.next().ok_or_else(|| RlsError::LineParse {
-                    line: line_no,
-                    message: "missing capability mask value".to_owned(),
-                })?;
+                let Some((raw_val, _)) = split_first_token(rest) else {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "missing capability mask value".to_owned(),
+                    });
+                };
                 capability_mask = parse_cap_mask(raw_val).ok_or_else(|| RlsError::LineParse {
                     line: line_no,
                     message: format!("invalid capability mask: {raw_val}"),
                 })?;
             }
             "arena" => {
-                let arena = parse_arena_line(line_no, parts, arenas.len())?;
+                let arena = parse_arena_line(line_no, rest.split_whitespace(), arenas.len())?;
                 arenas.push(arena);
             }
             "data" => {
-                let proof = parse_data_seg_line(
+                match parse_data_seg_line_or_block(
                     line_no,
                     line,
                     &mut const_data,
-                    &mut seg_symbols,
+                    &mut state.seg_symbols,
                     &mut next_seg_id,
-                )?;
-                proofs.push(proof);
+                    &mut state.const_symbols,
+                    &declared_records,
+                )? {
+                    DataSegParseResult::Complete(proof) => {
+                        proofs.push(proof);
+                    }
+                    DataSegParseResult::OpenBlock(builder) => {
+                        active_data_seg = Some(builder);
+                    }
+                }
             }
             "const_data" => {
                 let bytes = parse_hex_section_line(line_no, line, "const_data")?;
@@ -1823,7 +4295,10 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
                 } else {
                     LinkDirection::Import
                 };
-                let sym = parse_link_symbol_line(line_no, direction, parts)?;
+                let sym = parse_link_symbol_line(line_no, direction, rest.split_whitespace())?;
+                if sym.kind == LinkSymbolKind::Func {
+                    state.func_name_to_id.insert(sym.name.clone(), sym.local_id);
+                }
                 link_entries.push(sym);
             }
             "ffi_meta" => {
@@ -1872,49 +4347,107 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
                             .to_owned(),
                     });
                 }
-                parse_c_export_line(line_no, line, &mut c_exports)?;
+                parse_c_export_line(line_no, line, &state.func_name_to_id, &mut c_exports)?;
             }
             "br_table" => {
-                let proof = parse_br_table_line(line_no, parts, &mut const_data)?;
+                let proof = parse_br_table_line(line_no, rest.split_whitespace(), &mut const_data)?;
                 proofs.push(proof);
             }
             "call_table" => {
-                let proof = parse_call_table_line(line_no, parts, &mut const_data)?;
+                let proof = parse_call_table_line(
+                    line_no,
+                    rest.split_whitespace(),
+                    &state.func_name_to_id,
+                    &mut const_data,
+                )?;
                 proofs.push(proof);
             }
             "chan" => {
-                let proof = parse_chan_line(line_no, parts, &const_symbols)?;
+                let proof =
+                    parse_chan_line(line_no, rest.split_whitespace(), &state.const_symbols)?;
+                state.record_proof_metadata(&proof);
                 proofs.push(proof);
             }
             "proof" => {
-                let proof = parse_proof_line(line_no, parts, &seg_symbols, &const_symbols)?;
-                proofs.push(proof);
+                let entries = parse_proof_line(
+                    line_no,
+                    rest.split_whitespace(),
+                    None,
+                    &state.seg_symbols,
+                    &state.func_name_to_id,
+                    &state.const_symbols,
+                )?;
+                for proof in entries {
+                    state.record_proof_metadata(&proof);
+                    proofs.push(proof);
+                }
+            }
+            "func_region_effect" => {
+                let entries = parse_proof_line(
+                    line_no,
+                    rest.split_whitespace(),
+                    Some(ProofRuleKind::FuncRegionEffect),
+                    &state.seg_symbols,
+                    &state.func_name_to_id,
+                    &state.const_symbols,
+                )?;
+                for proof in entries {
+                    state.record_proof_metadata(&proof);
+                    proofs.push(proof);
+                }
             }
             "node" => {
-                parse_node_line(
-                    line_no,
-                    parts,
-                    &mut nodes,
-                    &mut global_symbols,
-                    &mut func_symbols,
-                    &seg_symbols,
-                    &const_symbols,
-                    &mut current_func_start,
-                    &mut ctrl_depth,
-                )?;
+                parse_explicit_node_line(line_no, rest, &mut state)?;
             }
             "output" => {
-                let sym = parts.next().ok_or_else(|| RlsError::LineParse {
-                    line: line_no,
-                    message: "missing output node symbol or index".to_owned(),
-                })?;
+                let Some((sym, _)) = split_first_token(rest) else {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "missing output node symbol or index".to_owned(),
+                    });
+                };
                 explicit_output = Some(sym.to_owned());
             }
+            other if other.starts_with('$') || other == "_" => {
+                let Some((eq, after_eq)) = split_first_token(rest) else {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("expected '=' after '{other}'"),
+                    });
+                };
+                if eq != "=" {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("expected '=' after '{other}', got '{eq}'"),
+                    });
+                }
+                let label = if other == "_" { None } else { Some(other) };
+                parse_assigned_node_rhs(line_no, label, after_eq, &mut state)?;
+            }
+            other if other.starts_with('%') => {
+                let Some((eq, after_eq)) = split_first_token(rest) else {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("expected '=' after local target '{other}'"),
+                    });
+                };
+                if eq != "=" {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("expected '=' after local target '{other}', got '{eq}'"),
+                    });
+                }
+                parse_local_set_shorthand(line_no, other, after_eq, &mut state)?;
+            }
             other => {
-                return Err(RlsError::LineParse {
-                    line: line_no,
-                    message: format!("unknown directive '{other}'"),
-                });
+                if let Some(opcode) = try_parse_opcode(other) {
+                    let _ = parse_node_body(line_no, None, opcode, rest, &mut state)?;
+                } else {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("unknown directive '{other}'"),
+                    });
+                }
             }
         }
     }
@@ -1926,7 +4459,14 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
         });
     }
 
-    if nodes.is_empty() {
+    if let Some(unclosed) = active_data_seg {
+        return Err(RlsError::LineParse {
+            line: unclosed.start_line,
+            message: format!("unclosed data seg {} block (missing '}}')", unclosed.seg_id),
+        });
+    }
+
+    if state.nodes.is_empty() {
         return Err(RlsError::EmptyProgram);
     }
 
@@ -1963,22 +4503,160 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
     }
 
     let output_node = if let Some(sym) = explicit_output {
-        resolve_sym_or_u32(0, &sym, &global_symbols)?
+        resolve_sym_or_u32(0, &sym, &state.global_symbols)?
     } else {
-        u32::try_from(nodes.len().saturating_sub(1)).unwrap_or(0)
+        u32::try_from(state.nodes.len().saturating_sub(1)).unwrap_or(0)
     };
 
     Ok(RulProgram {
         capability_mask,
         arenas,
         proofs,
-        nodes,
+        nodes: state.nodes,
         output_node,
         const_data,
         link_meta,
         ffi_meta,
         export_meta,
     })
+}
+
+fn parse_default_schedule_line(
+    line_no: usize,
+    rest: &str,
+    default_schedule: &mut ScheduleHint,
+) -> Result<(), RlsError> {
+    let mut saw_any = false;
+    for kv in rest.split_whitespace() {
+        let Some((k, v)) = kv.split_once('=') else {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("expected key=value in default directive, got '{kv}'"),
+            });
+        };
+        saw_any = true;
+        match k {
+            "fg" => {
+                let fg = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                    line: line_no,
+                    message: format!("invalid default fusion_group '{v}'"),
+                })?;
+                default_schedule.fusion_group = fg & 0x0F;
+            }
+            "pol" => {
+                default_schedule.policy = parse_policy(line_no, v)?;
+            }
+            _ => {
+                return Err(RlsError::LineParse {
+                    line: line_no,
+                    message: format!("unknown default attribute '{k}' (expected fg= or pol=)"),
+                });
+            }
+        }
+    }
+    if !saw_any {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "default directive requires at least one of fg=<u8> or pol=<policy>"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn parse_local_alias_line(
+    line_no: usize,
+    rest: &str,
+    local_aliases: &mut HashMap<String, u32>,
+    const_symbols: &HashMap<String, i64>,
+) -> Result<(), RlsError> {
+    let Some((lhs, rhs)) = rest.split_once('=') else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "local directive requires '=' (expected 'local %name = <slot>')".to_owned(),
+        });
+    };
+    let raw_name = lhs.trim();
+    let Some(name) = raw_name.strip_prefix('%') else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("local alias must start with '%', got '{raw_name}'"),
+        });
+    };
+    if !is_valid_rls_ident(name) {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid local alias identifier '%{name}'"),
+        });
+    }
+    if local_aliases.contains_key(name) {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("duplicate local alias '%{name}' in current function scope"),
+        });
+    }
+    let slot_expr = rhs.trim();
+    if slot_expr.is_empty() {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("local alias '%{name}' requires a slot index 0..63"),
+        });
+    }
+    let slot = if let Some(num) = parse_u64_auto(slot_expr) {
+        u32::try_from(num).map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid local slot '{slot_expr}'"),
+        })?
+    } else {
+        eval_const_expr_u32(line_no, slot_expr, const_symbols, "local slot")?
+    };
+    if (slot as usize) >= MAX_LOCAL_SLOTS {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("local slot {slot} out of bounds (must be 0..63)"),
+        });
+    }
+    local_aliases.insert(name.to_owned(), slot);
+    Ok(())
+}
+
+fn resolve_local_slot(
+    line_no: usize,
+    raw: &str,
+    local_aliases: &HashMap<String, u32>,
+) -> Result<u32, RlsError> {
+    let Some(body) = raw.strip_prefix('%') else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("expected '%<slot_or_name>', got '{raw}'"),
+        });
+    };
+    if body.is_empty() {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "empty local slot reference '%'".to_owned(),
+        });
+    }
+    if body.bytes().all(|b| b.is_ascii_digit()) {
+        let slot = body.parse::<u32>().map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid numeric local slot '{raw}'"),
+        })?;
+        if (slot as usize) >= MAX_LOCAL_SLOTS {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("local slot {slot} out of bounds (must be 0..63)"),
+            });
+        }
+        return Ok(slot);
+    }
+    local_aliases
+        .get(body)
+        .copied()
+        .ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: format!("unknown local alias '{raw}'"),
+        })
 }
 
 fn parse_arena_line<'a>(
@@ -2091,24 +4769,108 @@ fn parse_region_state(line_no: usize, raw: &str) -> Result<u32, RlsError> {
     }
 }
 
+fn parse_slot_list_spec(
+    line_no: usize,
+    raw: &str,
+    const_symbols: &HashMap<String, i64>,
+) -> Result<Vec<u32>, RlsError> {
+    let mut slots = Vec::new();
+    for item_raw in raw.split(',') {
+        let item = item_raw.trim();
+        if item.is_empty() {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("empty slot entry in slots='{raw}'"),
+            });
+        }
+        if item == "none" || item == "None" {
+            slots.push(REGION_FOOTPRINT_NONE);
+            continue;
+        }
+        if let Some((lo_s, hi_s)) = item.split_once("..=") {
+            let lo = parse_slot_endpoint(line_no, lo_s.trim(), const_symbols)?;
+            let hi = parse_slot_endpoint(line_no, hi_s.trim(), const_symbols)?;
+            if lo > hi || (hi as usize) >= MAX_REGION_SLOTS {
+                return Err(RlsError::LineParse {
+                    line: line_no,
+                    message: format!(
+                        "invalid inclusive slot range '{item}' (must satisfy 0 <= lo <= hi < {MAX_REGION_SLOTS})"
+                    ),
+                });
+            }
+            for s in lo..=hi {
+                slots.push(s);
+            }
+            continue;
+        }
+        if let Some((lo_s, hi_s)) = item.split_once("..") {
+            let lo = parse_slot_endpoint(line_no, lo_s.trim(), const_symbols)?;
+            let hi = parse_slot_endpoint(line_no, hi_s.trim(), const_symbols)?;
+            if lo >= hi || (hi as usize) > MAX_REGION_SLOTS {
+                return Err(RlsError::LineParse {
+                    line: line_no,
+                    message: format!(
+                        "invalid exclusive slot range '{item}' (must satisfy 0 <= lo < hi <= {MAX_REGION_SLOTS})"
+                    ),
+                });
+            }
+            for s in lo..hi {
+                slots.push(s);
+            }
+            continue;
+        }
+        let s = parse_slot_endpoint(line_no, item, const_symbols)?;
+        slots.push(s);
+    }
+    if slots.is_empty() {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "func_region_effect slots= requires at least one slot".to_owned(),
+        });
+    }
+    Ok(slots)
+}
+
+fn parse_slot_endpoint(
+    line_no: usize,
+    raw: &str,
+    const_symbols: &HashMap<String, i64>,
+) -> Result<u32, RlsError> {
+    if let Some(num) = parse_u64_auto(raw) {
+        u32::try_from(num).map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: format!("invalid slot '{raw}'"),
+        })
+    } else {
+        eval_const_expr_u32(line_no, raw, const_symbols, "slot")
+    }
+}
+
 fn parse_proof_line<'a>(
     line_no: usize,
     mut parts: impl Iterator<Item = &'a str>,
+    implicit_rule: Option<ProofRuleKind>,
     seg_symbols: &HashMap<String, u16>,
+    func_name_to_id: &HashMap<String, u16>,
     const_symbols: &HashMap<String, i64>,
-) -> Result<ProofEntry, RlsError> {
-    let first_tok = parts.next().ok_or_else(|| RlsError::LineParse {
-        line: line_no,
-        message: "missing proof index".to_owned(),
-    })?;
-
-    let mut rule_kind = match first_tok {
-        "func_region_effect" | "FuncRegionEffect" => ProofRuleKind::FuncRegionEffect,
-        "func_proof_base" | "FuncProofBase" => ProofRuleKind::FuncProofBase,
-        _ => ProofRuleKind::SliceBounds,
+) -> Result<Vec<ProofEntry>, RlsError> {
+    let mut rule_kind = if let Some(rule) = implicit_rule {
+        rule
+    } else {
+        let first_tok = parts.next().ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "missing proof index".to_owned(),
+        })?;
+        match first_tok {
+            "func_region_effect" | "FuncRegionEffect" => ProofRuleKind::FuncRegionEffect,
+            "func_proof_base" | "FuncProofBase" => ProofRuleKind::FuncProofBase,
+            _ => ProofRuleKind::SliceBounds,
+        }
     };
-    let mut target_arena: u16 = 0;
+    let mut raw_target: Option<&str> = None;
     let mut bound_lo: u32 = 0;
+    let mut saw_single_slot = false;
+    let mut raw_slots: Option<&str> = None;
     let mut raw_hi: Option<&str> = None;
     let mut raw_witness: Option<&str> = None;
 
@@ -2153,16 +4915,12 @@ fn parse_proof_line<'a>(
                 };
             }
             "target" | "func" => {
-                target_arena = if let Some(&seg_id) = seg_symbols.get(v) {
-                    seg_id
-                } else {
-                    v.parse::<u16>().map_err(|_e| RlsError::LineParse {
-                        line: line_no,
-                        message: format!("invalid target arena '{v}'"),
-                    })?
-                };
+                raw_target = Some(v);
             }
             "lo" | "slot" | "base" => {
+                if k == "slot" {
+                    saw_single_slot = true;
+                }
                 bound_lo = if v == "none" || v == "None" {
                     REGION_FOOTPRINT_NONE
                 } else if let Some(num) = parse_u64_auto(v) {
@@ -2173,6 +4931,9 @@ fn parse_proof_line<'a>(
                 } else {
                     eval_const_expr_u32(line_no, v, const_symbols, "bound_lo")?
                 };
+            }
+            "slots" => {
+                raw_slots = Some(v);
             }
             "hi" | "pre" | "len" => {
                 raw_hi = Some(v);
@@ -2189,33 +4950,93 @@ fn parse_proof_line<'a>(
         }
     }
 
+    let target_arena: u16 = match raw_target {
+        None => 0,
+        Some(v) => {
+            if let Ok(num) = v.parse::<u16>() {
+                num
+            } else if matches!(
+                rule_kind,
+                ProofRuleKind::ConstDataSeg | ProofRuleKind::ConstDataInBounds
+            ) {
+                seg_symbols
+                    .get(v)
+                    .copied()
+                    .ok_or_else(|| RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid target arena '{v}'"),
+                    })?
+            } else if matches!(
+                rule_kind,
+                ProofRuleKind::FuncSig
+                    | ProofRuleKind::FuncRegionEffect
+                    | ProofRuleKind::FuncProofBase
+            ) {
+                func_name_to_id
+                    .get(v)
+                    .copied()
+                    .ok_or_else(|| RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid target arena '{v}'"),
+                    })?
+            } else {
+                return Err(RlsError::LineParse {
+                    line: line_no,
+                    message: format!("invalid target arena '{v}'"),
+                });
+            }
+        }
+    };
+
     if rule_kind == ProofRuleKind::FuncRegionEffect {
-        let bound_hi = match raw_hi {
-            Some(hi_str) => parse_region_state(line_no, hi_str)?,
-            None if bound_lo == REGION_FOOTPRINT_NONE => 0,
-            None => {
-                return Err(RlsError::LineParse {
-                    line: line_no,
-                    message: "func_region_effect requires pre=<owned|leased|moved>".to_owned(),
-                });
-            }
+        if raw_slots.is_some() && saw_single_slot {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: "func_region_effect cannot specify both slot= and slots=".to_owned(),
+            });
+        }
+        let slot_list = if let Some(slots_spec) = raw_slots {
+            parse_slot_list_spec(line_no, slots_spec, const_symbols)?
+        } else {
+            vec![bound_lo]
         };
-        let witness_node = match raw_witness {
-            Some(w_str) => parse_region_state(line_no, w_str)?,
-            None if bound_lo == REGION_FOOTPRINT_NONE => 0,
-            None => {
-                return Err(RlsError::LineParse {
-                    line: line_no,
-                    message: "func_region_effect requires post=<owned|leased|moved>".to_owned(),
-                });
-            }
-        };
-        return Ok(ProofEntry {
-            rule_kind,
-            target_arena,
-            bound_lo,
-            bound_hi,
-            witness_node,
+        let mut out = Vec::with_capacity(slot_list.len());
+        for slot in slot_list {
+            let bound_hi = match raw_hi {
+                Some(hi_str) => parse_region_state(line_no, hi_str)?,
+                None if slot == REGION_FOOTPRINT_NONE => 0,
+                None => {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "func_region_effect requires pre=<owned|leased|moved>".to_owned(),
+                    });
+                }
+            };
+            let witness_node = match raw_witness {
+                Some(w_str) => parse_region_state(line_no, w_str)?,
+                None if slot == REGION_FOOTPRINT_NONE => 0,
+                None => {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "func_region_effect requires post=<owned|leased|moved>".to_owned(),
+                    });
+                }
+            };
+            out.push(ProofEntry {
+                rule_kind,
+                target_arena,
+                bound_lo: slot,
+                bound_hi,
+                witness_node,
+            });
+        }
+        return Ok(out);
+    }
+
+    if raw_slots.is_some() {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "slots= attribute is only valid on func_region_effect".to_owned(),
         });
     }
 
@@ -2292,140 +5113,968 @@ fn parse_proof_line<'a>(
         0
     };
 
-    Ok(ProofEntry {
+    Ok(vec![ProofEntry {
         rule_kind,
         target_arena,
         bound_lo,
         bound_hi,
         witness_node,
-    })
+    }])
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single-pass .rls node line parser tracking symbol tables and control depth"
-)]
-fn parse_node_line<'a>(
+#[derive(Clone, Copy)]
+enum OperandSource<'a> {
+    Keyed(&'a str),
+    Positional(&'a str),
+}
+
+impl<'a> OperandSource<'a> {
+    const fn as_str(self) -> &'a str {
+        match self {
+            Self::Keyed(s) | Self::Positional(s) => s,
+        }
+    }
+}
+
+fn parse_explicit_node_line(
     line_no: usize,
-    mut parts: impl Iterator<Item = &'a str>,
-    nodes: &mut Vec<NodeFrame>,
-    global_symbols: &mut HashMap<String, u32>,
-    func_symbols: &mut HashMap<String, u32>,
-    seg_symbols: &HashMap<String, u16>,
-    const_symbols: &HashMap<String, i64>,
-    current_func_start: &mut Option<u32>,
-    ctrl_depth: &mut usize,
+    rest: &str,
+    state: &mut AssembleState,
 ) -> Result<(), RlsError> {
-    let label = parts.next().ok_or_else(|| RlsError::LineParse {
-        line: line_no,
-        message: "missing node label".to_owned(),
-    })?;
-    let eq = parts.next().ok_or_else(|| RlsError::LineParse {
-        line: line_no,
-        message: "expected '=' after node label".to_owned(),
-    })?;
+    let Some((label_tok, after_label)) = split_first_token(rest) else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "missing node label".to_owned(),
+        });
+    };
+    let Some((eq, after_eq)) = split_first_token(after_label) else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "expected '=' after node label".to_owned(),
+        });
+    };
     if eq != "=" {
         return Err(RlsError::LineParse {
             line: line_no,
-            message: format!("expected '=' after '{label}', got '{eq}'"),
+            message: format!("expected '=' after '{label_tok}', got '{eq}'"),
         });
     }
+    let label = if label_tok == "_" {
+        None
+    } else {
+        Some(label_tok)
+    };
+    parse_assigned_node_rhs(line_no, label, after_eq, state)
+}
 
-    let op_tok = parts.next().ok_or_else(|| RlsError::LineParse {
-        line: line_no,
-        message: "missing opcode".to_owned(),
-    })?;
+fn parse_assigned_node_rhs(
+    line_no: usize,
+    label: Option<&str>,
+    after_eq: &str,
+    state: &mut AssembleState,
+) -> Result<(), RlsError> {
+    let Some((op_tok, after_op)) = split_first_token(after_eq) else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: "missing opcode".to_owned(),
+        });
+    };
     let opcode = parse_opcode(line_no, op_tok)?;
+    let _ = parse_node_body(line_no, label, opcode, after_op, state)?;
+    Ok(())
+}
 
-    let lane_tok = parts.next().ok_or_else(|| RlsError::LineParse {
-        line: line_no,
-        message: "missing type lane".to_owned(),
-    })?;
-    let type_lane = parse_type_lane(line_no, lane_tok)?;
+fn parse_local_set_shorthand(
+    line_no: usize,
+    lhs_tok: &str,
+    after_eq: &str,
+    state: &mut AssembleState,
+) -> Result<(), RlsError> {
+    let slot = resolve_local_slot(line_no, lhs_tok, &state.local_aliases)?;
+    let rhs = after_eq.trim();
+    if rhs.is_empty() {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("missing value expression after '{lhs_tok} ='"),
+        });
+    }
+    let Some((first_tok, rest_rhs)) = split_first_token(rhs) else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("missing value expression after '{lhs_tok} ='"),
+        });
+    };
 
-    let mut fusion_group: u8 = 1;
-    let mut policy = ExecPolicy::SimdStream;
-    let mut proof_idx: u8 = 0;
-    let mut explicit_token: Option<TokenOp> = None;
-    let mut const_val: Option<f64> = None;
-    let mut const_i64_val: Option<i64> = None;
-    let mut raw_a: Option<&str> = None;
-    let mut raw_b: Option<&str> = None;
-    let mut raw_c: Option<&str> = None;
-    let mut raw_d: Option<&str> = None;
-    let mut raw_table: Option<&str> = None;
-    let mut raw_idx: Option<&str> = None;
-
-    for kv in parts {
-        let Some((k, v)) = kv.split_once('=') else {
+    let (val_idx, lane) = if rest_rhs.is_empty() {
+        if first_tok.starts_with('$') {
+            let idx = resolve_sym_or_u32(line_no, first_tok, state.active_symbols())?;
+            let lane = state.lookup_node_lane(idx).unwrap_or(I64_SCALAR_LANE);
+            (idx, lane)
+        } else if first_tok.starts_with('%') {
+            let src_slot = resolve_local_slot(line_no, first_tok, &state.local_aliases)?;
+            let lane = state.expected_local_lane(src_slot);
+            let idx = state.push_synthetic_frame(NodeFrame {
+                opcode: Opcode::LocalGet,
+                type_lane: lane,
+                schedule: state.default_schedule,
+                proof_idx: 0,
+                token_op: TokenOp::PURE,
+                in_a: src_slot,
+                in_b: 0,
+            });
+            (idx, lane)
+        } else if let Some(opcode) = (!state.const_symbols.contains_key(first_tok))
+            .then(|| try_parse_opcode(first_tok))
+            .flatten()
+        {
+            parse_node_body(line_no, None, opcode, "", state)?
+        } else {
+            let val = if let Some(lit) = parse_i64_auto(first_tok) {
+                lit
+            } else {
+                eval_const_expr(line_no, first_tok, &state.const_symbols)?
+            };
+            let idx = state.push_synthetic_frame(NodeFrame::const_i64(val, state.default_schedule));
+            (idx, I64_SCALAR_LANE)
+        }
+    } else if let Some(explicit_lane) = (!first_tok.contains('=')
+        && !(state.const_symbols.contains_key(first_tok)
+            && match rest_rhs.as_bytes().first().copied() {
+                Some(b'+' | b'-' | b'*' | b'/') => true,
+                Some(b'%') => rest_rhs
+                    .as_bytes()
+                    .get(1)
+                    .is_none_or(u8::is_ascii_whitespace),
+                _ => false,
+            }))
+    .then(|| try_parse_type_lane(first_tok))
+    .flatten()
+    {
+        let Some((val_tok, extra)) = split_first_token(rest_rhs) else {
             return Err(RlsError::LineParse {
                 line: line_no,
-                message: format!("expected key=value in node directive, got '{kv}'"),
+                message: format!("missing value after lane '{first_tok}' in '{lhs_tok} ='"),
             });
         };
-        match k {
-            "fg" => {
-                fusion_group = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
-                    line: line_no,
-                    message: format!("invalid fusion_group '{v}'"),
-                })?;
+        if !extra.is_empty() {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("unexpected trailing tokens '{extra}' in '{lhs_tok} ='"),
+            });
+        }
+        let idx = resolve_value_operand(line_no, OperandSource::Positional(val_tok), state)?;
+        (idx, explicit_lane)
+    } else if let Some(opcode) = (!(state.const_symbols.contains_key(first_tok)
+        && match rest_rhs.as_bytes().first().copied() {
+            Some(b'+' | b'-' | b'*' | b'/') => true,
+            Some(b'%') => rest_rhs
+                .as_bytes()
+                .get(1)
+                .is_none_or(u8::is_ascii_whitespace),
+            _ => false,
+        }))
+    .then(|| try_parse_opcode(first_tok))
+    .flatten()
+    {
+        parse_node_body(line_no, None, opcode, rest_rhs, state)?
+    } else {
+        let val = eval_const_expr(line_no, rhs, &state.const_symbols)?;
+        let idx = state.push_synthetic_frame(NodeFrame::const_i64(val, state.default_schedule));
+        (idx, I64_SCALAR_LANE)
+    };
+
+    let frame = NodeFrame {
+        opcode: Opcode::LocalSet,
+        type_lane: lane,
+        schedule: state.default_schedule,
+        proof_idx: 0,
+        token_op: TokenOp::PURE,
+        in_a: slot,
+        in_b: val_idx,
+    };
+    let _ = push_node_and_register(line_no, None, frame, state)?;
+    Ok(())
+}
+
+fn resolve_value_operand(
+    line_no: usize,
+    src: OperandSource<'_>,
+    state: &mut AssembleState,
+) -> Result<u32, RlsError> {
+    match src {
+        OperandSource::Positional(tok) => {
+            if tok.starts_with('$') {
+                return resolve_sym_or_u32(line_no, tok, state.active_symbols());
             }
-            "pol" => {
-                policy = parse_policy(line_no, v)?;
+            if tok.starts_with('%') {
+                let slot = resolve_local_slot(line_no, tok, &state.local_aliases)?;
+                let lane = state.expected_local_lane(slot);
+                return Ok(state.push_synthetic_frame(NodeFrame {
+                    opcode: Opcode::LocalGet,
+                    type_lane: lane,
+                    schedule: state.default_schedule,
+                    proof_idx: 0,
+                    token_op: TokenOp::PURE,
+                    in_a: slot,
+                    in_b: 0,
+                }));
             }
-            "proof" => {
-                proof_idx = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
-                    line: line_no,
-                    message: format!("invalid proof_idx '{v}'"),
-                })?;
+            if let Some(val) = parse_i64_auto(tok) {
+                return Ok(
+                    state.push_synthetic_frame(NodeFrame::const_i64(val, state.default_schedule))
+                );
             }
-            "tok" => {
-                explicit_token = Some(parse_token_op(line_no, v)?);
+            if let Ok(val) = eval_const_expr(line_no, tok, &state.const_symbols) {
+                return Ok(
+                    state.push_synthetic_frame(NodeFrame::const_i64(val, state.default_schedule))
+                );
             }
-            "const" => {
-                if opcode == Opcode::ConstI64 {
+            Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("unknown node symbol or immediate '{tok}'"),
+            })
+        }
+        OperandSource::Keyed(tok) => {
+            if tok.starts_with('%') {
+                let slot = resolve_local_slot(line_no, tok, &state.local_aliases)?;
+                let lane = state.expected_local_lane(slot);
+                return Ok(state.push_synthetic_frame(NodeFrame {
+                    opcode: Opcode::LocalGet,
+                    type_lane: lane,
+                    schedule: state.default_schedule,
+                    proof_idx: 0,
+                    token_op: TokenOp::PURE,
+                    in_a: slot,
+                    in_b: 0,
+                }));
+            }
+            if let Some(idx) = state.active_symbols().get(tok).copied() {
+                return Ok(idx);
+            }
+            if let Ok(num) = tok.parse::<u32>() {
+                return Ok(num);
+            }
+            if let Some(val) = parse_i64_auto(tok) {
+                return Ok(
+                    state.push_synthetic_frame(NodeFrame::const_i64(val, state.default_schedule))
+                );
+            }
+            if let Ok(val) = eval_const_expr(line_no, tok, &state.const_symbols) {
+                return Ok(
+                    state.push_synthetic_frame(NodeFrame::const_i64(val, state.default_schedule))
+                );
+            }
+            resolve_sym_or_u32(line_no, tok, state.active_symbols())
+        }
+    }
+}
+
+fn resolve_value_operand_u16(
+    line_no: usize,
+    src: OperandSource<'_>,
+    state: &mut AssembleState,
+) -> Result<u16, RlsError> {
+    let idx = resolve_value_operand(line_no, src, state)?;
+    u16::try_from(idx).map_err(|_e| {
+        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+            symbol: src.as_str().to_owned(),
+            node_idx: idx,
+        })
+    })
+}
+
+fn resolve_opt_value_operand_u16(
+    line_no: usize,
+    opt: Option<OperandSource<'_>>,
+    state: &mut AssembleState,
+) -> Result<u16, RlsError> {
+    match opt {
+        None => Ok(CALL_ARG_SENTINEL),
+        Some(src) if src.as_str() == "none" => Ok(CALL_ARG_SENTINEL),
+        Some(src) => resolve_value_operand_u16(line_no, src, state),
+    }
+}
+
+fn resolve_func_id_operand(
+    line_no: usize,
+    raw: &str,
+    state: &AssembleState,
+) -> Result<u32, RlsError> {
+    if let Ok(num) = raw.parse::<u32>() {
+        return Ok(num);
+    }
+    if let Some(&fid) = state.func_name_to_id.get(raw) {
+        return Ok(u32::from(fid));
+    }
+    Err(RlsError::LineParse {
+        line: line_no,
+        message: format!("expected numeric or symbolic func id, got '{raw}'"),
+    })
+}
+
+fn resolve_imm_u16_operand(
+    line_no: usize,
+    raw: &str,
+    desc: &str,
+    state: &AssembleState,
+) -> Result<u16, RlsError> {
+    if let Ok(num) = raw.parse::<u16>() {
+        return Ok(num);
+    }
+    if let Ok(val) = eval_const_expr_u32(line_no, raw, &state.const_symbols, desc) {
+        return u16::try_from(val).map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: format!("expected numeric {desc}, got '{raw}'"),
+        });
+    }
+    Err(RlsError::LineParse {
+        line: line_no,
+        message: format!("expected numeric {desc}, got '{raw}'"),
+    })
+}
+
+fn resolve_imm_u32_operand(
+    line_no: usize,
+    raw: &str,
+    attr: &str,
+    state: &AssembleState,
+) -> Result<u32, RlsError> {
+    if let Ok(num) = raw.parse::<u32>() {
+        return Ok(num);
+    }
+    if let Ok(val) = eval_const_expr_u32(line_no, raw, &state.const_symbols, attr) {
+        return Ok(val);
+    }
+    Err(RlsError::LineParse {
+        line: line_no,
+        message: format!("expected numeric operand for {attr}, got '{raw}'"),
+    })
+}
+
+fn resolve_sym_or_imm_u32(
+    line_no: usize,
+    raw: &str,
+    attr: &str,
+    state: &AssembleState,
+) -> Result<u32, RlsError> {
+    if let Some(idx) = state.active_symbols().get(raw).copied() {
+        return Ok(idx);
+    }
+    if let Ok(num) = raw.parse::<u32>() {
+        return Ok(num);
+    }
+    if !raw.starts_with('$') {
+        if let Ok(val) = eval_const_expr_u32(line_no, raw, &state.const_symbols, attr) {
+            return Ok(val);
+        }
+    }
+    resolve_sym_or_u32(line_no, raw, state.active_symbols())
+}
+
+fn split_call_parens(line_no: usize, s: &str) -> Result<Option<(&str, &str, &str)>, RlsError> {
+    let trimmed = s.trim_start();
+    let Some(open_pos) = trimmed.find('(') else {
+        return Ok(None);
+    };
+    if let Some(ws_pos) = trimmed.find(char::is_whitespace) {
+        if ws_pos < open_pos {
+            return Ok(None);
+        }
+    }
+    let target = trimmed.get(..open_pos).unwrap_or("");
+    if target.is_empty() || target.contains('=') {
+        return Ok(None);
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut close_pos: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate().skip(open_pos) {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                close_pos = Some(i);
+                break;
+            }
+        }
+    }
+    let Some(cp) = close_pos else {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("unclosed '(' in call argument list '{trimmed}'"),
+        });
+    };
+    let args_inner = trimmed.get(open_pos + 1..cp).unwrap_or("");
+    let tail = trimmed.get(cp + 1..).unwrap_or("");
+    Ok(Some((target, args_inner, tail)))
+}
+
+fn split_top_level_csv(line_no: usize, csv: &str) -> Result<Vec<&str>, RlsError> {
+    let trimmed = csv.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let piece = trimmed.get(start..i).unwrap_or("").trim();
+                if piece.is_empty() {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("empty argument in call argument list '({csv})'"),
+                    });
+                }
+                out.push(piece);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = trimmed.get(start..).unwrap_or("").trim();
+    if last.is_empty() {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!("trailing comma in call argument list '({csv})'"),
+        });
+    }
+    out.push(last);
+    Ok(out)
+}
+
+const fn max_positional_operands(opcode: Opcode) -> usize {
+    match opcode {
+        Opcode::Block
+        | Opcode::Loop
+        | Opcode::SysArgc
+        | Opcode::ChanRecvVal
+        | Opcode::TaskSelf
+        | Opcode::SysCpuCount => 0,
+        Opcode::ConstF64
+        | Opcode::ConstI64
+        | Opcode::ArenaInput
+        | Opcode::LocalGet
+        | Opcode::ConstDataLen
+        | Opcode::Br
+        | Opcode::RegionLen
+        | Opcode::RegionFree
+        | Opcode::RegionLease
+        | Opcode::RegionEndLease
+        | Opcode::RegionDrop
+        | Opcode::Func
+        | Opcode::ChanClose
+        | Opcode::ArenaSlice
+        | Opcode::Abs
+        | Opcode::Sqrt
+        | Opcode::Floor
+        | Opcode::Ceil
+        | Opcode::Ln
+        | Opcode::Exp
+        | Opcode::ReduceSum
+        | Opcode::ReduceMax
+        | Opcode::ReduceMin
+        | Opcode::MaskNot
+        | Opcode::Cast
+        | Opcode::RingEnqueue
+        | Opcode::AssertContract
+        | Opcode::If
+        | Opcode::Return
+        | Opcode::SysClose
+        | Opcode::SysClockGettime
+        | Opcode::SysExit
+        | Opcode::SysEpollCreate
+        | Opcode::TaskJoin => 1,
+        Opcode::Add
+        | Opcode::Sub
+        | Opcode::Mul
+        | Opcode::Div
+        | Opcode::Rem
+        | Opcode::Min
+        | Opcode::Max
+        | Opcode::CmpGt
+        | Opcode::CmpLt
+        | Opcode::CmpLtU
+        | Opcode::CmpEq
+        | Opcode::SelectZero
+        | Opcode::FilterCompact
+        | Opcode::Gather
+        | Opcode::MaskAnd
+        | Opcode::MaskOr
+        | Opcode::BitAnd
+        | Opcode::BitOr
+        | Opcode::BitXor
+        | Opcode::Shl
+        | Opcode::ShrU
+        | Opcode::ShrS
+        | Opcode::SysListen
+        | Opcode::SysEventfd
+        | Opcode::ArenaMutate
+        | Opcode::LocalSet
+        | Opcode::ConstDataLoad
+        | Opcode::RegionNew
+        | Opcode::RegionGrow
+        | Opcode::RegionLoad
+        | Opcode::RegionMove
+        | Opcode::RegionColumn
+        | Opcode::ChanSend
+        | Opcode::ChanTrySend
+        | Opcode::ChanRecv
+        | Opcode::ChanTryRecv
+        | Opcode::ChanBindEventfd
+        | Opcode::BrIf
+        | Opcode::BrTable
+        | Opcode::SysOpenAt
+        | Opcode::Else
+        | Opcode::End => 2,
+        Opcode::Fma
+        | Opcode::RegionStore
+        | Opcode::RegionColumnStore
+        | Opcode::Call
+        | Opcode::TaskSpawn
+        | Opcode::SysSocket
+        | Opcode::SysSetsockopt
+        | Opcode::SysEpollCtl
+        | Opcode::SysEpollWait => 3,
+        Opcode::CallIndirect
+        | Opcode::CallArg
+        | Opcode::FfiBuf
+        | Opcode::FfiCall
+        | Opcode::SysArgv
+        | Opcode::SysRead
+        | Opcode::SysWrite
+        | Opcode::SysBind
+        | Opcode::SysConnect
+        | Opcode::SysGetsockname
+        | Opcode::SysSendTo
+        | Opcode::SysRecvFrom
+        | Opcode::SysAccept
+        | Opcode::SysStat => 4,
+    }
+}
+
+const fn opcode_accepts_const_pos0(opcode: Opcode) -> bool {
+    !matches!(
+        opcode,
+        Opcode::ConstF64
+            | Opcode::Block
+            | Opcode::Loop
+            | Opcode::Func
+            | Opcode::Call
+            | Opcode::TaskSpawn
+            | Opcode::CallIndirect
+            | Opcode::FfiCall
+            | Opcode::ConstDataLen
+            | Opcode::ConstDataLoad
+            | Opcode::SysArgc
+            | Opcode::SysCpuCount
+            | Opcode::TaskSelf
+            | Opcode::ChanRecvVal
+    )
+}
+
+fn parse_node_body(
+    line_no: usize,
+    label: Option<&str>,
+    opcode: Opcode,
+    rest: &str,
+    state: &mut AssembleState,
+) -> Result<(u32, TypeLane), RlsError> {
+    let mut rem = rest.trim_start();
+    let mut explicit_lane: Option<TypeLane> = None;
+
+    if let Some((first_tok, after_first)) = split_first_token(rem) {
+        if !first_tok.contains('=') && !first_tok.contains('(') {
+            let has_keyed_operand_after = after_first.split_whitespace().any(|t| {
+                matches!(
+                    t.split_once('=').map(|(k, _)| k),
+                    Some("const" | "const_i64" | "a" | "b" | "c" | "d" | "table" | "idx")
+                )
+            });
+            let mut pos_after_count = 0usize;
+            let mut first_pos_after: Option<&str> = None;
+            for t in after_first.split_whitespace() {
+                if !t.contains('=') {
+                    if first_pos_after.is_none() {
+                        first_pos_after = Some(t);
+                    }
+                    pos_after_count += 1;
+                }
+            }
+            let has_positional_after = pos_after_count > 0;
+            let suppress_lane_for_func =
+                matches!(opcode, Opcode::Func | Opcode::Call | Opcode::TaskSpawn)
+                    && state.func_name_to_id.contains_key(first_tok)
+                    && !has_keyed_operand_after
+                    && !has_positional_after;
+            let else_end_const_ok = if matches!(opcode, Opcode::Else | Opcode::End)
+                && pos_after_count == 1
+            {
+                first_pos_after
+                    .is_some_and(|tok| resolve_imm_u32_operand(line_no, tok, "b=", state).is_ok())
+            } else {
+                true
+            };
+            let suppress_lane_for_const = !has_keyed_operand_after
+                && state.const_symbols.contains_key(first_tok)
+                && opcode_accepts_const_pos0(opcode)
+                && 1usize.saturating_add(pos_after_count) <= max_positional_operands(opcode)
+                && else_end_const_ok;
+            if !suppress_lane_for_func && !suppress_lane_for_const {
+                if let Some(tl) = try_parse_type_lane(first_tok) {
+                    explicit_lane = Some(tl);
+                    rem = after_first;
+                }
+            }
+        }
+    }
+
+    let type_lane = explicit_lane.unwrap_or_else(|| default_type_lane_for_opcode(opcode));
+
+    let mut fusion_group: u8 = state.default_schedule.fusion_group;
+    let mut policy = state.default_schedule.policy;
+    let mut proof_idx: u8 = 0;
+    let mut explicit_token: Option<TokenOp> = None;
+
+    // Handle multi-argument parenthesized Call / TaskSpawn shorthand:
+    //   $r = Call [lane] [attrs...] my_mod::fn($a, $b, 64) [attrs...]
+    if matches!(opcode, Opcode::Call | Opcode::TaskSpawn) {
+        let mut scan = rem;
+        let mut lead_fg = fusion_group;
+        let mut lead_pol = policy;
+        let mut lead_proof = proof_idx;
+        let mut lead_tok = explicit_token;
+        let mut parsed_leading_call_attr = true;
+        while let Some((tok, after)) = split_first_token(scan) {
+            if let Some((k, v)) = tok.split_once('=') {
+                match k {
+                    "fg" => {
+                        lead_fg = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                            line: line_no,
+                            message: format!("invalid fusion_group '{v}'"),
+                        })?;
+                    }
+                    "pol" => {
+                        lead_pol = parse_policy(line_no, v)?;
+                    }
+                    "proof" => {
+                        lead_proof = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                            line: line_no,
+                            message: format!("invalid proof_idx '{v}'"),
+                        })?;
+                    }
+                    "tok" => {
+                        lead_tok = Some(parse_token_op(line_no, v)?);
+                    }
+                    _ => {
+                        parsed_leading_call_attr = false;
+                        break;
+                    }
+                }
+                scan = after;
+            } else {
+                break;
+            }
+        }
+        if parsed_leading_call_attr {
+            if let Some((target, args_inner, tail)) = split_call_parens(line_no, scan)? {
+                fusion_group = lead_fg;
+                policy = lead_pol;
+                proof_idx = lead_proof;
+                explicit_token = lead_tok;
+                for kv in tail.split_whitespace() {
+                    let Some((k, v)) = kv.split_once('=') else {
+                        return Err(RlsError::LineParse {
+                            line: line_no,
+                            message: format!(
+                                "unexpected trailing token '{kv}' after call argument list"
+                            ),
+                        });
+                    };
+                    match k {
+                        "fg" => {
+                            fusion_group = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                                line: line_no,
+                                message: format!("invalid fusion_group '{v}'"),
+                            })?;
+                        }
+                        "pol" => {
+                            policy = parse_policy(line_no, v)?;
+                        }
+                        "proof" => {
+                            proof_idx = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                                line: line_no,
+                                message: format!("invalid proof_idx '{v}'"),
+                            })?;
+                        }
+                        "tok" => {
+                            explicit_token = Some(parse_token_op(line_no, v)?);
+                        }
+                        _ => {
+                            return Err(RlsError::LineParse {
+                                line: line_no,
+                                message: format!("unknown node attribute '{k}'"),
+                            });
+                        }
+                    }
+                }
+                let func_id = resolve_func_id_operand(line_no, target, state)?;
+                let raw_args = split_top_level_csv(line_no, args_inner)?;
+                if raw_args.len() > 4 {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!(
+                            "{opcode:?} supports at most 4 arguments, got {}",
+                            raw_args.len()
+                        ),
+                    });
+                }
+                let mut arg_nodes: Vec<u32> = Vec::with_capacity(raw_args.len());
+                for arg_tok in raw_args {
+                    let arg_idx =
+                        resolve_value_operand(line_no, OperandSource::Positional(arg_tok), state)?;
+                    arg_nodes.push(arg_idx);
+                }
+                if arg_nodes.len() >= 3 {
+                    let a2 = arg_nodes.get(2).copied().unwrap_or(0);
+                    let a3 = arg_nodes
+                        .get(3)
+                        .copied()
+                        .unwrap_or_else(|| u32::from(CALL_ARG_SENTINEL));
+                    let _ = state.push_synthetic_frame(NodeFrame {
+                        opcode: Opcode::CallArg,
+                        type_lane: I64_SCALAR_LANE,
+                        schedule: state.default_schedule,
+                        proof_idx: 0,
+                        token_op: TokenOp::PURE,
+                        in_a: a2,
+                        in_b: a3,
+                    });
+                }
+                let arg0_u16 = match arg_nodes.first().copied() {
+                    None => CALL_ARG_SENTINEL,
+                    Some(idx) => u16::try_from(idx).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: target.to_owned(),
+                            node_idx: idx,
+                        })
+                    })?,
+                };
+                let arg1_u16 = match arg_nodes.get(1).copied() {
+                    None => CALL_ARG_SENTINEL,
+                    Some(idx) => u16::try_from(idx).map_err(|_e| {
+                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                            symbol: target.to_owned(),
+                            node_idx: idx,
+                        })
+                    })?,
+                };
+                let schedule = ScheduleHint {
+                    fusion_group: fusion_group & 0x0F,
+                    policy,
+                };
+                let frame = NodeFrame {
+                    opcode,
+                    type_lane,
+                    schedule,
+                    proof_idx,
+                    token_op: explicit_token.unwrap_or(TokenOp::PURE),
+                    in_a: func_id,
+                    in_b: NodeFrame::encode_u16_pair(arg0_u16, arg1_u16),
+                };
+                let rel_idx = push_node_and_register(line_no, label, frame, state)?;
+                return Ok((rel_idx, type_lane));
+            }
+        }
+    }
+
+    let mut const_val: Option<f64> = None;
+    let mut const_i64_val: Option<i64> = None;
+    let mut raw_a: Option<OperandSource<'_>> = None;
+    let mut raw_b: Option<OperandSource<'_>> = None;
+    let mut raw_c: Option<OperandSource<'_>> = None;
+    let mut raw_d: Option<OperandSource<'_>> = None;
+    let mut raw_table: Option<OperandSource<'_>> = None;
+    let mut raw_idx: Option<OperandSource<'_>> = None;
+    let mut positional: Vec<&str> = Vec::new();
+
+    for tok in rem.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=') {
+            match k {
+                "fg" => {
+                    fusion_group = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid fusion_group '{v}'"),
+                    })?;
+                }
+                "pol" => {
+                    policy = parse_policy(line_no, v)?;
+                }
+                "proof" => {
+                    proof_idx = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid proof_idx '{v}'"),
+                    })?;
+                }
+                "tok" => {
+                    explicit_token = Some(parse_token_op(line_no, v)?);
+                }
+                "const" => {
+                    if opcode == Opcode::ConstI64 {
+                        const_i64_val = Some(if let Some(lit) = parse_i64_auto(v) {
+                            lit
+                        } else {
+                            eval_const_expr(line_no, v, &state.const_symbols)?
+                        });
+                    } else {
+                        const_val = Some(v.parse::<f64>().map_err(|_e| RlsError::LineParse {
+                            line: line_no,
+                            message: format!("invalid f64 constant '{v}'"),
+                        })?);
+                    }
+                }
+                "const_i64" => {
                     const_i64_val = Some(if let Some(lit) = parse_i64_auto(v) {
                         lit
                     } else {
-                        eval_const_expr(line_no, v, const_symbols)?
+                        eval_const_expr(line_no, v, &state.const_symbols)?
                     });
-                } else {
+                }
+                "a" => {
+                    raw_a = Some(OperandSource::Keyed(v));
+                }
+                "b" => {
+                    raw_b = Some(OperandSource::Keyed(v));
+                }
+                "c" => {
+                    raw_c = Some(OperandSource::Keyed(v));
+                }
+                "d" => {
+                    raw_d = Some(OperandSource::Keyed(v));
+                }
+                "table" => {
+                    raw_table = Some(OperandSource::Keyed(v));
+                }
+                "idx" => {
+                    raw_idx = Some(OperandSource::Keyed(v));
+                }
+                _ => {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("unknown node attribute '{k}'"),
+                    });
+                }
+            }
+        } else {
+            positional.push(tok);
+        }
+    }
+
+    if !positional.is_empty() {
+        let has_keyed_operand = const_val.is_some()
+            || const_i64_val.is_some()
+            || raw_a.is_some()
+            || raw_b.is_some()
+            || raw_c.is_some()
+            || raw_d.is_some()
+            || raw_table.is_some()
+            || raw_idx.is_some();
+        if has_keyed_operand {
+            if positional.len() == 1 && explicit_lane.is_none() {
+                if let Some(&bad_lane) = positional.first() {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("unknown type lane '{bad_lane}'"),
+                    });
+                }
+            }
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: "cannot mix positional operands with keyed operand attributes".to_owned(),
+            });
+        }
+        match opcode {
+            Opcode::ConstF64 => {
+                if positional.len() > 1 {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "ConstF64 expects a single f64 literal operand".to_owned(),
+                    });
+                }
+                if let Some(&v) = positional.first() {
                     const_val = Some(v.parse::<f64>().map_err(|_e| RlsError::LineParse {
                         line: line_no,
                         message: format!("invalid f64 constant '{v}'"),
                     })?);
                 }
             }
-            "const_i64" => {
-                const_i64_val = Some(if let Some(lit) = parse_i64_auto(v) {
-                    lit
-                } else {
-                    eval_const_expr(line_no, v, const_symbols)?
-                });
+            Opcode::ConstI64 => {
+                if positional.len() > 1 {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: "ConstI64 expects a single i64 literal or const operand"
+                            .to_owned(),
+                    });
+                }
+                if let Some(&v) = positional.first() {
+                    const_i64_val = Some(if let Some(lit) = parse_i64_auto(v) {
+                        lit
+                    } else {
+                        eval_const_expr(line_no, v, &state.const_symbols)?
+                    });
+                }
             }
-            "a" => {
-                raw_a = Some(v);
-            }
-            "b" => {
-                raw_b = Some(v);
-            }
-            "c" => {
-                raw_c = Some(v);
-            }
-            "d" => {
-                raw_d = Some(v);
-            }
-            "table" => {
-                raw_table = Some(v);
-            }
-            "idx" => {
-                raw_idx = Some(v);
+            Opcode::CallIndirect => {
+                if positional.len() > 4 {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!(
+                            "CallIndirect accepts at most 4 positional operands, got {}",
+                            positional.len()
+                        ),
+                    });
+                }
+                if let Some(&v) = positional.first() {
+                    raw_table = Some(OperandSource::Positional(v));
+                }
+                if let Some(&v) = positional.get(1) {
+                    raw_idx = Some(OperandSource::Positional(v));
+                }
+                if let Some(&v) = positional.get(2) {
+                    raw_b = Some(OperandSource::Positional(v));
+                }
+                if let Some(&v) = positional.get(3) {
+                    raw_c = Some(OperandSource::Positional(v));
+                }
             }
             _ => {
-                return Err(RlsError::LineParse {
-                    line: line_no,
-                    message: format!("unknown node attribute '{k}'"),
-                });
+                let max_pos = max_positional_operands(opcode);
+                if positional.len() > max_pos {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!(
+                            "{opcode:?} accepts at most {max_pos} positional operand(s), got {}",
+                            positional.len()
+                        ),
+                    });
+                }
+                if let Some(&v) = positional.first() {
+                    raw_a = Some(OperandSource::Positional(v));
+                }
+                if let Some(&v) = positional.get(1) {
+                    raw_b = Some(OperandSource::Positional(v));
+                }
+                if let Some(&v) = positional.get(2) {
+                    raw_c = Some(OperandSource::Positional(v));
+                }
+                if let Some(&v) = positional.get(3) {
+                    raw_d = Some(OperandSource::Positional(v));
+                }
             }
         }
     }
@@ -2433,12 +6082,6 @@ fn parse_node_line<'a>(
     let schedule = ScheduleHint {
         fusion_group: fusion_group & 0x0F,
         policy,
-    };
-
-    let active_symbols: &HashMap<String, u32> = if current_func_start.is_some() {
-        func_symbols
-    } else {
-        global_symbols
     };
 
     let frame = if opcode == Opcode::ConstF64 {
@@ -2466,597 +6109,10 @@ fn parse_node_line<'a>(
         }
         f
     } else {
-        let in_a = if opcode == Opcode::CallIndirect {
-            let table_str = raw_table.or(raw_a).ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "CallIndirect requires table=<u16> and idx=<node>".to_owned(),
-            })?;
-            let idx_str = raw_idx.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "CallIndirect requires table=<u16> and idx=<node>".to_owned(),
-            })?;
-            let table_id = table_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
-                line: line_no,
-                message: format!("invalid CallIndirect table id '{table_str}'"),
-            })?;
-            let idx_node = resolve_sym_or_u32(line_no, idx_str, active_symbols)?;
-            let idx16 = u16::try_from(idx_node).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: idx_str.to_owned(),
-                    node_idx: idx_node,
-                })
-            })?;
-            NodeFrame::encode_u16_pair(table_id, idx16)
-        } else if opcode == Opcode::CallArg && proof_idx == 1 {
-            let a16 = match raw_a {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(a_str) => {
-                    let idx_val = resolve_sym_or_u32(line_no, a_str, active_symbols)?;
-                    u16::try_from(idx_val).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: a_str.to_owned(),
-                            node_idx: idx_val,
-                        })
-                    })?
-                }
-            };
-            let b16 = match raw_b {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(b_str) => {
-                    let idx_val = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
-                    u16::try_from(idx_val).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: b_str.to_owned(),
-                            node_idx: idx_val,
-                        })
-                    })?
-                }
-            };
-            NodeFrame::encode_u16_pair(a16, b16)
-        } else if opcode == Opcode::CallArg && (raw_c.is_some() || raw_d.is_some()) {
-            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "packed CallArg requires a=, b=, and c=".to_owned(),
-            })?;
-            let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "packed CallArg requires a=, b=, and c=".to_owned(),
-            })?;
-            let a16 = if a_str == "none" {
-                CALL_ARG_SENTINEL
-            } else {
-                let idx_val = resolve_sym_or_u32(line_no, a_str, active_symbols)?;
-                u16::try_from(idx_val).map_err(|_e| {
-                    RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                        symbol: a_str.to_owned(),
-                        node_idx: idx_val,
-                    })
-                })?
-            };
-            let b16 = if b_str == "none" {
-                CALL_ARG_SENTINEL
-            } else {
-                let idx_val = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
-                u16::try_from(idx_val).map_err(|_e| {
-                    RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                        symbol: b_str.to_owned(),
-                        node_idx: idx_val,
-                    })
-                })?
-            };
-            NodeFrame::encode_u16_pair(a16, b16)
-        } else if matches!(
-            opcode,
-            Opcode::SysArgv
-                | Opcode::SysRead
-                | Opcode::SysWrite
-                | Opcode::SysBind
-                | Opcode::SysConnect
-                | Opcode::SysGetsockname
-                | Opcode::SysSendTo
-                | Opcode::SysRecvFrom
-                | Opcode::SysEpollWait
-        ) {
-            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, and c="),
-            })?;
-            let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, and c="),
-            })?;
-            let a_idx = resolve_sym_or_u32(line_no, a_str, active_symbols)?;
-            let a16 = u16::try_from(a_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: a_str.to_owned(),
-                    node_idx: a_idx,
-                })
-            })?;
-            let slot16 = b_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
-                line: line_no,
-                message: format!("expected numeric region slot for b=, got '{b_str}'"),
-            })?;
-            NodeFrame::encode_u16_pair(a16, slot16)
-        } else if matches!(
-            opcode,
-            Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl
-        ) {
-            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, and c="),
-            })?;
-            let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, and c="),
-            })?;
-            let a_idx = resolve_sym_or_u32(line_no, a_str, active_symbols)?;
-            let b_idx = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
-            let a16 = u16::try_from(a_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: a_str.to_owned(),
-                    node_idx: a_idx,
-                })
-            })?;
-            let b16 = u16::try_from(b_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: b_str.to_owned(),
-                    node_idx: b_idx,
-                })
-            })?;
-            NodeFrame::encode_u16_pair(a16, b16)
-        } else if matches!(opcode, Opcode::SysStat | Opcode::SysAccept) {
-            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, c=, and d="),
-            })?;
-            let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, c=, and d="),
-            })?;
-            let a_idx = resolve_sym_or_u32(line_no, a_str, active_symbols)?;
-            let a16 = u16::try_from(a_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: a_str.to_owned(),
-                    node_idx: a_idx,
-                })
-            })?;
-            let opt_slot16 = if b_str == "none" {
-                CALL_ARG_SENTINEL
-            } else {
-                b_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
-                    line: line_no,
-                    message: format!(
-                        "expected numeric region slot or 'none' for b=, got '{b_str}'"
-                    ),
-                })?
-            };
-            NodeFrame::encode_u16_pair(a16, opt_slot16)
-        } else if opcode == Opcode::FfiBuf {
-            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
-            })?;
-            let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
-            })?;
-            let slot16 = a_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
-                line: line_no,
-                message: format!("expected numeric region slot for FfiBuf a=, got '{a_str}'"),
-            })?;
-            let mode16 = parse_ffi_buf_mode(line_no, b_str)?;
-            NodeFrame::encode_u16_pair(slot16, mode16)
-        } else if opcode == Opcode::FfiCall {
-            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "FfiCall requires a=<ffi_id>".to_owned(),
-            })?;
-            let ffi_id = a_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
-                line: line_no,
-                message: format!("expected numeric FFI import id for FfiCall a=, got '{a_str}'"),
-            })?;
-            let arg0 = match raw_b {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(b_str) => {
-                    let b_idx = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
-                    u16::try_from(b_idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: b_str.to_owned(),
-                            node_idx: b_idx,
-                        })
-                    })?
-                }
-            };
-            NodeFrame::encode_u16_pair(ffi_id, arg0)
-        } else if opcode == Opcode::RegionColumnStore {
-            let a_str = raw_a.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "RegionColumnStore requires a=, b=, and c=".to_owned(),
-            })?;
-            let slot16 = a_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
-                line: line_no,
-                message: format!("expected numeric region slot for a=, got '{a_str}'"),
-            })?;
-            let len16 = match raw_b {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(b_str) => {
-                    let b_idx = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
-                    u16::try_from(b_idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: b_str.to_owned(),
-                            node_idx: b_idx,
-                        })
-                    })?
-                }
-            };
-            NodeFrame::encode_u16_pair(slot16, len16)
-        } else if let Some(a_str) = raw_a {
-            if matches!(opcode, Opcode::ConstDataLen | Opcode::ConstDataLoad) {
-                if let Some(&seg_id) = seg_symbols.get(a_str) {
-                    u32::from(seg_id)
-                } else {
-                    a_str.parse::<u32>().map_err(|_e| RlsError::LineParse {
-                        line: line_no,
-                        message: format!(
-                            "expected numeric or named const data segment for a=, got '{a_str}'"
-                        ),
-                    })?
-                }
-            } else if matches!(
-                opcode,
-                Opcode::ArenaInput
-                    | Opcode::ArenaMutate
-                    | Opcode::LocalGet
-                    | Opcode::LocalSet
-                    | Opcode::Block
-                    | Opcode::Loop
-                    | Opcode::Br
-                    | Opcode::RegionNew
-                    | Opcode::RegionGrow
-                    | Opcode::RegionLen
-                    | Opcode::RegionLoad
-                    | Opcode::RegionStore
-                    | Opcode::RegionFree
-                    | Opcode::RegionLease
-                    | Opcode::RegionEndLease
-                    | Opcode::RegionMove
-                    | Opcode::RegionDrop
-                    | Opcode::RegionColumn
-                    | Opcode::Func
-                    | Opcode::Call
-                    | Opcode::TaskSpawn
-                    | Opcode::SysArgc
-                    | Opcode::ChanSend
-                    | Opcode::ChanTrySend
-                    | Opcode::ChanRecv
-                    | Opcode::ChanTryRecv
-                    | Opcode::ChanRecvVal
-                    | Opcode::ChanClose
-                    | Opcode::ChanBindEventfd
-                    | Opcode::TaskSelf
-                    | Opcode::SysCpuCount
-            ) {
-                a_str.parse::<u32>().map_err(|_e| RlsError::LineParse {
-                    line: line_no,
-                    message: format!("expected numeric operand for a=, got '{a_str}'"),
-                })?
-            } else if opcode == Opcode::CallArg && a_str == "none" {
-                u32::from(CALL_ARG_SENTINEL)
-            } else {
-                resolve_sym_or_u32(line_no, a_str, active_symbols)?
-            }
-        } else {
-            0
-        };
-
-        let in_b = if matches!(opcode, Opcode::Fma | Opcode::RegionStore) {
-            if raw_a.is_none() {
-                return Err(RlsError::LineParse {
-                    line: line_no,
-                    message: format!("{opcode:?} requires a=, b=, and c="),
-                });
-            }
-            let b_str = raw_b.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, and c="),
-            })?;
-            let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, and c="),
-            })?;
-            let b_idx = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
-            let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
-            let b16 = u16::try_from(b_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: b_str.to_owned(),
-                    node_idx: b_idx,
-                })
-            })?;
-            let c16 = u16::try_from(c_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: c_str.to_owned(),
-                    node_idx: c_idx,
-                })
-            })?;
-            NodeFrame::encode_u16_pair(b16, c16)
-        } else if opcode == Opcode::RegionColumn {
-            match raw_b {
-                None | Some("none") => u32::from(CALL_ARG_SENTINEL),
-                Some(b_str) => resolve_sym_or_u32(line_no, b_str, active_symbols)?,
-            }
-        } else if opcode == Opcode::RegionColumnStore {
-            let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "RegionColumnStore requires a=, b=, and c=".to_owned(),
-            })?;
-            resolve_sym_or_u32(line_no, c_str, active_symbols)?
-        } else if matches!(
-            opcode,
-            Opcode::Call | Opcode::CallIndirect | Opcode::TaskSpawn
-        ) {
-            let arg0 = match raw_b {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(b_str) => {
-                    let b_idx = resolve_sym_or_u32(line_no, b_str, active_symbols)?;
-                    u16::try_from(b_idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: b_str.to_owned(),
-                            node_idx: b_idx,
-                        })
-                    })?
-                }
-            };
-            let arg1 = match raw_c {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(c_str) => {
-                    let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
-                    u16::try_from(c_idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: c_str.to_owned(),
-                            node_idx: c_idx,
-                        })
-                    })?
-                }
-            };
-            NodeFrame::encode_u16_pair(arg0, arg1)
-        } else if opcode == Opcode::CallArg && proof_idx == 1 {
-            let c16 = match raw_c {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(c_str) => {
-                    let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
-                    u16::try_from(c_idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: c_str.to_owned(),
-                            node_idx: c_idx,
-                        })
-                    })?
-                }
-            };
-            let d16 = match raw_d {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(d_str) => {
-                    let d_idx = resolve_sym_or_u32(line_no, d_str, active_symbols)?;
-                    u16::try_from(d_idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: d_str.to_owned(),
-                            node_idx: d_idx,
-                        })
-                    })?
-                }
-            };
-            NodeFrame::encode_u16_pair(c16, d16)
-        } else if opcode == Opcode::FfiCall {
-            let arg1 = match raw_c {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(c_str) => {
-                    let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
-                    u16::try_from(c_idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: c_str.to_owned(),
-                            node_idx: c_idx,
-                        })
-                    })?
-                }
-            };
-            let arg2 = match raw_d {
-                None | Some("none") => CALL_ARG_SENTINEL,
-                Some(d_str) => {
-                    let d_idx = resolve_sym_or_u32(line_no, d_str, active_symbols)?;
-                    u16::try_from(d_idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                            symbol: d_str.to_owned(),
-                            node_idx: d_idx,
-                        })
-                    })?
-                }
-            };
-            NodeFrame::encode_u16_pair(arg1, arg2)
-        } else if opcode == Opcode::CallArg {
-            if let Some(d_str) = raw_d {
-                let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
-                    line: line_no,
-                    message: "CallArg with d= also requires c=".to_owned(),
-                })?;
-                let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
-                let d_idx = resolve_sym_or_u32(line_no, d_str, active_symbols)?;
-                let c16 = u16::try_from(c_idx).map_err(|_e| {
-                    RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                        symbol: c_str.to_owned(),
-                        node_idx: c_idx,
-                    })
-                })?;
-                let d16 = u16::try_from(d_idx).map_err(|_e| {
-                    RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                        symbol: d_str.to_owned(),
-                        node_idx: d_idx,
-                    })
-                })?;
-                NodeFrame::encode_u16_pair(c16, d16)
-            } else if let Some(c_str) = raw_c {
-                if c_str == "none" {
-                    u32::from(CALL_ARG_SENTINEL)
-                } else {
-                    resolve_sym_or_u32(line_no, c_str, active_symbols)?
-                }
-            } else {
-                match raw_b {
-                    None | Some("none") => u32::from(CALL_ARG_SENTINEL),
-                    Some(b_str) => resolve_sym_or_u32(line_no, b_str, active_symbols)?,
-                }
-            }
-        } else if matches!(
-            opcode,
-            Opcode::SysArgv
-                | Opcode::SysRead
-                | Opcode::SysWrite
-                | Opcode::SysBind
-                | Opcode::SysConnect
-                | Opcode::SysGetsockname
-                | Opcode::SysSendTo
-                | Opcode::SysRecvFrom
-                | Opcode::FfiBuf
-        ) {
-            let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, c=, and d="),
-            })?;
-            let d_str = raw_d.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, c=, and d="),
-            })?;
-            let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
-            let d_idx = resolve_sym_or_u32(line_no, d_str, active_symbols)?;
-            let c16 = u16::try_from(c_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: c_str.to_owned(),
-                    node_idx: c_idx,
-                })
-            })?;
-            let d16 = u16::try_from(d_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: d_str.to_owned(),
-                    node_idx: d_idx,
-                })
-            })?;
-            NodeFrame::encode_u16_pair(c16, d16)
-        } else if matches!(
-            opcode,
-            Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl | Opcode::SysEpollWait
-        ) {
-            let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: format!("{opcode:?} requires a=, b=, and c="),
-            })?;
-            resolve_sym_or_u32(line_no, c_str, active_symbols)?
-        } else if opcode == Opcode::SysAccept {
-            let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
-            })?;
-            let d_str = raw_d.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
-            })?;
-            let c16 = if c_str == "none" {
-                CALL_ARG_SENTINEL
-            } else {
-                let c_idx = resolve_sym_or_u32(line_no, c_str, active_symbols)?;
-                u16::try_from(c_idx).map_err(|_e| {
-                    RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                        symbol: c_str.to_owned(),
-                        node_idx: c_idx,
-                    })
-                })?
-            };
-            let d_idx = resolve_sym_or_u32(line_no, d_str, active_symbols)?;
-            let d16 = u16::try_from(d_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: d_str.to_owned(),
-                    node_idx: d_idx,
-                })
-            })?;
-            NodeFrame::encode_u16_pair(c16, d16)
-        } else if opcode == Opcode::SysStat {
-            let c_str = raw_c.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "SysStat requires a=, b=, c=, and d=".to_owned(),
-            })?;
-            let d_str = raw_d.ok_or_else(|| RlsError::LineParse {
-                line: line_no,
-                message: "SysStat requires a=, b=, c=, and d=".to_owned(),
-            })?;
-            let out_slot16 = c_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
-                line: line_no,
-                message: format!("expected numeric output region slot for c=, got '{c_str}'"),
-            })?;
-            let d_idx = resolve_sym_or_u32(line_no, d_str, active_symbols)?;
-            let d16 = u16::try_from(d_idx).map_err(|_e| {
-                RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
-                    symbol: d_str.to_owned(),
-                    node_idx: d_idx,
-                })
-            })?;
-            NodeFrame::encode_u16_pair(out_slot16, d16)
-        } else if let Some(b_str) = raw_b {
-            if matches!(
-                opcode,
-                Opcode::LocalGet
-                    | Opcode::ConstDataLen
-                    | Opcode::Block
-                    | Opcode::Loop
-                    | Opcode::If
-                    | Opcode::Else
-                    | Opcode::End
-                    | Opcode::Br
-                    | Opcode::BrIf
-                    | Opcode::BrTable
-                    | Opcode::RegionLen
-                    | Opcode::RegionFree
-                    | Opcode::RegionLease
-                    | Opcode::RegionEndLease
-                    | Opcode::RegionMove
-                    | Opcode::RegionDrop
-                    | Opcode::RegionColumn
-                    | Opcode::Func
-                    | Opcode::Return
-                    | Opcode::SysArgc
-                    | Opcode::SysOpenAt
-                    | Opcode::SysClose
-                    | Opcode::SysClockGettime
-                    | Opcode::SysExit
-                    | Opcode::SysEpollCreate
-                    | Opcode::ChanRecv
-                    | Opcode::ChanTryRecv
-                    | Opcode::ChanRecvVal
-                    | Opcode::ChanClose
-                    | Opcode::TaskJoin
-                    | Opcode::TaskSelf
-                    | Opcode::SysCpuCount
-            ) {
-                b_str.parse::<u32>().map_err(|_e| RlsError::LineParse {
-                    line: line_no,
-                    message: format!("expected numeric operand for b=, got '{b_str}'"),
-                })?
-            } else {
-                resolve_sym_or_u32(line_no, b_str, active_symbols)?
-            }
-        } else if matches!(opcode, Opcode::Else | Opcode::End) && raw_a.is_some_and(|s| s != "0") {
-            1
-        } else {
-            0
-        };
-
-        let token_op = if let Some(tok) = explicit_token {
-            tok
-        } else {
-            let arena_u16 = u16::try_from(in_a).unwrap_or(0);
-            match opcode {
-                Opcode::ArenaInput => TokenOp::read_lease(arena_u16, 1),
-                Opcode::ArenaMutate => TokenOp::affine_consume(arena_u16, 1),
-                _ => TokenOp::PURE,
-            }
-        };
-
+        let (in_a, in_b) = resolve_node_operands(
+            line_no, opcode, proof_idx, raw_a, raw_b, raw_c, raw_d, raw_table, raw_idx, state,
+        )?;
+        let token_op = explicit_token.unwrap_or_else(|| default_token_op_for_opcode(opcode, in_a));
         NodeFrame {
             opcode,
             type_lane,
@@ -3068,55 +6124,727 @@ fn parse_node_line<'a>(
         }
     };
 
-    let idx = u32::try_from(nodes.len()).unwrap_or(0);
-    if opcode == Opcode::Func {
-        if *ctrl_depth == 0 {
-            if global_symbols.contains_key(label) {
-                return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
-                    label.to_owned(),
-                )));
-            }
-            global_symbols.insert(label.to_owned(), idx);
-            func_symbols.clear();
-            *current_func_start = Some(idx);
-            *ctrl_depth = 1;
-        } else {
-            *ctrl_depth = ctrl_depth.saturating_add(1);
-            if func_symbols.contains_key(label) {
-                return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
-                    label.to_owned(),
-                )));
-            }
-            let rel = idx.saturating_sub(current_func_start.unwrap_or(0));
-            func_symbols.insert(label.to_owned(), rel);
-        }
-    } else if let Some(fn_start) = *current_func_start {
-        if func_symbols.contains_key(label) {
-            return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
-                label.to_owned(),
-            )));
-        }
-        let rel = idx.saturating_sub(fn_start);
-        func_symbols.insert(label.to_owned(), rel);
-        if matches!(opcode, Opcode::Block | Opcode::Loop | Opcode::If) {
-            *ctrl_depth = ctrl_depth.saturating_add(1);
-        } else if opcode == Opcode::End {
-            *ctrl_depth = ctrl_depth.saturating_sub(1);
-            if *ctrl_depth == 0 {
-                *current_func_start = None;
-                func_symbols.clear();
-            }
-        }
-    } else {
-        if global_symbols.contains_key(label) {
-            return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
-                label.to_owned(),
-            )));
-        }
-        global_symbols.insert(label.to_owned(), idx);
+    let rel_idx = push_node_and_register(line_no, label, frame, state)?;
+    Ok((rel_idx, type_lane))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-pass operand resolver mapping a/b/c/d/table/idx left-to-right into NodeFrame (in_a, in_b)"
+)]
+fn resolve_node_operands(
+    line_no: usize,
+    opcode: Opcode,
+    proof_idx: u8,
+    raw_a: Option<OperandSource<'_>>,
+    raw_b: Option<OperandSource<'_>>,
+    raw_c: Option<OperandSource<'_>>,
+    raw_d: Option<OperandSource<'_>>,
+    raw_table: Option<OperandSource<'_>>,
+    raw_idx: Option<OperandSource<'_>>,
+    state: &mut AssembleState,
+) -> Result<(u32, u32), RlsError> {
+    if opcode == Opcode::CallIndirect {
+        let table_src = raw_table.or(raw_a).ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "CallIndirect requires table=<u16> and idx=<node>".to_owned(),
+        })?;
+        let idx_src = raw_idx.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "CallIndirect requires table=<u16> and idx=<node>".to_owned(),
+        })?;
+        let table_id =
+            resolve_imm_u16_operand(line_no, table_src.as_str(), "CallIndirect table id", state)?;
+        let idx16 = resolve_value_operand_u16(line_no, idx_src, state)?;
+        let arg0 = resolve_opt_value_operand_u16(line_no, raw_b, state)?;
+        let arg1 = resolve_opt_value_operand_u16(line_no, raw_c, state)?;
+        return Ok((
+            NodeFrame::encode_u16_pair(table_id, idx16),
+            NodeFrame::encode_u16_pair(arg0, arg1),
+        ));
     }
-    nodes.push(frame);
-    Ok(())
+
+    if opcode == Opcode::CallArg && proof_idx == 1 {
+        let a16 = resolve_opt_value_operand_u16(line_no, raw_a, state)?;
+        let b16 = resolve_opt_value_operand_u16(line_no, raw_b, state)?;
+        let c16 = resolve_opt_value_operand_u16(line_no, raw_c, state)?;
+        let d16 = resolve_opt_value_operand_u16(line_no, raw_d, state)?;
+        return Ok((
+            NodeFrame::encode_u16_pair(a16, b16),
+            NodeFrame::encode_u16_pair(c16, d16),
+        ));
+    }
+
+    if opcode == Opcode::CallArg && (raw_c.is_some() || raw_d.is_some()) {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "packed CallArg requires a=, b=, and c=".to_owned(),
+        })?;
+        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "packed CallArg requires a=, b=, and c=".to_owned(),
+        })?;
+        let a16 = if a_src.as_str() == "none" {
+            CALL_ARG_SENTINEL
+        } else if raw_d.is_some() {
+            // SysOpenAt: a=$path_off is always a value operand.
+            resolve_value_operand_u16(line_no, a_src, state)?
+        } else {
+            // SysStat ($path_off) or SysSendTo/SysRecvFrom (addr_slot): keep raw numeric u32 in Keyed form.
+            resolve_value_operand_u16(line_no, OperandSource::Keyed(a_src.as_str()), state)?
+        };
+        let b16 = resolve_opt_value_operand_u16(line_no, Some(b_src), state)?;
+        let in_b = if let Some(d_src) = raw_d {
+            let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+                line: line_no,
+                message: "CallArg with d= also requires c=".to_owned(),
+            })?;
+            let c16 = resolve_value_operand_u16(line_no, c_src, state)?;
+            let d16 = resolve_value_operand_u16(line_no, d_src, state)?;
+            NodeFrame::encode_u16_pair(c16, d16)
+        } else if let Some(c_src) = raw_c {
+            if c_src.as_str() == "none" {
+                u32::from(CALL_ARG_SENTINEL)
+            } else {
+                resolve_value_operand(line_no, c_src, state)?
+            }
+        } else {
+            u32::from(CALL_ARG_SENTINEL)
+        };
+        return Ok((NodeFrame::encode_u16_pair(a16, b16), in_b));
+    }
+
+    if opcode == Opcode::CallArg {
+        let in_a = match raw_a {
+            None => 0,
+            Some(src) if src.as_str() == "none" => u32::from(CALL_ARG_SENTINEL),
+            Some(src) => resolve_value_operand(line_no, src, state)?,
+        };
+        let in_b = match raw_b {
+            None => u32::from(CALL_ARG_SENTINEL),
+            Some(src) if src.as_str() == "none" => u32::from(CALL_ARG_SENTINEL),
+            Some(src) => resolve_value_operand(line_no, src, state)?,
+        };
+        return Ok((in_a, in_b));
+    }
+
+    if matches!(
+        opcode,
+        Opcode::SysArgv
+            | Opcode::SysRead
+            | Opcode::SysWrite
+            | Opcode::SysBind
+            | Opcode::SysConnect
+            | Opcode::SysGetsockname
+            | Opcode::SysSendTo
+            | Opcode::SysRecvFrom
+    ) {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: format!("{opcode:?} requires a=, b=, c=, and d="),
+        })?;
+        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: format!("{opcode:?} requires a=, b=, c=, and d="),
+        })?;
+        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: format!("{opcode:?} requires a=, b=, c=, and d="),
+        })?;
+        let d_src = raw_d.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: format!("{opcode:?} requires a=, b=, c=, and d="),
+        })?;
+        let a16 = resolve_value_operand_u16(line_no, a_src, state)?;
+        let slot16 = resolve_imm_u16_operand(line_no, b_src.as_str(), "region slot for b=", state)?;
+        let c16 = resolve_value_operand_u16(line_no, c_src, state)?;
+        let d16 = resolve_value_operand_u16(line_no, d_src, state)?;
+        return Ok((
+            NodeFrame::encode_u16_pair(a16, slot16),
+            NodeFrame::encode_u16_pair(c16, d16),
+        ));
+    }
+
+    if opcode == Opcode::SysEpollWait {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysEpollWait requires a=, b=, and c=".to_owned(),
+        })?;
+        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysEpollWait requires a=, b=, and c=".to_owned(),
+        })?;
+        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysEpollWait requires a=, b=, and c=".to_owned(),
+        })?;
+        let a16 = resolve_value_operand_u16(line_no, a_src, state)?;
+        let slot16 = resolve_imm_u16_operand(line_no, b_src.as_str(), "region slot for b=", state)?;
+        let c_idx = resolve_value_operand(line_no, c_src, state)?;
+        return Ok((NodeFrame::encode_u16_pair(a16, slot16), c_idx));
+    }
+
+    if matches!(
+        opcode,
+        Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl
+    ) {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: format!("{opcode:?} requires a=, b=, and c="),
+        })?;
+        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: format!("{opcode:?} requires a=, b=, and c="),
+        })?;
+        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: format!("{opcode:?} requires a=, b=, and c="),
+        })?;
+        let a16 = resolve_value_operand_u16(line_no, a_src, state)?;
+        let b16 = resolve_value_operand_u16(line_no, b_src, state)?;
+        let c_idx = resolve_value_operand(line_no, c_src, state)?;
+        return Ok((NodeFrame::encode_u16_pair(a16, b16), c_idx));
+    }
+
+    if opcode == Opcode::SysAccept {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
+        })?;
+        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
+        })?;
+        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
+        })?;
+        let d_src = raw_d.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
+        })?;
+        let a16 = resolve_value_operand_u16(line_no, a_src, state)?;
+        let opt_slot16 = if b_src.as_str() == "none" {
+            CALL_ARG_SENTINEL
+        } else {
+            resolve_imm_u16_operand(
+                line_no,
+                b_src.as_str(),
+                "region slot or 'none' for b=",
+                state,
+            )?
+        };
+        let c16 = resolve_opt_value_operand_u16(line_no, Some(c_src), state)?;
+        let d16 = resolve_value_operand_u16(line_no, d_src, state)?;
+        return Ok((
+            NodeFrame::encode_u16_pair(a16, opt_slot16),
+            NodeFrame::encode_u16_pair(c16, d16),
+        ));
+    }
+
+    if opcode == Opcode::SysStat {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysStat requires a=, b=, c=, and d=".to_owned(),
+        })?;
+        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysStat requires a=, b=, c=, and d=".to_owned(),
+        })?;
+        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysStat requires a=, b=, c=, and d=".to_owned(),
+        })?;
+        let d_src = raw_d.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "SysStat requires a=, b=, c=, and d=".to_owned(),
+        })?;
+        let a16 = resolve_value_operand_u16(line_no, a_src, state)?;
+        let opt_slot16 = if b_src.as_str() == "none" {
+            CALL_ARG_SENTINEL
+        } else {
+            resolve_imm_u16_operand(
+                line_no,
+                b_src.as_str(),
+                "region slot or 'none' for b=",
+                state,
+            )?
+        };
+        let out_slot16 =
+            resolve_imm_u16_operand(line_no, c_src.as_str(), "output region slot for c=", state)?;
+        let d16 = resolve_value_operand_u16(line_no, d_src, state)?;
+        return Ok((
+            NodeFrame::encode_u16_pair(a16, opt_slot16),
+            NodeFrame::encode_u16_pair(out_slot16, d16),
+        ));
+    }
+
+    if opcode == Opcode::FfiBuf {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
+        })?;
+        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
+        })?;
+        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
+        })?;
+        let d_src = raw_d.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
+        })?;
+        let slot16 =
+            resolve_imm_u16_operand(line_no, a_src.as_str(), "region slot for FfiBuf a=", state)?;
+        let mode16 = parse_ffi_buf_mode(line_no, b_src.as_str())?;
+        let c16 = resolve_value_operand_u16(line_no, c_src, state)?;
+        let d16 = resolve_value_operand_u16(line_no, d_src, state)?;
+        return Ok((
+            NodeFrame::encode_u16_pair(slot16, mode16),
+            NodeFrame::encode_u16_pair(c16, d16),
+        ));
+    }
+
+    if opcode == Opcode::FfiCall {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "FfiCall requires a=<ffi_id>".to_owned(),
+        })?;
+        let ffi_id = resolve_imm_u16_operand(
+            line_no,
+            a_src.as_str(),
+            "FFI import id for FfiCall a=",
+            state,
+        )?;
+        let arg0 = resolve_opt_value_operand_u16(line_no, raw_b, state)?;
+        let arg1 = resolve_opt_value_operand_u16(line_no, raw_c, state)?;
+        let arg2 = resolve_opt_value_operand_u16(line_no, raw_d, state)?;
+        return Ok((
+            NodeFrame::encode_u16_pair(ffi_id, arg0),
+            NodeFrame::encode_u16_pair(arg1, arg2),
+        ));
+    }
+
+    if opcode == Opcode::RegionColumnStore {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "RegionColumnStore requires a=, b=, and c=".to_owned(),
+        })?;
+        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "RegionColumnStore requires a=, b=, and c=".to_owned(),
+        })?;
+        let slot16 = resolve_imm_u16_operand(line_no, a_src.as_str(), "region slot for a=", state)?;
+        let len16 = resolve_opt_value_operand_u16(line_no, raw_b, state)?;
+        let vec_idx = resolve_value_operand(line_no, c_src, state)?;
+        return Ok((NodeFrame::encode_u16_pair(slot16, len16), vec_idx));
+    }
+
+    if opcode == Opcode::Fma {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "Fma requires a=, b=, and c=".to_owned(),
+        })?;
+        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "Fma requires a=, b=, and c=".to_owned(),
+        })?;
+        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "Fma requires a=, b=, and c=".to_owned(),
+        })?;
+        let a_idx = resolve_value_operand(line_no, a_src, state)?;
+        let b16 = resolve_value_operand_u16(line_no, b_src, state)?;
+        let c16 = resolve_value_operand_u16(line_no, c_src, state)?;
+        return Ok((a_idx, NodeFrame::encode_u16_pair(b16, c16)));
+    }
+
+    if opcode == Opcode::RegionStore {
+        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "RegionStore requires a=, b=, and c=".to_owned(),
+        })?;
+        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "RegionStore requires a=, b=, and c=".to_owned(),
+        })?;
+        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            line: line_no,
+            message: "RegionStore requires a=, b=, and c=".to_owned(),
+        })?;
+        let slot = resolve_imm_u32_operand(line_no, a_src.as_str(), "a=", state)?;
+        let b16 = resolve_value_operand_u16(line_no, b_src, state)?;
+        let c16 = resolve_value_operand_u16(line_no, c_src, state)?;
+        return Ok((slot, NodeFrame::encode_u16_pair(b16, c16)));
+    }
+
+    if opcode == Opcode::RegionColumn {
+        let slot = match raw_a {
+            Some(a_src) => resolve_imm_u32_operand(line_no, a_src.as_str(), "a=", state)?,
+            None => 0,
+        };
+        let in_b = match raw_b {
+            None => u32::from(CALL_ARG_SENTINEL),
+            Some(src) if src.as_str() == "none" => u32::from(CALL_ARG_SENTINEL),
+            Some(src) => resolve_value_operand(line_no, src, state)?,
+        };
+        return Ok((slot, in_b));
+    }
+
+    if matches!(opcode, Opcode::Call | Opcode::TaskSpawn) {
+        let func_id = match raw_a {
+            Some(a_src) => resolve_func_id_operand(line_no, a_src.as_str(), state)?,
+            None => 0,
+        };
+        let arg0 = resolve_opt_value_operand_u16(line_no, raw_b, state)?;
+        let arg1 = resolve_opt_value_operand_u16(line_no, raw_c, state)?;
+        return Ok((func_id, NodeFrame::encode_u16_pair(arg0, arg1)));
+    }
+
+    if opcode == Opcode::Return {
+        let in_a = match raw_a {
+            None => 0,
+            Some(OperandSource::Positional("void")) | Some(OperandSource::Keyed("0")) => 0,
+            Some(src) => resolve_value_operand(line_no, src, state)?,
+        };
+        let in_b = match raw_b {
+            None => 0,
+            Some(b_src) => resolve_imm_u32_operand(line_no, b_src.as_str(), "b=", state)?,
+        };
+        return Ok((in_a, in_b));
+    }
+
+    if matches!(opcode, Opcode::Else | Opcode::End) {
+        match (raw_a, raw_b) {
+            (None, None) => return Ok((0, 0)),
+            (None, Some(b_src)) => {
+                let in_b = resolve_imm_u32_operand(line_no, b_src.as_str(), "b=", state)?;
+                return Ok((0, in_b));
+            }
+            (Some(a_src), Some(b_src)) => {
+                let in_b = resolve_imm_u32_operand(line_no, b_src.as_str(), "b=", state)?;
+                let in_a = if in_b == 0 {
+                    resolve_sym_or_u32(line_no, a_src.as_str(), state.active_symbols())?
+                } else {
+                    resolve_value_operand(line_no, a_src, state)?
+                };
+                return Ok((in_a, in_b));
+            }
+            (Some(OperandSource::Keyed("0")), None) => return Ok((0, 0)),
+            (Some(a_src), None) => {
+                let in_a = resolve_value_operand(line_no, a_src, state)?;
+                return Ok((in_a, 1));
+            }
+        }
+    }
+
+    if matches!(opcode, Opcode::ChanSend | Opcode::ChanTrySend) {
+        let chan_slot = match raw_a {
+            Some(a_src) => resolve_imm_u32_operand(line_no, a_src.as_str(), "a=", state)?,
+            None => 0,
+        };
+        let is_scalar = state
+            .chan_is_scalar
+            .get(chan_slot as usize)
+            .copied()
+            .unwrap_or(false);
+        let in_b = match raw_b {
+            None => 0,
+            Some(b_src) if is_scalar => resolve_value_operand(line_no, b_src, state)?,
+            Some(b_src) => resolve_sym_or_imm_u32(line_no, b_src.as_str(), "b=", state)?,
+        };
+        return Ok((chan_slot, in_b));
+    }
+
+    if matches!(opcode, Opcode::LocalGet | Opcode::LocalSet) {
+        let slot = match raw_a {
+            None => 0,
+            Some(a_src) if a_src.as_str().starts_with('%') => {
+                resolve_local_slot(line_no, a_src.as_str(), &state.local_aliases)?
+            }
+            Some(a_src) => resolve_imm_u32_operand(line_no, a_src.as_str(), "a=", state)?,
+        };
+        let in_b = if opcode == Opcode::LocalSet {
+            match raw_b {
+                None => 0,
+                Some(b_src) => resolve_value_operand(line_no, b_src, state)?,
+            }
+        } else {
+            match raw_b {
+                None => 0,
+                Some(b_src) => resolve_imm_u32_operand(line_no, b_src.as_str(), "b=", state)?,
+            }
+        };
+        return Ok((slot, in_b));
+    }
+
+    if matches!(opcode, Opcode::ConstDataLen | Opcode::ConstDataLoad) {
+        let seg_id = match raw_a {
+            None => 0,
+            Some(a_src) => {
+                if let Ok(num) = a_src.as_str().parse::<u32>() {
+                    num
+                } else if let Some(&id) = state.seg_symbols.get(a_src.as_str()) {
+                    u32::from(id)
+                } else {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!(
+                            "expected numeric or named const data segment for a=, got '{}'",
+                            a_src.as_str()
+                        ),
+                    });
+                }
+            }
+        };
+        let in_b = if opcode == Opcode::ConstDataLoad {
+            match raw_b {
+                None => 0,
+                Some(b_src) => resolve_value_operand(line_no, b_src, state)?,
+            }
+        } else {
+            match raw_b {
+                None => 0,
+                Some(b_src) => resolve_imm_u32_operand(line_no, b_src.as_str(), "b=", state)?,
+            }
+        };
+        return Ok((seg_id, in_b));
+    }
+
+    if opcode == Opcode::Func {
+        let func_id = match raw_a {
+            None => 0,
+            Some(a_src) => resolve_func_id_operand(line_no, a_src.as_str(), state)?,
+        };
+        let in_b = match raw_b {
+            None => 0,
+            Some(b_src) => resolve_imm_u32_operand(line_no, b_src.as_str(), "b=", state)?,
+        };
+        return Ok((func_id, in_b));
+    }
+
+    if opcode == Opcode::ArenaInput {
+        let in_a = match raw_a {
+            None => 0,
+            Some(a_src) => resolve_imm_u32_operand(line_no, a_src.as_str(), "a=", state)?,
+        };
+        let in_b = match raw_b {
+            None => 0,
+            Some(b_src) => resolve_sym_or_imm_u32(line_no, b_src.as_str(), "b=", state)?,
+        };
+        return Ok((in_a, in_b));
+    }
+
+    if matches!(
+        opcode,
+        Opcode::Block
+            | Opcode::Loop
+            | Opcode::Br
+            | Opcode::RegionLen
+            | Opcode::RegionFree
+            | Opcode::RegionLease
+            | Opcode::RegionEndLease
+            | Opcode::RegionMove
+            | Opcode::RegionDrop
+            | Opcode::SysArgc
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose
+            | Opcode::TaskSelf
+            | Opcode::SysCpuCount
+    ) {
+        let in_a = match raw_a {
+            None => 0,
+            Some(a_src) => resolve_imm_u32_operand(line_no, a_src.as_str(), "a=", state)?,
+        };
+        let in_b = match raw_b {
+            None => 0,
+            Some(b_src) => resolve_imm_u32_operand(line_no, b_src.as_str(), "b=", state)?,
+        };
+        return Ok((in_a, in_b));
+    }
+
+    if matches!(
+        opcode,
+        Opcode::ArenaMutate
+            | Opcode::RegionNew
+            | Opcode::RegionGrow
+            | Opcode::RegionLoad
+            | Opcode::ChanBindEventfd
+    ) {
+        let in_a = match raw_a {
+            None => 0,
+            Some(a_src) => resolve_imm_u32_operand(line_no, a_src.as_str(), "a=", state)?,
+        };
+        let in_b = match raw_b {
+            None => 0,
+            Some(b_src) => resolve_value_operand(line_no, b_src, state)?,
+        };
+        return Ok((in_a, in_b));
+    }
+
+    if matches!(
+        opcode,
+        Opcode::ArenaSlice
+            | Opcode::Abs
+            | Opcode::Sqrt
+            | Opcode::Floor
+            | Opcode::Ceil
+            | Opcode::Ln
+            | Opcode::Exp
+            | Opcode::ReduceSum
+            | Opcode::ReduceMax
+            | Opcode::ReduceMin
+            | Opcode::MaskNot
+            | Opcode::Cast
+            | Opcode::RingEnqueue
+            | Opcode::AssertContract
+    ) {
+        let in_a = match raw_a {
+            None => 0,
+            Some(a_src) => resolve_value_operand(line_no, a_src, state)?,
+        };
+        let in_b = match raw_b {
+            None => 0,
+            Some(b_src) => resolve_sym_or_imm_u32(line_no, b_src.as_str(), "b=", state)?,
+        };
+        return Ok((in_a, in_b));
+    }
+
+    if matches!(
+        opcode,
+        Opcode::If
+            | Opcode::BrIf
+            | Opcode::BrTable
+            | Opcode::SysOpenAt
+            | Opcode::SysClose
+            | Opcode::SysClockGettime
+            | Opcode::SysExit
+            | Opcode::SysEpollCreate
+            | Opcode::TaskJoin
+    ) {
+        let in_a = match raw_a {
+            None => 0,
+            Some(a_src) => resolve_value_operand(line_no, a_src, state)?,
+        };
+        let in_b = match raw_b {
+            None => 0,
+            Some(b_src) => resolve_imm_u32_operand(line_no, b_src.as_str(), "b=", state)?,
+        };
+        return Ok((in_a, in_b));
+    }
+
+    // Remaining binary value opcodes: Add, Sub, Mul, Div, Rem, Min, Max,
+    // CmpGt, CmpLt, CmpLtU, CmpEq, MaskAnd, MaskOr, SelectZero, FilterCompact,
+    // Gather, BitAnd, BitOr, BitXor, Shl, ShrU, ShrS, SysListen, SysEventfd.
+    let in_a = match raw_a {
+        None => 0,
+        Some(a_src) => resolve_value_operand(line_no, a_src, state)?,
+    };
+    let in_b = match raw_b {
+        None => 0,
+        Some(b_src) => resolve_value_operand(line_no, b_src, state)?,
+    };
+    Ok((in_a, in_b))
+}
+
+fn push_node_and_register(
+    _line_no: usize,
+    label: Option<&str>,
+    frame: NodeFrame,
+    state: &mut AssembleState,
+) -> Result<u32, RlsError> {
+    let idx = u32::try_from(state.nodes.len()).unwrap_or(0);
+    let opcode = frame.opcode;
+    let rel_idx = if opcode == Opcode::Func {
+        if state.ctrl_depth == 0 {
+            if let Some(lbl) = label {
+                if state.global_symbols.contains_key(lbl) {
+                    return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
+                        lbl.to_owned(),
+                    )));
+                }
+                state.global_symbols.insert(lbl.to_owned(), idx);
+            }
+            state.func_symbols.clear();
+            state.local_aliases.clear();
+            state.local_slot_lanes = [None; MAX_LOCAL_SLOTS];
+            if let Ok(fid) = u16::try_from(frame.in_a) {
+                if let Some(params) = state.func_sig_params.get(&fid) {
+                    for (slot_idx, &elem) in params.iter().enumerate() {
+                        if let Some(dst) = state.local_slot_lanes.get_mut(slot_idx) {
+                            *dst = Some(TypeLane {
+                                elem,
+                                width: SimdWidth::Scalar,
+                            });
+                        }
+                    }
+                }
+            }
+            state.current_func_start = Some(idx);
+            state.ctrl_depth = 1;
+            idx
+        } else {
+            state.ctrl_depth = state.ctrl_depth.saturating_add(1);
+            let rel = idx.saturating_sub(state.current_func_start.unwrap_or(0));
+            if let Some(lbl) = label {
+                if state.func_symbols.contains_key(lbl) {
+                    return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
+                        lbl.to_owned(),
+                    )));
+                }
+                state.func_symbols.insert(lbl.to_owned(), rel);
+            }
+            rel
+        }
+    } else if let Some(fn_start) = state.current_func_start {
+        let rel = idx.saturating_sub(fn_start);
+        if let Some(lbl) = label {
+            if state.func_symbols.contains_key(lbl) {
+                return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
+                    lbl.to_owned(),
+                )));
+            }
+            state.func_symbols.insert(lbl.to_owned(), rel);
+        }
+        if opcode == Opcode::LocalSet {
+            if let Some(dst) = state.local_slot_lanes.get_mut(frame.in_a as usize) {
+                *dst = Some(frame.type_lane);
+            }
+        }
+        if matches!(opcode, Opcode::Block | Opcode::Loop | Opcode::If) {
+            state.ctrl_depth = state.ctrl_depth.saturating_add(1);
+        } else if opcode == Opcode::End {
+            state.ctrl_depth = state.ctrl_depth.saturating_sub(1);
+            if state.ctrl_depth == 0 {
+                state.current_func_start = None;
+                state.func_symbols.clear();
+                state.local_aliases.clear();
+                state.local_slot_lanes = [None; MAX_LOCAL_SLOTS];
+            }
+        }
+        rel
+    } else {
+        if let Some(lbl) = label {
+            if state.global_symbols.contains_key(lbl) {
+                return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
+                    lbl.to_owned(),
+                )));
+            }
+            state.global_symbols.insert(lbl.to_owned(), idx);
+        }
+        if opcode == Opcode::LocalSet {
+            if let Some(dst) = state.local_slot_lanes.get_mut(frame.in_a as usize) {
+                *dst = Some(frame.type_lane);
+            }
+        }
+        idx
+    };
+    state.nodes.push(frame);
+    Ok(rel_idx)
 }
 
 fn resolve_sym_or_u32(
@@ -3308,7 +7036,11 @@ fn parse_const_line(
             message: format!("const name '{name}' is a reserved keyword or literal"),
         });
     }
-    if const_symbols.contains_key(name) || declared_records.contains(name) {
+    if const_symbols.contains_key(name)
+        || declared_records.contains(name)
+        || const_symbols.contains_key(&format!("{name}.off"))
+        || const_symbols.contains_key(&format!("{name}.len"))
+    {
         return Err(RlsError::LineParse {
             line: line_no,
             message: format!("duplicate const symbol '{name}'"),
@@ -3358,7 +7090,11 @@ fn parse_record_start_line(
             message: format!("record name '{name}' is a reserved keyword or literal"),
         });
     }
-    if declared_records.contains(name) || const_symbols.contains_key(name) {
+    if declared_records.contains(name)
+        || const_symbols.contains_key(name)
+        || const_symbols.contains_key(&format!("{name}.off"))
+        || const_symbols.contains_key(&format!("{name}.len"))
+    {
         return Err(RlsError::LineParse {
             line: line_no,
             message: format!("duplicate record symbol '{name}'"),
@@ -3476,7 +7212,14 @@ fn parse_record_fields_chunk(
                     builder.name, field_name
                 ),
             })?;
-        const_symbols.insert(format!("{}.{field_name}", builder.name), aligned_off);
+        let field_key = format!("{}.{field_name}", builder.name);
+        if const_symbols.contains_key(&field_key) {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("duplicate const symbol '{field_key}'"),
+            });
+        }
+        const_symbols.insert(field_key, aligned_off);
         builder.cursor = next_cursor;
         if align > builder.max_align {
             builder.max_align = align;
@@ -3802,7 +7545,7 @@ fn format_type_lane(lane: TypeLane) -> &'static str {
     }
 }
 
-fn parse_type_lane(line_no: usize, raw: &str) -> Result<TypeLane, RlsError> {
+fn try_parse_type_lane(raw: &str) -> Option<TypeLane> {
     let lane = match raw {
         "f64x1" | "f64" | "scalar" => TypeLane::F64_SCALAR,
         "f64x4" => TypeLane {
@@ -3810,19 +7553,13 @@ fn parse_type_lane(line_no: usize, raw: &str) -> Result<TypeLane, RlsError> {
             width: SimdWidth::Lane4,
         },
         "f64x8" => TypeLane::F64X8,
-        "i64x1" | "i64" => TypeLane {
-            elem: ElemType::I64,
-            width: SimdWidth::Scalar,
-        },
+        "i64x1" | "i64" => I64_SCALAR_LANE,
         "i64x4" => TypeLane {
             elem: ElemType::I64,
             width: SimdWidth::Lane4,
         },
         "i64x8" => TypeLane::I64X8,
-        "maskx1" | "bool" => TypeLane {
-            elem: ElemType::BoolMask,
-            width: SimdWidth::Scalar,
-        },
+        "maskx1" | "bool" => MASK_SCALAR_LANE,
         "maskx4" => TypeLane {
             elem: ElemType::BoolMask,
             width: SimdWidth::Lane4,
@@ -3837,14 +7574,16 @@ fn parse_type_lane(line_no: usize, raw: &str) -> Result<TypeLane, RlsError> {
             elem: ElemType::U8,
             width: SimdWidth::Lane8,
         },
-        _ => {
-            return Err(RlsError::LineParse {
-                line: line_no,
-                message: format!("unknown type lane '{raw}'"),
-            })
-        }
+        _ => return None,
     };
-    Ok(lane)
+    Some(lane)
+}
+
+fn parse_type_lane(line_no: usize, raw: &str) -> Result<TypeLane, RlsError> {
+    try_parse_type_lane(raw).ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: format!("unknown type lane '{raw}'"),
+    })
 }
 
 fn format_opcode(op: Opcode) -> &'static str {
@@ -3979,7 +7718,7 @@ fn parse_elem_short(line_no: usize, raw: &str) -> Result<ElemType, RlsError> {
     }
 }
 
-fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RlsError> {
+fn try_parse_opcode(raw: &str) -> Option<Opcode> {
     let op = match raw {
         "ArenaInput" => Opcode::ArenaInput,
         "ConstF64" => Opcode::ConstF64,
@@ -4086,14 +7825,16 @@ fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RlsError> {
         "SysCpuCount" => Opcode::SysCpuCount,
         "FfiBuf" => Opcode::FfiBuf,
         "FfiCall" => Opcode::FfiCall,
-        _ => {
-            return Err(RlsError::LineParse {
-                line: line_no,
-                message: format!("unknown opcode '{raw}'"),
-            })
-        }
+        _ => return None,
     };
-    Ok(op)
+    Some(op)
+}
+
+fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RlsError> {
+    try_parse_opcode(raw).ok_or_else(|| RlsError::LineParse {
+        line: line_no,
+        message: format!("unknown opcode '{raw}'"),
+    })
 }
 
 fn format_policy(policy: ExecPolicy) -> &'static str {
@@ -4108,7 +7849,7 @@ fn format_policy(policy: ExecPolicy) -> &'static str {
 fn parse_policy(line_no: usize, raw: &str) -> Result<ExecPolicy, RlsError> {
     match raw {
         "l1" | "AutoL1Tile" => Ok(ExecPolicy::AutoL1Tile),
-        "simd" | "SimdStream" => Ok(ExecPolicy::SimdStream),
+        "simd" | "SimdStream" | "scalar" | "Scalar" => Ok(ExecPolicy::SimdStream),
         "multicore" | "MultiCore" => Ok(ExecPolicy::MultiCore),
         "gpudma" | "GpuDma" => Ok(ExecPolicy::GpuDma),
         _ => Err(RlsError::LineParse {
@@ -4492,13 +8233,224 @@ fn split_first_token(s: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn parse_data_seg_line(
+enum DataSegParseResult {
+    Complete(ProofEntry),
+    OpenBlock(ActiveDataSegBuilder),
+}
+
+fn scan_quoted_rls_slice(line_no: usize, s: &str, start: usize) -> Result<usize, RlsError> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return Err(RlsError::LineParse {
+            line: line_no,
+            message: format!(
+                "expected double-quoted string literal, got '{}'",
+                s.get(start..).unwrap_or("")
+            ),
+        });
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if escaped {
+            escaped = false;
+            i += 1;
+        } else if b == b'\\' {
+            escaped = true;
+            i += 1;
+        } else if b == b'"' {
+            return Ok(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    Err(RlsError::LineParse {
+        line: line_no,
+        message: "unterminated double-quoted string literal in data seg block".to_owned(),
+    })
+}
+
+fn parse_data_seg_entries_chunk(
+    line_no: usize,
+    chunk: &str,
+    builder: &mut ActiveDataSegBuilder,
+    const_symbols: &mut HashMap<String, i64>,
+    declared_records: &HashSet<String>,
+) -> Result<bool, RlsError> {
+    let bytes = chunk.as_bytes();
+    let mut pos = 0usize;
+    loop {
+        while let Some(&b) = bytes.get(pos) {
+            if b.is_ascii_whitespace() || b == b';' || b == b',' {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        if pos >= bytes.len() {
+            return Ok(false);
+        }
+        if bytes.get(pos) == Some(&b'}') {
+            pos += 1;
+            let trailing = chunk.get(pos..).unwrap_or("").trim();
+            if !trailing.is_empty() {
+                return Err(RlsError::LineParse {
+                    line: line_no,
+                    message: format!(
+                        "unexpected tokens after '}}' closing data seg {}: '{trailing}'",
+                        builder.seg_id
+                    ),
+                });
+            }
+            return Ok(true);
+        }
+        if bytes.get(pos) == Some(&b'{') {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("unexpected '{{' inside data seg {} block", builder.seg_id),
+            });
+        }
+        let name_start = pos;
+        while let Some(&b) = bytes.get(pos) {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        let name = chunk.get(name_start..pos).unwrap_or("");
+        if !is_valid_rls_ident(name) {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!(
+                    "invalid data seg entry identifier '{}' in data seg {}",
+                    chunk.get(name_start..).unwrap_or(""),
+                    builder.seg_id
+                ),
+            });
+        }
+        if is_reserved_rls_const_or_record_name(name) {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("data seg entry name '{name}' is a reserved keyword or literal"),
+            });
+        }
+        if declared_records.contains(name)
+            || const_symbols.contains_key(name)
+            || !builder.seen_entries.insert(name.to_owned())
+        {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("duplicate data seg entry '{name}'"),
+            });
+        }
+        let off_key = format!("{name}.off");
+        let len_key = format!("{name}.len");
+        if const_symbols.contains_key(&off_key) || const_symbols.contains_key(&len_key) {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("duplicate data seg symbol '{name}'"),
+            });
+        }
+
+        while let Some(&b) = bytes.get(pos) {
+            if b.is_ascii_whitespace() {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        if bytes.get(pos) != Some(&b'=') {
+            return Err(RlsError::LineParse {
+                line: line_no,
+                message: format!("expected '=' after data seg entry '{name}'"),
+            });
+        }
+        pos += 1;
+        while let Some(&b) = bytes.get(pos) {
+            if b.is_ascii_whitespace() {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+
+        let tail = chunk.get(pos..).unwrap_or("");
+        let entry_bytes = if let Some(after_hex) = tail.strip_prefix("hex") {
+            if !after_hex
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_whitespace())
+            {
+                return Err(RlsError::LineParse {
+                    line: line_no,
+                    message: "expected whitespace and quoted hex string after 'hex'".to_owned(),
+                });
+            }
+            pos += 3;
+            while let Some(&b) = bytes.get(pos) {
+                if b.is_ascii_whitespace() {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let end_quote = scan_quoted_rls_slice(line_no, chunk, pos)?;
+            let inner = chunk
+                .get(pos + 1..end_quote.saturating_sub(1))
+                .unwrap_or("");
+            pos = end_quote;
+            decode_hex(line_no, inner)?
+        } else {
+            let end_quote = scan_quoted_rls_slice(line_no, chunk, pos)?;
+            let quoted = chunk.get(pos..end_quote).unwrap_or("");
+            pos = end_quote;
+            parse_quoted_rls_string(line_no, quoted)?
+        };
+
+        let off_i64 = i64::try_from(builder.bytes.len()).map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: "data seg entry offset exceeds i64::MAX".to_owned(),
+        })?;
+        let len_i64 = i64::try_from(entry_bytes.len()).map_err(|_e| RlsError::LineParse {
+            line: line_no,
+            message: "data seg entry length exceeds i64::MAX".to_owned(),
+        })?;
+        const_symbols.insert(off_key, off_i64);
+        const_symbols.insert(len_key, len_i64);
+        builder.bytes.extend_from_slice(&entry_bytes);
+    }
+}
+
+fn finalize_data_seg_builder(
+    line_no: usize,
+    builder: ActiveDataSegBuilder,
+    const_data: &mut Vec<u8>,
+) -> Result<ProofEntry, RlsError> {
+    let offset = u32::try_from(const_data.len()).map_err(|_e| RlsError::LineParse {
+        line: line_no,
+        message: "const_data section offset exceeds u32::MAX".to_owned(),
+    })?;
+    let len = u32::try_from(builder.bytes.len()).map_err(|_e| RlsError::LineParse {
+        line: line_no,
+        message: "const_data segment length exceeds u32::MAX".to_owned(),
+    })?;
+    const_data.extend_from_slice(&builder.bytes);
+    Ok(ProofEntry::const_data_seg(builder.seg_id, offset, len))
+}
+
+fn parse_data_seg_line_or_block(
     line_no: usize,
     line: &str,
     const_data: &mut Vec<u8>,
     seg_symbols: &mut HashMap<String, u16>,
     next_seg_id: &mut u16,
-) -> Result<ProofEntry, RlsError> {
+    const_symbols: &mut HashMap<String, i64>,
+    declared_records: &HashSet<String>,
+) -> Result<DataSegParseResult, RlsError> {
     let (_, rest) = split_first_token(line).ok_or_else(|| RlsError::LineParse {
         line: line_no,
         message: "malformed data directive".to_owned(),
@@ -4531,6 +8483,27 @@ fn parse_data_seg_line(
         seg_symbols.insert(id_tok.to_owned(), assigned);
         assigned
     };
+
+    if let Some(after_open) = rest.strip_prefix('{') {
+        let mut builder = ActiveDataSegBuilder {
+            seg_id,
+            start_line: line_no,
+            bytes: Vec::new(),
+            seen_entries: HashSet::new(),
+        };
+        let closed = parse_data_seg_entries_chunk(
+            line_no,
+            after_open,
+            &mut builder,
+            const_symbols,
+            declared_records,
+        )?;
+        if closed {
+            let proof = finalize_data_seg_builder(line_no, builder, const_data)?;
+            return Ok(DataSegParseResult::Complete(proof));
+        }
+        return Ok(DataSegParseResult::OpenBlock(builder));
+    }
 
     let bytes = if let Some(after_hex) = rest.strip_prefix("hex") {
         if after_hex.is_empty()
@@ -4565,7 +8538,9 @@ fn parse_data_seg_line(
         message: "const_data segment length exceeds u32::MAX".to_owned(),
     })?;
     const_data.extend_from_slice(&bytes);
-    Ok(ProofEntry::const_data_seg(seg_id, offset, len))
+    Ok(DataSegParseResult::Complete(ProofEntry::const_data_seg(
+        seg_id, offset, len,
+    )))
 }
 
 fn parse_hex_section_line(
@@ -4667,6 +8642,7 @@ fn parse_br_table_line<'a>(
 fn parse_call_table_line<'a>(
     line_no: usize,
     mut parts: impl Iterator<Item = &'a str>,
+    func_name_to_id: &HashMap<String, u16>,
     const_data: &mut Vec<u8>,
 ) -> Result<ProofEntry, RlsError> {
     let id_tok = parts.next().ok_or_else(|| RlsError::LineParse {
@@ -4704,13 +8680,17 @@ fn parse_call_table_line<'a>(
     })?;
     let mut count: u32 = 0;
     for tok in funcs_str.split(',') {
-        let fid = tok
-            .trim()
-            .parse::<u32>()
-            .map_err(|_e| RlsError::LineParse {
+        let trimmed = tok.trim();
+        let fid = if let Ok(num) = trimmed.parse::<u32>() {
+            num
+        } else if let Some(&id) = func_name_to_id.get(trimmed) {
+            u32::from(id)
+        } else {
+            return Err(RlsError::LineParse {
                 line: line_no,
                 message: format!("invalid call_table func_id '{tok}'"),
-            })?;
+            });
+        };
         const_data.extend_from_slice(&fid.to_le_bytes());
         count = count.saturating_add(1);
     }
@@ -5294,6 +9274,7 @@ fn parse_c_export_ret(line_no: usize, tok: &str) -> Result<ExportRetKind, RlsErr
 fn parse_c_export_line(
     line_no: usize,
     line: &str,
+    func_name_to_id: &HashMap<String, u16>,
     c_exports: &mut Vec<ExportSymbol>,
 ) -> Result<(), RlsError> {
     let tokens = split_quote_aware_tokens(line_no, line)?;
@@ -5335,10 +9316,16 @@ fn parse_c_export_line(
         };
         match k {
             "func" => {
-                let fid = v.parse::<u16>().map_err(|_e| RlsError::LineParse {
-                    line: line_no,
-                    message: format!("invalid c_export func id '{v}'"),
-                })?;
+                let fid = if let Ok(num) = v.parse::<u16>() {
+                    num
+                } else if let Some(&mapped) = func_name_to_id.get(v) {
+                    mapped
+                } else {
+                    return Err(RlsError::LineParse {
+                        line: line_no,
+                        message: format!("invalid c_export func id '{v}'"),
+                    });
+                };
                 func_val = Some(fid);
             }
             "sym" => {

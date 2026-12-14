@@ -68,6 +68,25 @@ output $<label>
 - **Linear Tokens**: `tok=pure`, `tok=read(arena_id, ver)`, `tok=consume(arena_id, ver)` (version starts at `1`, `ArenaMutate` consumes `ver` and advances to `ver + 1`).
 - **Final Directive**: `output $<label>` MUST be last and point to a non-void scalar node (or the entry `Func` node in a multi-function program).
 
+### 1.5 Compact `.rls` Shorthand Syntax (Single-Pass `O(N)` Desugaring)
+
+`assemble_rls` accepts 100% backward-compatible Compact `.rls` shorthand alongside canonical `.rls`, expanding deterministically in one forward `O(N)` pass into bit-identical `.rl` v1.0/v1.1 binaries (emit via `rul decompile --compact <file.rl>` or `rul_decompile_and_inspect` with `compact: true` / `format: "compact_rls"`):
+
+1. **Defaults, Optional `node` Prefix, Positional Operands & Bare Statements**:
+   - `default fg=<u8> pol=<l1|simd|scalar|multicore|gpudma>` sets the module-wide default `ScheduleHint` (default `fg=1 pol=simd`; `pol=scalar` aliases `pol=simd`).
+   - Omit `node` and `a=`/`b=`/`c=`/`d=` keys: `$x = Add $a $b`, `$b = RegionLoad u8x1 0 $i`, `_ = RegionStore u8x1 0 $i $b`, or bare void/effect lines (`Block`, `Loop proof=1`, `If $cond`, `Else`, `End`, `Return 0`, `Br 0`, `BrIf $done 1`, `RegionEndLease u8x1 0`).
+   - Default `type_lane` when omitted: `maskx1` for `CmpGt | CmpLt | CmpLtU | CmpEq | MaskAnd | MaskOr | MaskNot`, `f64x1` for `ConstF64`, and `i64x1` for all other opcodes.
+2. **Inline Immediates & `%slot` / `%name` Locals**:
+   - `local %buf_len = 0` binds a function-scoped alias `%buf_len -> slot 0` (reset at each `Func` boundary; numeric `%0..%63` require no declaration).
+   - Integer immediates (`0`, `-1`, `0xFF`, `const`, `K.off`/`K.len`) and `%slot`/`%name` in value-operand positions (e.g. `$y = Add %0 1`, `$m = CmpLt %i 256`, `Return 0`) expand strictly left-to-right into preceding `ConstI64` / `LocalGet` frames (never emitted for immediate non-SSA fields like slot, seg, depth, or func IDs).
+   - `%0 = $val`, `%buf_len = 42`, or `%0 = Add %0 1` emits `LocalSet`.
+3. **Multi-Argument `Call` Shorthand & Symbolic Function Targets**:
+   - `$r = Call my_mod::fn($a, $b, 64)`, `Call 3($a)`, or `_ = Call app::helper()` resolves `export func`/`import func` names (or numeric IDs), evaluates arguments left-to-right, and auto-emits `CallArg` for 3–4 arguments. Symbolic function names also resolve in `Func`, `func_sig`, `func_region_effect`, `call_table`, and `c_export`.
+4. **Named `data seg` Auto-Layout**:
+   - `data seg <id_or_$sym> { K_METHOD = "method"; K_CRLF = hex "0d0a" }` (single- or multi-line) packs bytes sequentially into one `ConstDataSeg` and binds `<NAME>.off` and `<NAME>.len` in `const_symbols`.
+5. **Batched `func_region_effect`**:
+   - `proof auto rule=func_region_effect func=<id_or_sym> slots=0,1,3,14 pre=owned post=owned` and `func_region_effect func=<id_or_sym> slots=0..=3,7 pre=owned post=owned` expand in order into sequential `ProofEntry` rows.
+
 ---
 
 ## 2. Columnar SIMD & Dataflow Opcodes (`v0.4`, 30 Opcodes)
@@ -389,4 +408,40 @@ proof 4 rule=func_region_effect func=0 slot=0 pre=leased post=leased
 proof 5 rule=func_region_effect func=0 slot=1 pre=owned post=owned
 ```
 Build with `rul check --shared lib.rls`, `rul link --shared stdlib/vec.rls lib.rls -o build/lib.rl`, and `rul build --shared --header build/lib.h -o build/libdemo.so build/lib.rl` (or MCP `rul_link_modules(shared: true)` + `rul_compile_standalone(shared: true, header_path: "...")`). Every exported function returns `rul_abi_result_t { int32_t status; uint32_t reserved; uint64_t bits; }` where `0` = OK, `-1..-4` = fail-closed C-ABI slice validation error, and `70..76` = fail-closed Rul ISA trap isolated at the landing pad (zero host-process termination).
+
+### Example H (Compact `.rls` Shorthand — Multi-Func with Auto-Layout `data seg` & Batched Effects)
+```rls
+cap NONE
+default fg=1 pol=simd
+export func app::sum3 0
+export func app::main 1
+proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=0 hi=64 witness=u8:plain
+proof 3 rule=func_sig target=app::sum3 lo=3 hi=i64,i64,i64 witness=i64
+proof 4 rule=func_sig target=app::main lo=0 hi=0 witness=i64
+func_region_effect func=app::sum3 slots=0..=1 pre=owned post=owned
+func_region_effect func=app::main slots=0,1 pre=owned post=owned
+data seg 0 {
+  K_TAG = "RUL"
+  K_CRLF = hex "0d0a"
+}
+
+Func app::sum3
+local %a = 0
+local %b = 1
+local %c = 2
+$ab = Add %a %b
+$res = Add $ab %c
+End $res
+
+$entry = Func app::main
+RegionNew u8x1 0 16
+$v10 = Cast u8x1 10
+RegionStore u8x1 0 0 $v10
+$b0 = RegionLoad u8x1 0 0
+$b0i = Cast $b0
+$sum = Call app::sum3($b0i, K_TAG.len, K_CRLF.off)
+End $sum
+output $entry
+```
 

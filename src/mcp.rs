@@ -43,7 +43,9 @@ use crate::mcp_catalog::{
     MCP_INITIALIZE_INSTRUCTIONS,
 };
 use crate::suite10::{load_rl_file, save_rl_file, SuiteError};
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls, RlsError};
+use crate::transpiler::{
+    assemble_rls, disassemble_rl, program_to_compact_rls, program_to_rls, RlsError,
+};
 use crate::verifier::{
     verify_module, verify_program, StaticCostSummary, VerifiedSummary, VerifyDiagnostic,
 };
@@ -316,10 +318,17 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
             let mode_raw = extract_json_string_field(args_slice, "mode");
             let verify_mode_raw = extract_json_string_field(args_slice, "verify_mode");
             let format_raw = extract_json_string_field(args_slice, "format");
+            let compact_flag = extract_json_bool_field(args_slice, "compact")?.unwrap_or(false);
             let mode = McpInspectMode::parse(mode_raw.as_deref())?;
             let verify_mode =
                 McpVerifyMode::parse_named(verify_mode_raw.as_deref(), "verify_mode")?;
-            let format = McpOutputFormat::parse(format_raw.as_deref(), McpOutputFormat::Text)?;
+            let (format, compact) = match format_raw.as_deref() {
+                Some("compact_rls") => (McpOutputFormat::Text, true),
+                other => (
+                    McpOutputFormat::parse(other, McpOutputFormat::Text)?,
+                    compact_flag,
+                ),
+            };
             tool_decompile_and_inspect(
                 rl_hex.as_deref(),
                 rl_path.as_deref(),
@@ -327,6 +336,7 @@ fn dispatch_tool_call(tool_name: &str, raw_json: &str) -> Result<String, String>
                 mode,
                 verify_mode,
                 format,
+                compact,
             )
         }
         "rul_test_differential" => {
@@ -851,6 +861,7 @@ fn tool_decompile_and_inspect(
     mode: McpInspectMode,
     verify_mode: McpVerifyMode,
     format: McpOutputFormat,
+    compact: bool,
 ) -> Result<String, String> {
     let source_count = usize::from(rl_hex.is_some())
         + usize::from(rl_path.is_some())
@@ -963,7 +974,15 @@ fn tool_decompile_and_inspect(
     let cap_sym = format_cap_mask_symbolic(program.capability_mask);
     let ffi_import_count = program.decode_ffi_meta().map_or(0, |m| m.imports.len());
     let (rls_out, disasm_out, status_str) = match mode {
-        McpInspectMode::Decompile => (Some(program_to_rls(&program)), None, "DECOMPILED_OK"),
+        McpInspectMode::Decompile => (
+            Some(if compact {
+                program_to_compact_rls(&program)
+            } else {
+                program_to_rls(&program)
+            }),
+            None,
+            "DECOMPILED_OK",
+        ),
         McpInspectMode::Inspect => (None, Some(disassemble_rl(&program)), "INSPECTED_OK"),
     };
 
@@ -1806,7 +1825,7 @@ fn tools_list_json() -> &'static str {
         r#"{"name":"rul_assemble_and_verify","description":"Assemble flat symbolic .rls IR into a 128-bit .rl binary program and run the O(N) linear verifier (< 0.1 ms). Supports optional 'mode' ('executable' | 'module') and 'format' ('text' | 'json').","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"mode":{"type":"string","enum":["executable","module"],"description":"Optional verification mode: 'executable' (default) or 'module' for linkable libraries"},"format":{"type":"string","enum":["text","json"],"description":"Optional output format: 'text' (default) or 'json' for structured diagnostics"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_diagnose_and_repair_hint","description":"Assemble and statically verify a .rls program or library module and return a deterministic JSON diagnostic with stable RUL-E* code, expected/actual context, actionable repair_hint, and concrete .rls example_fix.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text"},"mode":{"type":"string","enum":["executable","module"],"description":"Optional verification mode: 'executable' (default) or 'module'"}},"required":["rls_source"]}},"#,
         r#"{"name":"rul_link_modules","description":"Verify and deterministically link 1..=32 .rls modules in memory (with optional embedded stdlib modules prepended automatically) under zero-escalation capability enforcement, supporting both standalone executables and Section 5d RLFX shared libraries (shared: true), returning verified JSON/text summaries, optional lossless linked_rls, and optional .rl output file.","inputSchema":{"type":"object","properties":{"modules":{"type":"array","items":{"type":"string"},"description":"Array of 1..=32 .rls module source strings ordered library-first, entry-last"},"stdlib":{"type":"array","items":{"type":"string","enum":["vec","string","str_buf","hashmap","io","http","sqlite","sqlite_stmt","slab","json_tape","http_client","ws_frame","tls","hex","base64","sha256"]},"description":"Optional built-in stdlib module names assembled from embedded sources and prepended before modules"},"entry":{"type":"string","description":"Optional exported 0-arity entry function symbol name (mutually exclusive with shared: true)"},"shared":{"type":"boolean","description":"When true, links a Section 5d RLFX v1 C-ABI shared library via link_shared_modules without requiring a 0-arity entry function"},"cap":{"type":"string","description":"Optional symbolic or hex capability ceiling (e.g. '0x0', 'STDIO|DIVERGE')"},"format":{"type":"string","enum":["json","text"],"description":"Optional output format: 'json' (default) or 'text'"},"include_linked_rls":{"type":"boolean","description":"Include lossless decompiled linked_rls (defaults to true when node_count <= 4096, false above 4096)"},"output_rl_path":{"type":"string","description":"Optional filesystem path to write the verified .rl binary"}},"required":["modules"]}},"#,
-        r#"{"name":"rul_decompile_and_inspect","description":"Decode, verify, and losslessly decompile (.rls) or disassemble (128-bit NodeFrame table) a .rl binary (from rl_hex <= 512 KiB or rl_path) or .rls source, mapping malformed .rl bytes through RUL-E001..RUL-E013 diagnostics.","inputSchema":{"type":"object","properties":{"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rl_path and rls_source)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rl_hex and rls_source)"},"rls_source":{"type":"string","description":"Flat symbolic .rls source (mutually exclusive with rl_hex and rl_path)"},"mode":{"type":"string","enum":["decompile","inspect"],"description":"Output mode: 'decompile' (default, lossless .rls) or 'inspect' (128-bit NodeFrame disassembly)"},"verify_mode":{"type":"string","enum":["executable","module"],"description":"Verification mode: 'executable' (default) or 'module'"},"format":{"type":"string","enum":["text","json"],"description":"Output format: 'text' (default) or 'json'"}}}},"#,
+        r#"{"name":"rul_decompile_and_inspect","description":"Decode, verify, and losslessly decompile (canonical .rls or Compact .rls shorthand via compact:true / format:'compact_rls') or disassemble (128-bit NodeFrame table) a .rl binary (from rl_hex <= 512 KiB or rl_path) or .rls source, mapping malformed .rl bytes through RUL-E001..RUL-E013 diagnostics.","inputSchema":{"type":"object","properties":{"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rl_path and rls_source)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rl_hex and rls_source)"},"rls_source":{"type":"string","description":"Flat symbolic .rls source (mutually exclusive with rl_hex and rl_path)"},"mode":{"type":"string","enum":["decompile","inspect"],"description":"Output mode: 'decompile' (default, lossless .rls) or 'inspect' (128-bit NodeFrame disassembly)"},"verify_mode":{"type":"string","enum":["executable","module"],"description":"Verification mode: 'executable' (default) or 'module'"},"format":{"type":"string","enum":["text","json","compact_rls"],"description":"Output format: 'text' (default), 'json', or 'compact_rls' (text output with Compact .rls shorthand)"},"compact":{"type":"boolean","description":"When true in 'decompile' mode, emits lossless Compact .rls shorthand instead of canonical .rls (default false; also enabled by format='compact_rls')"}}}},"#,
         r#"{"name":"rul_test_differential","description":"Run differential execution comparing Tier 0 Interpreter vs native ELF64 AOT (for structured programs, supporting custom stdin_utf8, stdin_hex <= 256 KiB, and args <= 64 while forbidding CAP_FS_WRITE|CAP_NET|CAP_CLOCK|CAP_FFI) or Tier 0/1/2 on generated SYNTHETIC sample arenas (for columnar pipelines). Accepts exactly one of rls_source, rl_path (e.g. output_rl_path from rul_link_modules), or rl_hex (<= 512 KiB).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for synthetic columnar sample arenas"},"stdin_utf8":{"type":"string","description":"Optional UTF-8 stdin payload (<= 256 KiB; mutually exclusive with stdin_hex)"},"stdin_hex":{"type":"string","description":"Optional even-length hex stdin payload (decoded <= 256 KiB; mutually exclusive with stdin_utf8)"},"args":{"type":"array","items":{"type":"string"},"description":"Optional array of <= 64 user CLI arguments (<= 64 KiB total)"}}}},"#,
         r#"{"name":"rul_autotune_schedule","description":"Sweep ScheduleHint policies (AutoL1Tile, SimdStream, MultiCore) on generated SYNTHETIC sample arenas (deterministic pattern, not user data — this tool accepts no real arena data), pick the highest hardware reward score, and return the tuned .rls program. Accepts exactly one of rls_source, rl_path, or rl_hex (<= 512 KiB).","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"sample_size":{"type":"integer","description":"Optional element count override for autotuning"}}}},"#,
         r#"{"name":"rul_compile_standalone","description":"Compile a .rls source or .rl binary (rl_path / rl_hex <= 512 KiB) directly into a zero-runtime standalone native executable (Linux ELF64, Apple Silicon Mach-O 64, or Windows x64 PE32+ .exe) or position-independent C-ABI shared library (.so / .dylib / .dll with optional C header when shared: true) for x86_64, aarch64, aarch64-macos, or x86_64-windows in < 1 ms.","inputSchema":{"type":"object","properties":{"rls_source":{"type":"string","description":"Flat symbolic .rls program text (mutually exclusive with rl_path and rl_hex)"},"rl_path":{"type":"string","description":"Filesystem path to a .rl binary file such as output_rl_path from rul_link_modules (mutually exclusive with rls_source and rl_hex)"},"rl_hex":{"type":"string","description":"Even-length hexadecimal .rl binary image (decoded <= 512 KiB; mutually exclusive with rls_source and rl_path)"},"output_path":{"type":"string","description":"Output filesystem path for the standalone binary or shared library (.so / .dylib / .dll)"},"shared":{"type":"boolean","description":"When true, emits a position-independent shared library (.so / .dylib / .dll) exporting Section 5d RLFX v1 symbols"},"header_path":{"type":"string","description":"Optional output path for the generated C99/C++ header (.h); requires shared: true"},"target":{"type":"string","enum":["host","x86_64","aarch64","aarch64-macos","x86_64-windows"],"description":"Optional target architecture/OS ('host' | 'x86_64' | 'amd64' | 'aarch64' | 'arm64' | 'aarch64-macos' | 'arm64-macos' | 'aarch64-apple-darwin' | 'macos-arm64' | 'x86_64-windows' | 'win64' | 'windows-x86_64' | 'x86_64-pc-windows-msvc' | 'x86_64-pc-windows-gnu'; defaults to host OS/CPU)"}}}},"#,
