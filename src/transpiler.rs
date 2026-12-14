@@ -4304,13 +4304,36 @@ fn const_data_is_contiguous_partition(program: &RulProgram) -> bool {
 }
 
 fn is_printable_rls_string(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .all(|&b| matches!(b, 0x20..=0x7E | b'\n' | b'\r' | b'\t'))
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    text.chars()
+        .all(|c| matches!(c, '\n' | '\r' | '\t' | '\0') || !c.is_control())
 }
 
 fn escape_rls_string(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        for c in text.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\0' => out.push_str("\\0"),
+                c if c.is_control() => {
+                    let mut utf8_buf = [0u8; 4];
+                    for &b in c.encode_utf8(&mut utf8_buf).as_bytes() {
+                        let _ = write!(out, "\\x{b:02x}");
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        return out;
+    }
+
     for &b in bytes {
         match b {
             b'\\' => out.push_str("\\\\"),
@@ -4318,6 +4341,7 @@ fn escape_rls_string(bytes: &[u8]) -> String {
             b'\n' => out.push_str("\\n"),
             b'\r' => out.push_str("\\r"),
             b'\t' => out.push_str("\\t"),
+            0x00 => out.push_str("\\0"),
             0x20..=0x7E => out.push(char::from(b)),
             other => {
                 let _ = write!(out, "\\x{other:02x}");
@@ -5417,4 +5441,173 @@ fn parse_c_export_line(
         bound_slots,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verifier::verify_program;
+
+    fn build_const_data_program(segments: &[&[u8]]) -> Result<RulProgram, String> {
+        let mut const_data = Vec::new();
+        let mut proofs = Vec::with_capacity(segments.len());
+        for (idx, seg) in segments.iter().enumerate() {
+            let seg_id = u16::try_from(idx).map_err(|e| format!("seg id overflow: {e}"))?;
+            let offset =
+                u32::try_from(const_data.len()).map_err(|e| format!("offset overflow: {e}"))?;
+            let len = u32::try_from(seg.len()).map_err(|e| format!("len overflow: {e}"))?;
+            const_data.extend_from_slice(seg);
+            proofs.push(ProofEntry::const_data_seg(seg_id, offset, len));
+        }
+
+        let mut prog = assemble_rls(
+            "cap 0x0\nnode $c0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0\noutput $c0\n",
+        )
+        .map_err(|e| format!("assemble base program: {e}"))?;
+        prog.proofs = proofs;
+        prog.const_data = const_data;
+        verify_program(&prog).map_err(|e| format!("verify built program: {e}"))?;
+        Ok(prog)
+    }
+
+    #[test]
+    fn transpiler_utf8_and_nul_cstring_data_seg_roundtrip() -> Result<(), String> {
+        let sql_cstring = b"SELECT id, name FROM users WHERE note != \"#raw\\path\";\0";
+        let nul_before_digits = b"col\x001\x00123\x00";
+        let accented_latin = "caf\u{00e9} na\u{00ef}ve #1 \"\\\"\n\r\t\0";
+        let vietnamese = "Xin ch\u{00e0}o Vi\u{1ec7}t Nam #2\0";
+        let cjk = "\u{65e5}\u{672c}\u{8a9e}\u{4e2d}\u{6587} #3\0";
+        let emoji = "\u{1f680}\u{1f9ea} #4\0";
+
+        let segments: [&[u8]; 8] = [
+            b"",
+            b"\0",
+            sql_cstring,
+            nul_before_digits,
+            accented_latin.as_bytes(),
+            vietnamese.as_bytes(),
+            cjk.as_bytes(),
+            emoji.as_bytes(),
+        ];
+
+        let prog = build_const_data_program(&segments)?;
+        let decompiled = program_to_rls(&prog);
+
+        assert!(
+            !decompiled.contains(" hex \""),
+            "expected all valid UTF-8 and NUL C-string segments to emit quoted literals:\n{decompiled}"
+        );
+        assert!(decompiled.contains("data seg 0 \"\"\n"));
+        assert!(decompiled.contains("data seg 1 \"\\0\"\n"));
+        assert!(decompiled.contains(
+            "data seg 2 \"SELECT id, name FROM users WHERE note != \\\"#raw\\\\path\\\";\\0\"\n"
+        ));
+        assert!(decompiled.contains("data seg 3 \"col\\01\\0123\\0\"\n"));
+        assert!(decompiled
+            .contains("data seg 4 \"caf\u{00e9} na\u{00ef}ve #1 \\\"\\\\\\\"\\n\\r\\t\\0\"\n"));
+        assert!(decompiled.contains("data seg 5 \"Xin ch\u{00e0}o Vi\u{1ec7}t Nam #2\\0\"\n"));
+        assert!(
+            decompiled.contains("data seg 6 \"\u{65e5}\u{672c}\u{8a9e}\u{4e2d}\u{6587} #3\\0\"\n")
+        );
+        assert!(decompiled.contains("data seg 7 \"\u{1f680}\u{1f9ea} #4\\0\"\n"));
+
+        let reassembled = assemble_rls(&decompiled)
+            .map_err(|e| format!("reassemble utf8/nul rls failed: {e}\n{decompiled}"))?;
+        verify_program(&reassembled).map_err(|e| format!("verify reassembled: {e}"))?;
+        assert_eq!(reassembled, prog);
+        assert_eq!(reassembled.to_rl_bytes(), prog.to_rl_bytes());
+        assert_eq!(reassembled.compute_graph_hash(), prog.compute_graph_hash());
+
+        // Verify quoted UTF-8 + NUL output achieves >2x character-count reduction vs hex literals.
+        let mut quoted_literal_chars: usize = 0;
+        let mut hex_literal_chars: usize = 0;
+        for seg in segments {
+            let quoted_lit = format!("\"{}\"", escape_rls_string(seg));
+            let hex_lit = format!("hex \"{}\"", encode_hex(seg));
+            quoted_literal_chars = quoted_literal_chars.saturating_add(quoted_lit.chars().count());
+            hex_literal_chars = hex_literal_chars.saturating_add(hex_lit.chars().count());
+        }
+        assert!(
+            quoted_literal_chars.saturating_mul(2) < hex_literal_chars,
+            "expected >2x character-count reduction (quoted={quoted_literal_chars}, hex={hex_literal_chars})"
+        );
+
+        let cjk_quoted_line = format!("data seg 6 \"{}\"", escape_rls_string(cjk.as_bytes()));
+        let cjk_hex_line = format!("data seg 6 hex \"{}\"", encode_hex(cjk.as_bytes()));
+        assert!(
+            cjk_quoted_line.chars().count().saturating_mul(2) < cjk_hex_line.chars().count(),
+            "expected >2x full-line character-count reduction for UTF-8 CJK segment (quoted={}, hex={})",
+            cjk_quoted_line.chars().count(),
+            cjk_hex_line.chars().count()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn transpiler_binary_and_control_bytes_keep_hex_data_seg() -> Result<(), String> {
+        let mixed_blob: &[u8] = &[0x01, 0x02, 0xFF, 0x00, 0x10, 0x20, 0x30, 0x40];
+        let invalid_ff: &[u8] = &[0xFF];
+        let invalid_cont: &[u8] = &[0x80];
+        let truncated_utf8: &[u8] = &[0xE2, 0x82];
+        let c0_soh: &[u8] = &[b'a', 0x01, b'b'];
+        let c0_misc: &[u8] = &[b'a', 0x0B, 0x0C, 0x1F];
+        let ascii_del: &[u8] = &[b'a', 0x7F, b'b'];
+        let c1_controls: &[u8] = &[0xC2, 0x80, 0xC2, 0x85, 0xC2, 0x9F];
+
+        let segments: [&[u8]; 8] = [
+            mixed_blob,
+            invalid_ff,
+            invalid_cont,
+            truncated_utf8,
+            c0_soh,
+            c0_misc,
+            ascii_del,
+            c1_controls,
+        ];
+
+        let prog = build_const_data_program(&segments)?;
+        let decompiled = program_to_rls(&prog);
+
+        for (idx, seg) in segments.iter().enumerate() {
+            let expected = format!("data seg {idx} hex \"{}\"\n", encode_hex(seg));
+            assert!(
+                decompiled.contains(&expected),
+                "expected segment {idx} to remain hex:\nexpected: {expected}\nactual:\n{decompiled}"
+            );
+        }
+
+        let reassembled = assemble_rls(&decompiled)
+            .map_err(|e| format!("reassemble binary/control rls failed: {e}\n{decompiled}"))?;
+        verify_program(&reassembled).map_err(|e| format!("verify reassembled: {e}"))?;
+        assert_eq!(reassembled, prog);
+        assert_eq!(reassembled.to_rl_bytes(), prog.to_rl_bytes());
+        assert_eq!(reassembled.compute_graph_hash(), prog.compute_graph_hash());
+
+        // Exhaustively check all C0, DEL, and C1 control codepoints against is_printable_rls_string.
+        for b in 0u8..=0x1Fu8 {
+            let expected = matches!(b, b'\0' | b'\t' | b'\n' | b'\r');
+            assert_eq!(is_printable_rls_string(&[b]), expected, "byte 0x{b:02x}");
+        }
+        assert!(!is_printable_rls_string(&[0x7F]));
+        for cp in 0x80u32..=0x9Fu32 {
+            let ch = char::from_u32(cp).ok_or_else(|| format!("invalid char U+{cp:04X}"))?;
+            let mut buf = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buf);
+            assert!(
+                !is_printable_rls_string(encoded.as_bytes()),
+                "C1 control U+{cp:04X} must not be treated as printable"
+            );
+        }
+
+        // Verify defensive fallback paths in escape_rls_string still round-trip via parse_quoted_rls_string.
+        for raw in [c0_soh, ascii_del, c1_controls, mixed_blob, truncated_utf8] {
+            let quoted = format!("\"{}\"", escape_rls_string(raw));
+            let parsed = parse_quoted_rls_string(1, &quoted)
+                .map_err(|e| format!("parse escaped fallback failed for {raw:?}: {e}"))?;
+            assert_eq!(parsed, raw);
+        }
+
+        Ok(())
+    }
 }
