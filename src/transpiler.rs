@@ -4031,6 +4031,8 @@ struct ActiveDataSegBuilder {
 
 struct AssembleState {
     nodes: Vec<NodeFrame>,
+    node_lines: Option<Vec<usize>>,
+    current_line: usize,
     global_symbols: HashMap<String, u32>,
     func_symbols: HashMap<String, u32>,
     seg_symbols: HashMap<String, u16>,
@@ -4046,9 +4048,11 @@ struct AssembleState {
 }
 
 impl AssembleState {
-    fn new() -> Self {
+    fn new(track_lines: bool) -> Self {
         Self {
             nodes: Vec::new(),
+            node_lines: if track_lines { Some(Vec::new()) } else { None },
+            current_line: 0,
             global_symbols: HashMap::new(),
             func_symbols: HashMap::new(),
             seg_symbols: HashMap::new(),
@@ -4078,6 +4082,9 @@ impl AssembleState {
     fn push_synthetic_frame(&mut self, frame: NodeFrame) -> u32 {
         let abs_idx = u32::try_from(self.nodes.len()).unwrap_or(0);
         self.nodes.push(frame);
+        if let Some(ref mut lines) = self.node_lines {
+            lines.push(self.current_line);
+        }
         if let Some(fn_start) = self.current_func_start {
             abs_idx.saturating_sub(fn_start)
         } else {
@@ -4126,6 +4133,25 @@ impl AssembleState {
 /// # Errors
 /// Returns [`RlsError`] if any directive, opcode, type lane, or symbol reference is invalid.
 pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
+    assemble_rls_inner(source, false).map(|(prog, _)| prog)
+}
+
+/// Assembles a flat `.rls` symbolic text source and additionally records the 1-based source line
+/// number corresponding to each emitted 128-bit [`NodeFrame`].
+///
+/// Intended for cold-path diagnostic snippet extraction without adding allocation overhead to
+/// [`assemble_rls`].
+///
+/// # Errors
+/// Returns [`RlsError`] if any directive, opcode, type lane, or symbol reference is invalid.
+pub fn assemble_rls_with_node_lines(source: &str) -> Result<(RulProgram, Vec<usize>), RlsError> {
+    assemble_rls_inner(source, true)
+}
+
+fn assemble_rls_inner(
+    source: &str,
+    track_lines: bool,
+) -> Result<(RulProgram, Vec<usize>), RlsError> {
     let mut capability_mask: u64 = 0;
     let mut arenas: Vec<ArenaDescriptor> = Vec::new();
     let mut proofs: Vec<ProofEntry> = Vec::new();
@@ -4145,11 +4171,12 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
     let mut declared_records: HashSet<String> = HashSet::new();
     let mut active_record: Option<ActiveRecordBuilder> = None;
     let mut active_data_seg: Option<ActiveDataSegBuilder> = None;
-    let mut state = AssembleState::new();
+    let mut state = AssembleState::new(track_lines);
     let mut explicit_output: Option<String> = None;
 
     for (line_idx, raw_line) in source.lines().enumerate() {
         let line_no = line_idx + 1;
+        state.current_line = line_no;
         let line = strip_rls_comment(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -4508,17 +4535,20 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
         u32::try_from(state.nodes.len().saturating_sub(1)).unwrap_or(0)
     };
 
-    Ok(RulProgram {
-        capability_mask,
-        arenas,
-        proofs,
-        nodes: state.nodes,
-        output_node,
-        const_data,
-        link_meta,
-        ffi_meta,
-        export_meta,
-    })
+    Ok((
+        RulProgram {
+            capability_mask,
+            arenas,
+            proofs,
+            nodes: state.nodes,
+            output_node,
+            const_data,
+            link_meta,
+            ffi_meta,
+            export_meta,
+        },
+        state.node_lines.unwrap_or_default(),
+    ))
 }
 
 fn parse_default_schedule_line(
@@ -6844,6 +6874,9 @@ fn push_node_and_register(
         idx
     };
     state.nodes.push(frame);
+    if let Some(ref mut lines) = state.node_lines {
+        lines.push(state.current_line);
+    }
     Ok(rel_idx)
 }
 
