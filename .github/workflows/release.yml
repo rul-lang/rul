@@ -49,8 +49,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/x86_64-unknown-linux-musl/release:$PATH"
-          rul --version | grep -Fq "1.2.0"
-          rul-bench --version | grep -Fq "1.2.0"
+          rul --version | grep -Fq "1.3.0"
+          rul-bench --version | grep -Fq "1.3.0"
           ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
           trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
@@ -76,6 +76,8 @@ jobs:
           rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.so" "$SMOKE_DIR/smoke_shared.rls"
           test -f "$SMOKE_DIR/libsmoke_shared.so" && test -f "$SMOKE_DIR/smoke_shared.h"
           grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
+          rul optimize "$SMOKE_DIR/smoke_shared.rls" -o "$SMOKE_DIR/smoke_shared_opt.rl"
+          rul decompile --compact "$SMOKE_DIR/smoke_shared_opt.rl" >/dev/null
 
       - name: Smoke-test static release rul-mcp cold-start & .rl handoff (x86_64)
         run: |
@@ -105,16 +107,19 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.2.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.3.0"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/json_tape' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/tls' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/sha256' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/sqlite_stmt' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_lint_and_optimize' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'LINKED_OK' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'DIFFERENTIAL_EQUIVALENCE_PASS' "$SMOKE_DIR/out.jsonl"
@@ -180,8 +185,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/aarch64-unknown-linux-musl/release:$PATH"
-          rul --version | grep -Fq "1.2.0"
-          rul-bench --version | grep -Fq "1.2.0"
+          rul --version | grep -Fq "1.3.0"
+          rul-bench --version | grep -Fq "1.3.0"
           ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
           trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
@@ -207,6 +212,8 @@ jobs:
           rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.so" "$SMOKE_DIR/smoke_shared.rls"
           test -f "$SMOKE_DIR/libsmoke_shared.so" && test -f "$SMOKE_DIR/smoke_shared.h"
           grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
+          rul optimize "$SMOKE_DIR/smoke_shared.rls" -o "$SMOKE_DIR/smoke_shared_opt.rl"
+          rul decompile --compact "$SMOKE_DIR/smoke_shared_opt.rl" >/dev/null
 
       - name: Smoke-test static release rul-mcp cold-start & .rl handoff (AArch64)
         run: |
@@ -236,16 +243,19 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.2.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.3.0"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/json_tape' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/tls' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/sha256' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/sqlite_stmt' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_lint_and_optimize' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'LINKED_OK' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'DIFFERENTIAL_EQUIVALENCE_PASS' "$SMOKE_DIR/out.jsonl"
@@ -301,8 +311,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/release:$PATH"
-          rul --version | grep -Fq "1.2.0"
-          rul-bench --version | grep -Fq "1.2.0"
+          rul --version | grep -Fq "1.3.0"
+          rul-bench --version | grep -Fq "1.3.0"
           ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
           trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
@@ -329,6 +339,8 @@ jobs:
           test -f "$SMOKE_DIR/libsmoke_shared.dylib" && test -f "$SMOKE_DIR/smoke_shared.h"
           grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
           codesign --verify --strict "$SMOKE_DIR/libsmoke_shared.dylib"
+          rul optimize "$SMOKE_DIR/smoke_shared.rls" -o "$SMOKE_DIR/smoke_shared_opt.rl"
+          rul decompile --compact "$SMOKE_DIR/smoke_shared_opt.rl" >/dev/null
 
       - name: Smoke-test release rul-mcp cold-start & .rl handoff (macOS AArch64)
         run: |
@@ -358,16 +370,19 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.2.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.3.0"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/json_tape' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/tls' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/sha256' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/sqlite_stmt' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_lint_and_optimize' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'LINKED_OK' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'DIFFERENTIAL_EQUIVALENCE_PASS' "$SMOKE_DIR/out.jsonl"
@@ -421,8 +436,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/release:$PATH"
-          rul.exe --version | grep -Fq "1.2.0"
-          rul-bench.exe --version | grep -Fq "1.2.0"
+          rul.exe --version | grep -Fq "1.3.0"
+          rul-bench.exe --version | grep -Fq "1.3.0"
           ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
           trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
@@ -448,6 +463,8 @@ jobs:
           rul.exe build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/smoke_shared.dll" "$SMOKE_DIR/smoke_shared.rls"
           test -f "$SMOKE_DIR/smoke_shared.dll" && test -f "$SMOKE_DIR/smoke_shared.h"
           grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
+          rul.exe optimize "$SMOKE_DIR/smoke_shared.rls" -o "$SMOKE_DIR/smoke_shared_opt.rl"
+          rul.exe decompile --compact "$SMOKE_DIR/smoke_shared_opt.rl" >/dev/null
 
       - name: Smoke-test release rul-mcp cold-start & .rl handoff (Windows x86_64)
         shell: bash
@@ -478,16 +495,19 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.2.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.3.0"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/slab' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/json_tape' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/tls' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/sha256' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul://stdlib/sqlite_stmt' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'write_verified_rul_program' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_link_modules' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul_decompile_and_inspect' "$SMOKE_DIR/out.jsonl"
+          grep -Fq 'rul_lint_and_optimize' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'ArenaMutate' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'LINKED_OK' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'DIFFERENTIAL_EQUIVALENCE_PASS' "$SMOKE_DIR/out.jsonl"
