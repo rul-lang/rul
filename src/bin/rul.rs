@@ -56,6 +56,10 @@ use rul::issue_report::{
     IssueReportOutcome, IssueReportRequest, IssueTarget, MAX_ISSUE_RLS_SOURCE_BYTES,
 };
 use rul::linker::{link_modules, link_shared_modules, LinkError, LinkOptions, LinkReport};
+use rul::optimizer::{
+    optimize_executable_program, optimize_program, optimize_shared_library_program, OptimizeError,
+    OptimizeReport,
+};
 use rul::suite10::{load_rl_file, save_rl_file, SuiteError, MAX_RL_FILE_BYTES};
 use rul::transpiler::{assemble_rls, disassemble_rl, program_to_compact_rls, program_to_rls};
 use rul::verifier::{
@@ -94,9 +98,11 @@ COMMANDS:
     new <dir>             Create a new pure Rul project (rul.toml, src/main.rls, data/arena_0.bin)
     check [--module] [--json] [file]
                           Run the single-pass O(N) static verifier (defaults to src/main.rls)
-    link [--json] <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
+    link [--json] [--optimize|-O] <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
                           Verify and link modular .rl/.rls files into a single verified .rl executable
-    build [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [file]
+    optimize <in.rls|in.rl> [-o <out.rl|out.rls>] [--compact] [--json]
+                          Run the single-pass O(N) SSA peephole optimizer (const pooling, DCE, cmp sinking)
+    build [--optimize|-O] [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [file]
                         Pack .rls -> build/*.rl and compile standalone native binary (defaults to host OS/CPU)
     run [--tier0 | --diff-ro] [file] [-- <args...>]
                         Verify and execute (.rl/.rls); defaults to dual Tier 0 == AOT for pure compute or single native AOT for OS I/O
@@ -532,6 +538,7 @@ fn parse_cap_flag(raw: &str) -> Result<u64, String> {
 struct ParsedLinkArgs {
     json_mode: bool,
     shared_mode: bool,
+    optimize: bool,
     input_paths: Vec<PathBuf>,
     out_path: PathBuf,
     entry_export: Option<String>,
@@ -541,6 +548,7 @@ struct ParsedLinkArgs {
 fn parse_link_args(args: &[String]) -> Result<ParsedLinkArgs, String> {
     let mut json_mode = false;
     let mut shared_mode = false;
+    let mut optimize = false;
     let mut input_paths: Vec<PathBuf> = Vec::new();
     let mut out_path: Option<PathBuf> = None;
     let mut entry_export: Option<String> = None;
@@ -557,6 +565,9 @@ fn parse_link_args(args: &[String]) -> Result<ParsedLinkArgs, String> {
             }
             "--shared" => {
                 shared_mode = true;
+            }
+            "--optimize" | "-O" => {
+                optimize = true;
             }
             "-o" | "--output" => {
                 if out_path.is_some() {
@@ -615,6 +626,7 @@ fn parse_link_args(args: &[String]) -> Result<ParsedLinkArgs, String> {
     Ok(ParsedLinkArgs {
         json_mode,
         shared_mode,
+        optimize,
         input_paths,
         out_path: out_file,
         entry_export,
@@ -698,7 +710,7 @@ fn cmd_link(args: &[String]) -> Result<ExitCode, String> {
         };
         link_modules(&modules, &options)
     };
-    let report = match link_res {
+    let mut report = match link_res {
         Ok(r) => r,
         Err(link_err) => {
             let msg = link_err.to_string();
@@ -713,6 +725,37 @@ fn cmd_link(args: &[String]) -> Result<ExitCode, String> {
             return Err(format_text_err_with_diag(&msg, Some(&sdiag)));
         }
     };
+    if parsed.optimize {
+        let opt_res = if parsed.shared_mode {
+            optimize_shared_library_program(&report.program)
+        } else {
+            optimize_executable_program(&report.program)
+        };
+        match opt_res {
+            Ok((opt_prog, _opt_rep, summary)) => {
+                report.program = opt_prog;
+                report.summary = summary;
+            }
+            Err(opt_err) => {
+                let msg = opt_err.to_string();
+                let sdiag = match &opt_err {
+                    OptimizeError::InputVerifyFailed(d) => {
+                        Some(diagnose_verify_error(&report.program, d))
+                    }
+                    OptimizeError::OutputVerifyFailed(_)
+                    | OptimizeError::OperandIndexOverflow { .. } => None,
+                };
+                if json_mode {
+                    println!(
+                        "{}",
+                        format_check_json_err(&out_label, &msg, sdiag.as_ref())
+                    );
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Err(format_text_err_with_diag(&msg, sdiag.as_ref()));
+            }
+        }
+    }
 
     if let Some(parent) = out_file.parent() {
         if !parent.as_os_str().is_empty() {
@@ -775,6 +818,7 @@ struct ParsedBuildArgs<'a> {
     file_arg: Option<&'a str>,
     target: AotTarget,
     shared: bool,
+    optimize: bool,
     header_path: Option<PathBuf>,
     output_path: Option<PathBuf>,
 }
@@ -783,6 +827,7 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
     let mut file_arg: Option<&str> = None;
     let mut target = AotTarget::host();
     let mut shared = false;
+    let mut optimize = false;
     let mut header_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut i = 0usize;
@@ -802,6 +847,9 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
             i += 1;
         } else if arg == "--shared" {
             shared = true;
+            i += 1;
+        } else if arg == "--optimize" || arg == "-O" {
+            optimize = true;
             i += 1;
         } else if arg == "--header" {
             let val = args
@@ -828,14 +876,14 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
             i += 1;
         } else if arg.starts_with('-') {
             return Err(format!(
-                "unknown flag `{arg}` for `rul build` (supported: `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64|aarch64-macos|x86_64-windows`)"
+                "unknown flag `{arg}` for `rul build` (supported: `--optimize`/`-O`, `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64|aarch64-macos|x86_64-windows`)"
             ));
         } else if file_arg.is_none() {
             file_arg = Some(arg);
             i += 1;
         } else {
             return Err(format!(
-                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--shared] [--header <path.h>] [-o <out>] [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [file]`)"
+                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--optimize|-O] [--shared] [--header <path.h>] [-o <out>] [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [file]`)"
             ));
         }
     }
@@ -846,6 +894,7 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
         file_arg,
         target,
         shared,
+        optimize,
         header_path,
         output_path,
     })
@@ -859,9 +908,16 @@ fn cmd_build(args: &[String]) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedS
             parsed.target,
             parsed.output_path,
             parsed.header_path,
+            parsed.optimize,
         )
     } else {
-        build_program_for_target_with_out(parsed.file_arg, parsed.target, parsed.output_path, false)
+        build_program_for_target_with_out(
+            parsed.file_arg,
+            parsed.target,
+            parsed.output_path,
+            false,
+            parsed.optimize,
+        )
     }
 }
 
@@ -870,14 +926,28 @@ fn build_shared_library_for_target(
     target: AotTarget,
     output_path: Option<PathBuf>,
     header_path: Option<PathBuf>,
+    optimize: bool,
 ) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
     let entry = resolve_entry_path(arg)?;
     let t0 = Instant::now();
-    let prog = load_program(&entry)?;
-    let summary = verify_shared_library(&prog).map_err(|e| {
-        let sdiag = diagnose_verify_error(&prog, &e);
-        format_text_err_with_diag(&e.to_string(), Some(&sdiag))
-    })?;
+    let loaded_prog = load_program(&entry)?;
+    let (prog, summary) = if optimize {
+        let (opt_prog, _rep, summary) =
+            optimize_shared_library_program(&loaded_prog).map_err(|e| match e {
+                OptimizeError::InputVerifyFailed(ref d) => {
+                    let sdiag = diagnose_verify_error(&loaded_prog, d);
+                    format_text_err_with_diag(&d.to_string(), Some(&sdiag))
+                }
+                other => other.to_string(),
+            })?;
+        (opt_prog, summary)
+    } else {
+        let summary = verify_shared_library(&loaded_prog).map_err(|e| {
+            let sdiag = diagnose_verify_error(&loaded_prog, &e);
+            format_text_err_with_diag(&e.to_string(), Some(&sdiag))
+        })?;
+        (loaded_prog, summary)
+    };
 
     let stem = entry
         .file_stem()
@@ -950,7 +1020,7 @@ fn build_program(
     arg: Option<&str>,
     status_to_stderr: bool,
 ) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
-    build_program_for_target_with_out(arg, AotTarget::host(), None, status_to_stderr)
+    build_program_for_target_with_out(arg, AotTarget::host(), None, status_to_stderr, false)
 }
 
 fn build_program_for_target_with_out(
@@ -958,11 +1028,19 @@ fn build_program_for_target_with_out(
     target: AotTarget,
     output_path: Option<PathBuf>,
     status_to_stderr: bool,
+    optimize: bool,
 ) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
     let entry = resolve_entry_path(arg)?;
     let t0 = Instant::now();
-    let prog = load_program(&entry)?;
-    let summary = verify_program(&prog).map_err(|e| e.to_string())?;
+    let loaded_prog = load_program(&entry)?;
+    let (prog, summary) = if optimize {
+        let (opt_prog, _rep, summary) =
+            optimize_executable_program(&loaded_prog).map_err(|e| e.to_string())?;
+        (opt_prog, summary)
+    } else {
+        let summary = verify_program(&loaded_prog).map_err(|e| e.to_string())?;
+        (loaded_prog, summary)
+    };
 
     let stem = entry
         .file_stem()
@@ -2005,6 +2083,230 @@ fn cmd_report_issue(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+fn format_optimize_json_ok(
+    in_path: &Path,
+    out_path: Option<&Path>,
+    report: &OptimizeReport,
+    output_bytes: Option<usize>,
+) -> String {
+    let in_esc = escape_json_string(&in_path.display().to_string());
+    let out_json = out_path.map_or_else(
+        || "null".to_owned(),
+        |p| format!("\"{}\"", escape_json_string(&p.display().to_string())),
+    );
+    let out_bytes_json = output_bytes.map_or_else(|| "null".to_owned(), |n| n.to_string());
+    format!(
+        "{{\"status\":\"ok\",\"input\":\"{in_esc}\",\"output\":{out_json},\"original_nodes\":{},\"optimized_nodes\":{},\"original_const_i64\":{},\"optimized_const_i64\":{},\"original_const_f64\":{},\"optimized_const_f64\":{},\"pooled_constants\":{},\"eliminated_dead_nodes\":{},\"sunk_branch_cmps\":{},\"elapsed_ns\":{},\"output_bytes\":{out_bytes_json}}}",
+        report.original_nodes,
+        report.optimized_nodes,
+        report.original_const_i64,
+        report.optimized_const_i64,
+        report.original_const_f64,
+        report.optimized_const_f64,
+        report.pooled_constants,
+        report.eliminated_dead_nodes,
+        report.sunk_branch_cmps,
+        report.elapsed_ns,
+    )
+}
+
+fn cmd_optimize(args: &[String]) -> Result<ExitCode, String> {
+    let json_hint = args.iter().any(|a| a == "--json");
+    let mut compact = false;
+    let mut json_mode = false;
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(tok) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        let parse_err = |msg: String| -> Result<ExitCode, String> {
+            if json_hint {
+                println!("{}", format_check_json_err("", &msg, None));
+                return Ok(ExitCode::FAILURE);
+            }
+            Err(msg)
+        };
+        match tok {
+            "--compact" | "-c" => {
+                compact = true;
+            }
+            "--json" => {
+                json_mode = true;
+            }
+            "-o" | "--output" => {
+                if out_path.is_some() {
+                    return parse_err("duplicate `-o` output path for `rul optimize`".to_owned());
+                }
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return parse_err("missing output path after `-o`".to_owned());
+                };
+                out_path = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("-o=") || other.starts_with("--output=") => {
+                if out_path.is_some() {
+                    return parse_err("duplicate `-o` output path for `rul optimize`".to_owned());
+                }
+                let val = other
+                    .strip_prefix("-o=")
+                    .or_else(|| other.strip_prefix("--output="))
+                    .unwrap_or("");
+                if val.is_empty() {
+                    return parse_err("missing output path after `-o=`".to_owned());
+                }
+                out_path = Some(PathBuf::from(val));
+            }
+            other if other.starts_with('-') => {
+                return parse_err(format!(
+                    "unknown flag `{other}` for `rul optimize` (usage: rul optimize <in.rls|in.rl> [-o <out.rl|out.rls>] [--compact] [--json])"
+                ));
+            }
+            path_str => {
+                if in_path.is_some() {
+                    return parse_err(format!(
+                        "unexpected extra argument `{path_str}` for `rul optimize`"
+                    ));
+                }
+                in_path = Some(PathBuf::from(path_str));
+            }
+        }
+        i += 1;
+    }
+
+    let input = match in_path {
+        Some(p) => p,
+        None => match resolve_entry_path(None) {
+            Ok(p) => p,
+            Err(e) => {
+                if json_mode {
+                    println!("{}", format_check_json_err("", &e, None));
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Err(e);
+            }
+        },
+    };
+    let in_label = input.display().to_string();
+
+    let prog = match load_program_with_diag(&input) {
+        Ok(p) => p,
+        Err((msg, diag)) => {
+            if json_mode {
+                println!(
+                    "{}",
+                    format_check_json_err(&in_label, &msg, diag.as_deref())
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            return Err(format_text_err_with_diag(&msg, diag.as_deref()));
+        }
+    };
+
+    let (opt_prog, report) = match optimize_program(&prog) {
+        Ok(pair) => pair,
+        Err(opt_err) => {
+            let msg = opt_err.to_string();
+            let sdiag = match &opt_err {
+                OptimizeError::InputVerifyFailed(d) => Some(diagnose_verify_error(&prog, d)),
+                OptimizeError::OutputVerifyFailed(_)
+                | OptimizeError::OperandIndexOverflow { .. } => None,
+            };
+            if json_mode {
+                println!("{}", format_check_json_err(&in_label, &msg, sdiag.as_ref()));
+                return Ok(ExitCode::FAILURE);
+            }
+            return Err(format_text_err_with_diag(&msg, sdiag.as_ref()));
+        }
+    };
+
+    if let Some(ref out_file) = out_path {
+        let out_label = out_file.display().to_string();
+        if let Some(parent) = out_file.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    let msg = format!("failed to create {}: {e}", parent.display());
+                    if json_mode {
+                        println!("{}", format_check_json_err(&out_label, &msg, None));
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    return Err(msg);
+                }
+            }
+        }
+        let is_out_rls = out_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rls"));
+        let out_bytes = if is_out_rls {
+            let text = if compact {
+                program_to_compact_rls(&opt_prog)
+            } else {
+                program_to_rls(&opt_prog)
+            };
+            if let Err(e) = fs::write(out_file, text.as_bytes()) {
+                let msg = format!("failed to write {}: {e}", out_file.display());
+                if json_mode {
+                    println!("{}", format_check_json_err(&out_label, &msg, None));
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Err(msg);
+            }
+            text.len()
+        } else {
+            let Some(out_str) = out_file.to_str() else {
+                let msg = format!("non-UTF8 output path: {}", out_file.display());
+                if json_mode {
+                    println!("{}", format_check_json_err(&out_label, &msg, None));
+                    return Ok(ExitCode::FAILURE);
+                }
+                return Err(msg);
+            };
+            match save_rl_file(out_str, &opt_prog) {
+                Ok(n) => n,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if json_mode {
+                        println!("{}", format_check_json_err(&out_label, &msg, None));
+                        return Ok(ExitCode::FAILURE);
+                    }
+                    return Err(msg);
+                }
+            }
+        };
+
+        if json_mode {
+            println!(
+                "{}",
+                format_optimize_json_ok(&input, Some(out_file), &report, Some(out_bytes))
+            );
+        } else {
+            let elapsed_us = (report.elapsed_ns as f64) / 1e3;
+            println!(
+                "[RUL OPTIMIZE OK] {} -> {} ({out_bytes} B) | Nodes: {} -> {} | ConstI64: {} -> {} | Pooled={} | Dead={} | Sunk={} | Time={elapsed_us:.1} us",
+                input.display(),
+                out_file.display(),
+                report.original_nodes,
+                report.optimized_nodes,
+                report.original_const_i64,
+                report.optimized_const_i64,
+                report.pooled_constants,
+                report.eliminated_dead_nodes,
+                report.sunk_branch_cmps,
+            );
+        }
+    } else if json_mode {
+        println!("{}", format_optimize_json_ok(&input, None, &report, None));
+    } else if compact {
+        print!("{}", program_to_compact_rls(&opt_prog));
+    } else {
+        print!("{}", program_to_rls(&opt_prog));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn cmd_decompile(args: &[String]) -> Result<ExitCode, String> {
     let mut compact = false;
     let mut file_path: Option<&str> = None;
@@ -2056,6 +2358,7 @@ fn main() -> ExitCode {
         }
         "check" | "verify" => cmd_check(args.get(2..).unwrap_or(&[])),
         "link" => cmd_link(args.get(2..).unwrap_or(&[])),
+        "optimize" | "opt" => cmd_optimize(args.get(2..).unwrap_or(&[])),
         "build" | "compile" => cmd_build(args.get(2..).unwrap_or(&[])).map(|_| ExitCode::SUCCESS),
         "run" => cmd_run(args.get(2..).unwrap_or(&[])),
         "autotune" => cmd_autotune(args.get(2).map(String::as_str)).map(|()| ExitCode::SUCCESS),

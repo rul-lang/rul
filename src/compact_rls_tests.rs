@@ -367,7 +367,7 @@ output $x
     }
 
     // 5. Verify Example H from `docs/rul_isa_card_v1.md` assembles, verifies, and executes identically!
-    let isa_card = crate::mcp_catalog::RUL_ISA_CARD_V1;
+    let isa_card = crate::mcp_catalog::RUL_ISA_CARD_V1.replace("\r\n", "\n");
     let ex_h_start = isa_card
         .find("### Example H")
         .ok_or_else(|| "missing Example H in docs/rul_isa_card_v1.md".to_owned())?;
