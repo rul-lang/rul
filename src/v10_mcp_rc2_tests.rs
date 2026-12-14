@@ -395,11 +395,11 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "initialize instructions missing core workflow guidance: {instructions}"
     );
 
-    // 2. `tools/list` advertises all 11 tools with valid RFC 8259 JSON schemas.
+    // 2. `tools/list` advertises all 12 tools with valid RFC 8259 JSON schemas.
     let tools_raw = server.handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     let tools_val = parse_json(&tools_raw)?;
     let tools = tools_val.field("result")?.field("tools")?.as_arr()?;
-    assert_eq!(tools.len(), 11, "expected 11 MCP tools");
+    assert_eq!(tools.len(), 12, "expected 12 MCP tools");
     let tool_names: Vec<&str> = tools
         .iter()
         .map(|t| t.field("name").and_then(JsonVal::as_str))
@@ -410,6 +410,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "rul_diagnose_and_repair_hint",
         "rul_link_modules",
         "rul_decompile_and_inspect",
+        "rul_lint_and_optimize",
         "rul_test_differential",
         "rul_autotune_schedule",
         "rul_compile_standalone",

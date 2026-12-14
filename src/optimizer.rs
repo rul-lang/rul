@@ -17,14 +17,17 @@
 //!    verification mode.
 
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
 use crate::bytecode::{
-    ArenaDescriptor, ChanKind, ElemType, LinkDirection, LinkMetadata, NodeFrame, Opcode,
-    ProofRuleKind, RulProgram, TokenOp, CALL_ARG_SENTINEL, MAX_CHAN_SLOTS,
+    ArenaDescriptor, ChanKind, ElemType, ExportMetadata, FuncSigInfo, LinkDirection, LinkMetadata,
+    LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RulProgram, TokenOp,
+    CALL_ARG_SENTINEL, MAX_CHAN_SLOTS, MAX_REGION_SLOTS,
 };
+use crate::diagnostics::escape_json_string;
+use crate::transpiler::{program_to_compact_rls, program_to_rls};
 use crate::verifier::{
     verify_module, verify_program, verify_shared_library, VerifiedSummary, VerifyDiagnostic,
     VerifyMode,
@@ -1612,6 +1615,23 @@ pub fn optimize_executable_program(
     optimize_verified_impl(program, VerifyMode::Executable, t0)
 }
 
+/// Verifies `program` strictly under `mode` ([`VerifyMode::Executable`], [`VerifyMode::Module`],
+/// or [`VerifyMode::SharedLibrary`]), optimizes it in $O(N)$ time, and re-verifies the optimized
+/// output under the exact same `mode`, returning the final [`VerifiedSummary`].
+///
+/// # Errors
+/// Returns [`OptimizeError::InputVerifyFailed`] if `program` fails verification under `mode`,
+/// [`OptimizeError::OperandIndexOverflow`] if a packed operand cannot be represented, or
+/// [`OptimizeError::OutputVerifyFailed`] if the optimized program fails verification under `mode`.
+pub(crate) fn optimize_program_with_mode(
+    program: &RulProgram,
+    mode: VerifyMode,
+) -> Result<(RulProgram, OptimizeReport, VerifiedSummary), OptimizeError> {
+    let t0 = Instant::now();
+    let _ = verify_with_mode(program, mode).map_err(OptimizeError::InputVerifyFailed)?;
+    optimize_verified_impl(program, mode, t0)
+}
+
 /// Verifies `program` strictly as an `RLFX` shared library ([`verify_shared_library`]), optimizes
 /// it in $O(N)$ time, and re-verifies the optimized output as a shared library, returning the
 /// final [`VerifiedSummary`].
@@ -1801,4 +1821,1727 @@ fn optimize_verified_impl(
     };
 
     Ok((optimized, report, summary))
+}
+
+// ============================================================================
+// Single-Pass O(N) Static Cost & Performance Lint Advisor (`lint_program`)
+// ============================================================================
+
+/// Number of callee-saved GPR homes preserved across calls/syscalls in AOT codegen
+/// (`RBX`, `R12`, `R13`, `R8`, `R9`, `R10`).
+pub const AOT_CALLEE_SAVED_GPR_HOMES: usize = 6;
+
+/// Total allocatable GPR homes in leaf functions without call/syscall barriers in AOT codegen
+/// (4 caller-saved + 6 callee-saved).
+pub const AOT_TOTAL_GPR_HOMES: usize = 10;
+
+/// Maximum local scalar slots defined by the Rul ISA (`0..64`).
+pub const RUL_MAX_LOCAL_SLOTS: usize = 64;
+
+/// Per-function breakdown for the `dup_const_pool` advisor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DupConstPoolFuncFinding {
+    /// Function identifier (`None` for non-`Func` top-level programs).
+    pub func_id: Option<u16>,
+    /// Optional exported symbol name if declared in `link_meta` / `export_meta`.
+    pub func_name: Option<String>,
+    /// Removable duplicate `ConstI64` frames in this unit.
+    pub dup_const_i64: usize,
+    /// Removable duplicate `ConstF64` frames in this unit.
+    pub dup_const_f64: usize,
+    /// Total removable duplicate constant frames (`dup_const_i64 + dup_const_f64`).
+    pub duplicate_constants: usize,
+    /// Unreferenced pure non-trapping SSA frames removable by DCE.
+    pub dead_pure_nodes: usize,
+    /// Total nodes removable by [`optimize_program`] in this unit.
+    pub removable_nodes: usize,
+}
+
+/// Summary findings for Advisor 1: `dup_const_pool`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DupConstPoolReport {
+    /// Total removable duplicate `ConstI64` frames across all units.
+    pub total_dup_const_i64: usize,
+    /// Total removable duplicate `ConstF64` frames across all units.
+    pub total_dup_const_f64: usize,
+    /// Total removable duplicate constant frames across all units.
+    pub total_duplicate_constants: usize,
+    /// Total removable dead `tok=pure` SSA nodes across all units.
+    pub total_dead_pure_nodes: usize,
+    /// Total removable nodes (`total_duplicate_constants + total_dead_pure_nodes`).
+    pub total_removable_nodes: usize,
+    /// Estimated `.rls` BPE tokens saved by eliminating these redundant nodes.
+    pub estimated_token_savings: usize,
+    /// Per-function breakdown (only units with `removable_nodes > 0`).
+    pub functions: Vec<DupConstPoolFuncFinding>,
+    /// Actionable recommendation.
+    pub recommendation: String,
+}
+
+/// Single `If`/`BrIf` site where `Cmp*` or `MaskNot(Cmp*)` is separated from its consuming branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenBranchFusionSite {
+    /// Enclosing function identifier (`None` for non-`Func` top-level programs).
+    pub func_id: Option<u16>,
+    /// Optional exported symbol name if declared.
+    pub func_name: Option<String>,
+    /// Global node index of the `If` or `BrIf` instruction.
+    pub branch_node_idx: usize,
+    /// Branch opcode name (`"If"` or `"BrIf"`).
+    pub branch_opcode: &'static str,
+    /// Global node index of the branch condition (`Cmp*` or `MaskNot`).
+    pub cond_node_idx: usize,
+    /// Global node index of the underlying `Cmp*` node.
+    pub cmp_node_idx: usize,
+    /// Comparison opcode name (`"CmpGt"`, `"CmpLt"`, `"CmpEq"`, `"CmpLtU"`).
+    pub cmp_opcode: &'static str,
+    /// Whether the condition negates `Cmp*` through `MaskNot`.
+    pub via_mask_not: bool,
+    /// Total intervening instructions separating `Cmp*` (and optional `MaskNot`) from the branch.
+    pub distance: usize,
+    /// Whether [`optimize_program`] Pass 3 can automatically sink this condition adjacent to the branch.
+    pub auto_fixable: bool,
+    /// Machine-readable reason (`"sinkable_by_optimizer"`, `"multi_use_condition"`, or `"intervening_effect_or_compute_ops"`).
+    pub reason: &'static str,
+}
+
+/// Summary findings for Advisor 2: `broken_branch_fusion`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenBranchFusionReport {
+    /// Number of sites that [`optimize_program`] can automatically sink.
+    pub auto_fixable_count: usize,
+    /// All detected non-adjacent branch-comparison sites.
+    pub sites: Vec<BrokenBranchFusionSite>,
+    /// Actionable recommendation.
+    pub recommendation: String,
+}
+
+/// Traffic and spill-risk summary for a single local slot inside a pressured function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSlotPressure {
+    /// Local slot index (`0..64`).
+    pub slot: usize,
+    /// Loop-weighted access score matching AOT's `1 << loop_depth.min(20)` priority allocator.
+    pub score: u64,
+    /// Number of `LocalGet`/`LocalSet` occurrences inside loops.
+    pub loop_refs: u32,
+    /// Total `LocalGet`/`LocalSet` occurrences in the unit.
+    pub total_refs: u32,
+    /// `true` when this slot ranks past the unit's GPR home budget and risks spilling to `[rbp - disp]`.
+    pub likely_spilled: bool,
+}
+
+/// Per-function finding for Advisor 3: `register_spill_pressure`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterSpillFuncFinding {
+    /// Function identifier (`None` for non-`Func` top-level programs).
+    pub func_id: Option<u16>,
+    /// Optional exported symbol name if declared.
+    pub func_name: Option<String>,
+    /// Number of live GPR-homed local slots (`I64`/`U8`/`BoolMask`) in this unit.
+    pub live_local_slots: usize,
+    /// Available AOT GPR homes (`6` with call/syscall barriers, `10` for leaf functions).
+    pub gpr_home_budget: usize,
+    /// `true` if the unit contains `Call`/`CallIndirect`/`FfiCall`/`Sys*`/`Task*` barriers.
+    pub has_call_or_syscall: bool,
+    /// Number of live local slots exceeding `gpr_home_budget`.
+    pub estimated_spilled_slots: usize,
+    /// Highest-traffic loop-carried and spill-risk local slots ranked by AOT allocation priority.
+    pub hot_loop_slots: Vec<LocalSlotPressure>,
+    /// Actionable recommendation for this function.
+    pub recommendation: String,
+}
+
+/// Summary findings for Advisor 3: `register_spill_pressure`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterSpillPressureReport {
+    /// Functions exceeding AOT GPR home capacity.
+    pub functions: Vec<RegisterSpillFuncFinding>,
+    /// Actionable recommendation.
+    pub recommendation: String,
+}
+
+/// Single `Loop` finding for Advisor 4: `scalar_byte_loop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScalarByteLoopFinding {
+    /// Enclosing function identifier (`None` for non-`Func` top-level programs).
+    pub func_id: Option<u16>,
+    /// Optional exported symbol name if declared.
+    pub func_name: Option<String>,
+    /// Global node index of the `Loop` header.
+    pub loop_node_idx: usize,
+    /// Global node index of the matching `End` instruction.
+    pub end_node_idx: usize,
+    /// Number of nodes in `Loop ..= End`.
+    pub body_nodes: usize,
+    /// Classified byte loop pattern (`"byte_copy"`, `"byte_compare"`, or `"byte_scan_or_transform"`).
+    pub pattern: &'static str,
+    /// Number of `u8x1` `RegionLoad` instructions in the loop body.
+    pub u8_region_loads: usize,
+    /// Number of `u8x1` `ConstDataLoad` instructions in the loop body.
+    pub u8_const_loads: usize,
+    /// Number of `u8x1` `RegionStore` instructions in the loop body.
+    pub u8_region_stores: usize,
+    /// Number of `u8`-derived comparison instructions in the loop body.
+    pub u8_compares: usize,
+    /// `true` when the loop matches AOT's canonical bulk-u8 copy/compare fast-path structure.
+    pub aot_bulk_fast_path_eligible: bool,
+    /// Actionable guidance for this loop.
+    pub recommendation: String,
+}
+
+/// Summary findings for Advisor 4: `scalar_byte_loop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScalarByteLoopReport {
+    /// Detected `u8x1` scalar byte-at-a-time loops.
+    pub loops: Vec<ScalarByteLoopFinding>,
+    /// Actionable recommendation.
+    pub recommendation: String,
+}
+
+/// Summary findings for Advisor 5: `compact_rls_format`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactRlsFormatReport {
+    /// Character count of the current `.rls` representation (input source or canonical decompilation).
+    pub current_chars: usize,
+    /// Character count of lossless Compact `.rls` shorthand (`program_to_compact_rls`).
+    pub compact_chars: usize,
+    /// Characters saved by switching to Compact `.rls`.
+    pub char_savings: usize,
+    /// Rounded percentage of characters saved (`0..=100`).
+    pub char_savings_pct: u32,
+    /// Estimated BPE token count of current `.rls`.
+    pub current_est_tokens: usize,
+    /// Estimated BPE token count of Compact `.rls`.
+    pub compact_est_tokens: usize,
+    /// Estimated BPE tokens saved by switching to Compact `.rls`.
+    pub token_savings: usize,
+    /// Rounded percentage of BPE tokens saved (`0..=100`).
+    pub token_savings_pct: u32,
+    /// Actionable recommendation.
+    pub recommendation: String,
+}
+
+/// Complete static cost and performance advisor report returned by [`lint_program`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LintReport {
+    /// Total 128-bit `NodeFrame` count in the analyzed program.
+    pub node_count: usize,
+    /// Total `Func` units analyzed (`0` for non-`Func` top-level programs).
+    pub func_count: usize,
+    /// Wall-clock analysis duration in nanoseconds.
+    pub lint_ns: u64,
+    /// Total count of actionable findings across all five advisors.
+    pub total_findings: usize,
+    /// Estimated total SSA nodes removable by [`optimize_program`].
+    pub estimated_node_savings: usize,
+    /// Estimated total BPE tokens saved by combining Compact `.rls` and peephole optimization.
+    pub estimated_token_savings: usize,
+    /// Advisor 1: duplicate constants and dead pure SSA nodes.
+    pub dup_const_pool: DupConstPoolReport,
+    /// Advisor 2: non-adjacent `Cmp*`/`MaskNot(Cmp*)` -> `If`/`BrIf` branch fusion sites.
+    pub broken_branch_fusion: BrokenBranchFusionReport,
+    /// Advisor 3: local slot spill pressure beyond AOT's 6/10 GPR homes.
+    pub register_spill_pressure: RegisterSpillPressureReport,
+    /// Advisor 4: `u8x1` scalar byte-at-a-time loops.
+    pub scalar_byte_loop: ScalarByteLoopReport,
+    /// Advisor 5: current vs Compact `.rls` character and BPE token savings.
+    pub compact_rls_format: CompactRlsFormatReport,
+    /// High-level ordered list of actionable recommendations.
+    pub recommendations: Vec<String>,
+}
+
+/// Estimates BPE token count using a deterministic `chars / 4` + token-delimiter heuristic.
+#[must_use]
+pub fn estimate_bpe_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let char_est = text.chars().count().div_ceil(4);
+    let mut delim_tokens = 0usize;
+    let mut in_word = false;
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            if !in_word {
+                delim_tokens = delim_tokens.saturating_add(1);
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+            if !b.is_ascii_whitespace() {
+                delim_tokens = delim_tokens.saturating_add(1);
+            }
+        }
+    }
+    usize::midpoint(char_est, delim_tokens).max(1)
+}
+
+fn rounded_pct(saved: usize, total: usize) -> u32 {
+    if total == 0 || saved == 0 {
+        return 0;
+    }
+    let num = saved.saturating_mul(100).saturating_add(total / 2);
+    let pct = (num / total).min(100);
+    u32::try_from(pct).unwrap_or(100)
+}
+
+fn collect_func_names(program: &RulProgram) -> HashMap<u16, String> {
+    let mut names = HashMap::new();
+    if !program.link_meta.is_empty() {
+        if let Ok(meta) = LinkMetadata::from_bytes(&program.link_meta) {
+            for entry in meta.entries {
+                if entry.kind == LinkSymbolKind::Func && entry.direction == LinkDirection::Export {
+                    names.insert(entry.local_id, entry.name);
+                }
+            }
+        }
+    }
+    if !program.export_meta.is_empty() {
+        if let Ok(meta) = ExportMetadata::from_bytes(&program.export_meta) {
+            for exp in meta.exports {
+                names.entry(exp.func_id).or_insert(exp.sym);
+            }
+        }
+    }
+    names
+}
+
+fn collect_func_sigs(program: &RulProgram) -> HashMap<u16, FuncSigInfo> {
+    let mut sigs = HashMap::new();
+    for proof in &program.proofs {
+        if let Some(sig) = proof.decode_func_sig() {
+            sigs.insert(sig.func_id, sig);
+        }
+    }
+    sigs
+}
+
+fn collect_region_elems(program: &RulProgram) -> [Option<ElemType>; MAX_REGION_SLOTS] {
+    let mut elems = [None; MAX_REGION_SLOTS];
+    for proof in &program.proofs {
+        if proof.rule_kind == ProofRuleKind::RegionDecl {
+            if let Some((elem, _role)) = ProofEntry::decode_region_decl_witness(proof.witness_node)
+            {
+                if let Some(slot) = elems.get_mut(proof.target_arena as usize) {
+                    *slot = Some(elem);
+                }
+            }
+        }
+    }
+    elems
+}
+
+const fn is_cmp_opcode(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq | Opcode::CmpLtU
+    )
+}
+
+const fn cmp_opcode_name(op: Opcode) -> &'static str {
+    match op {
+        Opcode::CmpGt => "CmpGt",
+        Opcode::CmpLt => "CmpLt",
+        Opcode::CmpEq => "CmpEq",
+        Opcode::CmpLtU => "CmpLtU",
+        _ => "UnknownCmp",
+    }
+}
+
+fn is_pure_sink_intervening_frame(f: NodeFrame) -> bool {
+    f.token_op == TokenOp::PURE
+        && f.proof_idx == 0
+        && matches!(
+            f.opcode,
+            Opcode::ConstI64 | Opcode::ConstF64 | Opcode::LocalGet
+        )
+}
+
+const fn is_call_or_syscall_barrier(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Call
+            | Opcode::CallIndirect
+            | Opcode::FfiCall
+            | Opcode::SysArgc
+            | Opcode::SysArgv
+            | Opcode::SysOpenAt
+            | Opcode::SysRead
+            | Opcode::SysWrite
+            | Opcode::SysClose
+            | Opcode::SysStat
+            | Opcode::SysClockGettime
+            | Opcode::SysExit
+            | Opcode::SysSocket
+            | Opcode::SysSetsockopt
+            | Opcode::SysBind
+            | Opcode::SysListen
+            | Opcode::SysAccept
+            | Opcode::SysConnect
+            | Opcode::SysGetsockname
+            | Opcode::SysSendTo
+            | Opcode::SysRecvFrom
+            | Opcode::SysEpollCreate
+            | Opcode::SysEpollCtl
+            | Opcode::SysEpollWait
+            | Opcode::SysEventfd
+            | Opcode::SysCpuCount
+            | Opcode::TaskSpawn
+            | Opcode::TaskJoin
+            | Opcode::TaskSelf
+    )
+}
+
+#[derive(Default)]
+struct UnitLintScratch {
+    node_elems: Vec<ElemType>,
+    live: Vec<bool>,
+    use_count: Vec<u32>,
+    const_map: FastConstMap,
+    const_entries: Vec<(Opcode, u32, usize)>,
+}
+
+struct LoopByteFrame {
+    loop_idx: usize,
+    u8_region_loads: usize,
+    u8_const_loads: usize,
+    u8_region_stores: usize,
+    u8_compares: usize,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exact structural mirror of AOT detect_bulk_u8_loop for canonical u8x1 copy/eq idioms"
+)]
+fn is_canonical_bulk_u8_loop_shape(
+    unit: &[NodeFrame],
+    node_elems: &[ElemType],
+    region_elems: &[Option<ElemType>; MAX_REGION_SLOTS],
+    loop_idx: usize,
+    end_idx: usize,
+) -> bool {
+    // Strictly O(1) per loop: canonical copy/eq loops are tiny (<= 40 nodes after `Loop`).
+    if end_idx <= loop_idx.saturating_add(5) || end_idx.saturating_sub(loop_idx) > 40 {
+        return false;
+    }
+    let Some(br_frame) = unit.get(end_idx - 1) else {
+        return false;
+    };
+    if br_frame.opcode != Opcode::Br || br_frame.in_a != 0 {
+        return false;
+    }
+    let lset_idx = end_idx - 2;
+    let Some(lset_frame) = unit.get(lset_idx) else {
+        return false;
+    };
+    if lset_frame.opcode != Opcode::LocalSet {
+        return false;
+    }
+    let i_slot = lset_frame.in_a as usize;
+    if i_slot >= RUL_MAX_LOCAL_SLOTS {
+        return false;
+    }
+    let next_idx = lset_frame.in_b as usize;
+    let is_loop_var = |nid: usize| -> bool {
+        nid > loop_idx
+            && nid < lset_idx
+            && unit.get(nid).is_some_and(|f| {
+                f.opcode == Opcode::LocalGet
+                    && (f.in_a as usize) == i_slot
+                    && node_elems.get(nid).copied() == Some(ElemType::I64)
+            })
+    };
+    let is_bulk_val = |nid: usize| -> bool {
+        let Some(f) = unit.get(nid) else {
+            return false;
+        };
+        if node_elems.get(nid).copied() != Some(ElemType::I64) {
+            return false;
+        }
+        if f.opcode == Opcode::ConstI64 {
+            return true;
+        }
+        if nid < loop_idx {
+            return true;
+        }
+        if nid < lset_idx && f.opcode == Opcode::LocalGet {
+            let slot = f.in_a as usize;
+            if slot < RUL_MAX_LOCAL_SLOTS && slot != i_slot {
+                return true;
+            }
+        }
+        false
+    };
+    let is_idx_base = |idx_node: usize| -> bool {
+        if is_loop_var(idx_node) {
+            return true;
+        }
+        if idx_node > loop_idx && idx_node < lset_idx {
+            if let Some(f) = unit.get(idx_node) {
+                if f.opcode == Opcode::Add
+                    && node_elems.get(idx_node).copied() == Some(ElemType::I64)
+                {
+                    let a = f.in_a as usize;
+                    let b = f.in_b as usize;
+                    if is_loop_var(a) {
+                        return is_bulk_val(b);
+                    }
+                    if is_loop_var(b) {
+                        return is_bulk_val(a);
+                    }
+                }
+            }
+        }
+        false
+    };
+    let is_const_one = |nid: usize| -> bool {
+        unit.get(nid)
+            .is_some_and(|f| f.opcode == Opcode::ConstI64 && f.decode_const_i64() == 1)
+    };
+
+    // Header: `CmpLt(i, limit) -> MaskNot -> BrIf(not, 1)` (allowing pure `LocalGet`/`ConstI64` before each).
+    let mut p = loop_idx + 1;
+    while p < lset_idx
+        && unit
+            .get(p)
+            .is_some_and(|f| matches!(f.opcode, Opcode::LocalGet | Opcode::ConstI64))
+    {
+        p += 1;
+    }
+    let cmp_idx = p;
+    let Some(cmp_f) = unit.get(cmp_idx) else {
+        return false;
+    };
+    if cmp_f.opcode != Opcode::CmpLt
+        || !is_loop_var(cmp_f.in_a as usize)
+        || !is_bulk_val(cmp_f.in_b as usize)
+    {
+        return false;
+    }
+    p = cmp_idx + 1;
+    while p < lset_idx
+        && unit
+            .get(p)
+            .is_some_and(|f| matches!(f.opcode, Opcode::LocalGet | Opcode::ConstI64))
+    {
+        p += 1;
+    }
+    let not_idx = p;
+    let Some(not_f) = unit.get(not_idx) else {
+        return false;
+    };
+    if not_f.opcode != Opcode::MaskNot || (not_f.in_a as usize) != cmp_idx {
+        return false;
+    }
+    p = not_idx + 1;
+    while p < lset_idx
+        && unit
+            .get(p)
+            .is_some_and(|f| matches!(f.opcode, Opcode::LocalGet | Opcode::ConstI64))
+    {
+        p += 1;
+    }
+    let brif_idx = p;
+    let Some(brif_f) = unit.get(brif_idx) else {
+        return false;
+    };
+    if brif_f.opcode != Opcode::BrIf || (brif_f.in_a as usize) != not_idx || brif_f.in_b != 1 {
+        return false;
+    }
+    if next_idx <= brif_idx || next_idx >= lset_idx {
+        return false;
+    }
+    let Some(next_f) = unit.get(next_idx) else {
+        return false;
+    };
+    if next_f.opcode != Opcode::Add || node_elems.get(next_idx).copied() != Some(ElemType::I64) {
+        return false;
+    }
+    let inc_ok = (is_loop_var(next_f.in_a as usize) && is_const_one(next_f.in_b as usize))
+        || (is_loop_var(next_f.in_b as usize) && is_const_one(next_f.in_a as usize));
+    if !inc_ok {
+        return false;
+    }
+
+    // Body `(brif_idx + 1)..lset_idx`: enforce the same whitelist and idiom structure as
+    // `crate::aot::detect_bulk_u8_loop`.
+    let mut load1: Option<usize> = None;
+    let mut load2: Option<usize> = None;
+    let mut store_val: Option<usize> = None;
+    let mut cmp_eq_node: Option<(usize, usize, usize)> = None;
+    let mut mask_not_eq: Option<(usize, usize)> = None;
+    let mut if_span: Option<(usize, usize, usize)> = None;
+
+    let mut cur = brif_idx + 1;
+    while cur < lset_idx {
+        let Some(f) = unit.get(cur) else {
+            return false;
+        };
+        match f.opcode {
+            Opcode::LocalGet | Opcode::ConstI64 | Opcode::Add => {
+                cur += 1;
+            }
+            Opcode::ConstDataLoad => {
+                if f.type_lane.elem != ElemType::U8 || !is_idx_base(f.in_b as usize) {
+                    return false;
+                }
+                if load1.is_none() {
+                    load1 = Some(cur);
+                } else if load2.is_none() {
+                    load2 = Some(cur);
+                } else {
+                    return false;
+                }
+                cur += 1;
+            }
+            Opcode::RegionLoad => {
+                let slot = f.in_a as usize;
+                if region_elems.get(slot).copied().flatten() != Some(ElemType::U8)
+                    || !is_idx_base(f.in_b as usize)
+                {
+                    return false;
+                }
+                if load1.is_none() {
+                    load1 = Some(cur);
+                } else if load2.is_none() {
+                    load2 = Some(cur);
+                } else {
+                    return false;
+                }
+                cur += 1;
+            }
+            Opcode::RegionStore => {
+                if store_val.is_some() {
+                    return false;
+                }
+                let slot = f.in_a as usize;
+                if region_elems.get(slot).copied().flatten() != Some(ElemType::U8) {
+                    return false;
+                }
+                let (idx_node, val_node) = f.decode_u16_pair();
+                if !is_idx_base(idx_node as usize) {
+                    return false;
+                }
+                store_val = Some(val_node as usize);
+                cur += 1;
+            }
+            Opcode::CmpEq => {
+                if cmp_eq_node.is_some() {
+                    return false;
+                }
+                cmp_eq_node = Some((cur, f.in_a as usize, f.in_b as usize));
+                cur += 1;
+            }
+            Opcode::MaskNot => {
+                if mask_not_eq.is_some() {
+                    return false;
+                }
+                mask_not_eq = Some((cur, f.in_a as usize));
+                cur += 1;
+            }
+            Opcode::If => {
+                if if_span.is_some() {
+                    return false;
+                }
+                let mut inner_depth = 1usize;
+                let mut k = cur + 1;
+                let mut found_end: Option<usize> = None;
+                while k < lset_idx {
+                    let Some(kf) = unit.get(k) else {
+                        return false;
+                    };
+                    match kf.opcode {
+                        Opcode::Block | Opcode::Loop | Opcode::If => {
+                            inner_depth = inner_depth.saturating_add(1);
+                        }
+                        Opcode::End => {
+                            inner_depth = inner_depth.saturating_sub(1);
+                            if inner_depth == 0 {
+                                found_end = Some(k);
+                                break;
+                            }
+                        }
+                        Opcode::Else if inner_depth == 1 => return false,
+                        Opcode::Br => {
+                            let d = kf.in_a as usize;
+                            if d == inner_depth.saturating_sub(1) || d == inner_depth {
+                                return false;
+                            }
+                        }
+                        Opcode::BrIf => {
+                            let d = kf.in_b as usize;
+                            if d == inner_depth.saturating_sub(1) || d == inner_depth {
+                                return false;
+                            }
+                        }
+                        Opcode::BrTable => return false,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                let Some(if_end) = found_end else {
+                    return false;
+                };
+                let Some(if_end_frame) = unit.get(if_end) else {
+                    return false;
+                };
+                if if_end_frame.in_b != 0 || if_end <= cur + 1 {
+                    return false;
+                }
+                let Some(last_if_body) = unit.get(if_end - 1) else {
+                    return false;
+                };
+                let unconditionally_exits_loop = match last_if_body.opcode {
+                    Opcode::Return | Opcode::SysExit => true,
+                    Opcode::Br => last_if_body.in_a >= 2,
+                    _ => false,
+                };
+                if !unconditionally_exits_loop {
+                    return false;
+                }
+                if_span = Some((cur, f.in_a as usize, if_end));
+                cur = if_end + 1;
+            }
+            _ => return false,
+        }
+    }
+
+    // Pattern A: Canonical bulk byte copy (`load1 -> RegionStore`).
+    if let (Some(ld_idx), None, Some(val_node)) = (load1, load2, store_val) {
+        if cmp_eq_node.is_none() && mask_not_eq.is_none() && if_span.is_none() && val_node == ld_idx
+        {
+            return true;
+        }
+    }
+
+    // Pattern B: Canonical bulk byte equality (`load1`, `load2`, `CmpEq`, `MaskNot`, `If(!eq) { exit }`).
+    if let (
+        Some(ld_a),
+        Some(ld_b),
+        None,
+        Some((eq_idx, eq_a, eq_b)),
+        Some((neq_idx, neq_in)),
+        Some((_if_idx, if_cond, _if_end)),
+    ) = (load1, load2, store_val, cmp_eq_node, mask_not_eq, if_span)
+    {
+        let operands_match = (eq_a == ld_a && eq_b == ld_b) || (eq_a == ld_b && eq_b == ld_a);
+        if operands_match && neq_in == eq_idx && if_cond == neq_idx {
+            return true;
+        }
+    }
+
+    false
+}
+
+struct LintUnitCtx<'a> {
+    arenas: &'a [ArenaDescriptor],
+    chan_is_scalar: &'a [bool; MAX_CHAN_SLOTS],
+    region_elems: &'a [Option<ElemType>; MAX_REGION_SLOTS],
+}
+
+struct LintUnitResult {
+    dup_const_finding: Option<DupConstPoolFuncFinding>,
+    branch_sites: Vec<BrokenBranchFusionSite>,
+    spill_finding: Option<RegisterSpillFuncFinding>,
+    byte_loops: Vec<ScalarByteLoopFinding>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass O(N) static lint analysis across 4 IR advisors for one SSA unit"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading shared program context and reusable scratch buffers"
+)]
+fn lint_ssa_unit(
+    unit: &[NodeFrame],
+    unit_base_idx: usize,
+    ctx: &LintUnitCtx<'_>,
+    func_id: Option<u16>,
+    func_name: Option<&str>,
+    func_sig: Option<FuncSigInfo>,
+    root_output_node: Option<usize>,
+    scratch: &mut UnitLintScratch,
+) -> LintUnitResult {
+    let n = unit.len();
+    let is_func_unit = func_id.is_some();
+    if n == 0 {
+        return LintUnitResult {
+            dup_const_finding: None,
+            branch_sites: Vec::new(),
+            spill_finding: None,
+            byte_loops: Vec::new(),
+        };
+    }
+
+    // Pass 0: Semantic element-type inference.
+    infer_unit_elems(unit, ctx.arenas, &mut scratch.node_elems);
+
+    // Pass 1: Backward bitset liveness (matching `optimize_ssa_unit`) + SSA use counts.
+    scratch.live.clear();
+    scratch.live.resize(n, false);
+    scratch.use_count.clear();
+    scratch.use_count.resize(n, 0);
+
+    if let Some(root) = root_output_node {
+        if let Some(slot) = scratch.live.get_mut(root) {
+            *slot = true;
+        }
+        if let Some(cnt) = scratch.use_count.get_mut(root) {
+            *cnt = cnt.saturating_add(1);
+        }
+    }
+    for (idx, &frame) in unit.iter().enumerate() {
+        if !is_dce_eligible(frame, idx, &scratch.node_elems) {
+            if let Some(slot) = scratch.live.get_mut(idx) {
+                *slot = true;
+            }
+        }
+        for_each_ssa_operand(unit, idx, ctx.chan_is_scalar, |op| {
+            if let Some(cnt) = scratch.use_count.get_mut(op as usize) {
+                *cnt = cnt.saturating_add(1);
+            }
+        });
+    }
+    for idx in (0..n).rev() {
+        if !scratch.live.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        for_each_ssa_operand(unit, idx, ctx.chan_is_scalar, |op| {
+            if let Some(slot) = scratch.live.get_mut(op as usize) {
+                *slot = true;
+            }
+        });
+    }
+
+    let mut dead_pure_nodes = 0usize;
+    for &is_live in &scratch.live {
+        if !is_live {
+            dead_pure_nodes = dead_pure_nodes.saturating_add(1);
+        }
+    }
+
+    // Pass 2: Single forward O(N) scan collecting Advisors 1..=4 simultaneously.
+    scratch.const_map.clear();
+    scratch.const_entries.clear();
+    let mut ctrl_depth: usize = 0;
+
+    let mut local_used = [false; RUL_MAX_LOCAL_SLOTS];
+    let mut local_elem = [ElemType::I64; RUL_MAX_LOCAL_SLOTS];
+    let mut local_score = [0u64; RUL_MAX_LOCAL_SLOTS];
+    let mut local_loop_refs = [0u32; RUL_MAX_LOCAL_SLOTS];
+    let mut local_total_refs = [0u32; RUL_MAX_LOCAL_SLOTS];
+    let mut has_call_or_syscall = false;
+
+    if let Some(sig) = func_sig {
+        for i in 0..usize::from(sig.arity) {
+            if let (Some(&pe), Some(lu), Some(le), Some(ls)) = (
+                sig.params.get(i),
+                local_used.get_mut(i),
+                local_elem.get_mut(i),
+                local_score.get_mut(i),
+            ) {
+                *lu = true;
+                *le = pe;
+                *ls = 1;
+            }
+        }
+    }
+
+    let mut ctrl_stack: Vec<Opcode> = Vec::new();
+    let mut loop_stack: Vec<LoopByteFrame> = Vec::new();
+    let mut branch_sites: Vec<BrokenBranchFusionSite> = Vec::new();
+    let mut byte_loops: Vec<ScalarByteLoopFinding> = Vec::new();
+    let mut prev2_non_pure: Option<usize> = None;
+    let mut prev1_non_pure: Option<usize> = None;
+
+    for (idx, &frame) in unit.iter().enumerate() {
+        let is_live = scratch.live.get(idx).copied().unwrap_or(false);
+        if is_live {
+            if let Some(key) = ConstPoolKey::from_frame(frame) {
+                if let Some(&entry_idx) = scratch.const_map.get(&key) {
+                    if let Some(entry) = scratch.const_entries.get_mut(entry_idx) {
+                        entry.1 = entry.1.saturating_add(1);
+                    }
+                } else {
+                    let entry_idx = scratch.const_entries.len();
+                    scratch.const_entries.push((frame.opcode, 1, ctrl_depth));
+                    scratch.const_map.insert(key, entry_idx);
+                }
+            }
+        }
+
+        // Advisor 3: Local slot traffic + call/syscall barrier detection.
+        let loop_depth = loop_stack.len();
+        if is_call_or_syscall_barrier(frame.opcode) {
+            has_call_or_syscall = true;
+        }
+        match frame.opcode {
+            Opcode::LocalGet | Opcode::LocalSet => {
+                let slot = frame.in_a as usize;
+                let weight = 1u64 << u32::try_from(loop_depth.min(20)).unwrap_or(20);
+                let el = scratch
+                    .node_elems
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(frame.type_lane.elem);
+                if let (Some(lu), Some(le), Some(ls), Some(tr), Some(lr)) = (
+                    local_used.get_mut(slot),
+                    local_elem.get_mut(slot),
+                    local_score.get_mut(slot),
+                    local_total_refs.get_mut(slot),
+                    local_loop_refs.get_mut(slot),
+                ) {
+                    *lu = true;
+                    *le = el;
+                    *ls = ls.saturating_add(weight);
+                    *tr = tr.saturating_add(1);
+                    if loop_depth > 0 {
+                        *lr = lr.saturating_add(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Advisor 2: Broken branch fusion (`If` / `BrIf`) in O(1) via tracked non-pure barriers.
+        if matches!(frame.opcode, Opcode::If | Opcode::BrIf) {
+            let branch_opcode = if frame.opcode == Opcode::If {
+                "If"
+            } else {
+                "BrIf"
+            };
+            let cond_idx = frame.in_a as usize;
+            if cond_idx < idx {
+                if let Some(&cf) = unit.get(cond_idx) {
+                    if is_cmp_opcode(cf.opcode) {
+                        if cond_idx + 1 != idx {
+                            let cond_uc = scratch.use_count.get(cond_idx).copied().unwrap_or(0);
+                            let all_pure = prev1_non_pure.is_none_or(|b| b <= cond_idx);
+                            let auto_fixable = cond_uc == 1
+                                && cf.token_op == TokenOp::PURE
+                                && cf.proof_idx == 0
+                                && all_pure;
+                            let reason = if auto_fixable {
+                                "sinkable_by_optimizer"
+                            } else if cond_uc != 1 {
+                                "multi_use_condition"
+                            } else {
+                                "intervening_effect_or_compute_ops"
+                            };
+                            branch_sites.push(BrokenBranchFusionSite {
+                                func_id,
+                                func_name: func_name.map(str::to_owned),
+                                branch_node_idx: unit_base_idx + idx,
+                                branch_opcode,
+                                cond_node_idx: unit_base_idx + cond_idx,
+                                cmp_node_idx: unit_base_idx + cond_idx,
+                                cmp_opcode: cmp_opcode_name(cf.opcode),
+                                via_mask_not: false,
+                                distance: idx.saturating_sub(cond_idx + 1),
+                                auto_fixable,
+                                reason,
+                            });
+                        }
+                    } else if cf.opcode == Opcode::MaskNot {
+                        let cmp_idx = cf.in_a as usize;
+                        if cmp_idx < cond_idx {
+                            if let Some(&cmp_f) = unit.get(cmp_idx) {
+                                if is_cmp_opcode(cmp_f.opcode)
+                                    && (cmp_idx + 1 != cond_idx || cond_idx + 1 != idx)
+                                {
+                                    let cond_uc =
+                                        scratch.use_count.get(cond_idx).copied().unwrap_or(0);
+                                    let cmp_uc =
+                                        scratch.use_count.get(cmp_idx).copied().unwrap_or(0);
+                                    let all_pure = prev1_non_pure == Some(cond_idx)
+                                        && prev2_non_pure.is_none_or(|b| b <= cmp_idx);
+                                    let auto_fixable = cond_uc == 1
+                                        && cmp_uc == 1
+                                        && cf.token_op == TokenOp::PURE
+                                        && cf.proof_idx == 0
+                                        && cmp_f.token_op == TokenOp::PURE
+                                        && cmp_f.proof_idx == 0
+                                        && all_pure;
+                                    let reason = if auto_fixable {
+                                        "sinkable_by_optimizer"
+                                    } else if cond_uc != 1 || cmp_uc != 1 {
+                                        "multi_use_condition"
+                                    } else {
+                                        "intervening_effect_or_compute_ops"
+                                    };
+                                    let gap_a = cond_idx.saturating_sub(cmp_idx + 1);
+                                    let gap_b = idx.saturating_sub(cond_idx + 1);
+                                    branch_sites.push(BrokenBranchFusionSite {
+                                        func_id,
+                                        func_name: func_name.map(str::to_owned),
+                                        branch_node_idx: unit_base_idx + idx,
+                                        branch_opcode,
+                                        cond_node_idx: unit_base_idx + cond_idx,
+                                        cmp_node_idx: unit_base_idx + cmp_idx,
+                                        cmp_opcode: cmp_opcode_name(cmp_f.opcode),
+                                        via_mask_not: true,
+                                        distance: gap_a.saturating_add(gap_b),
+                                        auto_fixable,
+                                        reason,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Advisor 4: Track u8x1 byte operations inside the innermost active `Loop`.
+        if let Some(top_loop) = loop_stack.last_mut() {
+            match frame.opcode {
+                Opcode::RegionLoad => {
+                    let is_u8 = frame.type_lane.elem == ElemType::U8
+                        || ctx.region_elems.get(frame.in_a as usize).copied().flatten()
+                            == Some(ElemType::U8);
+                    if is_u8 {
+                        top_loop.u8_region_loads = top_loop.u8_region_loads.saturating_add(1);
+                    }
+                }
+                Opcode::ConstDataLoad => {
+                    if frame.type_lane.elem == ElemType::U8 {
+                        top_loop.u8_const_loads = top_loop.u8_const_loads.saturating_add(1);
+                    }
+                }
+                Opcode::RegionStore => {
+                    let is_u8 = frame.type_lane.elem == ElemType::U8
+                        || ctx.region_elems.get(frame.in_a as usize).copied().flatten()
+                            == Some(ElemType::U8);
+                    if is_u8 {
+                        top_loop.u8_region_stores = top_loop.u8_region_stores.saturating_add(1);
+                    }
+                }
+                Opcode::CmpEq | Opcode::CmpLt | Opcode::CmpGt | Opcode::CmpLtU => {
+                    let is_u8_val = |nid: usize| -> bool {
+                        if scratch.node_elems.get(nid).copied() == Some(ElemType::U8) {
+                            return true;
+                        }
+                        unit.get(nid).is_some_and(|f| {
+                            f.opcode == Opcode::Cast
+                                && scratch.node_elems.get(f.in_a as usize).copied()
+                                    == Some(ElemType::U8)
+                        })
+                    };
+                    if is_u8_val(frame.in_a as usize) || is_u8_val(frame.in_b as usize) {
+                        top_loop.u8_compares = top_loop.u8_compares.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Maintain control stack & loop stack.
+        match frame.opcode {
+            Opcode::Func => {
+                ctrl_stack.push(Opcode::Func);
+            }
+            Opcode::Block | Opcode::If => {
+                ctrl_depth = ctrl_depth.saturating_add(1);
+                ctrl_stack.push(frame.opcode);
+            }
+            Opcode::Loop => {
+                ctrl_depth = ctrl_depth.saturating_add(1);
+                ctrl_stack.push(Opcode::Loop);
+                loop_stack.push(LoopByteFrame {
+                    loop_idx: idx,
+                    u8_region_loads: 0,
+                    u8_const_loads: 0,
+                    u8_region_stores: 0,
+                    u8_compares: 0,
+                });
+            }
+            Opcode::End => {
+                if let Some(opened) = ctrl_stack.pop() {
+                    if opened != Opcode::Func {
+                        ctrl_depth = ctrl_depth.saturating_sub(1);
+                    }
+                    if opened == Opcode::Loop {
+                        if let Some(stats) = loop_stack.pop() {
+                            let total_byte_mem = stats.u8_region_loads
+                                + stats.u8_const_loads
+                                + stats.u8_region_stores;
+                            if total_byte_mem > 0 {
+                                let pattern = if (stats.u8_region_loads + stats.u8_const_loads) >= 1
+                                    && stats.u8_region_stores >= 1
+                                {
+                                    "byte_copy"
+                                } else if (stats.u8_region_loads + stats.u8_const_loads) >= 1
+                                    && stats.u8_compares >= 1
+                                    && stats.u8_region_stores == 0
+                                {
+                                    "byte_compare"
+                                } else {
+                                    "byte_scan_or_transform"
+                                };
+                                let eligible = is_canonical_bulk_u8_loop_shape(
+                                    unit,
+                                    &scratch.node_elems,
+                                    ctx.region_elems,
+                                    stats.loop_idx,
+                                    idx,
+                                );
+                                let recommendation = if eligible {
+                                    "Loop matches AOT's canonical bulk-u8 fast path (8-byte/SIMD lowering); for higher-level string/span operations consider reusing `stdlib/str_buf` helpers (`str::eq_span`, `str::find_substr`, `str::append_input_span`).".to_owned()
+                                } else if pattern == "byte_copy" {
+                                    "Restructure byte copy into canonical bulk-copy shape (<= 40 nodes: `CmpLt(i, limit) -> MaskNot -> BrIf 1 -> RegionLoad/ConstDataLoad u8x1 -> RegionStore u8x1 -> Add(i, 1) -> LocalSet(i) -> Br 0`) so AOT lowers to the 8-byte/SIMD bulk-copy fast path, or delegate to `stdlib/str_buf` (`str::append_input_span`).".to_owned()
+                                } else if pattern == "byte_compare" {
+                                    "Restructure byte compare into canonical bulk-eq shape or call `stdlib/str_buf` (`str::eq_span`, `str::find_substr`) to leverage AOT bulk-compare lowering.".to_owned()
+                                } else {
+                                    "1-byte-per-iteration `u8x1` loop detected; consider widening to canonical bulk-copy/bulk-eq loop structure, 8-byte `i64x1` chunk loads where alignment/bounds allow, or `stdlib/str_buf` span helpers.".to_owned()
+                                };
+                                byte_loops.push(ScalarByteLoopFinding {
+                                    func_id,
+                                    func_name: func_name.map(str::to_owned),
+                                    loop_node_idx: unit_base_idx + stats.loop_idx,
+                                    end_node_idx: unit_base_idx + idx,
+                                    body_nodes: idx
+                                        .saturating_sub(stats.loop_idx)
+                                        .saturating_add(1),
+                                    pattern,
+                                    u8_region_loads: stats.u8_region_loads,
+                                    u8_const_loads: stats.u8_const_loads,
+                                    u8_region_stores: stats.u8_region_stores,
+                                    u8_compares: stats.u8_compares,
+                                    aot_bulk_fast_path_eligible: eligible,
+                                    recommendation,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if !is_pure_sink_intervening_frame(frame) {
+            prev2_non_pure = prev1_non_pure;
+            prev1_non_pure = Some(idx);
+        }
+    }
+
+    // Finalize Advisor 1 (`dup_const_pool`) for this unit.
+    let hoist_count = scratch
+        .const_entries
+        .iter()
+        .filter(|&&(_, count, first_depth)| count >= 2 && (is_func_unit || first_depth > 0))
+        .count();
+    let allow_hoist = n.saturating_add(hoist_count) <= 65_000;
+    let mut dup_const_i64 = 0usize;
+    let mut dup_const_f64 = 0usize;
+    for &(op, count, first_depth) in &scratch.const_entries {
+        if count >= 2 && (allow_hoist && (is_func_unit || first_depth > 0) || first_depth == 0) {
+            let extra = usize::try_from(count - 1).unwrap_or(0);
+            match op {
+                Opcode::ConstI64 => dup_const_i64 = dup_const_i64.saturating_add(extra),
+                Opcode::ConstF64 => dup_const_f64 = dup_const_f64.saturating_add(extra),
+                _ => {}
+            }
+        }
+    }
+    let duplicate_constants = dup_const_i64.saturating_add(dup_const_f64);
+    let removable_nodes = duplicate_constants.saturating_add(dead_pure_nodes);
+    let dup_const_finding = if removable_nodes > 0 {
+        Some(DupConstPoolFuncFinding {
+            func_id,
+            func_name: func_name.map(str::to_owned),
+            dup_const_i64,
+            dup_const_f64,
+            duplicate_constants,
+            dead_pure_nodes,
+            removable_nodes,
+        })
+    } else {
+        None
+    };
+
+    // Finalize Advisor 3 (`register_spill_pressure`) for this unit.
+    let mut gpr_slots: Vec<(usize, u64, u32, u32)> = Vec::new();
+    for slot in 0..RUL_MAX_LOCAL_SLOTS {
+        if local_used.get(slot).copied().unwrap_or(false)
+            && local_elem.get(slot).copied() != Some(ElemType::F64)
+        {
+            gpr_slots.push((
+                slot,
+                local_score.get(slot).copied().unwrap_or(0),
+                local_loop_refs.get(slot).copied().unwrap_or(0),
+                local_total_refs.get(slot).copied().unwrap_or(0),
+            ));
+        }
+    }
+    let live_local_slots = gpr_slots.len();
+    let gpr_home_budget = if has_call_or_syscall {
+        AOT_CALLEE_SAVED_GPR_HOMES
+    } else {
+        AOT_TOTAL_GPR_HOMES
+    };
+    let spill_finding = if live_local_slots > gpr_home_budget {
+        // Rank matching AOT priority: highest loop-weighted score gets GPR homes first;
+        // remaining slots spill to `[rbp - disp]`.
+        gpr_slots.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let estimated_spilled_slots = live_local_slots.saturating_sub(gpr_home_budget);
+        let mut hot_loop_slots: Vec<LocalSlotPressure> = Vec::new();
+        for (rank, &(slot, score, loop_refs, total_refs)) in gpr_slots.iter().enumerate() {
+            let likely_spilled = rank >= gpr_home_budget;
+            if likely_spilled || loop_refs > 0 || rank < 4 {
+                hot_loop_slots.push(LocalSlotPressure {
+                    slot,
+                    score,
+                    loop_refs,
+                    total_refs,
+                    likely_spilled,
+                });
+            }
+            if hot_loop_slots.len() >= 16 {
+                break;
+            }
+        }
+        let spilled_names: Vec<String> = gpr_slots
+            .iter()
+            .skip(gpr_home_budget)
+            .take(6)
+            .map(|(s, _, _, _)| format!("local {s}"))
+            .collect();
+        let recommendation = if has_call_or_syscall {
+            format!(
+                "Function uses {live_local_slots} live GPR locals across Call/FfiCall/Sys* barriers (AOT preserves {AOT_CALLEE_SAVED_GPR_HOMES} callee-saved GPR homes); ~{estimated_spilled_slots} slot(s) ({}) risk spilling to [rbp - disp]. Factor cold/setup code into helper functions or reuse dead local slots.",
+                spilled_names.join(", ")
+            )
+        } else {
+            format!(
+                "Leaf function uses {live_local_slots} live GPR locals (AOT provides {AOT_TOTAL_GPR_HOMES} total GPR homes); ~{estimated_spilled_slots} slot(s) ({}) risk spilling to [rbp - disp]. Reuse dead local slots or split cold branches into helpers.",
+                spilled_names.join(", ")
+            )
+        };
+        Some(RegisterSpillFuncFinding {
+            func_id,
+            func_name: func_name.map(str::to_owned),
+            live_local_slots,
+            gpr_home_budget,
+            has_call_or_syscall,
+            estimated_spilled_slots,
+            hot_loop_slots,
+            recommendation,
+        })
+    } else {
+        None
+    };
+
+    LintUnitResult {
+        dup_const_finding,
+        branch_sites,
+        spill_finding,
+        byte_loops,
+    }
+}
+
+/// Runs all 5 static cost & performance advisors over a verified [`RulProgram`] in $O(N)$ time
+/// (`< 2 ms` on single modules).
+///
+/// When `original_rls` is provided (loaded from `rls_source` or `rls_path`), the
+/// `compact_rls_format` advisor compares `original_rls` directly against
+/// [`program_to_compact_rls`]; otherwise it compares canonical [`program_to_rls`] against
+/// [`program_to_compact_rls`].
+#[must_use]
+pub fn lint_program(program: &RulProgram, original_rls: Option<&str>) -> LintReport {
+    let t0 = Instant::now();
+    let chan_is_scalar = scan_chan_is_scalar(program);
+    let region_elems = collect_region_elems(program);
+    let func_names = collect_func_names(program);
+    let func_sigs = collect_func_sigs(program);
+    let unit_ctx = LintUnitCtx {
+        arenas: &program.arenas,
+        chan_is_scalar: &chan_is_scalar,
+        region_elems: &region_elems,
+    };
+
+    let has_func_nodes = program.nodes.iter().any(|f| f.opcode == Opcode::Func);
+    let mut scratch = UnitLintScratch::default();
+
+    let mut dup_funcs: Vec<DupConstPoolFuncFinding> = Vec::new();
+    let mut branch_sites: Vec<BrokenBranchFusionSite> = Vec::new();
+    let mut spill_funcs: Vec<RegisterSpillFuncFinding> = Vec::new();
+    let mut byte_loops: Vec<ScalarByteLoopFinding> = Vec::new();
+    let mut func_count = 0usize;
+
+    if has_func_nodes {
+        let mut i = 0usize;
+        let total = program.nodes.len();
+        while i < total {
+            let Some(&hdr) = program.nodes.get(i) else {
+                break;
+            };
+            if hdr.opcode == Opcode::Func {
+                let start = i;
+                let fid = u16::try_from(hdr.in_a).unwrap_or(u16::MAX);
+                func_count = func_count.saturating_add(1);
+                let mut depth = 1usize;
+                i += 1;
+                while i < total && depth > 0 {
+                    if let Some(&f) = program.nodes.get(i) {
+                        match f.opcode {
+                            Opcode::Block | Opcode::Loop | Opcode::If | Opcode::Func => {
+                                depth = depth.saturating_add(1);
+                            }
+                            Opcode::End => {
+                                depth = depth.saturating_sub(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                let unit_slice = program.nodes.get(start..i).unwrap_or(&[]);
+                let res = lint_ssa_unit(
+                    unit_slice,
+                    start,
+                    &unit_ctx,
+                    Some(fid),
+                    func_names.get(&fid).map(String::as_str),
+                    func_sigs.get(&fid).copied(),
+                    None,
+                    &mut scratch,
+                );
+                if let Some(df) = res.dup_const_finding {
+                    dup_funcs.push(df);
+                }
+                branch_sites.extend(res.branch_sites);
+                if let Some(sf) = res.spill_finding {
+                    spill_funcs.push(sf);
+                }
+                byte_loops.extend(res.byte_loops);
+            } else {
+                i += 1;
+            }
+        }
+    } else {
+        let root_opt = if program.nodes.is_empty() {
+            None
+        } else {
+            Some(program.output_node as usize)
+        };
+        let res = lint_ssa_unit(
+            &program.nodes,
+            0,
+            &unit_ctx,
+            None,
+            None,
+            None,
+            root_opt,
+            &mut scratch,
+        );
+        if let Some(df) = res.dup_const_finding {
+            dup_funcs.push(df);
+        }
+        branch_sites.extend(res.branch_sites);
+        if let Some(sf) = res.spill_finding {
+            spill_funcs.push(sf);
+        }
+        byte_loops.extend(res.byte_loops);
+    }
+
+    // Aggregate Advisor 1 (`dup_const_pool`).
+    let mut total_dup_const_i64 = 0usize;
+    let mut total_dup_const_f64 = 0usize;
+    let mut total_dead_pure_nodes = 0usize;
+    for df in &dup_funcs {
+        total_dup_const_i64 = total_dup_const_i64.saturating_add(df.dup_const_i64);
+        total_dup_const_f64 = total_dup_const_f64.saturating_add(df.dup_const_f64);
+        total_dead_pure_nodes = total_dead_pure_nodes.saturating_add(df.dead_pure_nodes);
+    }
+    let total_duplicate_constants = total_dup_const_i64.saturating_add(total_dup_const_f64);
+    let total_removable_nodes = total_duplicate_constants.saturating_add(total_dead_pure_nodes);
+    let dup_est_token_savings = total_removable_nodes.saturating_mul(10);
+    let dup_rec = if total_removable_nodes > 0 {
+        format!(
+            "Run `rul_lint_and_optimize` with `output_rl_path`/`output_rls_path` (or `rul opt`) to eliminate {total_duplicate_constants} duplicate constant(s) and {total_dead_pure_nodes} dead pure SSA node(s) ({total_removable_nodes} nodes total)."
+        )
+    } else {
+        "No duplicate constants or dead pure SSA nodes detected.".to_owned()
+    };
+    let dup_const_pool = DupConstPoolReport {
+        total_dup_const_i64,
+        total_dup_const_f64,
+        total_duplicate_constants,
+        total_dead_pure_nodes,
+        total_removable_nodes,
+        estimated_token_savings: dup_est_token_savings,
+        functions: dup_funcs,
+        recommendation: dup_rec,
+    };
+
+    // Aggregate Advisor 2 (`broken_branch_fusion`).
+    let auto_fixable_count = branch_sites.iter().filter(|s| s.auto_fixable).count();
+    let branch_rec = if branch_sites.is_empty() {
+        "All Cmp*/MaskNot(Cmp*) branch conditions are immediately adjacent to their If/BrIf consumers.".to_owned()
+    } else if auto_fixable_count == branch_sites.len() {
+        format!(
+            "Found {} separated Cmp*/MaskNot(Cmp*) branch site(s); all {} are auto-fixable by `rul_lint_and_optimize` (Pass 3 sinking) to restore AOT cmp+jcc fusion.",
+            branch_sites.len(),
+            auto_fixable_count
+        )
+    } else {
+        format!(
+            "Found {} separated Cmp*/MaskNot(Cmp*) branch site(s) ({auto_fixable_count} auto-fixable by optimizer); move Cmp* immediately before its consuming If/BrIf (avoiding intervening LocalSet/Call/side effects) for zero-materialization AOT branch fusion.",
+            branch_sites.len()
+        )
+    };
+    let broken_branch_fusion = BrokenBranchFusionReport {
+        auto_fixable_count,
+        sites: branch_sites,
+        recommendation: branch_rec,
+    };
+
+    // Aggregate Advisor 3 (`register_spill_pressure`).
+    let spill_rec = if spill_funcs.is_empty() {
+        "All functions fit within AOT's GPR home budget (6 callee-saved across calls/syscalls, 10 in leaf functions).".to_owned()
+    } else {
+        format!(
+            "{} function(s) exceed AOT's GPR home budget (6 with Call/FfiCall/Sys*, 10 leaf) and risk spilling loop-carried locals to [rbp - disp]; reuse dead local slots or split cold paths into helper functions.",
+            spill_funcs.len()
+        )
+    };
+    let register_spill_pressure = RegisterSpillPressureReport {
+        functions: spill_funcs,
+        recommendation: spill_rec,
+    };
+
+    // Aggregate Advisor 4 (`scalar_byte_loop`).
+    let non_bulk_loops = byte_loops
+        .iter()
+        .filter(|l| !l.aot_bulk_fast_path_eligible)
+        .count();
+    let byte_loop_rec = if byte_loops.is_empty() {
+        "No 1-byte-per-iteration u8x1 scalar loops detected.".to_owned()
+    } else if non_bulk_loops > 0 {
+        format!(
+            "Detected {} u8x1 scalar byte loop(s) ({non_bulk_loops} outside AOT's canonical bulk-u8 fast path); restructure hot byte copy/compare loops into canonical bulk shape or use `stdlib/str_buf` span helpers (`str::eq_span`, `str::find_substr`, `str::append_input_span`).",
+            byte_loops.len()
+        )
+    } else {
+        format!(
+            "Detected {} u8x1 byte loop(s) matching AOT's canonical bulk-u8 fast path; consider `stdlib/str_buf` span helpers for higher-level string ops.",
+            byte_loops.len()
+        )
+    };
+    let scalar_byte_loop = ScalarByteLoopReport {
+        loops: byte_loops,
+        recommendation: byte_loop_rec,
+    };
+
+    // Advisor 5 (`compact_rls_format`).
+    let owned_canonical;
+    let current_rls = match original_rls {
+        Some(src) => src,
+        None => {
+            owned_canonical = program_to_rls(program);
+            &owned_canonical
+        }
+    };
+    let compact_rls = program_to_compact_rls(program);
+    let current_chars = current_rls.chars().count();
+    let compact_chars = compact_rls.chars().count();
+    let char_savings = current_chars.saturating_sub(compact_chars);
+    let char_savings_pct = rounded_pct(char_savings, current_chars);
+    let current_est_tokens = estimate_bpe_tokens(current_rls);
+    let compact_est_tokens = estimate_bpe_tokens(&compact_rls);
+    let token_savings = current_est_tokens.saturating_sub(compact_est_tokens);
+    let token_savings_pct = rounded_pct(token_savings, current_est_tokens);
+    let compact_rec = if token_savings > 0 || char_savings > 0 {
+        format!(
+            "Emit lossless Compact .rls (`output_rls_path` with `emit_compact_rls: true` or `rul decompile --compact`) to save ~{token_savings} BPE tokens ({token_savings_pct}%) and {char_savings} chars ({char_savings_pct}%)."
+        )
+    } else {
+        "Source is already at or below Compact .rls token density.".to_owned()
+    };
+    let compact_rls_format = CompactRlsFormatReport {
+        current_chars,
+        compact_chars,
+        char_savings,
+        char_savings_pct,
+        current_est_tokens,
+        compact_est_tokens,
+        token_savings,
+        token_savings_pct,
+        recommendation: compact_rec,
+    };
+
+    let compact_findings = usize::from(token_savings > 0 || char_savings > 0);
+    let total_findings = dup_const_pool
+        .functions
+        .len()
+        .saturating_add(broken_branch_fusion.sites.len())
+        .saturating_add(register_spill_pressure.functions.len())
+        .saturating_add(scalar_byte_loop.loops.len())
+        .saturating_add(compact_findings);
+
+    let estimated_node_savings = dup_const_pool.total_removable_nodes;
+    let estimated_token_savings = compact_rls_format
+        .token_savings
+        .saturating_add(estimated_node_savings.saturating_mul(6));
+
+    let mut recommendations: Vec<String> = Vec::new();
+    if !dup_const_pool.functions.is_empty() {
+        recommendations.push(dup_const_pool.recommendation.clone());
+    }
+    if !broken_branch_fusion.sites.is_empty() {
+        recommendations.push(broken_branch_fusion.recommendation.clone());
+    }
+    if !register_spill_pressure.functions.is_empty() {
+        recommendations.push(register_spill_pressure.recommendation.clone());
+    }
+    if !scalar_byte_loop.loops.is_empty() {
+        recommendations.push(scalar_byte_loop.recommendation.clone());
+    }
+    if compact_findings > 0 {
+        recommendations.push(compact_rls_format.recommendation.clone());
+    }
+
+    let lint_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+    LintReport {
+        node_count: program.nodes.len(),
+        func_count,
+        lint_ns,
+        total_findings,
+        estimated_node_savings,
+        estimated_token_savings,
+        dup_const_pool,
+        broken_branch_fusion,
+        register_spill_pressure,
+        scalar_byte_loop,
+        compact_rls_format,
+        recommendations,
+    }
+}
+
+fn write_opt_u16_json(out: &mut String, val: Option<u16>) {
+    match val {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn write_opt_str_json(out: &mut String, val: Option<&str>) {
+    match val {
+        Some(s) => {
+            out.push('"');
+            out.push_str(&escape_json_string(s));
+            out.push('"');
+        }
+        None => out.push_str("null"),
+    }
+}
+
+impl LintReport {
+    /// Serializes this [`LintReport`] into a deterministic single-line RFC 8259 JSON object.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        let _ = write!(
+            out,
+            "{{\"node_count\":{},\"func_count\":{},\"lint_ns\":{},\"total_findings\":{},\"estimated_node_savings\":{},\"estimated_token_savings\":{},\"advisors\":{{",
+            self.node_count,
+            self.func_count,
+            self.lint_ns,
+            self.total_findings,
+            self.estimated_node_savings,
+            self.estimated_token_savings
+        );
+
+        // 1. dup_const_pool
+        let d = &self.dup_const_pool;
+        let _ = write!(
+            out,
+            "\"dup_const_pool\":{{\"finding_count\":{},\"total_dup_const_i64\":{},\"total_dup_const_f64\":{},\"total_duplicate_constants\":{},\"total_dead_pure_nodes\":{},\"total_removable_nodes\":{},\"estimated_token_savings\":{},\"functions\":[",
+            d.functions.len(),
+            d.total_dup_const_i64,
+            d.total_dup_const_f64,
+            d.total_duplicate_constants,
+            d.total_dead_pure_nodes,
+            d.total_removable_nodes,
+            d.estimated_token_savings
+        );
+        for (i, f) in d.functions.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"func_id\":");
+            write_opt_u16_json(&mut out, f.func_id);
+            out.push_str(",\"func_name\":");
+            write_opt_str_json(&mut out, f.func_name.as_deref());
+            let _ = write!(
+                out,
+                ",\"dup_const_i64\":{},\"dup_const_f64\":{},\"duplicate_constants\":{},\"dead_pure_nodes\":{},\"removable_nodes\":{}}}",
+                f.dup_const_i64,
+                f.dup_const_f64,
+                f.duplicate_constants,
+                f.dead_pure_nodes,
+                f.removable_nodes
+            );
+        }
+        let _ = write!(
+            out,
+            "],\"recommendation\":\"{}\"}},",
+            escape_json_string(&d.recommendation)
+        );
+
+        // 2. broken_branch_fusion
+        let b = &self.broken_branch_fusion;
+        let _ = write!(
+            out,
+            "\"broken_branch_fusion\":{{\"finding_count\":{},\"auto_fixable_count\":{},\"sites\":[",
+            b.sites.len(),
+            b.auto_fixable_count
+        );
+        for (i, s) in b.sites.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"func_id\":");
+            write_opt_u16_json(&mut out, s.func_id);
+            out.push_str(",\"func_name\":");
+            write_opt_str_json(&mut out, s.func_name.as_deref());
+            let _ = write!(
+                out,
+                ",\"branch_node_idx\":{},\"branch_opcode\":\"{}\",\"cond_node_idx\":{},\"cmp_node_idx\":{},\"cmp_opcode\":\"{}\",\"via_mask_not\":{},\"distance\":{},\"auto_fixable\":{},\"reason\":\"{}\"}}",
+                s.branch_node_idx,
+                s.branch_opcode,
+                s.cond_node_idx,
+                s.cmp_node_idx,
+                s.cmp_opcode,
+                s.via_mask_not,
+                s.distance,
+                s.auto_fixable,
+                s.reason
+            );
+        }
+        let _ = write!(
+            out,
+            "],\"recommendation\":\"{}\"}},",
+            escape_json_string(&b.recommendation)
+        );
+
+        // 3. register_spill_pressure
+        let r = &self.register_spill_pressure;
+        let _ = write!(
+            out,
+            "\"register_spill_pressure\":{{\"finding_count\":{},\"aot_callee_saved_gprs\":{AOT_CALLEE_SAVED_GPR_HOMES},\"aot_total_gprs\":{AOT_TOTAL_GPR_HOMES},\"max_local_slots\":{RUL_MAX_LOCAL_SLOTS},\"functions\":[",
+            r.functions.len()
+        );
+        for (i, f) in r.functions.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"func_id\":");
+            write_opt_u16_json(&mut out, f.func_id);
+            out.push_str(",\"func_name\":");
+            write_opt_str_json(&mut out, f.func_name.as_deref());
+            let _ = write!(
+                out,
+                ",\"live_local_slots\":{},\"gpr_home_budget\":{},\"has_call_or_syscall\":{},\"estimated_spilled_slots\":{},\"hot_loop_slots\":[",
+                f.live_local_slots,
+                f.gpr_home_budget,
+                f.has_call_or_syscall,
+                f.estimated_spilled_slots
+            );
+            for (j, hs) in f.hot_loop_slots.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"slot\":{},\"score\":{},\"loop_refs\":{},\"total_refs\":{},\"likely_spilled\":{}}}",
+                    hs.slot, hs.score, hs.loop_refs, hs.total_refs, hs.likely_spilled
+                );
+            }
+            let _ = write!(
+                out,
+                "],\"recommendation\":\"{}\"}}",
+                escape_json_string(&f.recommendation)
+            );
+        }
+        let _ = write!(
+            out,
+            "],\"recommendation\":\"{}\"}},",
+            escape_json_string(&r.recommendation)
+        );
+
+        // 4. scalar_byte_loop
+        let sbl = &self.scalar_byte_loop;
+        let _ = write!(
+            out,
+            "\"scalar_byte_loop\":{{\"finding_count\":{},\"loops\":[",
+            sbl.loops.len()
+        );
+        for (i, l) in sbl.loops.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"func_id\":");
+            write_opt_u16_json(&mut out, l.func_id);
+            out.push_str(",\"func_name\":");
+            write_opt_str_json(&mut out, l.func_name.as_deref());
+            let _ = write!(
+                out,
+                ",\"loop_node_idx\":{},\"end_node_idx\":{},\"body_nodes\":{},\"pattern\":\"{}\",\"u8_region_loads\":{},\"u8_const_loads\":{},\"u8_region_stores\":{},\"u8_compares\":{},\"aot_bulk_fast_path_eligible\":{},\"recommendation\":\"{}\"}}",
+                l.loop_node_idx,
+                l.end_node_idx,
+                l.body_nodes,
+                l.pattern,
+                l.u8_region_loads,
+                l.u8_const_loads,
+                l.u8_region_stores,
+                l.u8_compares,
+                l.aot_bulk_fast_path_eligible,
+                escape_json_string(&l.recommendation)
+            );
+        }
+        let _ = write!(
+            out,
+            "],\"recommendation\":\"{}\"}},",
+            escape_json_string(&sbl.recommendation)
+        );
+
+        // 5. compact_rls_format
+        let c = &self.compact_rls_format;
+        let compact_fc = usize::from(c.token_savings > 0 || c.char_savings > 0);
+        let _ = write!(
+            out,
+            "\"compact_rls_format\":{{\"finding_count\":{compact_fc},\"current_chars\":{},\"compact_chars\":{},\"char_savings\":{},\"char_savings_pct\":{},\"current_est_tokens\":{},\"compact_est_tokens\":{},\"token_savings\":{},\"token_savings_pct\":{},\"recommendation\":\"{}\"}}",
+            c.current_chars,
+            c.compact_chars,
+            c.char_savings,
+            c.char_savings_pct,
+            c.current_est_tokens,
+            c.compact_est_tokens,
+            c.token_savings,
+            c.token_savings_pct,
+            escape_json_string(&c.recommendation)
+        );
+
+        out.push_str("},\"recommendations\":[");
+        for (i, rec) in self.recommendations.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&escape_json_string(rec));
+            out.push('"');
+        }
+        out.push_str("]}");
+        out
+    }
 }

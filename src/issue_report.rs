@@ -901,29 +901,33 @@ fn validate_github_host_port(host_port: &str, allow_any_port: bool) -> Result<()
     }
 }
 
-/// Redacts common secret tokens, credentials, and host home directory paths from arbitrary text.
+/// Redacts common secret tokens, credentials, PEM private keys, and host home directory paths from arbitrary text.
 #[must_use]
 pub fn redact_sensitive_text(input: &str) -> String {
-    let pass1 = redact_url_credentials(input);
+    let pass0 = redact_pem_private_keys(input);
+    let pass1 = redact_url_credentials(&pass0);
     let pass2 = redact_auth_and_bearer(&pass1);
     let pass3 = redact_kv_secrets(&pass2);
     let pass4 = redact_prefixed_tokens(&pass3);
     redact_home_directories(&pass4)
 }
 
-/// Redacts secrets and host home directories from a `.rls` reproducer without corrupting
-/// `.rls` opcode lines (e.g. `node $token = ConstI64 ...`).
+/// Redacts secrets, PEM private keys, and host home directories from a `.rls` reproducer or
+/// error snippet without corrupting Rul SSA/local bindings (e.g. `node $token = ConstI64 ...`,
+/// `local %password = 0`).
 ///
-/// Applies URL userinfo, `Authorization`/`Bearer`, prefixed token (`ghp_*`, `github_pat_*`,
-/// `sk-*`, `AKIA*`), and `<HOME>` path redaction everywhere, while restricting generic
-/// `KEY=VALUE` secret redaction to `#` comments and quoted string literals.
+/// Applies PEM private-key, URL userinfo, `Authorization`/`Bearer`, `KEY=VALUE` (in comments,
+/// strings, and raw non-comment lines while preserving `$ident =` / `%ident =` bindings),
+/// prefixed token (`ghp_*`, `github_pat_*`, `sk-*`, `AKIA*`), and `<HOME>` path redaction.
 #[must_use]
 pub fn redact_rls_reproducer(input: &str) -> String {
-    let pass1 = redact_url_credentials(input);
+    let pass0 = redact_pem_private_keys(input);
+    let pass1 = redact_url_credentials(&pass0);
     let pass2 = redact_auth_and_bearer(&pass1);
     let pass3 = redact_rls_kv_in_comments_and_strings(&pass2);
-    let pass4 = redact_prefixed_tokens(&pass3);
-    redact_home_directories(&pass4)
+    let pass4 = redact_kv_secrets_impl(&pass3, true);
+    let pass5 = redact_prefixed_tokens(&pass4);
+    redact_home_directories(&pass5)
 }
 
 fn validate_title(raw: &str) -> Result<String, Box<IssueReportError>> {
@@ -1129,7 +1133,11 @@ fn load_and_triage_reproducer(
             }
             Err(rls_err) => {
                 if enforce_upstream_triage {
-                    let sdiag = diagnose_rls_error(&rls_err);
+                    let mut sdiag = diagnose_rls_error(&rls_err);
+                    sdiag.message = redact_rls_reproducer(&sdiag.message);
+                    sdiag.repair_hint = redact_rls_reproducer(&sdiag.repair_hint);
+                    sdiag.expected = sdiag.expected.map(|v| redact_rls_reproducer(&v));
+                    sdiag.actual = sdiag.actual.map(|v| redact_rls_reproducer(&v));
                     return Err(Box::new(unverified_program_error(
                         target_repo,
                         request.category,
@@ -2347,16 +2355,117 @@ fn redact_auth_and_bearer(input: &str) -> String {
     out
 }
 
+fn is_pem_body_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 8
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
+fn redact_pem_private_keys(input: &str) -> String {
+    const BEGIN_MARKER: &str = "-----BEGIN ";
+    const END_MARKER: &str = "-----END ";
+    const DASHES: &str = "-----";
+
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        let Some(tail) = input.get(i..) else {
+            break;
+        };
+        if tail.starts_with(BEGIN_MARKER) {
+            let line_end_rel = tail.find(['\r', '\n']).unwrap_or(tail.len());
+            let header_line = tail.get(..line_end_rel).unwrap_or("");
+            if let Some(after_begin) = header_line.strip_prefix(BEGIN_MARKER) {
+                if let Some(close_rel) = after_begin.find(DASHES) {
+                    let label = after_begin.get(..close_rel).unwrap_or("");
+                    if label.to_ascii_uppercase().contains("PRIVATE KEY") {
+                        let header_end_abs = i + BEGIN_MARKER.len() + close_rel + DASHES.len();
+                        let mut block_end = header_end_abs;
+                        let mut matched_end = false;
+                        if let Some(after_header) = input.get(header_end_abs..) {
+                            let mut search_off = 0usize;
+                            while let Some(rel) = after_header
+                                .get(search_off..)
+                                .and_then(|s| s.find(END_MARKER))
+                            {
+                                let end_start = search_off + rel;
+                                let rest = after_header
+                                    .get(end_start + END_MARKER.len()..)
+                                    .unwrap_or("");
+                                let end_line_len = rest.find(['\r', '\n']).unwrap_or(rest.len());
+                                let end_line = rest.get(..end_line_len).unwrap_or("");
+                                if let Some(end_close_rel) = end_line.find(DASHES) {
+                                    let end_label = end_line.get(..end_close_rel).unwrap_or("");
+                                    if end_label.to_ascii_uppercase().contains("PRIVATE KEY") {
+                                        block_end = header_end_abs
+                                            + end_start
+                                            + END_MARKER.len()
+                                            + end_close_rel
+                                            + DASHES.len();
+                                        matched_end = true;
+                                        break;
+                                    }
+                                }
+                                search_off = end_start + END_MARKER.len();
+                            }
+                        }
+                        if !matched_end {
+                            // Truncated PEM block (e.g. snippet window): also consume immediately
+                            // following base64-only body lines so key material cannot leak.
+                            let mut cur = i + line_end_rel;
+                            loop {
+                                let after_nl = if input.get(cur..cur + 2) == Some("\r\n") {
+                                    cur + 2
+                                } else if matches!(input.as_bytes().get(cur), Some(b'\n' | b'\r')) {
+                                    cur + 1
+                                } else {
+                                    break;
+                                };
+                                let next_tail = input.get(after_nl..).unwrap_or("");
+                                let next_len =
+                                    next_tail.find(['\r', '\n']).unwrap_or(next_tail.len());
+                                let next_line = next_tail.get(..next_len).unwrap_or("");
+                                if is_pem_body_line(next_line) {
+                                    cur = after_nl + next_len;
+                                } else {
+                                    break;
+                                }
+                            }
+                            block_end = cur.max(header_end_abs);
+                        }
+                        out.push_str("[REDACTED_PRIVATE_KEY]");
+                        i = block_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = tail.chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn is_secret_kv_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     for suffix in [
         "TOKEN",
         "SECRET",
         "PASSWORD",
+        "PASSWD",
         "API_KEY",
         "APIKEY",
         "PRIVATE_KEY",
         "PRIVATEKEY",
+        "ACCESS_KEY",
+        "SECRET_KEY",
+        "AUTH_KEY",
+        "SIGNING_KEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
     ] {
         if upper.ends_with(suffix) {
             return true;
@@ -2366,15 +2475,28 @@ fn is_secret_kv_key(key: &str) -> bool {
 }
 
 fn redact_kv_secrets(input: &str) -> String {
+    redact_kv_secrets_impl(input, false)
+}
+
+fn redact_kv_secrets_impl(input: &str, preserve_rls_sigil_bindings: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes.get(i).copied().unwrap_or(0);
-        let boundary_ok = i == 0
-            || bytes
-                .get(i - 1)
-                .is_some_and(|&prev| !prev.is_ascii_alphanumeric() && prev != b'_');
+        let prev_byte = if i > 0 {
+            bytes.get(i - 1).copied()
+        } else {
+            None
+        };
+        let boundary_ok = prev_byte.is_none_or(|prev| {
+            let not_ident = !prev.is_ascii_alphanumeric() && prev != b'_';
+            if preserve_rls_sigil_bindings {
+                not_ident && prev != b'$' && prev != b'%'
+            } else {
+                not_ident
+            }
+        });
 
         if boundary_ok && (b.is_ascii_alphabetic() || b == b'_') {
             let mut key_end = i;
