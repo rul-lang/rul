@@ -19,7 +19,7 @@ use crate::engine::{
     ExecError, RuntimeValue, Tier0IoEnv, VerifiedProgram,
 };
 use crate::optimizer::optimize_program;
-use crate::transpiler::{assemble_rls, SymbolicGraphBuilder};
+use crate::transpiler::{assemble_rul, SymbolicGraphBuilder};
 use crate::verifier::{verify_module, verify_program};
 
 const fn assert_send_sync<T: Send + Sync>() {}
@@ -250,7 +250,7 @@ fn verified_program_fail_closed_static_rejection_and_api_invariants() -> Result<
     assert_eq!(vp_err, ref_err);
 
     // 3. Capability escalation (SysWrite under CAP_NONE) -> rejected identically.
-    let bad_cap_rls = "\
+    let bad_cap_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=8 hi=8 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -258,7 +258,7 @@ node $one = ConstI64 i64x1 const_i64=1
 node $w = SysWrite i64x1 a=$one b=0 c=$z d=$one
 output $w
 ";
-    let bad_cap = assemble_rls(bad_cap_rls).map_err(|e| e.to_string())?;
+    let bad_cap = assemble_rul(bad_cap_rul).map_err(|e| e.to_string())?;
     let ref_err = verify_program(&bad_cap).err();
     let vp_err = VerifiedProgram::verify(bad_cap).err();
     assert!(ref_err.is_some());
@@ -266,10 +266,10 @@ output $w
 
     // 4. Unresolved stdlib module passes `verify_module` but MUST fail closed in `VerifiedProgram::verify`.
     let unresolved_mod =
-        assemble_rls(include_str!("../stdlib/string.rls")).map_err(|e| e.to_string())?;
+        assemble_rul(include_str!("../stdlib/string.rul")).map_err(|e| e.to_string())?;
     assert!(
         verify_module(&unresolved_mod).is_ok(),
-        "stdlib/string.rls must be a valid library module before linking"
+        "stdlib/string.rul must be a valid library module before linking"
     );
     let ref_err = verify_program(&unresolved_mod).err();
     let vp_err = VerifiedProgram::verify(unresolved_mod).err();
@@ -474,7 +474,7 @@ fn verified_program_exhaustive_columnar_parity_and_ieee754_edge_cases() -> Resul
 #[test]
 fn verified_program_structured_io_regions_and_state_isolation() -> Result<(), String> {
     // 1. Structured local + RegionRole::Input -> RegionRole::Output repeated with distinct payloads.
-    let region_rls = "\
+    let region_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
 proof 2 rule=region_decl target=1 lo=0 hi=16 witness=u8:output
@@ -502,7 +502,7 @@ node $end_lp = End i64x1 a=0 b=0
 node $end_blk = End i64x1 a=0 b=0
 output $n
 ";
-    let reg_prog = assemble_rls(region_rls).map_err(|e| e.to_string())?;
+    let reg_prog = assemble_rul(region_rul).map_err(|e| e.to_string())?;
     let reg_vp = VerifiedProgram::verify(reg_prog.clone()).map_err(|e| e.to_string())?;
     assert!(!reg_vp.has_l1_tile_plan());
 
@@ -571,7 +571,7 @@ output $n
     ));
 
     // 2. CAP_STDIO program via execute_tier0_with_io (SysArgv + SysWrite + SysExit).
-    let io_rls = "\
+    let io_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -587,7 +587,7 @@ node $ex = SysExit i64x1 a=$code b=0
 node $e0 = End i64x1 a=0 b=0
 output $f0
 ";
-    let io_prog = assemble_rls(io_rls).map_err(|e| e.to_string())?;
+    let io_prog = assemble_rul(io_rul).map_err(|e| e.to_string())?;
     let io_vp = VerifiedProgram::verify(io_prog.clone()).map_err(|e| e.to_string())?;
     for arg in [&b"alpha"[..], &b"beta-42"[..], &b"gamma"[..]] {
         let args = [arg.to_vec()];
@@ -951,7 +951,7 @@ fn verified_program_deterministic_differential_fuzz_against_uncached_tiers() -> 
 
 #[test]
 fn verified_program_binary_rl_roundtrip_and_optimizer_interop() -> Result<(), String> {
-    let rls = "\
+    let rul_src = "\
 cap NONE
 arena 0 len=128 lane=f64x8 mut=false align=64 ver=1
 node $a0 = ArenaInput f64x8 fg=1 pol=simd proof=0 tok=read(0,1) a=0 b=0
@@ -964,7 +964,7 @@ node $sel = SelectZero f64x8 fg=1 pol=simd proof=0 tok=pure a=$mask b=$sq
 node $out = ReduceSum f64x1 fg=1 pol=simd proof=0 tok=pure a=$sel b=0
 output $out
 ";
-    let orig = assemble_rls(rls).map_err(|e| e.to_string())?;
+    let orig = assemble_rul(rul_src).map_err(|e| e.to_string())?;
     let (opt_prog, _opt_report) = optimize_program(&orig).map_err(|e| e.to_string())?;
     assert!(
         opt_prog.nodes.len() < orig.nodes.len(),
