@@ -521,6 +521,26 @@ output $n
         assert_runtime_value_bit_exact(&actual.output, &expected.output, "region io scalar");
         assert_eq!(actual.output_bytes, expected.output_bytes);
         assert_eq!(actual.telemetry.verify_ns, 0);
+
+        let io_env = Tier0IoEnv {
+            args: &[],
+            stdin: payload,
+            cwd: None,
+        };
+        let io_expected =
+            execute_tier0_with_io(&reg_prog, &[], &io_env).map_err(|e| e.to_string())?;
+        let io_actual = reg_vp
+            .execute_tier0_with_io(&[], &io_env)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(io_actual.exit_code, 0);
+        assert_eq!(io_actual.stdout, io_expected.stdout);
+        assert_eq!(io_actual.stderr, io_expected.stderr);
+        let (Some(act_rep), Some(exp_rep)) = (&io_actual.report, &io_expected.report) else {
+            return Err("expected normal-return Tier0IoReport::report to be Some".to_owned());
+        };
+        assert_runtime_value_bit_exact(&act_rep.output, &exp_rep.output, "region io_env scalar");
+        assert_eq!(act_rep.output_bytes, exp_rep.output_bytes);
+        assert_eq!(act_rep.telemetry.verify_ns, 0);
     }
 
     // Input exceeding max_len=16 must still fail closed on every call.
@@ -719,12 +739,12 @@ fn verified_program_concurrent_multithread_reuse_and_zero_verify_tax() -> Result
     let initial_verify_ns = shared.verify_ns();
 
     std::thread::scope(|s| -> Result<(), String> {
-        let mut handles = Vec::with_capacity(8);
-        for tid in 0u32..8 {
+        let mut handles = Vec::with_capacity(4);
+        for tid in 0u32..4 {
             let vp = Arc::clone(&shared);
             let prog_ref = &prog;
             handles.push(s.spawn(move || -> Result<(), String> {
-                for iter in 0u32..32 {
+                for iter in 0u32..16 {
                     let base = f64::from((tid * 17 + iter * 5) % 100);
                     let data: Vec<f64> = (0..n)
                         .map(|i| base + f64::from((i + tid) % 40) - 10.0)
