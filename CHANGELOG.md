@@ -2,6 +2,22 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and cross-OS native AOT compilers (`ELF64`, `Mach-O 64`, `PE32+`) are documented in this file.
 
+## [1.3.1] — 2026-12-15
+
+Stabilization, `.rul` source-extension consolidation, and verify-once execution handle release on top of `v1.3.0` — standardizing the symbolic assembly source format and public Rust/MCP surfaces exclusively on `.rul` alongside frozen binary `.rl`, and adding the immutable `VerifiedProgram` verify-once / execute-many handle in `src/engine.rs` (`telemetry.verify_ns == 0` with pinned columnar backward liveness and `L1TilePlan`) with **zero `.rl` binary format changes** (`v1.0` `minor = 0` and `v1.1` `minor = 1` unchanged), `#![forbid(unsafe_code)]`, and zero external crates in root `Cargo.toml`.
+
+### Added
+- **Immutable `VerifiedProgram` Verify-Once / Execute-Many Engine Handle ([`src/engine.rs`](src/engine.rs), [`src/v13_verified_program_tests.rs`](src/v13_verified_program_tests.rs); Discussion `#68` Phase 2, `#93`, `#97`)**:
+  - Added `rul::engine::VerifiedProgram` (`VerifiedProgram::verify(program: RulProgram) -> Result<Self, VerifyDiagnostic>`), an immutable, `Send + Sync` (`Arc<VerifiedProgram>`-shareable) handle with private fields that runs single-pass $O(N)$ `verify_program` once at construction, precomputes backward node liveness (`compute_live_nodes`) and pins the Tier 2 `L1TilePlan` (`build_l1_tile_plan`) for columnar DAGs, and never mutably exposes `RulProgram` (`program`, `summary`, `verify_ns`, `has_l1_tile_plan`, `into_program`).
+  - Added zero-re-verification execution methods (`execute_tier0`, `execute_tier0_with_input`, `execute_tier0_with_io`, `execute_tier1`, `execute_tier2`, `execute_tier2_with_zonemap`) reporting `telemetry.verify_ns == 0` while enforcing per-call runtime `validate_inputs`, input-region `max_len`, `Gather` dynamic index bounds, and `AssertContract` traps, and factored shared internal `*_verified*` helpers eliminating duplicate re-verification on Tier-2 -> Tier-1 `FilterCompact`/`Gather` fallback.
+
+### Changed
+- **Exclusive `.rul` Symbolic Source Extension & Identifier Standardization ([`src/transpiler.rs`](src/transpiler.rs), [`src/mcp.rs`](src/mcp.rs), [`src/mcp_catalog.rs`](src/mcp_catalog.rs), [`src/bin/rul.rs`](src/bin/rul.rs), [`stdlib/`](stdlib/); `#94`, `#95`, `#96`)**:
+  - Standardized all symbolic Rul source files, `rul new` project scaffolds, embedded standard library modules (`stdlib/*.rul`), CLI help/diagnostics, and documentation exclusively on `.rul` alongside `.rl` binary artifacts.
+  - Standardized public Rust transpiler and MCP identifiers on `rul` (`assemble_rul`, `assemble_rul_with_node_lines`, `program_to_rul`, `program_to_compact_rul`, `RulError`, `MAX_MCP_RUL_FILE_BYTES`, `MAX_MCP_LINK_TOTAL_RUL_BYTES`) and `rul-mcp` JSON-RPC schema fields (`rul_source`, `rul_path`, `output_rul_path`, `include_linked_rul`, `emit_compact_rul`, `format: "compact_rul"`).
+
+---
+
 ## [1.3.0] — 2026-12-15
 
 Milestone 9 (**AI Synthesis Ergonomics, Single-Pass SSA Optimizer, Lock-Free `RLFX` Pool & 16-Module Standard Library**) — slashing `.rls` synthesis and MCP round-trip token overhead via lossless Compact `.rls` shorthand (`68%–85%` token reduction) and workspace-confined MCP file-path inputs (`rls_path`, `module_paths` up to 256 modules), adding a single-pass $O(N)$ SSA peephole optimizer (`src/optimizer.rs`, `rul optimize`, `--optimize` / `-O`) alongside generalized non-adjacent branch fusion and `13.5x–21.3x` AOT bulk `u8x1` Region/`ConstData` memory loops, shipping a lock-free 64-slot cache-line-padded `RLFX` shared-library context pool with deterministic unload reclamation across all 4 native AOT targets, expanding the zero-new-opcode embedded standard library from 11 to **16 modules** (`hex`, `base64`, `sha256`, `sqlite_stmt`, `str_buf`) with `1 MiB`/`64 MiB` 2-level chunked `LoopBound` buffer ceilings, upgrading `rul-mcp` to **19 resources / 12 tools** (adding `rul_lint_and_optimize` and `rul_report_issue`), and adding `rul graph`, `wasm32-unknown-unknown` library portability, and the C-vs-Rul columnar benchmark + `rul` agent skill — all with **zero `.rl` binary format changes** (`v1.0` `minor = 0` and `v1.1` `minor = 1` unchanged), `#![forbid(unsafe_code)]`, and zero external crates in root `Cargo.toml`.

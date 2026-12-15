@@ -49,8 +49,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/x86_64-unknown-linux-musl/release:$PATH"
-          rul --version | grep -Fq "1.3.0"
-          rul-bench --version | grep -Fq "1.3.0"
+          rul --version | grep -Fq "1.3.1"
+          rul-bench --version | grep -Fq "1.3.1"
           ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
           trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
@@ -107,7 +107,7 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.3.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.3.1"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
@@ -185,8 +185,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/aarch64-unknown-linux-musl/release:$PATH"
-          rul --version | grep -Fq "1.3.0"
-          rul-bench --version | grep -Fq "1.3.0"
+          rul --version | grep -Fq "1.3.1"
+          rul-bench --version | grep -Fq "1.3.1"
           ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
           trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
@@ -243,7 +243,7 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.3.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.3.1"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
@@ -311,8 +311,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/release:$PATH"
-          rul --version | grep -Fq "1.3.0"
-          rul-bench --version | grep -Fq "1.3.0"
+          rul --version | grep -Fq "1.3.1"
+          rul-bench --version | grep -Fq "1.3.1"
           ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
           trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
@@ -370,7 +370,7 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.3.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.3.1"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
@@ -436,8 +436,8 @@ jobs:
         run: |
           set -eu
           export PATH="$PWD/target/release:$PATH"
-          rul.exe --version | grep -Fq "1.3.0"
-          rul-bench.exe --version | grep -Fq "1.3.0"
+          rul.exe --version | grep -Fq "1.3.1"
+          rul-bench.exe --version | grep -Fq "1.3.1"
           ORIG_DIR="$PWD"
           SMOKE_DIR="$(mktemp -d)"
           trap 'cd "$ORIG_DIR" && rm -rf "$SMOKE_DIR"' EXIT
@@ -495,7 +495,7 @@ jobs:
             cat "$SMOKE_DIR/out.jsonl"
             exit 1
           fi
-          grep -Fq '"version":"1.3.0"' "$SMOKE_DIR/out.jsonl"
+          grep -Fq '"version":"1.3.1"' "$SMOKE_DIR/out.jsonl"
           grep -Fq '"instructions"' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://spec/isa-card' "$SMOKE_DIR/out.jsonl"
           grep -Fq 'rul://stdlib/vec' "$SMOKE_DIR/out.jsonl"
