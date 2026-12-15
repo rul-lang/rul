@@ -12,7 +12,7 @@ url: "https://github.com/rul-lang/rul"
 license:
   - MIT
   - Apache-2.0
-version: "1.3.0"
+version: "1.3.1"
 doi: "10.5281/zenodo.23722094"
 date-released: "2026-12-15"
 keywords:
@@ -32,7 +32,7 @@ keywords:
 abstract: >-
   Traditional programming languages (C, Go, Rust, Python) are designed around human biological constraints:
   low-bandwidth keyboard input and visual ASCII source reading, which impose a massive serialization,
-  parsing, type-inference, and LLVM optimization tax on autonomous AI Agents. Rul (.rl) v1.3.0 builds on the
+  parsing, type-inference, and LLVM optimization tax on autonomous AI Agents. Rul (.rl) v1.3.1 builds on the
   frozen v1.0/v1.1 memory-mapped flat binary topological SSA-DAG representation where every instruction is a
   fixed 128-bit (16-byte) NodeFrame encoding Algorithm + ScheduleHint + ProofIdx + AffineToken/ReadLease
   across a 105-opcode ISA supporting columnar SIMD, structured control flow, typestate-tracked growable
