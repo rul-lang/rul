@@ -106,7 +106,7 @@ use crate::bytecode::{
 use crate::bytecode::{SYS_CLOCK_MONOTONIC, SYS_CLOCK_REALTIME};
 #[cfg(any(unix, windows))]
 use crate::bytecode::{SYS_O_DIRECTORY, SYS_O_EXCL};
-use crate::verifier::{verify_program, verify_shared_library, VerifyDiagnostic};
+use crate::verifier::{verify_program, verify_shared_library, VerifiedSummary, VerifyDiagnostic};
 
 /// L1-Cache Tile width (`1,024` `f64` elements = `8 KB`, fitting comfortably inside 32–48 KB L1d).
 pub const L1_TILE_LEN: usize = 1024;
@@ -4035,6 +4035,15 @@ pub fn execute_tier0_with_io(
     verify_program(program).map_err(ExecError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
+    execute_tier0_verified_with_io(program, inputs, io_env, verify_ns)
+}
+
+fn execute_tier0_verified_with_io(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+    io_env: &Tier0IoEnv<'_>,
+    verify_ns: u64,
+) -> Result<Tier0IoReport, ExecError> {
     let elements_processed = validate_inputs(program, inputs)?;
     let has_input_region = program.input_region_max_len().is_some();
     let input_region_bytes: &[u8] = if has_input_region { io_env.stdin } else { &[] };
@@ -4126,6 +4135,15 @@ pub fn execute_tier0_interpreter_with_input(
     verify_program(program).map_err(ExecError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
+    execute_tier0_verified_with_input(program, inputs, input_bytes, verify_ns)
+}
+
+fn execute_tier0_verified_with_input(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+    input_bytes: &[u8],
+    verify_ns: u64,
+) -> Result<ExecutionReport, ExecError> {
     let elements_processed = validate_inputs(program, inputs)?;
 
     let t_exec = monotonic_now();
@@ -9675,10 +9693,19 @@ pub fn execute_tier1_stencil(
         return Err(ExecError::UnsupportedInColumnarTier);
     }
 
+    let live = compute_live_nodes(program);
+    execute_tier1_verified(program, inputs, &live, verify_ns)
+}
+
+fn execute_tier1_verified(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+    live: &[bool],
+    verify_ns: u64,
+) -> Result<ExecutionReport, ExecError> {
     let elements_processed = validate_inputs(program, inputs)?;
 
     let t_exec = monotonic_now();
-    let live = compute_live_nodes(program);
     let mut values: Vec<EvalValue<'_>> = Vec::with_capacity(program.nodes.len());
     let mut intermediate_bytes = 0usize;
     let proof_window = default_proof_window(program);
@@ -9750,14 +9777,23 @@ pub fn execute_tier2_with_zonemap(
         return Err(ExecError::UnsupportedInColumnarTier);
     }
 
-    let elements_processed = validate_inputs(program, inputs)?;
-
-    let t_exec = monotonic_now();
     let live = compute_live_nodes(program);
+    let plan = build_l1_tile_plan(program, &live);
+    execute_tier2_verified_with_plan(program, inputs, zonemap_a0, &live, plan.as_ref(), verify_ns)
+}
 
-    // Check if the live DAG is eligible for Zero-Allocation L1-Cache Tile Fusion.
-    if let Some(plan) = build_l1_tile_plan(program, &live) {
-        let scalar_out = execute_l1_tile_plan(program, inputs, &plan, zonemap_a0)?;
+fn execute_tier2_verified_with_plan(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+    zonemap_a0: Option<&ArenaZoneMap>,
+    live: &[bool],
+    plan: Option<&L1TilePlan>,
+    verify_ns: u64,
+) -> Result<ExecutionReport, ExecError> {
+    if let Some(plan) = plan {
+        let elements_processed = validate_inputs(program, inputs)?;
+        let t_exec = monotonic_now();
+        let scalar_out = execute_l1_tile_plan(program, inputs, plan, zonemap_a0)?;
         let exec_ns = u64::try_from(t_exec.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         return Ok(ExecutionReport {
@@ -9768,7 +9804,176 @@ pub fn execute_tier2_with_zonemap(
     }
 
     // Fallback to dead-node-eliminated Tier 1 for pipelines containing FilterCompact or Gather.
-    execute_tier1_stencil(program, inputs)
+    execute_tier1_verified(program, inputs, live, verify_ns)
+}
+
+/// Immutable, unforgeable verify-once / execute-many handle for a statically verified [`RulProgram`].
+///
+/// Constructed exclusively via [`VerifiedProgram::verify`], which runs single-pass $O(N)$
+/// [`verify_program`] once and (for columnar programs) precomputes backward liveness and the
+/// Tier 2 L1-cache tile plan. All fields are private and the owned [`RulProgram`] is never
+/// mutably exposed, so static verification cannot be invalidated after construction.
+///
+/// Repeated executions skip re-verification (`telemetry.verify_ns == 0`) while continuing to
+/// enforce runtime input arena counts, slice lengths, and region bounds on every call.
+#[derive(Debug, Clone)]
+pub struct VerifiedProgram {
+    program: RulProgram,
+    summary: VerifiedSummary,
+    verify_ns: u64,
+    live_nodes: Option<Vec<bool>>,
+    tile_plan: Option<L1TilePlan>,
+}
+
+impl VerifiedProgram {
+    /// Verifies `program` once and precomputes columnar execution metadata when eligible.
+    ///
+    /// # Errors
+    /// Returns [`VerifyDiagnostic`] if static verification fails.
+    pub fn verify(program: RulProgram) -> Result<Self, VerifyDiagnostic> {
+        let t_verify = monotonic_now();
+        let summary = verify_program(&program)?;
+        let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let (live_nodes, tile_plan) = if program.uses_structured_control_or_locals() {
+            (None, None)
+        } else {
+            let live = compute_live_nodes(&program);
+            let plan = build_l1_tile_plan(&program, &live);
+            (Some(live), plan)
+        };
+
+        Ok(Self {
+            program,
+            summary,
+            verify_ns,
+            live_nodes,
+            tile_plan,
+        })
+    }
+
+    /// Returns a read-only reference to the verified [`RulProgram`].
+    #[must_use]
+    pub const fn program(&self) -> &RulProgram {
+        &self.program
+    }
+
+    /// Returns the [`VerifiedSummary`] produced during [`Self::verify`].
+    #[must_use]
+    pub const fn summary(&self) -> &VerifiedSummary {
+        &self.summary
+    }
+
+    /// Returns the static verification time recorded once during [`Self::verify`], in nanoseconds.
+    #[must_use]
+    pub const fn verify_ns(&self) -> u64 {
+        self.verify_ns
+    }
+
+    /// Returns `true` if the program is eligible for zero-allocation Tier 2 L1-cache tile fusion.
+    #[must_use]
+    pub const fn has_l1_tile_plan(&self) -> bool {
+        self.tile_plan.is_some()
+    }
+
+    /// Consumes this handle and returns the underlying owned [`RulProgram`].
+    ///
+    /// Because ownership of the handle is surrendered, any subsequent mutation to the
+    /// returned program cannot invalidate a live [`VerifiedProgram`].
+    #[must_use]
+    pub fn into_program(self) -> RulProgram {
+        self.program
+    }
+
+    /// Executes the pre-verified program on **Tier 0** (reference interpreter) against `inputs`.
+    ///
+    /// Enforces runtime input arena count and slice bounds on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError`] if input validation or execution fails.
+    pub fn execute_tier0(&self, inputs: &[&[f64]]) -> Result<ExecutionReport, ExecError> {
+        self.execute_tier0_with_input(inputs, &[])
+    }
+
+    /// Executes the pre-verified program on **Tier 0** with raw `input_bytes` for `RegionRole::Input`.
+    ///
+    /// Enforces runtime input arena count, slice bounds, and input-region `max_len` on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError`] if input validation or execution fails.
+    pub fn execute_tier0_with_input(
+        &self,
+        inputs: &[&[f64]],
+        input_bytes: &[u8],
+    ) -> Result<ExecutionReport, ExecError> {
+        execute_tier0_verified_with_input(&self.program, inputs, input_bytes, 0)
+    }
+
+    /// Executes the pre-verified program on **Tier 0** with a host [`Tier0IoEnv`] (`args`,
+    /// `stdin`, `cwd`), capturing `stdout`, `stderr`, and `SysExit` status.
+    ///
+    /// Enforces runtime input arena count, slice bounds, and region bounds on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError`] if input validation or execution fails.
+    pub fn execute_tier0_with_io(
+        &self,
+        inputs: &[&[f64]],
+        io_env: &Tier0IoEnv<'_>,
+    ) -> Result<Tier0IoReport, ExecError> {
+        execute_tier0_verified_with_io(&self.program, inputs, io_env, 0)
+    }
+
+    /// Executes the pre-verified program on **Tier 1** (dead-node-eliminated stencil engine).
+    ///
+    /// Enforces runtime input arena count and slice bounds on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError::UnsupportedInColumnarTier`] if the program uses structured control
+    /// or locals, or another [`ExecError`] if input validation or execution fails.
+    pub fn execute_tier1(&self, inputs: &[&[f64]]) -> Result<ExecutionReport, ExecError> {
+        let Some(live) = self.live_nodes.as_deref() else {
+            return Err(ExecError::UnsupportedInColumnarTier);
+        };
+        execute_tier1_verified(&self.program, inputs, live, 0)
+    }
+
+    /// Executes the pre-verified program on **Tier 2** (L1-cache tile engine, falling back to
+    /// Tier 1 for `FilterCompact`/`Gather` pipelines).
+    ///
+    /// Enforces runtime input arena count and slice bounds on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError::UnsupportedInColumnarTier`] if the program uses structured control
+    /// or locals, or another [`ExecError`] if input validation or execution fails.
+    pub fn execute_tier2(&self, inputs: &[&[f64]]) -> Result<ExecutionReport, ExecError> {
+        self.execute_tier2_with_zonemap(inputs, None)
+    }
+
+    /// Executes the pre-verified program on **Tier 2** with an optional [`ArenaZoneMap`] on `Arena(0)`.
+    ///
+    /// Enforces runtime input arena count and slice bounds on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError::UnsupportedInColumnarTier`] if the program uses structured control
+    /// or locals, or another [`ExecError`] if input validation or execution fails.
+    pub fn execute_tier2_with_zonemap(
+        &self,
+        inputs: &[&[f64]],
+        zonemap_a0: Option<&ArenaZoneMap>,
+    ) -> Result<ExecutionReport, ExecError> {
+        let Some(live) = self.live_nodes.as_deref() else {
+            return Err(ExecError::UnsupportedInColumnarTier);
+        };
+        execute_tier2_verified_with_plan(
+            &self.program,
+            inputs,
+            zonemap_a0,
+            live,
+            self.tile_plan.as_ref(),
+            0,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
