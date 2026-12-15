@@ -35,7 +35,7 @@ use crate::aot_macos::{
 use crate::bytecode::{FfiImport, FfiMetadata, FfiParamKind, FfiRetKind, RulProgram};
 use crate::fuzz_harness::{run_differential_fuzz, DifferentialFuzzConfig};
 use crate::mcp::handle_mcp_request;
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::v09_rul50_tests::build_rul50_tasks;
 use crate::v10_conformance_tests::{
     link_exit_json_parser, link_exit_kv_store, link_exit_wc_grep, link_http_kv_server,
@@ -71,7 +71,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn build_sample_rlfx_dylib_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap FFI|NET|TASK|DIVERGE
 ffi 0 lib="libc.so.6" sym="strlen" params=ptr_nul ret=i64 worker_safe=true
 ffi 1 lib="libsqlite3.so.0" sym="sqlite3_libversion_number" params=none ret=i64 worker_safe=true
@@ -175,7 +175,7 @@ node $e8 = End i64x1 a=$ci8 b=1
 
 output $f2
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble sample RLFX dylib: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble sample RLFX dylib: {e}"))
 }
 
 fn build_v12_standalone_trap_programs() -> Result<Vec<(i32, RulProgram)>, String> {
@@ -278,7 +278,7 @@ output $f1
     ];
     let mut out = Vec::with_capacity(cases.len());
     for (code, src) in cases {
-        let prog = assemble_rls(src).map_err(|e| format!("assemble trap {code}: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("assemble trap {code}: {e}"))?;
         out.push((code, prog));
     }
     Ok(out)
@@ -287,7 +287,7 @@ output $f1
 /// Builds a portable program exercising `SysOpenAt`, `SysWrite`, `SysRead`, `SysStat`,
 /// `SysClockGettime`, `SysArgc`, `SysArgv`, and `SysCpuCount` (expects `argv[1]` = writable temp path).
 fn build_v12_fs_stat_clock_args_cpu_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap STDIO|FS_READ|FS_WRITE|CLOCK|TASK
 proof 1 rule=region_decl target=0 lo=256 hi=256 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=16 hi=16 witness=u8:plain
@@ -365,7 +365,7 @@ node $s6 = Add i64x1 a=$s5 b=$cl_w
 node $out = Add i64x1 a=$s6 b=$cl_r
 output $out
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble v12 fs_stat_clock_args_cpu: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble v12 fs_stat_clock_args_cpu: {e}"))
 }
 
 /// Builds a portable program exercising `kqueue`/`kevent64` TCP + UDP + `SysEventfd` (`EPOLLIN|EPOLLOUT`
@@ -373,7 +373,7 @@ output $out
 /// clean peer TCP `FIN` (`EPOLLIN` only) + blocking `SysRead` on a socket accepted with `flags = 0`
 /// from a `SOCK_NONBLOCK` listener.
 fn build_v12_kqueue_tcp_udp_eventfd_chan_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap NET|TASK|DIVERGE
 chan 0 cap=4 kind=i64
 chan 1 cap=4 kind=i64
@@ -573,7 +573,7 @@ node $out = Add i64x1 a=$k7 b=$tj2
 node $efm = End i64x1 a=$out b=1
 output $fm
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble v12 kqueue_tcp_udp_eventfd_chan: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble v12 kqueue_tcp_udp_eventfd_chan: {e}"))
 }
 
 fn scan_arm64_text_no_svc_no_x18(
@@ -829,7 +829,7 @@ fn v12_macos_macho_structural_codesig_and_64_prog_cross_compile() -> Result<(), 
     );
 
     // 3. Verify `@rpath/` SONAME triggers `LC_RPATH` emission (e.g., `libcrypto.so.3`).
-    let crypto_prog = assemble_rls(
+    let crypto_prog = assemble_rul(
         r#"
 cap FFI
 ffi 0 lib="libcrypto.so.3" sym="SHA256" params=ptr_ro,i64,ptr_mut ret=void
@@ -907,9 +907,9 @@ output $call
     assert_eq!(tasks.len(), 50);
     for task in &tasks {
         let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rul", task.id));
-        let rls_src = fs::read_to_string(&ref_path)
+        let rul_src = fs::read_to_string(&ref_path)
             .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
-        let prog = assemble_rls(&rls_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
+        let prog = assemble_rul(&rul_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
         let (macho, rep) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Macos)
             .map_err(|e| format!("compile {} for AArch64Macos: {e}", task.id))?;
         assert_eq!(rep.target, AotTarget::AArch64Macos);
@@ -1068,7 +1068,7 @@ fn v12_macos_arm64_no_svc_no_x18_and_kqueue_abi() -> Result<(), String> {
     // 3. Scan emitted Mach-O 64 images across ALL subsystems (columnar NEON + Ln/Exp,
     //    http_kv_server with kqueue/eventfd/channels/pthread, sqlite_service with FFI, and
     //    RLFX MH_DYLIB) for ZERO `svc #` instructions and ZERO `x18`/`w18` writes!
-    let col_neon_prog = assemble_rls(
+    let col_neon_prog = assemble_rul(
         r#"
 cap 0x0
 arena 0 len=16 lane=f64x8
@@ -1144,7 +1144,7 @@ output $s
     //    - Without `CAP_NET`: omit the TCP `-ENOTCONN -> -EPIPE` branch (`cbz x24` absent).
     //    - With `CAP_NET`: zero-initialize `X24` (`movz x24, #0` == 0xD280_0018) strictly before
     //      `cbz x24` (`(w & 0xFF00_001F) == 0xB400_0018`) on entry to `emit_a64_sys_write_body`.
-    let sys_write_stdio_prog = assemble_rls(
+    let sys_write_stdio_prog = assemble_rul(
         r#"
 cap STDIO
 proof 1 rule=region_decl target=0 lo=8 hi=64 witness=u8:plain
@@ -1185,7 +1185,7 @@ output $n
         "CAP_STDIO-only macOS SysWrite must omit dead `cbz x24` TCP error translation"
     );
 
-    let sys_write_net_prog = assemble_rls(
+    let sys_write_net_prog = assemble_rul(
         r#"
 cap STDIO|NET
 proof 1 rule=region_decl target=0 lo=8 hi=64 witness=u8:plain
@@ -1285,7 +1285,7 @@ fn v12_macos_cli_mcp_and_fuzz() -> Result<(), String> {
     let mcp_hdr_json = mcp_hdr.to_string_lossy().replace('\\', "\\\\");
 
     let exe_req = format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"cap 0x0\nnode $a = ConstI64 i64x1 const_i64=40\nnode $b = ConstI64 i64x1 const_i64=2\nnode $s = Add i64x1 a=$a b=$b\noutput $s\n","output_path":"{mcp_exe_json}","target":"aarch64-macos"}}}}}}"#,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rul_source":"cap 0x0\nnode $a = ConstI64 i64x1 const_i64=40\nnode $b = ConstI64 i64x1 const_i64=2\nnode $s = Add i64x1 a=$a b=$b\noutput $s\n","output_path":"{mcp_exe_json}","target":"aarch64-macos"}}}}}}"#,
     );
     let exe_resp = handle_mcp_request(&exe_req);
     assert!(exe_resp.contains("STATUS: AOT_ELF64_COMPILED"));
@@ -1294,7 +1294,7 @@ fn v12_macos_cli_mcp_and_fuzz() -> Result<(), String> {
     let _ = validate_macho64_image(&exe_bytes, false, "mcp_exe")?;
 
     let dylib_req = format!(
-        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"cap 0x0\nc_export 0 func=0 sym=\"rul_mcp_add\" params=i64,i64 ret=i64\nproof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64\nproof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned\nnode $f = Func i64x1 a=0 b=0\nnode $x = LocalGet i64x1 a=0 b=0\nnode $y = LocalGet i64x1 a=1 b=0\nnode $s = Add i64x1 a=$x b=$y\nnode $e = End i64x1 a=$s b=1\noutput $f\n","output_path":"{mcp_dylib_json}","shared":true,"header_path":"{mcp_hdr_json}","target":"aarch64-macos"}}}}}}"#,
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rul_source":"cap 0x0\nc_export 0 func=0 sym=\"rul_mcp_add\" params=i64,i64 ret=i64\nproof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64\nproof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned\nnode $f = Func i64x1 a=0 b=0\nnode $x = LocalGet i64x1 a=0 b=0\nnode $y = LocalGet i64x1 a=1 b=0\nnode $s = Add i64x1 a=$x b=$y\nnode $e = End i64x1 a=$s b=1\noutput $f\n","output_path":"{mcp_dylib_json}","shared":true,"header_path":"{mcp_hdr_json}","target":"aarch64-macos"}}}}}}"#,
     );
     let dylib_resp = handle_mcp_request(&dylib_req);
     assert!(dylib_resp.contains("STATUS: AOT_ELF64_SHARED_COMPILED"));
@@ -1413,7 +1413,7 @@ fn v12_macos_native_codesign_otool_neon_traps_fs_kqueue_sqlite_and_dylib() -> Re
     };
 
     // 1. Columnar NEON (`ReduceSum` + `Ln` + `Exp`) + `codesign --verify --deep --strict` + `otool -L`
-    let col_prog = assemble_rls(
+    let col_prog = assemble_rul(
         r#"
 cap 0x0
 arena 0 len=16 lane=f64x8
@@ -1777,7 +1777,7 @@ int main(void) {
 }
 
 fn build_v12_ffi6_chan_sync_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap FFI|TASK|DIVERGE
 ffi 0 lib="libc.so.6" sym="sendto" params=i64,ptr_ro,i64,i64,ptr_ro,i64 ret=i64 worker_safe=true
 chan 0 cap=4 kind=i64
@@ -1808,7 +1808,7 @@ node $s2 = Add i64x1 a=$s1 b=$c1
 node $e0 = End i64x1 a=$s2 b=1
 output $f0
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble v12 ffi6_chan_sync: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble v12 ffi6_chan_sync: {e}"))
 }
 
 #[test]
@@ -1933,7 +1933,7 @@ fn v12_macos_ffi6_chan_sync_no_alias_and_edge_guards() -> Result<(), String> {
 
     // 3. Verify `SysRecvFrom` sockaddr rewrite guard (`ldr w9, [x28, #2368]; cmp w9, #2`) and
     //    blocking `SysRead(eventfd)` concurrent-close `POLLNVAL|POLLERR` guard (`ldrh w9, [x28, #2374]; mov x10, #0x28`).
-    let edge_prog = assemble_rls(
+    let edge_prog = assemble_rul(
         r#"
 cap NET
 proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
@@ -2080,7 +2080,7 @@ int main(int argc, char **argv) {
 }
 
 fn build_v12_connect_only_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap NET
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -2103,11 +2103,11 @@ node $cn = SysConnect i64x1 a=$cli b=0 c=$z d=$c16
 node $cl = SysClose i64x1 a=$cli b=0
 output $cn
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble connect_only_prog: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble connect_only_prog: {e}"))
 }
 
 fn build_v12_non_listening_tcp_v4_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap NET
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -2133,11 +2133,11 @@ node $cl2 = SysClose i64x1 a=$srv b=0
 node $sum = Add i64x1 a=$bn b=$cn
 output $sum
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble non_listening_tcp_v4: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble non_listening_tcp_v4: {e}"))
 }
 
 fn build_v12_non_listening_tcp_v6_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap NET
 proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -2159,11 +2159,11 @@ node $cl2 = SysClose i64x1 a=$srv b=0
 node $sum = Add i64x1 a=$bn b=$cn
 output $sum
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble non_listening_tcp_v6: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble non_listening_tcp_v6: {e}"))
 }
 
 fn build_v12_reuseport_sibling_listener_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap NET
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -2202,7 +2202,7 @@ node $t1 = Add i64x1 a=$l2 b=$cn
 node $out = Add i64x1 a=$t0 b=$t1
 output $out
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble reuseport_sibling_listener: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble reuseport_sibling_listener: {e}"))
 }
 
 #[test]

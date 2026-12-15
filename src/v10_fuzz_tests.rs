@@ -3,12 +3,12 @@
 
 use crate::bytecode::{RL_FRAME_SIZE, RL_HEADER_SIZE, RL_MAGIC};
 use crate::fuzz_harness::{
-    diagnose_rl_bytes, diagnose_rls_source, run_adversarial_fuzz, run_differential_fuzz,
+    diagnose_rl_bytes, diagnose_rul_source, run_adversarial_fuzz, run_differential_fuzz,
     AdversarialFuzzConfig, DifferentialFuzzConfig, DEFAULT_FUZZ_SEED,
 };
 
 #[test]
-fn test_v10_adversarial_byte_and_rls_fuzzer() {
+fn test_v10_adversarial_byte_and_rul_fuzzer() {
     // 1. Targeted boundary & DoS payloads must fail closed cleanly with structured JSON diagnostics.
     // (a) Header with u32::MAX section counts must reject in O(1) without allocating.
     let mut overflow_hdr = vec![0u8; RL_HEADER_SIZE];
@@ -38,13 +38,13 @@ fn test_v10_adversarial_byte_and_rls_fuzzer() {
     let diag_res = diagnose_rl_bytes(&reserved_hdr);
     assert!(diag_res.is_err());
 
-    // (c) Deeply nested `.rls` with embedded NUL must reject cleanly without panic.
-    let mut deep_rls = String::from("cap NONE\nnode $c = ConstI64 i64x1 const_i64=1\n");
+    // (c) Deeply nested `.rul` with embedded NUL must reject cleanly without panic.
+    let mut deep_rul = String::from("cap NONE\nnode $c = ConstI64 i64x1 const_i64=1\n");
     for i in 0..256usize {
-        deep_rls.push_str(&format!("node $b{i} = Block i64x1 a=0 b=0\n"));
+        deep_rul.push_str(&format!("node $b{i} = Block i64x1 a=0 b=0\n"));
     }
-    deep_rls.push_str("node $bad = ConstI64 i64x1 const_i64=1\0junk\noutput $c\n");
-    let diag_deep = diagnose_rls_source(&deep_rls);
+    deep_rul.push_str("node $bad = ConstI64 i64x1 const_i64=1\0junk\noutput $c\n");
+    let diag_deep = diagnose_rul_source(&deep_rul);
     assert!(diag_deep.is_err());
     if let Err(sd) = diag_deep {
         assert!(!sd.to_json().is_empty());
@@ -54,14 +54,14 @@ fn test_v10_adversarial_byte_and_rls_fuzzer() {
     let truncated = vec![0u8; RL_HEADER_SIZE + RL_FRAME_SIZE / 2];
     assert!(diagnose_rl_bytes(&truncated).is_err());
 
-    // 2. Full 25,000-iteration adversarial mutation campaign across .rl, .rls, RLMK, and RLFF.
+    // 2. Full 25,000-iteration adversarial mutation campaign across .rl, .rul, RLMK, and RLFF.
     let rep = run_adversarial_fuzz(AdversarialFuzzConfig {
         iterations: 25_000,
         seed: DEFAULT_FUZZ_SEED,
     });
     assert_eq!(rep.iterations, 25_000);
     assert_eq!(rep.rl_mutations, 6_250);
-    assert_eq!(rep.rls_mutations, 6_250);
+    assert_eq!(rep.rul_mutations, 6_250);
     assert_eq!(rep.rlmk_mutations, 6_250);
     assert_eq!(rep.rlff_mutations, 6_250);
     assert!(rep.decoded_ok > 0, "expected some mutated inputs to decode");

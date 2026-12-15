@@ -1,4 +1,4 @@
-//! Milestone 2c (`v0.6`): Tests for Section 5b (`link_meta`) codec & `.rls` round-trip,
+//! Milestone 2c (`v0.6`): Tests for Section 5b (`link_meta`) codec & `.rul` round-trip,
 //! `verify_module` vs `verify_program` fail-closed `UnresolvedImport`, and `link_modules`
 //! verified multi-module linking, relocation, capability enforcement, proof ceiling, and determinism.
 
@@ -14,7 +14,7 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_interpreter, RuntimeValue};
 use crate::linker::{link_modules, LinkError, LinkOptions};
-use crate::transpiler::{assemble_rls, program_to_rls};
+use crate::transpiler::{assemble_rul, program_to_rul};
 use crate::verifier::{verify_module, verify_program, VerifyErrorKind};
 
 fn test_exe_path(tag: &str) -> std::path::PathBuf {
@@ -63,9 +63,9 @@ fn run_tier0_eq_aot_i64(program: &RulProgram, tag: &str) -> Result<i64, String> 
 }
 
 #[test]
-fn test_v06_link_metadata_codec_and_rls_roundtrip() -> Result<(), String> {
-    // 1. Assemble `.rls` containing all 4 export/import directives.
-    let rls = "\
+fn test_v06_link_metadata_codec_and_rul_roundtrip() -> Result<(), String> {
+    // 1. Assemble `.rul` containing all 4 export/import directives.
+    let rul = "\
 cap 0x0
 export func std.vec:push-1 1
 import func ext/math.add_2 0
@@ -84,7 +84,7 @@ node $res = Call i64x1 a=0 b=$p0 c=none
 node $e1 = End i64x1 a=$res b=1
 output $f1
 ";
-    let prog = assemble_rls(rls).map_err(|e| format!("assemble failed: {e}"))?;
+    let prog = assemble_rul(rul).map_err(|e| format!("assemble failed: {e}"))?;
     assert!(!prog.link_meta.is_empty());
 
     // 2. Verify canonical Section 5b header: RLMK + version 1 + entry_count 4.
@@ -149,14 +149,14 @@ output $f1
         }
     );
 
-    // 4. Lossless `.rls` decompile -> reassemble round-trip and identical content hash.
-    let decompiled = program_to_rls(&decoded_prog);
+    // 4. Lossless `.rul` decompile -> reassemble round-trip and identical content hash.
+    let decompiled = program_to_rul(&decoded_prog);
     assert!(decompiled.contains("export func std.vec:push-1 1"));
     assert!(decompiled.contains("import func ext/math.add_2 0"));
     assert!(decompiled.contains("export region app.buf 0"));
     assert!(decompiled.contains("import region net.rx 1"));
     let reassembled =
-        assemble_rls(&decompiled).map_err(|e| format!("reassemble failed: {e}\n{decompiled}"))?;
+        assemble_rul(&decompiled).map_err(|e| format!("reassemble failed: {e}\n{decompiled}"))?;
     assert_eq!(reassembled, prog);
     assert_eq!(reassembled.compute_graph_hash(), prog.compute_graph_hash());
 
@@ -241,19 +241,19 @@ output $f1
         Err(RulFormatError::InvalidLinkMetadata(_))
     ));
 
-    // 7. `.rls` rejects invalid symbol syntax and mixing raw `link_meta` with `export`/`import`.
+    // 7. `.rul` rejects invalid symbol syntax and mixing raw `link_meta` with `export`/`import`.
     let long_name = "a".repeat(129);
-    let bad_rls_long = format!(
+    let bad_rul_long = format!(
         "cap 0x0\nexport func {long_name} 0\nnode $c = ConstI64 i64x1 const_i64=1\noutput $c\n"
     );
-    assert!(assemble_rls(&bad_rls_long).is_err());
+    assert!(assemble_rul(&bad_rul_long).is_err());
 
-    let bad_rls_chars =
+    let bad_rul_chars =
         "cap 0x0\nexport func bad$name 0\nnode $c = ConstI64 i64x1 const_i64=1\noutput $c\n";
-    assert!(assemble_rls(bad_rls_chars).is_err());
+    assert!(assemble_rul(bad_rul_chars).is_err());
 
-    let bad_rls_mix = "cap 0x0\nlink_meta hex \"0102\"\nexport func foo 0\nnode $c = ConstI64 i64x1 const_i64=1\noutput $c\n";
-    assert!(assemble_rls(bad_rls_mix).is_err());
+    let bad_rul_mix = "cap 0x0\nlink_meta hex \"0102\"\nexport func foo 0\nnode $c = ConstI64 i64x1 const_i64=1\noutput $c\n";
+    assert!(assemble_rul(bad_rul_mix).is_err());
 
     Ok(())
 }
@@ -263,7 +263,7 @@ fn test_v06_verify_module_and_reject_unlinked_exec() -> Result<(), String> {
     // 1. Valid partial library module importing a function (func 0) and a region (slot 1),
     //    having a local private region (slot 0), calling imported func 0 directly AND via CallIndirect
     //    while holding a live lease on private region slot 0 (frame rule!).
-    let valid_mod_rls = "\
+    let valid_mod_rul = "\
 cap 0x0
 import func ext.bump 0
 import region shared.buf 1
@@ -295,7 +295,7 @@ node $sum = Add i64x1 a=$ind b=$priv
 node $e2 = End i64x1 a=$sum b=1
 output $f2
 ";
-    let mod_prog = assemble_rls(valid_mod_rls).map_err(|e| format!("assemble mod: {e}"))?;
+    let mod_prog = assemble_rul(valid_mod_rul).map_err(|e| format!("assemble mod: {e}"))?;
 
     // `verify_module` succeeds and returns `static_cost == None` because unresolved imports exist.
     let mod_summary = verify_module(&mod_prog).map_err(|e| format!("verify_module failed: {e}"))?;
@@ -316,7 +316,7 @@ output $f2
     assert!(compile_to_elf64_bytes(&mod_prog).is_err());
 
     // 2. Frame rule violation on imported callee: leasing slot 1 (in callee's dom) before calling imported func 0 MUST fail.
-    let lease_violation_rls = "\
+    let lease_violation_rul = "\
 cap 0x0
 import func ext.bump 0
 import region shared.buf 1
@@ -333,14 +333,14 @@ node $el1 = RegionEndLease i64x1 a=1 b=0
 node $e1 = End i64x1 a=$bad b=1
 output $f1
 ";
-    let lease_violation = assemble_rls(lease_violation_rls).map_err(|e| e.to_string())?;
+    let lease_violation = assemble_rul(lease_violation_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         verify_module(&lease_violation),
         Err(d) if matches!(d.kind, VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
     // 3. Imported function defining a local Func body MUST be rejected.
-    let imported_with_body_rls = "\
+    let imported_with_body_rul = "\
 cap 0x0
 import func ext.foo 0
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -349,14 +349,14 @@ node $c = ConstI64 i64x1 const_i64=1
 node $e = End i64x1 a=$c b=1
 output $f0
 ";
-    let imported_with_body = assemble_rls(imported_with_body_rls).map_err(|e| e.to_string())?;
+    let imported_with_body = assemble_rul(imported_with_body_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         verify_module(&imported_with_body),
         Err(d) if matches!(d.kind, VerifyErrorKind::InvalidFuncSig { .. })
     ));
 
     // 4. Missing Func body for a non-imported FuncSig MUST be rejected.
-    let missing_body_rls = "\
+    let missing_body_rul = "\
 cap 0x0
 import func ext.foo 0
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -367,7 +367,7 @@ node $c = ConstI64 i64x1 const_i64=1
 node $e = End i64x1 a=$c b=1
 output $f1
 ";
-    let missing_body = assemble_rls(missing_body_rls).map_err(|e| e.to_string())?;
+    let missing_body = assemble_rul(missing_body_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         verify_module(&missing_body),
         Err(d) if matches!(d.kind, VerifyErrorKind::InvalidFuncSig { .. })
@@ -375,7 +375,7 @@ output $f1
 
     // 5. Duplicate export name, duplicate import name, non-existent func/region exports,
     //    and crafted invalid link_meta bytes MUST be rejected.
-    let dup_export_rls = "\
+    let dup_export_rul = "\
 cap 0x0
 export func dup.name 0
 export func dup.name 1
@@ -389,13 +389,13 @@ node $c1 = ConstI64 i64x1 const_i64=2
 node $e1 = End i64x1 a=$c1 b=1
 output $f1
 ";
-    let dup_export = assemble_rls(dup_export_rls).map_err(|e| e.to_string())?;
+    let dup_export = assemble_rul(dup_export_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         verify_module(&dup_export),
         Err(d) if matches!(d.kind, VerifyErrorKind::InvalidLinkMetadata { .. })
     ));
 
-    let dup_import_rls = "\
+    let dup_import_rul = "\
 cap 0x0
 import func dup.imp 0
 import func dup.imp 1
@@ -407,13 +407,13 @@ node $c = ConstI64 i64x1 const_i64=3
 node $e = End i64x1 a=$c b=1
 output $f2
 ";
-    let dup_import = assemble_rls(dup_import_rls).map_err(|e| e.to_string())?;
+    let dup_import = assemble_rul(dup_import_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         verify_module(&dup_import),
         Err(d) if matches!(d.kind, VerifyErrorKind::InvalidLinkMetadata { .. })
     ));
 
-    let bad_export_func_rls = "\
+    let bad_export_func_rul = "\
 cap 0x0
 export func ghost.fn 5
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -422,13 +422,13 @@ node $c = ConstI64 i64x1 const_i64=1
 node $e = End i64x1 a=$c b=1
 output $f0
 ";
-    let bad_export_func = assemble_rls(bad_export_func_rls).map_err(|e| e.to_string())?;
+    let bad_export_func = assemble_rul(bad_export_func_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         verify_module(&bad_export_func),
         Err(d) if matches!(d.kind, VerifyErrorKind::InvalidLinkMetadata { .. })
     ));
 
-    let bad_export_reg_rls = "\
+    let bad_export_reg_rul = "\
 cap 0x0
 export region ghost.reg 7
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -437,14 +437,14 @@ node $c = ConstI64 i64x1 const_i64=1
 node $e = End i64x1 a=$c b=1
 output $f0
 ";
-    let bad_export_reg = assemble_rls(bad_export_reg_rls).map_err(|e| e.to_string())?;
+    let bad_export_reg = assemble_rul(bad_export_reg_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         verify_module(&bad_export_reg),
         Err(d) if matches!(d.kind, VerifyErrorKind::InvalidLinkMetadata { .. })
     ));
 
     // Crafted invalid binary link_meta (e.g., whitespace name) rejected by verify_module.
-    let mut bad_meta_prog = assemble_rls(
+    let mut bad_meta_prog = assemble_rul(
         "cap 0x0\nproof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64\nnode $f0 = Func i64x1 a=0 b=0\nnode $c = ConstI64 i64x1 const_i64=1\nnode $e = End i64x1 a=$c b=1\noutput $f0\n",
     )
     .map_err(|e| e.to_string())?;
@@ -478,7 +478,7 @@ fn test_v06_linker_multi_module_relocation_and_errors() -> Result<(), String> {
     //   case 0 -> x + len("ABC") (3)
     //   case 1 -> x + byte("ABC"[1]) (66)
     //   default -> x + 100
-    let mod0_pure_rls = "\
+    let mod0_pure_rul = "\
 cap 0x0
 export func leaf.pure_legacy 0
 data seg 0 \"ABC\"
@@ -517,7 +517,7 @@ output $f0
     //     reads ConstDataSeg 0 ("WXYZ" len=4, byte[2]='Y'=89), calls CallIndirect(table 0, idx=0, x=1) -> 1+66=67,
     //     calls CallIndirect(table 0, idx=1, x=10) -> 20, adds len(4) + 'Y'(89) -> 180,
     //     stores 180 into shared.acc[0] using RegionIndexInBounds proof, returns shared.acc[0].
-    let mod1_mid_rls = "\
+    let mod1_mid_rul = "\
 cap 0x0
 import func leaf.pure_legacy 0
 export region shared.acc 1
@@ -570,7 +570,7 @@ output $f2
     //     reads priv_main[0] (500) under live lease, ends lease on priv_main,
     //     uses own BrTable 0 on 0 -> adds ConstDataLen("PQ") (2) + shared.acc[0] (180),
     //     returns 500 + 180 + 3 + 2 + 180 = 865!
-    let mod2_entry_rls = "\
+    let mod2_entry_rul = "\
 cap 0x0
 import region shared.acc 1
 import func mid.accumulate 0
@@ -615,9 +615,9 @@ node $e2 = End i64x1 a=$c0 b=1
 output $f2
 ";
 
-    let m0 = assemble_rls(mod0_pure_rls).map_err(|e| format!("m0: {e}"))?;
-    let m1 = assemble_rls(mod1_mid_rls).map_err(|e| format!("m1: {e}"))?;
-    let m2 = assemble_rls(mod2_entry_rls).map_err(|e| format!("m2: {e}"))?;
+    let m0 = assemble_rul(mod0_pure_rul).map_err(|e| format!("m0: {e}"))?;
+    let m1 = assemble_rul(mod1_mid_rul).map_err(|e| format!("m1: {e}"))?;
+    let m2 = assemble_rul(mod2_entry_rul).map_err(|e| format!("m2: {e}"))?;
 
     // Link with default entry (last module's last local func).
     let rep1 = link_modules(
@@ -659,7 +659,7 @@ output $f2
     // =========================================================================
     // 2. LinkError::CapabilityEscalation (ZERO silent capability escalation!)
     // =========================================================================
-    let cap_diverge_lib = assemble_rls(
+    let cap_diverge_lib = assemble_rul(
         "\
 cap 0x8
 export func lib.diverge_fn 0
@@ -671,7 +671,7 @@ output $f0
 ",
     )
     .map_err(|e| e.to_string())?;
-    let cap_none_entry = assemble_rls(
+    let cap_none_entry = assemble_rul(
         "\
 cap 0x0
 import func lib.diverge_fn 0
@@ -771,7 +771,7 @@ output $f1
             s.push_str("node $e0 = End i64x1 a=$v b=1\n");
             s.push_str("output $f0\n");
         }
-        assemble_rls(&s)
+        assemble_rul(&s)
     };
 
     // 130 distinct bounds in modA (1..=130) + 130 distinct bounds in modB (1001..=1130) => 260 > 255:
@@ -803,7 +803,7 @@ output $f1
     // =========================================================================
     // 4. LinkError::CycleWithoutDiverge (cross-module cycle rejected without CAP_DIVERGE, allowed with CAP_DIVERGE)
     // =========================================================================
-    let cyc_a_rls = "\
+    let cyc_a_rul = "\
 cap 0x0
 import func cyc.b 0
 export func cyc.a 1
@@ -823,7 +823,7 @@ node $ans = Add i64x1 a=$sub b=$one
 node $e1 = End i64x1 a=$ans b=1
 output $f1
 ";
-    let cyc_b_rls = "\
+    let cyc_b_rul = "\
 cap 0x0
 import func cyc.a 0
 export func cyc.b 1
@@ -848,8 +848,8 @@ node $r = Call i64x1 a=1 b=$c6 c=none
 node $e2 = End i64x1 a=$r b=1
 output $f2
 ";
-    let cyc_a = assemble_rls(cyc_a_rls).map_err(|e| e.to_string())?;
-    let cyc_b = assemble_rls(cyc_b_rls).map_err(|e| e.to_string())?;
+    let cyc_a = assemble_rul(cyc_a_rul).map_err(|e| e.to_string())?;
+    let cyc_b = assemble_rul(cyc_b_rul).map_err(|e| e.to_string())?;
     assert_eq!(
         link_modules(&[cyc_a.clone(), cyc_b.clone()], &LinkOptions::default()),
         Err(LinkError::CycleWithoutDiverge)
@@ -886,7 +886,7 @@ output $f2
     ));
 
     // FuncSigMismatch
-    let sig_mismatch_entry = assemble_rls(
+    let sig_mismatch_entry = assemble_rul(
         "\
 cap 0x0
 import func leaf.pure_legacy 0
@@ -906,7 +906,7 @@ output $f1
     ));
 
     // FuncRegionEffectMismatch
-    let eff_mismatch_entry = assemble_rls(
+    let eff_mismatch_entry = assemble_rul(
         "\
 cap 0x0
 import region shared.acc 0
@@ -933,7 +933,7 @@ output $f1
     ));
 
     // RegionDeclMismatch (different max_len)
-    let reg_mismatch_entry = assemble_rls(
+    let reg_mismatch_entry = assemble_rul(
         "\
 cap 0x0
 import region shared.acc 0
@@ -968,7 +968,7 @@ output $f0
         s.push_str("node $c = ConstI64 i64x1 const_i64=0\n");
         s.push_str("node $e = End i64x1 a=$c b=1\n");
         s.push_str("output $f0\n");
-        assemble_rls(&s)
+        assemble_rul(&s)
     };
     let r33 = build_many_regions_mod(33).map_err(|e| e.to_string())?;
     let r32 = build_many_regions_mod(32).map_err(|e| e.to_string())?;

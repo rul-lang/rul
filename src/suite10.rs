@@ -24,7 +24,7 @@ use crate::engine::{
     execute_tier0_interpreter, execute_tier1_stencil, execute_tier2_fused, ExecError, RuntimeValue,
 };
 use crate::transpiler::{
-    assemble_rls, program_to_rls, RlsError, SymbolicGraphBuilder, TranspileError,
+    assemble_rul, program_to_rul, RulError, SymbolicGraphBuilder, TranspileError,
 };
 use crate::verifier::{verify_program, VerifyDiagnostic};
 
@@ -45,7 +45,7 @@ pub enum SuiteError {
     /// Symbolic transpiler error.
     Transpile(TranspileError),
     /// Flat `.rul` assembly error.
-    Rls(RlsError),
+    Rul(RulError),
     /// Standalone AOT compilation or execution error.
     Aot(AotError),
     /// Static $O(N)$ verification error.
@@ -70,7 +70,7 @@ impl fmt::Display for SuiteError {
             Self::FileTooLarge(sz) => write!(f, ".rl file too large: {sz} bytes"),
             Self::Format(e) => write!(f, "format error: {e}"),
             Self::Transpile(e) => write!(f, "transpile error: {e}"),
-            Self::Rls(e) => write!(f, ".rul error: {e}"),
+            Self::Rul(e) => write!(f, ".rul error: {e}"),
             Self::Aot(e) => write!(f, "AOT error: {e}"),
             Self::Verify(e) => write!(f, "verify error: {e}"),
             Self::Exec(e) => write!(f, "execution error: {e}"),
@@ -575,9 +575,9 @@ fn eval_case(
     let _summary = verify_program(prog).map_err(SuiteError::Verify)?;
 
     // 1. Verify lossless .rul flat symbolic roundtrip without rustc!
-    let rls_src = program_to_rls(prog);
-    let rls_prog = assemble_rls(&rls_src).map_err(SuiteError::Rls)?;
-    if &rls_prog != prog {
+    let rul_src = program_to_rul(prog);
+    let rul_prog = assemble_rul(&rul_src).map_err(SuiteError::Rul)?;
+    if &rul_prog != prog {
         return Err(SuiteError::OracleMismatch {
             pipeline: name,
             expected,

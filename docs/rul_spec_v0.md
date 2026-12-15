@@ -288,7 +288,7 @@ In `.rul`, Section 5c corresponds losslessly to `ffi <id> lib="<soname>" sym="<c
   - `PtrRo` and `PtrNul` require an active `RegionLease` on a `U8` region; `PtrMut` requires an `Owned`, unleased `Plain`/`Output` `U8` or `I64` region; `off = -1, len = 0` encodes an explicit C `NULL` pointer for `PtrRo`/`PtrMut` (forbidden for `PtrNul`).
   - `FfiCall` rejects mutable slot aliasing within a call (`FfiAliasingViolation`), rejects transitive execution inside `TaskSpawn` worker functions (`FfiInsideTaskWorker`), and deduplicates identical SONAMEs and `(lib, sym, sig)` records across modules during `link_modules` / `rul link` (failing closed with `ConflictingFfiImport` on conflicting signatures for the same `(lib, sym)`).
 - **Structured JSON Diagnostics (`RUL-E*`, `src/diagnostics.rs`)**:
-  - Every assembler (`RlsError`), format (`RulFormatError`), verifier (`VerifyErrorKind`), and linker (`LinkError`) failure maps deterministically to a canonical `RUL-E001..RUL-E088` diagnostic JSON object (`stage`, `code`, `line`, `node_idx`, `func_id`, `opcode`, `message`, `expected`, `actual`, `repair_hint`, `example_fix`), exposed via `rul check [--module] --json`, `rul link --json`, and MCP `rul_diagnose_and_repair_hint` to power single-turn LLM self-repair.
+  - Every assembler (`RulError`), format (`RulFormatError`), verifier (`VerifyErrorKind`), and linker (`LinkError`) failure maps deterministically to a canonical `RUL-E001..RUL-E088` diagnostic JSON object (`stage`, `code`, `line`, `node_idx`, `func_id`, `opcode`, `message`, `expected`, `actual`, `repair_hint`, `example_fix`), exposed via `rul check [--module] --json`, `rul link --json`, and MCP `rul_diagnose_and_repair_hint` to power single-turn LLM self-repair.
 
 ---
 

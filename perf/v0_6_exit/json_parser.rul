@@ -1293,7 +1293,7 @@ node $rst_1205 = RegionStore i64x1 fg=0 pol=l1 proof=6 tok=pure a=4 b=$ci_1204 c
 node $rlen_1206 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $ci_1207 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
 node $rst_1208 = RegionStore i64x1 fg=0 pol=l1 proof=6 tok=pure a=4 b=$ci_1207 c=$rlen_1206
-node $rls_1209 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lease_1209 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $ci_1210 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
 node $call_1211 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$ci_1210 c=none
 node $ls_1212 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$call_1211

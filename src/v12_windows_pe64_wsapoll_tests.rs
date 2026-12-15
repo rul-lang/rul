@@ -37,7 +37,7 @@ use crate::aot_windows::{
 use crate::bytecode::{FfiImport, FfiMetadata, FfiParamKind, FfiRetKind, RulProgram};
 use crate::fuzz_harness::{run_differential_fuzz, DifferentialFuzzConfig};
 use crate::mcp::handle_mcp_request;
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::v09_rul50_tests::build_rul50_tasks;
 use crate::v10_conformance_tests::{
     link_exit_json_parser, link_exit_kv_store, link_exit_wc_grep, link_http_kv_server,
@@ -73,7 +73,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn build_sample_rlfx_dll_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap FFI|DIVERGE
 ffi 0 lib="libm.so.6" sym="hypot" params=f64,f64 ret=f64
 ffi 1 lib="libc.so.6" sym="getpid" params=none ret=i64
@@ -161,7 +161,7 @@ node $e4 = End i64x1 a=$res4 b=1
 
 output $f0
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble sample dll: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble sample dll: {e}"))
 }
 
 fn build_v12_standalone_trap_programs() -> Result<Vec<(i32, RulProgram)>, String> {
@@ -204,14 +204,14 @@ fn build_v12_standalone_trap_programs() -> Result<Vec<(i32, RulProgram)>, String
     ];
     let mut out = Vec::with_capacity(cases.len());
     for (name, code, src) in cases {
-        let p = assemble_rls(src).map_err(|e| format!("assemble {name}: {e}"))?;
+        let p = assemble_rul(src).map_err(|e| format!("assemble {name}: {e}"))?;
         out.push((code, p));
     }
     Ok(out)
 }
 
 fn build_v12_wsapoll_eventfd_chan_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap NET|TASK|DIVERGE|CLOCK
 chan 0 cap=8 kind=i64
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
@@ -267,11 +267,11 @@ node $res = Add i64x1 a=$s7 b=$cl_ep
 node $e1 = End i64x1 a=$res b=1
 output $f1
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble wsapoll+chan prog: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble wsapoll+chan prog: {e}"))
 }
 
 fn build_v12_columnar_avx2_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap 0x0
 arena 0 len=64 lane=f64x8 mut=false align=64 ver=1
 node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
@@ -283,7 +283,7 @@ node $sum = ReduceSum f64x1 fg=1 pol=simd tok=pure a=$sel b=0
 node $out = AssertContract f64x1 fg=1 pol=simd tok=pure a=$sum b=0
 output $out
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble columnar avx2 prog: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble columnar avx2 prog: {e}"))
 }
 
 fn disassemble_pe64_with_llvm_objdump(pe: &[u8], tag: &str) -> Result<Option<String>, String> {
@@ -637,7 +637,7 @@ fn v12_windows_pe64_structural_imports_exports_and_64_prog_cross_compile() -> Re
     );
 
     // SysExit must be rejected for X86_64Windows shared libraries just like Linux/macOS.
-    let sys_exit_prog = assemble_rls(
+    let sys_exit_prog = assemble_rul(
         r#"
 cap STDIO
 c_export 0 func=0 sym="bad_exit" params=void ret=i64
@@ -717,9 +717,9 @@ output $f0
     assert_eq!(tasks.len(), 50);
     for task in &tasks {
         let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rul", task.id));
-        let rls_src = fs::read_to_string(&ref_path)
+        let rul_src = fs::read_to_string(&ref_path)
             .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
-        let prog = assemble_rls(&rls_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
+        let prog = assemble_rul(&rul_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
         let (pe, rep) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Windows)
             .map_err(|e| format!("compile {} for X86_64Windows: {e}", task.id))?;
         assert_eq!(rep.target, AotTarget::X86_64Windows);
@@ -1028,7 +1028,7 @@ node $a13 = Add i64x1 a=$a12 b=$s13
 output $a13
 ",
     );
-    assemble_rls(&src).map_err(|e| format!("assemble sys_openat edge parity: {e}"))
+    assemble_rul(&src).map_err(|e| format!("assemble sys_openat edge parity: {e}"))
 }
 
 /// Builds a TCP `SO_REUSEADDR`/`SO_REUSEPORT` sibling-listener + non-listening bound socket test:
@@ -1039,7 +1039,7 @@ output $a13
 ///
 /// Returns `100` (`(-111 == -111) * 10 + (c2_rc == 0) * 40 + (acc >= 3) * 50`).
 fn build_v12_tcp_reuseaddr_sibling_listener_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap NET
 proof 1 rule=region_decl target=0 lo=0 hi=32 witness=u8:plain
 node $c0 = ConstI64 i64x1 const_i64=0
@@ -1116,7 +1116,7 @@ node $s1 = Add i64x1 a=$p1 b=$p2
 node $out = Add i64x1 a=$s1 b=$p3
 output $out
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble v12 tcp reuseaddr sibling listener: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble v12 tcp reuseaddr sibling listener: {e}"))
 }
 
 /// Builds a multi-worker `SO_REUSEPORT` TCP + UDP + `EVENTFD` parity program exercising:
@@ -1130,7 +1130,7 @@ output $out
 ///
 /// Deterministic output across Linux, macOS, Windows `Tier 0`, and `PE32+ AOT`: `117`.
 fn build_v12_reuseport_tcp_udp_handoff_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap TASK|NET|DIVERGE
 chan 0 cap=4 kind=i64
 chan 1 cap=4 kind=i64
@@ -1463,7 +1463,7 @@ node $ret1 = Return i64x1 a=$tot b=0
 node $end1 = End i64x1 a=0 b=0
 output $f1
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble reuseport tcp+udp handoff: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble reuseport tcp+udp handoff: {e}"))
 }
 
 /// Companion `SO_REUSEPORT` regression program testing the reverse bind ordering
@@ -1479,7 +1479,7 @@ output $f1
 ///
 /// Deterministic output across Linux, macOS, Windows `Tier 0`, and `PE32+ AOT`: `46`.
 fn build_v12_reuseport_nonblocking_first_program() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap NET
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=0 hi=64 witness=i64:plain
@@ -1631,7 +1631,7 @@ node $ret = Return i64x1 a=$tot b=0
 node $end = End i64x1 a=0 b=0
 output $f0
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble reuseport nonblocking-first: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble reuseport nonblocking-first: {e}"))
 }
 
 /// Executes a compiled binary under a bounded wall-clock watchdog (`try_wait` loop killing the
@@ -1854,7 +1854,7 @@ fn v12_windows_win64_abi_no_linux_syscall_and_wsapoll() -> Result<(), String> {
             && bridge_pe.windows(3).any(|w| w == [0x44, 0x09, 0xC0]),
         "Tier0FfiBridge token parser must preserve high nibble in r8d across hex_nibble"
     );
-    let inline_bind_prog = assemble_rls(
+    let inline_bind_prog = assemble_rul(
         "\
 cap NET|TASK
 chan 0 cap=4 kind=i64
@@ -2438,7 +2438,7 @@ fn v12_windows_pr64_ci_and_security_regression_checks() -> Result<(), String> {
     let rul50_49_src = fs::read_to_string(&rul50_49_path)
         .map_err(|e| format!("read {}: {e}", rul50_49_path.display()))?;
     let rul50_49_prog =
-        assemble_rls(&rul50_49_src).map_err(|e| format!("assemble RUL50-49.rls: {e}"))?;
+        assemble_rul(&rul50_49_src).map_err(|e| format!("assemble RUL50-49.rul: {e}"))?;
     let (rul50_49_pe, _) =
         compile_to_elf64_bytes_for_target(&rul50_49_prog, AotTarget::X86_64Windows)
             .map_err(|e| format!("compile RUL50-49 Windows PE: {e}"))?;
@@ -2461,7 +2461,7 @@ fn v12_windows_pr64_ci_and_security_regression_checks() -> Result<(), String> {
         "sqlite_service standalone PE32+ must import sqlite3.dll!sqlite3_initialize: {sql_svc_imps:?}"
     );
 
-    let non_sql_exe_prog = assemble_rls(
+    let non_sql_exe_prog = assemble_rul(
         "\
 cap FFI
 ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64
@@ -2482,7 +2482,7 @@ output $p
         "non-SQLite standalone PE32+ must NOT import sqlite3.dll: {non_sql_exe_imps:?}"
     );
 
-    let sql_dll_prog = assemble_rls(
+    let sql_dll_prog = assemble_rul(
         "\
 cap FFI
 ffi 0 lib=\"libsqlite3.so.0\" sym=\"sqlite3_libversion_number\" params=none ret=i64
@@ -2681,7 +2681,7 @@ fn v12_windows_cli_mcp_and_fuzz() -> Result<(), String> {
     let hdr_out_json = hdr_out.to_string_lossy().replace('\\', "\\\\");
 
     let exe_req = format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"cap 0x0\nnode $a = ConstI64 i64x1 const_i64=42\noutput $a\n","target":"x86_64-windows","output_path":"{exe_out_json}"}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rul_source":"cap 0x0\nnode $a = ConstI64 i64x1 const_i64=42\noutput $a\n","target":"x86_64-windows","output_path":"{exe_out_json}"}}}}}}"#
     );
     let exe_resp = handle_mcp_request(&exe_req);
     assert!(
@@ -2693,7 +2693,7 @@ fn v12_windows_cli_mcp_and_fuzz() -> Result<(), String> {
     validate_pe64_image(&exe_bytes, false, "mcp_win_exe")?;
 
     let dll_req = format!(
-        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"cap 0x0\nc_export 0 func=0 sym=\"mcp_inc\" params=i64 ret=i64\nproof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64\nproof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned\nnode $f0 = Func i64x1 a=0 b=0\nnode $x = LocalGet i64x1 a=0 b=0\nnode $one = ConstI64 i64x1 const_i64=1\nnode $y = Add i64x1 a=$x b=$one\nnode $e0 = End i64x1 a=$y b=1\noutput $f0\n","shared":true,"target":"win64","output_path":"{dll_out_json}","header_path":"{hdr_out_json}"}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rul_source":"cap 0x0\nc_export 0 func=0 sym=\"mcp_inc\" params=i64 ret=i64\nproof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64\nproof 2 rule=func_region_effect func=0 slot=none pre=owned post=owned\nnode $f0 = Func i64x1 a=0 b=0\nnode $x = LocalGet i64x1 a=0 b=0\nnode $one = ConstI64 i64x1 const_i64=1\nnode $y = Add i64x1 a=$x b=$one\nnode $e0 = End i64x1 a=$y b=1\noutput $f0\n","shared":true,"target":"win64","output_path":"{dll_out_json}","header_path":"{hdr_out_json}"}}}}}}"#
     );
     let dll_resp = handle_mcp_request(&dll_req);
     assert!(

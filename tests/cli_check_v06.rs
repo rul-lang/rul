@@ -19,7 +19,7 @@ fn test_cli_rul_check_static_cost_and_json() -> Result<(), String> {
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
 
     // 1. Sandbox program (without CAP_DIVERGE) with a declared region and a function.
-    let sandbox_rls = "\
+    let sandbox_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=i64:plain
 proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -28,8 +28,8 @@ node $v = ConstI64 i64x1 const_i64=42
 node $e0 = End i64x1 a=$v b=1
 output $f0
 ";
-    let sandbox_path = work_dir.join("sandbox.rls");
-    std::fs::write(&sandbox_path, sandbox_rls).map_err(|e| e.to_string())?;
+    let sandbox_path = work_dir.join("sandbox.rul");
+    std::fs::write(&sandbox_path, sandbox_rul).map_err(|e| e.to_string())?;
 
     // 1a. Inline text output preserves `[RUL CHECK OK]` and includes `Cost(...)`.
     let out_text = Command::new(rul_bin)
@@ -90,13 +90,13 @@ output $f0
     }
 
     // 2. CAP_DIVERGE program: inline shows `Cost=unbounded(CAP_DIVERGE)`, JSON shows `"static_cost":null`.
-    let diverge_rls = "\
+    let diverge_rul = "\
 cap DIVERGE
 node $c = ConstI64 i64x1 const_i64=7
 output $c
 ";
-    let diverge_path = work_dir.join("diverge.rls");
-    std::fs::write(&diverge_path, diverge_rls).map_err(|e| e.to_string())?;
+    let diverge_path = work_dir.join("diverge.rul");
+    std::fs::write(&diverge_path, diverge_rul).map_err(|e| e.to_string())?;
 
     let div_text = Command::new(rul_bin)
         .arg("check")
@@ -124,7 +124,7 @@ output $c
     );
 
     // 3. Invalid program (MutationUnderLiveLease): `--json` emits JSON error object and exits non-zero.
-    let invalid_rls = "\
+    let invalid_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=8 witness=i64:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -133,8 +133,8 @@ node $ls = RegionLease i64x1 a=0 b=0
 node $st = RegionStore i64x1 a=0 b=$z c=$v
 output $v
 ";
-    let invalid_path = work_dir.join("invalid.rls");
-    std::fs::write(&invalid_path, invalid_rls).map_err(|e| e.to_string())?;
+    let invalid_path = work_dir.join("invalid.rul");
+    std::fs::write(&invalid_path, invalid_rul).map_err(|e| e.to_string())?;
 
     let err_json = Command::new(rul_bin)
         .arg("check")
@@ -168,8 +168,8 @@ output $v
     // 5. Special characters in file path are properly JSON-escaped via shared `escape_json_string`.
     #[cfg(unix)]
     {
-        let quoted_path = work_dir.join("quote\"file.rls");
-        std::fs::write(&quoted_path, diverge_rls).map_err(|e| e.to_string())?;
+        let quoted_path = work_dir.join("quote\"file.rul");
+        std::fs::write(&quoted_path, diverge_rul).map_err(|e| e.to_string())?;
         let quoted_json = Command::new(rul_bin)
             .arg("check")
             .arg("--json")
@@ -179,14 +179,14 @@ output $v
         assert!(quoted_json.status.success());
         let quoted_out = String::from_utf8_lossy(&quoted_json.stdout);
         assert!(
-            quoted_out.contains("quote\\\"file.rls"),
+            quoted_out.contains("quote\\\"file.rul"),
             "expected escaped quote in JSON file field: {quoted_out}"
         );
     }
     #[cfg(windows)]
     {
-        let escaped_path = work_dir.join("escape_file.rls");
-        std::fs::write(&escaped_path, diverge_rls).map_err(|e| e.to_string())?;
+        let escaped_path = work_dir.join("escape_file.rul");
+        std::fs::write(&escaped_path, diverge_rul).map_err(|e| e.to_string())?;
         let escaped_json = Command::new(rul_bin)
             .arg("check")
             .arg("--json")
@@ -196,7 +196,7 @@ output $v
         assert!(escaped_json.status.success());
         let escaped_out = String::from_utf8_lossy(&escaped_json.stdout);
         assert!(
-            escaped_out.contains("\\\\escape_file.rls"),
+            escaped_out.contains("\\\\escape_file.rul"),
             "expected escaped backslash in JSON file field: {escaped_out}"
         );
     }
@@ -368,7 +368,7 @@ fn test_cli_rul_check_module_cost_deferred_for_cap_none_library() -> Result<(), 
     let plugin_src = std::fs::read_to_string(&plugin_path).map_err(|e| e.to_string())?;
     let diverge_src = plugin_src.replacen("cap NONE", "cap DIVERGE", 1);
     assert_ne!(diverge_src, plugin_src, "cap line not flipped");
-    let diverge_path = work_dir.join("ai_rule_plugin_diverge.rls");
+    let diverge_path = work_dir.join("ai_rule_plugin_diverge.rul");
     std::fs::write(&diverge_path, diverge_src).map_err(|e| e.to_string())?;
     let div_out = Command::new(rul_bin)
         .args(["check", "--module"])

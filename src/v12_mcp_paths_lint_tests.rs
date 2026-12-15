@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mcp::{
     escape_json_string, resolve_canonical_workspace_root_with_env, RulMcpServer,
-    MAX_MCP_RLS_FILE_BYTES,
+    MAX_MCP_RUL_FILE_BYTES,
 };
 use crate::optimizer::{estimate_bpe_tokens, lint_program};
 use crate::suite10::load_rl_file;
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_module, verify_program, verify_shared_library};
 
 static MCP_PATHS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -365,19 +365,19 @@ fn mcp_file_path_inputs_40_module_link_and_compact_errors() -> Result<(), String
     let dir = tmp_dir("ac1")?;
     let server = RulMcpServer::with_workspace_root(&dir);
 
-    // 1. Simple scalar `.rls` and columnar `.rls` files on disk.
-    let scalar_rls = "\
+    // 1. Simple scalar `.rul` and columnar `.rul` files on disk.
+    let scalar_rul = "\
 cap NONE
 node $a = ConstI64 i64x1 const_i64=19
 node $b = ConstI64 i64x1 const_i64=23
 node $s = Add i64x1 a=$a b=$b
 output $s
 ";
-    let scalar_path = dir.join("scalar.rls");
-    fs::write(&scalar_path, scalar_rls).map_err(|e| format!("write scalar.rls: {e}"))?;
+    let scalar_path = dir.join("scalar.rul");
+    fs::write(&scalar_path, scalar_rul).map_err(|e| format!("write scalar.rul: {e}"))?;
     let scalar_path_esc = escape_json_string(&scalar_path.display().to_string());
 
-    let col_rls = "\
+    let col_rul = "\
 cap NONE
 arena 0 len=32 lane=f64x8
 node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
@@ -388,11 +388,11 @@ node $r = ReduceSum f64x1 fg=1 pol=simd a=$s b=0
 node $o = AssertContract f64x1 fg=1 pol=simd a=$r b=0
 output $o
 ";
-    let col_path = dir.join("col.rls");
-    fs::write(&col_path, col_rls).map_err(|e| format!("write col.rls: {e}"))?;
+    let col_path = dir.join("col.rul");
+    fs::write(&col_path, col_rul).map_err(|e| format!("write col.rul: {e}"))?;
     let col_path_esc = escape_json_string(&col_path.display().to_string());
 
-    // 1a. `rul_assemble_and_verify` with `rls_path` + `output_rl_path` (omits `rl_hex` by default).
+    // 1a. `rul_assemble_and_verify` with `rul_path` + `output_rl_path` (omits `rl_hex` by default).
     let out_rl = dir.join("nested").join("scalar.rl");
     let out_rl_esc = escape_json_string(&out_rl.display().to_string());
     let (v_err, v_json) = mcp_call_json(
@@ -400,10 +400,10 @@ output $o
         1,
         "rul_assemble_and_verify",
         &format!(
-            r#"{{"rls_path":"{scalar_path_esc}","output_rl_path":"{out_rl_esc}","format":"json","perf_hints":true}}"#
+            r#"{{"rul_path":"{scalar_path_esc}","output_rl_path":"{out_rl_esc}","format":"json","perf_hints":true}}"#
         ),
     )?;
-    assert!(!v_err, "rls_path assemble_and_verify failed: {v_json:?}");
+    assert!(!v_err, "rul_path assemble_and_verify failed: {v_json:?}");
     assert_eq!(v_json.field("status")?.as_str()?, "VERIFIED_OK");
     assert_eq!(
         v_json.field("output_rl_path")?.as_str()?,
@@ -421,7 +421,7 @@ output $o
         "broken_branch_fusion",
         "register_spill_pressure",
         "scalar_byte_loop",
-        "compact_rls_format",
+        "compact_rul_format",
     ] {
         let _ = advisors.field(key)?;
     }
@@ -434,7 +434,7 @@ output $o
         2,
         "rul_assemble_and_verify",
         &format!(
-            r#"{{"rls_path":"{scalar_path_esc}","output_rl_path":"{out_rl_esc}","include_rl_hex":true,"format":"json"}}"#
+            r#"{{"rul_path":"{scalar_path_esc}","output_rl_path":"{out_rl_esc}","include_rl_hex":true,"format":"json"}}"#
         ),
     )?;
     assert!(!vh_err);
@@ -444,12 +444,12 @@ output $o
         to_hex(&loaded_rl.to_rl_bytes())
     );
 
-    // 1c. All other single-program tools accept `rls_path`.
+    // 1c. All other single-program tools accept `rul_path`.
     let (diag_err, diag_json) = mcp_call_json(
         &server,
         3,
         "rul_diagnose_and_repair_hint",
-        &format!(r#"{{"rls_path":"{scalar_path_esc}"}}"#),
+        &format!(r#"{{"rul_path":"{scalar_path_esc}"}}"#),
     )?;
     assert!(!diag_err && diag_json.field("status")?.as_str()? == "VERIFIED_OK");
 
@@ -457,13 +457,13 @@ output $o
         &server,
         4,
         "rul_test_differential",
-        &format!(r#"{{"rls_path":"{scalar_path_esc}"}}"#),
+        &format!(r#"{{"rul_path":"{scalar_path_esc}"}}"#),
     )?;
     assert!(
         !diff_err
             && diff_txt.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS")
             && diff_txt.contains("I64=42"),
-        "rul_test_differential(rls_path) failed: {diff_txt}"
+        "rul_test_differential(rul_path) failed: {diff_txt}"
     );
 
     let out_elf = dir.join("scalar.elf");
@@ -472,13 +472,13 @@ output $o
         5,
         "rul_compile_standalone",
         &format!(
-            r#"{{"rls_path":"{scalar_path_esc}","output_path":"{}"}}"#,
+            r#"{{"rul_path":"{scalar_path_esc}","output_path":"{}"}}"#,
             escape_json_string(&out_elf.display().to_string())
         ),
     )?;
     assert!(
         !comp_err && comp_txt.contains("STATUS: AOT_ELF64_COMPILED") && out_elf.exists(),
-        "rul_compile_standalone(rls_path) failed: {comp_txt}"
+        "rul_compile_standalone(rul_path) failed: {comp_txt}"
     );
 
     let (dec_err, dec_json) = mcp_call_json(
@@ -486,7 +486,7 @@ output $o
         6,
         "rul_decompile_and_inspect",
         &format!(
-            r#"{{"rls_path":"{scalar_path_esc}","mode":"decompile","format":"json","compact":true}}"#
+            r#"{{"rul_path":"{scalar_path_esc}","mode":"decompile","format":"json","compact":true}}"#
         ),
     )?;
     assert!(!dec_err && dec_json.field("status")?.as_str()? == "DECOMPILED_OK");
@@ -495,7 +495,7 @@ output $o
         &server,
         7,
         "rul_trace",
-        &format!(r#"{{"rls_path":"{col_path_esc}","sample_size":16}}"#),
+        &format!(r#"{{"rul_path":"{col_path_esc}","sample_size":16}}"#),
     )?;
     assert!(!tr_err && tr_txt.contains("STATUS: WHITE_BOX_TRACE_OK"));
 
@@ -503,7 +503,7 @@ output $o
         &server,
         8,
         "rul_autotune_schedule",
-        &format!(r#"{{"rls_path":"{col_path_esc}","sample_size":16}}"#),
+        &format!(r#"{{"rul_path":"{col_path_esc}","sample_size":16}}"#),
     )?;
     assert!(!at_err && at_txt.contains("STATUS: AUTOTUNE_COMPLETE"));
 
@@ -512,12 +512,12 @@ output $o
         9,
         "rul_report_issue",
         &format!(
-            r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Demo rls_path","summary":"Testing rls_path reproducer","rls_path":"{scalar_path_esc}"}}"#
+            r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Demo rul_path","summary":"Testing rul_path reproducer","rul_path":"{scalar_path_esc}"}}"#
         ),
     )?;
     assert!(
         !rep_err && rep_json.field("status")?.as_str()? == "PREVIEW_READY",
-        "rul_report_issue(rls_path) failed: {rep_json:?}"
+        "rul_report_issue(rul_path) failed: {rep_json:?}"
     );
 
     // 2. Strict mutual exclusion across single-program tools.
@@ -526,8 +526,8 @@ output $o
         10,
         "rul_assemble_and_verify",
         &format!(
-            r#"{{"rls_source":"{}","rls_path":"{scalar_path_esc}","format":"json"}}"#,
-            escape_json_string(scalar_rls)
+            r#"{{"rul_source":"{}","rul_path":"{scalar_path_esc}","format":"json"}}"#,
+            escape_json_string(scalar_rul)
         ),
     )?;
     assert!(me1_err && me1_json.field("status")?.as_str()? == "error");
@@ -537,8 +537,8 @@ output $o
         11,
         "rul_diagnose_and_repair_hint",
         &format!(
-            r#"{{"rls_source":"{}","rls_path":"{scalar_path_esc}"}}"#,
-            escape_json_string(scalar_rls)
+            r#"{{"rul_source":"{}","rul_path":"{scalar_path_esc}"}}"#,
+            escape_json_string(scalar_rul)
         ),
     )?;
     assert!(me2_err && me2_json.field("status")?.as_str()? == "error");
@@ -555,11 +555,11 @@ output $o
             &server,
             12,
             tool_name,
-            &format!(r#"{{"rls_path":"{scalar_path_esc}","rl_path":"{out_rl_esc}"}}"#),
+            &format!(r#"{{"rul_path":"{scalar_path_esc}","rl_path":"{out_rl_esc}"}}"#),
         )?;
         assert!(
             me_err && me_txt.contains("exactly one input source"),
-            "{tool_name} failed to reject rls_path+rl_path: {me_txt}"
+            "{tool_name} failed to reject rul_path+rl_path: {me_txt}"
         );
     }
 
@@ -568,51 +568,51 @@ output $o
         13,
         "rul_report_issue",
         &format!(
-            r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Dup","summary":"Dup","rls_path":"{scalar_path_esc}","rl_path":"{out_rl_esc}"}}"#
+            r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Dup","summary":"Dup","rul_path":"{scalar_path_esc}","rl_path":"{out_rl_esc}"}}"#
         ),
     )?;
     assert!(
         me_rep_err && me_rep_json.field("status")?.as_str()? == "INVALID_REQUEST",
-        "rul_report_issue must reject rls_path+rl_path: {me_rep_json:?}"
+        "rul_report_issue must reject rul_path+rl_path: {me_rep_json:?}"
     );
 
-    // 3. Bounded file I/O rejects oversized `.rls` (> 16 MiB) cleanly without OOM/panic.
-    let huge_path = dir.join("oversized.rls");
-    let huge_buf = vec![b'#'; MAX_MCP_RLS_FILE_BYTES + 32];
-    fs::write(&huge_path, &huge_buf).map_err(|e| format!("write oversized.rls: {e}"))?;
+    // 3. Bounded file I/O rejects oversized `.rul` (> 16 MiB) cleanly without OOM/panic.
+    let huge_path = dir.join("oversized.rul");
+    let huge_buf = vec![b'#'; MAX_MCP_RUL_FILE_BYTES + 32];
+    fs::write(&huge_path, &huge_buf).map_err(|e| format!("write oversized.rul: {e}"))?;
     let huge_esc = escape_json_string(&huge_path.display().to_string());
     let (ov_err, ov_json) = mcp_call_json(
         &server,
         14,
         "rul_assemble_and_verify",
-        &format!(r#"{{"rls_path":"{huge_esc}","format":"json"}}"#),
+        &format!(r#"{{"rul_path":"{huge_esc}","format":"json"}}"#),
     )?;
     let _ = fs::remove_file(&huge_path);
     assert!(
         ov_err && ov_json.field("error")?.as_str()?.contains("exceeds"),
-        "oversized .rls must be rejected cleanly: {ov_json:?}"
+        "oversized .rul must be rejected cleanly: {ov_json:?}"
     );
 
-    // 4. Compact `line_snippet` on a 10,000-line `.rls` file keeps error response < 500 tokens!
-    let mut big_rls = String::with_capacity(10_000 * 32);
-    big_rls.push_str("cap NONE\n");
+    // 4. Compact `line_snippet` on a 10,000-line `.rul` file keeps error response < 500 tokens!
+    let mut big_rul = String::with_capacity(10_000 * 32);
+    big_rul.push_str("cap NONE\n");
     for line_i in 2..=10_000 {
         if line_i == 5000 {
-            big_rls.push_str("node $broken = TotallyBogusOpcode i64x1 a=0 b=0\n");
+            big_rul.push_str("node $broken = TotallyBogusOpcode i64x1 a=0 b=0\n");
         } else {
-            let _ = writeln!(big_rls, "# padding comment line {line_i}");
+            let _ = writeln!(big_rul, "# padding comment line {line_i}");
         }
     }
-    big_rls.push_str("node $z = ConstI64 i64x1 const_i64=0\noutput $z\n");
-    let big_path = dir.join("ten_thousand_lines.rls");
-    fs::write(&big_path, &big_rls).map_err(|e| format!("write 10k .rls: {e}"))?;
+    big_rul.push_str("node $z = ConstI64 i64x1 const_i64=0\noutput $z\n");
+    let big_path = dir.join("ten_thousand_lines.rul");
+    fs::write(&big_path, &big_rul).map_err(|e| format!("write 10k .rul: {e}"))?;
     let big_esc = escape_json_string(&big_path.display().to_string());
 
     let (big_err, big_raw_text) = mcp_call_text(
         &server,
         15,
         "rul_assemble_and_verify",
-        &format!(r#"{{"rls_path":"{big_esc}","format":"json"}}"#),
+        &format!(r#"{{"rul_path":"{big_esc}","format":"json"}}"#),
     )?;
     assert!(big_err);
     let big_tokens = estimate_bpe_tokens(&big_raw_text);
@@ -630,22 +630,22 @@ output $o
         "expected compact 5-line snippet around line 5000, got:\n{snippet}"
     );
 
-    // 4b. Verify error via `rls_path` also attaches compact `line_snippet`.
-    let bad_verify_rls = "\
+    // 4b. Verify error via `rul_path` also attaches compact `line_snippet`.
+    let bad_verify_rul = "\
 cap NONE
 node $z = ConstI64 i64x1 const_i64=0
 node $lp = Loop i64x1 proof=0 a=0 b=0
 node $e = End i64x1 a=0 b=0
 output $z
 ";
-    let bad_ver_path = dir.join("bad_verify.rls");
-    fs::write(&bad_ver_path, bad_verify_rls).map_err(|e| format!("write bad_verify.rls: {e}"))?;
+    let bad_ver_path = dir.join("bad_verify.rul");
+    fs::write(&bad_ver_path, bad_verify_rul).map_err(|e| format!("write bad_verify.rul: {e}"))?;
     let (bv_err, bv_json) = mcp_call_json(
         &server,
         151,
         "rul_diagnose_and_repair_hint",
         &format!(
-            r#"{{"rls_path":"{}"}}"#,
+            r#"{{"rul_path":"{}"}}"#,
             escape_json_string(&bad_ver_path.display().to_string())
         ),
     )?;
@@ -660,7 +660,7 @@ output $z
         "expected verify error line_snippet pointing to Loop, got:\n{bv_snip}"
     );
 
-    // 5. Link 40 `.rls` modules (> 32 old cap!) via `module_paths` into a verified `.rl` executable
+    // 5. Link 40 `.rul` modules (> 32 old cap!) via `module_paths` into a verified `.rl` executable
     //    and confirm Tier 0 == AOT produces the exact chained sum `40`.
     let mut mod_paths_json = String::from("[");
     for idx in 1..=39usize {
@@ -696,8 +696,8 @@ output $f
 "
             )
         };
-        let p = dir.join(format!("mod_{idx:02}.rls"));
-        fs::write(&p, &mod_src).map_err(|e| format!("write mod_{idx:02}.rls: {e}"))?;
+        let p = dir.join(format!("mod_{idx:02}.rul"));
+        fs::write(&p, &mod_src).map_err(|e| format!("write mod_{idx:02}.rul: {e}"))?;
         if idx > 1 {
             mod_paths_json.push(',');
         }
@@ -717,7 +717,7 @@ node $r = Call i64x1 a=0 b=$one c=none
 node $e = End i64x1 a=$r b=1
 output $f
 ";
-    let entry_path = dir.join("mod_40_entry.rls");
+    let entry_path = dir.join("mod_40_entry.rul");
     fs::write(&entry_path, entry_src).map_err(|e| format!("write entry: {e}"))?;
     mod_paths_json.push(',');
     mod_paths_json.push('"');
@@ -732,7 +732,7 @@ output $f
         16,
         "rul_link_modules",
         &format!(
-            r#"{{"module_paths":{mod_paths_json},"entry":"app::entry","include_linked_rls":false,"output_rl_path":"{linked40_esc}"}}"#
+            r#"{{"module_paths":{mod_paths_json},"entry":"app::entry","include_linked_rul":false,"output_rl_path":"{linked40_esc}"}}"#
         ),
     )?;
     assert!(!l40_err, "40-module link failed: {l40_json:?}");
@@ -786,7 +786,7 @@ node $g = Call i64x1 a=2 b=$vid c=$z
 node $e = End i64x1 a=$g b=1
 output $f
 ";
-    let helper_path = dir.join("helper_vec.rls");
+    let helper_path = dir.join("helper_vec.rul");
     fs::write(&helper_path, helper_lib).map_err(|e| format!("write helper: {e}"))?;
     let inline_entry = "\
 cap NONE
@@ -814,7 +814,7 @@ output $f
         18,
         "rul_link_modules",
         &format!(
-            r#"{{"stdlib":["vec"],"module_paths":["{}"],"modules":["{}"],"entry":"app::run","include_linked_rls":false,"output_rl_path":"{}"}}"#,
+            r#"{{"stdlib":["vec"],"module_paths":["{}"],"modules":["{}"],"entry":"app::run","include_linked_rul":false,"output_rl_path":"{}"}}"#,
             escape_json_string(&helper_path.display().to_string()),
             escape_json_string(inline_entry),
             escape_json_string(&combo_rl.display().to_string())
@@ -862,8 +862,8 @@ node $b = Call i64x1 a=0 b=$a c=none
 node $e = End i64x1 a=$b b=1
 output $f
 ";
-    let slib_p = dir.join("slib.rls");
-    let sapi_p = dir.join("sapi.rls");
+    let slib_p = dir.join("slib.rul");
+    let sapi_p = dir.join("sapi.rul");
     let slink_rl = dir.join("shared_linked.rl");
     fs::write(&slib_p, shared_lib_mod).map_err(|e| format!("write slib: {e}"))?;
     fs::write(&sapi_p, shared_api_mod).map_err(|e| format!("write sapi: {e}"))?;
@@ -872,7 +872,7 @@ output $f
         20,
         "rul_link_modules",
         &format!(
-            r#"{{"module_paths":["{}","{}"],"shared":true,"include_linked_rls":false,"output_rl_path":"{}"}}"#,
+            r#"{{"module_paths":["{}","{}"],"shared":true,"include_linked_rul":false,"output_rl_path":"{}"}}"#,
             escape_json_string(&slib_p.display().to_string()),
             escape_json_string(&sapi_p.display().to_string()),
             escape_json_string(&slink_rl.display().to_string())
@@ -903,7 +903,7 @@ fn mcp_lint_and_optimize_all_five_advisors_and_rewrite() -> Result<(), String> {
     //   from If by pure ConstI64).
     // - Func 1 (`app::main`): calls Func 0 (Call barrier) with 8 live GPR locals (> 6 budget,
     //   several loop-carried) and contains BOTH a scalar u8x1 byte-copy loop and a u8x1 byte-compare loop.
-    let rich_rls = "\
+    let rich_rul = "\
 cap NONE
 export func helper::leaf_pressure 0
 export func app::main 1
@@ -1037,8 +1037,8 @@ node $ef1 = End i64x1 a=$tot2 b=1
 output $f1
 ";
 
-    let rich_path = dir.join("rich_input.rls");
-    fs::write(&rich_path, rich_rls).map_err(|e| format!("write rich_input.rls: {e}"))?;
+    let rich_path = dir.join("rich_input.rul");
+    fs::write(&rich_path, rich_rul).map_err(|e| format!("write rich_input.rul: {e}"))?;
     let rich_esc = escape_json_string(&rich_path.display().to_string());
 
     // 1. Run unoptimized baseline via `rul_test_differential` to capture expected result.
@@ -1046,7 +1046,7 @@ output $f1
         &server,
         100,
         "rul_test_differential",
-        &format!(r#"{{"rls_path":"{rich_esc}"}}"#),
+        &format!(r#"{{"rul_path":"{rich_esc}"}}"#),
     )?;
     assert!(
         !base_err && base_diff.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS"),
@@ -1058,17 +1058,17 @@ output $f1
         .ok_or_else(|| format!("missing OUTPUT line in baseline diff: {base_diff}"))?
         .to_owned();
 
-    // 2. Run `rul_lint_and_optimize` with BOTH `output_rl_path` and `output_rls_path` (default Compact `.rls`).
+    // 2. Run `rul_lint_and_optimize` with BOTH `output_rl_path` and `output_rul_path` (default Compact `.rul`).
     let opt_rl_path = dir.join("rich_opt.rl");
-    let opt_rls_path = dir.join("rich_opt.compact.rls");
+    let opt_rul_path = dir.join("rich_opt.compact.rul");
     let (lint_err, lint_json) = mcp_call_json(
         &server,
         101,
         "rul_lint_and_optimize",
         &format!(
-            r#"{{"rls_path":"{rich_esc}","mode":"executable","output_rl_path":"{}","output_rls_path":"{}"}}"#,
+            r#"{{"rul_path":"{rich_esc}","mode":"executable","output_rl_path":"{}","output_rul_path":"{}"}}"#,
             escape_json_string(&opt_rl_path.display().to_string()),
-            escape_json_string(&opt_rls_path.display().to_string())
+            escape_json_string(&opt_rul_path.display().to_string())
         ),
     )?;
     assert!(!lint_err, "rul_lint_and_optimize failed: {lint_json:?}");
@@ -1145,7 +1145,7 @@ output $f1
         .ok_or_else(|| format!("missing byte_copy loop in {sbl_loops:?}"))?;
     assert!(
         !copy_loop.field("aot_bulk_fast_path_eligible")?.as_bool()?,
-        "rich_rls Loop 1 has 3 extra LocalSet mutations and must NOT be marked AOT bulk-eligible: {copy_loop:?}"
+        "rich_rul Loop 1 has 3 extra LocalSet mutations and must NOT be marked AOT bulk-eligible: {copy_loop:?}"
     );
     let eq_loop = sbl_loops
         .iter()
@@ -1153,11 +1153,11 @@ output $f1
         .ok_or_else(|| format!("missing byte_compare loop in {sbl_loops:?}"))?;
     assert!(
         eq_loop.field("aot_bulk_fast_path_eligible")?.as_bool()?,
-        "rich_rls Loop 2 is a canonical bulk-eq loop and MUST be marked AOT bulk-eligible: {eq_loop:?}"
+        "rich_rul Loop 2 is a canonical bulk-eq loop and MUST be marked AOT bulk-eligible: {eq_loop:?}"
     );
 
-    // Advisor 5: `compact_rls_format`
-    let crf = advisors.field("compact_rls_format")?;
+    // Advisor 5: `compact_rul_format`
+    let crf = advisors.field("compact_rul_format")?;
     assert!(crf.field("char_savings")?.as_i64()? > 0);
     assert!(crf.field("token_savings")?.as_i64()? > 0);
     assert!(crf.field("token_savings_pct")?.as_i64()? > 0);
@@ -1165,29 +1165,29 @@ output $f1
     // Rewrite verification
     let rw = lint_json.field("rewrite")?;
     assert!(rw.field("applied")?.as_bool()?);
-    assert!(rw.field("emit_compact_rls")?.as_bool()?);
+    assert!(rw.field("emit_compact_rul")?.as_bool()?);
     assert!(rw.field("optimized_nodes")?.as_i64()? < rw.field("original_nodes")?.as_i64()?);
     assert!(rw.field("pooled_constants")?.as_i64()? >= 3);
     assert!(rw.field("eliminated_dead_nodes")?.as_i64()? >= 2);
     assert!(rw.field("sunk_branch_cmps")?.as_i64()? >= 2);
 
-    // Verify optimized `.rl` and Compact `.rls` match hashes and preserve exact Tier 0 == AOT output!
+    // Verify optimized `.rl` and Compact `.rul` match hashes and preserve exact Tier 0 == AOT output!
     let opt_rl_prog = load_rl_file(&opt_rl_path).map_err(|e| format!("load opt .rl: {e}"))?;
     let _ = verify_program(&opt_rl_prog).map_err(|d| format!("verify opt .rl: {d}"))?;
-    let opt_rls_text =
-        fs::read_to_string(&opt_rls_path).map_err(|e| format!("read opt compact .rls: {e}"))?;
+    let opt_rul_text =
+        fs::read_to_string(&opt_rul_path).map_err(|e| format!("read opt compact .rul: {e}"))?;
     assert!(
-        opt_rls_text.len() < rich_rls.len(),
-        "compact optimized .rls ({} B) should be smaller than original ({} B)",
-        opt_rls_text.len(),
-        rich_rls.len()
+        opt_rul_text.len() < rich_rul.len(),
+        "compact optimized .rul ({} B) should be smaller than original ({} B)",
+        opt_rul_text.len(),
+        rich_rul.len()
     );
     let reassembled =
-        assemble_rls(&opt_rls_text).map_err(|e| format!("reassemble compact .rls: {e}"))?;
+        assemble_rul(&opt_rul_text).map_err(|e| format!("reassemble compact .rul: {e}"))?;
     assert_eq!(
         reassembled.compute_graph_hash(),
         opt_rl_prog.compute_graph_hash(),
-        "output_rls_path and output_rl_path must match graph_hash identically"
+        "output_rul_path and output_rl_path must match graph_hash identically"
     );
 
     let (opt_diff_err, opt_diff_txt) = mcp_call_text(
@@ -1245,7 +1245,7 @@ output $f1
     assert!(!rlh_err && rlh_json.field("status")?.as_str()? == "LINT_OK");
 
     // 4. `mode: "module"` on a linkable library module with unresolved import.
-    let mod_rls = "\
+    let mod_rul = "\
 cap NONE
 import func ext::calc 0
 export func mylib::wrap 1
@@ -1267,8 +1267,8 @@ output $f1
         105,
         "rul_lint_and_optimize",
         &format!(
-            r#"{{"rls_source":"{}","mode":"module","output_rl_path":"{}"}}"#,
-            escape_json_string(mod_rls),
+            r#"{{"rul_source":"{}","mode":"module","output_rl_path":"{}"}}"#,
+            escape_json_string(mod_rul),
             escape_json_string(&mod_opt_rl.display().to_string())
         ),
     )?;
@@ -1282,7 +1282,7 @@ output $f1
     let _ = verify_module(&mod_prog).map_err(|d| format!("verify mod opt .rl: {d}"))?;
 
     // 5. `mode: "shared"` on an RLFX shared library.
-    let shared_rls = "\
+    let shared_rul = "\
 cap NONE
 c_export 0 func=0 sym=\"add_double\" params=i64 ret=i64
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -1301,8 +1301,8 @@ output $f0
         106,
         "rul_lint_and_optimize",
         &format!(
-            r#"{{"rls_source":"{}","mode":"shared","output_rl_path":"{}"}}"#,
-            escape_json_string(shared_rls),
+            r#"{{"rul_source":"{}","mode":"shared","output_rl_path":"{}"}}"#,
+            escape_json_string(shared_rul),
             escape_json_string(&shared_opt_rl.display().to_string())
         ),
     )?;
@@ -1342,15 +1342,12 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
     for prop in [
         "rul_path",
         "rul_source",
-        "output_rul_path",
-        "rls_path",
-        "rls_source",
         "rl_path",
         "rl_hex",
         "mode",
         "output_rl_path",
-        "output_rls_path",
-        "emit_compact_rls",
+        "output_rul_path",
+        "emit_compact_rul",
         "optimize",
     ] {
         assert!(
@@ -1363,8 +1360,6 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
     for prop in [
         "rul_source",
         "rul_path",
-        "rls_source",
-        "rls_path",
         "mode",
         "format",
         "output_rl_path",
@@ -1378,12 +1373,7 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
     }
 
     let diag_props = find_props("rul_diagnose_and_repair_hint")?;
-    assert!(
-        diag_props.contains_key("rul_source")
-            && diag_props.contains_key("rul_path")
-            && diag_props.contains_key("rls_source")
-            && diag_props.contains_key("rls_path")
-    );
+    assert!(diag_props.contains_key("rul_source") && diag_props.contains_key("rul_path"));
 
     let link_props = find_props("rul_link_modules")?;
     for prop in ["module_paths", "modules", "stdlib", "output_rl_path"] {
@@ -1403,8 +1393,8 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
     ] {
         let props = find_props(tool_name)?;
         assert!(
-            props.contains_key("rul_path") && props.contains_key("rls_path"),
-            "{tool_name} schema missing 'rul_path' or legacy 'rls_path'"
+            props.contains_key("rul_path"),
+            "{tool_name} schema missing 'rul_path'"
         );
     }
 
@@ -1453,8 +1443,8 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
 fn mcp_lint_broken_branch_fusion_linear_on_multi_use_cmp() -> Result<(), String> {
     // 1. Adversarial 20,000+ node input: 1 CmpLt + 1 MaskNot + 10,000 pure ConstI64 + 5,000 If/End
     //    reusing the distant CmpLt / MaskNot. Must run in strictly linear O(N) time.
-    let mut rls = String::with_capacity(512 * 1024);
-    rls.push_str(
+    let mut rul = String::with_capacity(512 * 1024);
+    rul.push_str(
         "cap NONE\n\
          proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64\n\
          node $f0 = Func i64x1 a=0 b=0\n\
@@ -1464,25 +1454,25 @@ fn mcp_lint_broken_branch_fusion_linear_on_multi_use_cmp() -> Result<(), String>
          node $not = MaskNot maskx1 a=$cmp b=0\n",
     );
     for i in 0..10_000usize {
-        let _ = writeln!(rls, "node $p{i} = ConstI64 i64x1 const_i64={i}");
+        let _ = writeln!(rul, "node $p{i} = ConstI64 i64x1 const_i64={i}");
     }
     for i in 0..2_500usize {
-        let _ = writeln!(rls, "node $if_c{i} = If i64x1 a=$cmp b=0");
-        let _ = writeln!(rls, "node $en_c{i} = End i64x1 a=0 b=0");
+        let _ = writeln!(rul, "node $if_c{i} = If i64x1 a=$cmp b=0");
+        let _ = writeln!(rul, "node $en_c{i} = End i64x1 a=0 b=0");
     }
     for i in 0..2_500usize {
-        let _ = writeln!(rls, "node $if_n{i} = If i64x1 a=$not b=0");
-        let _ = writeln!(rls, "node $en_n{i} = End i64x1 a=0 b=0");
+        let _ = writeln!(rul, "node $if_n{i} = If i64x1 a=$not b=0");
+        let _ = writeln!(rul, "node $en_n{i} = End i64x1 a=0 b=0");
     }
-    rls.push_str(
+    rul.push_str(
         "node $ef0 = End i64x1 a=$o b=1\n\
          output $f0\n",
     );
 
-    let program = assemble_rls(&rls).map_err(|e| format!("assemble multi-use cmp rls: {e}"))?;
-    let _ = verify_program(&program).map_err(|d| format!("verify multi-use cmp rls: {d}"))?;
+    let program = assemble_rul(&rul).map_err(|e| format!("assemble multi-use cmp rul: {e}"))?;
+    let _ = verify_program(&program).map_err(|d| format!("verify multi-use cmp rul: {d}"))?;
 
-    let report = lint_program(&program, Some(&rls));
+    let report = lint_program(&program, Some(&rul));
     assert_eq!(
         report.broken_branch_fusion.sites.len(),
         5_000,
@@ -1510,7 +1500,7 @@ fn mcp_lint_broken_branch_fusion_linear_on_multi_use_cmp() -> Result<(), String>
 
     // 2. Verify exact auto_fixable / intervening-barrier classification for both direct Cmp* and
     //    MaskNot(Cmp*) with pure vs non-pure intervening frames.
-    let barrier_rls = "\
+    let barrier_rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
 node $f0 = Func i64x1 a=0 b=0
@@ -1539,9 +1529,9 @@ node $eif_blk2 = End i64x1 a=0 b=0
 node $ef0 = End i64x1 a=$bar2 b=1
 output $f0
 ";
-    let barrier_prog = assemble_rls(barrier_rls).map_err(|e| format!("assemble barrier: {e}"))?;
+    let barrier_prog = assemble_rul(barrier_rul).map_err(|e| format!("assemble barrier: {e}"))?;
     let _ = verify_program(&barrier_prog).map_err(|d| format!("verify barrier: {d}"))?;
-    let barrier_rep = lint_program(&barrier_prog, Some(barrier_rls));
+    let barrier_rep = lint_program(&barrier_prog, Some(barrier_rul));
     assert_eq!(barrier_rep.broken_branch_fusion.sites.len(), 3);
     assert_eq!(barrier_rep.broken_branch_fusion.auto_fixable_count, 1);
     let s0 = barrier_rep
@@ -1576,7 +1566,7 @@ output $f0
 
 #[test]
 fn mcp_lint_scalar_byte_loop_matches_aot_bulk_eligibility() -> Result<(), String> {
-    let rls = "\
+    let rul = "\
 cap NONE
 data seg 0 \"0123456789abcdef\"
 proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -1687,9 +1677,9 @@ node $ef0 = End i64x1 a=$out b=1
 output $f0
 ";
 
-    let prog = assemble_rls(rls).map_err(|e| format!("assemble bulk eligibility rls: {e}"))?;
-    let _ = verify_program(&prog).map_err(|d| format!("verify bulk eligibility rls: {d}"))?;
-    let rep = lint_program(&prog, Some(rls));
+    let prog = assemble_rul(rul).map_err(|e| format!("assemble bulk eligibility rul: {e}"))?;
+    let _ = verify_program(&prog).map_err(|d| format!("verify bulk eligibility rul: {d}"))?;
+    let rep = lint_program(&prog, Some(rul));
     let loops = &rep.scalar_byte_loop.loops;
     assert_eq!(loops.len(), 4, "expected 4 u8x1 loops, got: {loops:?}");
 
@@ -1726,7 +1716,7 @@ output $f0
         301,
         "rul_lint_and_optimize",
         &format!(
-            r#"{{"rls_path":"{}","mode":"module"}}"#,
+            r#"{{"rul_path":"{}","mode":"module"}}"#,
             escape_json_string(&http_path.display().to_string())
         ),
     )?;
@@ -1753,15 +1743,15 @@ output $f0
 }
 
 // ============================================================================
-// Security Regression: Workspace Confinement, `.rls` Extension Enforcement & Secret Redaction
+// Security Regression: Workspace Confinement, `.rul` Extension Enforcement & Secret Redaction
 // ============================================================================
 
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end security regression suite exercising extension checks, traversal, symlinks, output_rls_path, and snippet/issue secret redaction across all MCP tools"
+    reason = "end-to-end security regression suite exercising extension checks, traversal, symlinks, output_rul_path, and snippet/issue secret redaction across all MCP tools"
 )]
-fn mcp_rls_path_workspace_confinement_and_extension_security() -> Result<(), String> {
+fn mcp_rul_path_workspace_confinement_and_extension_security() -> Result<(), String> {
     // Verify `pub const fn new() -> Self` remains usable in const context without signature changes.
     const DEFAULT_SERVER: RulMcpServer = RulMcpServer::new();
     assert_eq!(DEFAULT_SERVER.workspace_root(), None);
@@ -1770,30 +1760,26 @@ fn mcp_rls_path_workspace_confinement_and_extension_security() -> Result<(), Str
     let ws = root.join("workspace");
     let outside = root.join("outside");
     let sub = ws.join("sub");
-    let fake_dir_rls = ws.join("dir_named.rls");
+    let fake_dir_rul = ws.join("dir_named.rul");
     fs::create_dir_all(&sub).map_err(|e| format!("create ws/sub: {e}"))?;
     fs::create_dir_all(&outside).map_err(|e| format!("create outside: {e}"))?;
-    fs::create_dir_all(&fake_dir_rls).map_err(|e| format!("create dir_named.rls: {e}"))?;
+    fs::create_dir_all(&fake_dir_rul).map_err(|e| format!("create dir_named.rul: {e}"))?;
 
-    let valid_rls = "\
+    let valid_rul = "\
 cap NONE
 node $a = ConstI64 i64x1 const_i64=10
 node $b = ConstI64 i64x1 const_i64=32
 node $s = Add i64x1 a=$a b=$b
 output $s
 ";
-    let in_ws_rls = sub.join("ok.rls");
     let in_ws_rul = sub.join("ok.rul");
     let in_ws_upper_rul = sub.join("UPPER.RUL");
-    let in_ws_upper_rls = sub.join("UPPER.RLS");
-    let outside_rls = outside.join("secret_outside.rls");
-    fs::write(&in_ws_rls, valid_rls).map_err(|e| format!("write ok.rls: {e}"))?;
-    fs::write(&in_ws_rul, valid_rls).map_err(|e| format!("write ok.rul: {e}"))?;
-    fs::write(&in_ws_upper_rul, valid_rls).map_err(|e| format!("write UPPER.RUL: {e}"))?;
-    fs::write(&in_ws_upper_rls, valid_rls).map_err(|e| format!("write UPPER.RLS: {e}"))?;
-    fs::write(&outside_rls, valid_rls).map_err(|e| format!("write outside.rls: {e}"))?;
+    let outside_rul = outside.join("secret_outside.rul");
+    fs::write(&in_ws_rul, valid_rul).map_err(|e| format!("write ok.rul: {e}"))?;
+    fs::write(&in_ws_upper_rul, valid_rul).map_err(|e| format!("write UPPER.RUL: {e}"))?;
+    fs::write(&outside_rul, valid_rul).map_err(|e| format!("write outside.rul: {e}"))?;
 
-    // Create sensitive non-.rls files BOTH inside workspace and outside workspace.
+    // Create sensitive non-.rul files BOTH inside workspace and outside workspace.
     let ws_env = ws.join(".env");
     let ws_pem = ws.join("cert.pem");
     let ws_key = ws.join("server.key");
@@ -1840,16 +1826,12 @@ output $s
         canon_cwd
     );
 
-    // 1. Legitimate in-workspace `.rul` and `.rls` (absolute, relative, and case-insensitive) succeed.
+    // 1. Legitimate in-workspace `.rul` and `.rul` (absolute, relative, and case-insensitive) succeed.
     for valid_arg in [
         in_ws_rul.display().to_string(),
         "sub/ok.rul".to_owned(),
         in_ws_upper_rul.display().to_string(),
         "sub/UPPER.RUL".to_owned(),
-        in_ws_rls.display().to_string(),
-        "sub/ok.rls".to_owned(),
-        in_ws_upper_rls.display().to_string(),
-        "sub/UPPER.RLS".to_owned(),
     ] {
         let esc = escape_json_string(&valid_arg);
         let (is_err, json) = mcp_call_json(
@@ -1864,8 +1846,8 @@ output $s
         );
     }
 
-    // 2. Reject non-`.rls` extensions (`.env`, `.pem`, `.key`, `id_ed25519`, extensionless) and
-    //    directories (including a directory named `dir_named.rls` and trailing slash) across ALL tools.
+    // 2. Reject non-`.rul` extensions (`.env`, `.pem`, `.key`, `id_ed25519`, extensionless) and
+    //    directories (including a directory named `dir_named.rul` and trailing slash) across ALL tools.
     let forbidden_read_paths = [
         ws_env.display().to_string(),
         ws_pem.display().to_string(),
@@ -1873,8 +1855,8 @@ output $s
         ws_ssh.display().to_string(),
         ws_noext.display().to_string(),
         ws.display().to_string(),
-        fake_dir_rls.display().to_string(),
-        format!("{}/", fake_dir_rls.display()),
+        fake_dir_rul.display().to_string(),
+        format!("{}/", fake_dir_rul.display()),
         ".env".to_owned(),
         "id_ed25519".to_owned(),
     ];
@@ -1886,11 +1868,11 @@ output $s
         for (tool, args) in [
             (
                 "rul_assemble_and_verify",
-                format!(r#"{{"rls_path":"{bad_esc}","format":"json"}}"#),
+                format!(r#"{{"rul_path":"{bad_esc}","format":"json"}}"#),
             ),
             (
                 "rul_diagnose_and_repair_hint",
-                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+                format!(r#"{{"rul_path":"{bad_esc}"}}"#),
             ),
             (
                 "rul_link_modules",
@@ -1898,36 +1880,36 @@ output $s
             ),
             (
                 "rul_decompile_and_inspect",
-                format!(r#"{{"rls_path":"{bad_esc}","format":"json"}}"#),
+                format!(r#"{{"rul_path":"{bad_esc}","format":"json"}}"#),
             ),
             (
                 "rul_lint_and_optimize",
-                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+                format!(r#"{{"rul_path":"{bad_esc}"}}"#),
             ),
             (
                 "rul_test_differential",
-                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+                format!(r#"{{"rul_path":"{bad_esc}"}}"#),
             ),
             (
                 "rul_autotune_schedule",
-                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+                format!(r#"{{"rul_path":"{bad_esc}"}}"#),
             ),
             (
                 "rul_compile_standalone",
-                format!(r#"{{"rls_path":"{bad_esc}"}}"#),
+                format!(r#"{{"rul_path":"{bad_esc}"}}"#),
             ),
-            ("rul_trace", format!(r#"{{"rls_path":"{bad_esc}"}}"#)),
+            ("rul_trace", format!(r#"{{"rul_path":"{bad_esc}"}}"#)),
             (
                 "rul_report_issue",
                 format!(
-                    r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Probe","summary":"Probe","rls_path":"{bad_esc}"}}"#
+                    r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Probe","summary":"Probe","rul_path":"{bad_esc}"}}"#
                 ),
             ),
         ] {
             let (is_err, txt) = mcp_call_text(&server, 2, tool, &args)?;
             assert!(
-                is_err && txt.contains("RLS_LOAD_ERROR"),
-                "{tool} must reject '{bad_path}' with RLS_LOAD_ERROR, got is_err={is_err}: {txt}"
+                is_err && txt.contains("RUL_LOAD_ERROR"),
+                "{tool} must reject '{bad_path}' with RUL_LOAD_ERROR, got is_err={is_err}: {txt}"
             );
             for secret in ["DO_NOT_LEAK_999", "top_secret_pw_42", "b3BlbnNzaC1rZXktdjE"] {
                 assert!(
@@ -1940,16 +1922,16 @@ output $s
 
     // 3. Reject `../` traversal and absolute paths outside workspace root across tools.
     let escape_read_paths = [
-        outside_rls.display().to_string(),
-        "../outside/secret_outside.rls".to_owned(),
-        "sub/../../outside/secret_outside.rls".to_owned(),
+        outside_rul.display().to_string(),
+        "../outside/secret_outside.rul".to_owned(),
+        "sub/../../outside/secret_outside.rul".to_owned(),
     ];
     for esc_path in &escape_read_paths {
         let p_esc = escape_json_string(esc_path);
         for (tool, args) in [
             (
                 "rul_assemble_and_verify",
-                format!(r#"{{"rls_path":"{p_esc}","format":"json"}}"#),
+                format!(r#"{{"rul_path":"{p_esc}","format":"json"}}"#),
             ),
             (
                 "rul_link_modules",
@@ -1957,78 +1939,65 @@ output $s
             ),
             (
                 "rul_lint_and_optimize",
-                format!(r#"{{"rls_path":"{p_esc}"}}"#),
+                format!(r#"{{"rul_path":"{p_esc}"}}"#),
             ),
             (
                 "rul_report_issue",
                 format!(
-                    r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Escape","summary":"Escape","rls_path":"{p_esc}"}}"#
+                    r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Escape","summary":"Escape","rul_path":"{p_esc}"}}"#
                 ),
             ),
         ] {
             let (is_err, txt) = mcp_call_text(&server, 3, tool, &args)?;
             assert!(
-                is_err && txt.contains("RLS_LOAD_ERROR"),
+                is_err && txt.contains("RUL_LOAD_ERROR"),
                 "{tool} must block workspace escape '{esc_path}', got is_err={is_err}: {txt}"
             );
         }
 
-        // Default `RulMcpServer::new()` (confined to cwd) must also reject temp outside `.rls`.
+        // Default `RulMcpServer::new()` (confined to cwd) must also reject temp outside `.rul`.
         let (def_err, def_txt) = mcp_call_text(
             &DEFAULT_SERVER,
             30,
             "rul_assemble_and_verify",
-            &format!(r#"{{"rls_path":"{p_esc}","format":"json"}}"#),
+            &format!(r#"{{"rul_path":"{p_esc}","format":"json"}}"#),
         )?;
         assert!(
-            def_err && def_txt.contains("RLS_LOAD_ERROR"),
+            def_err && def_txt.contains("RUL_LOAD_ERROR"),
             "default RulMcpServer::new() must reject '{esc_path}': {def_txt}"
         );
     }
 
-    // 4. `output_rls_path` confinement & extension enforcement in `rul_lint_and_optimize`.
-    let in_ws_rls_esc = escape_json_string(&in_ws_rls.display().to_string());
+    // 4. `output_rul_path` confinement & extension enforcement in `rul_lint_and_optimize`.
+    let in_ws_rul_esc = escape_json_string(&in_ws_rul.display().to_string());
 
-    // 4a. Valid nested in-workspace `output_rul_path` (`.rul`) and `output_rls_path` succeed.
+    // 4a. Valid nested in-workspace `output_rul_path` (`.rul`) succeeds.
     let nested_out_rul = ws.join("nested_out").join("rewritten.rul");
-    let (ok_rul_err, ok_rul_json) = mcp_call_json(
-        &server,
-        39,
-        "rul_lint_and_optimize",
-        &format!(
-            r#"{{"rul_path":"{in_ws_rls_esc}","output_rul_path":"{}"}}"#,
-            escape_json_string(&nested_out_rul.display().to_string())
-        ),
-    )?;
-    assert!(!ok_rul_err && ok_rul_json.field("status")?.as_str()? == "LINT_OK");
-    assert!(nested_out_rul.exists());
-
-    let nested_out_rls = ws.join("nested_out").join("rewritten.rls");
     let (ok_w_err, ok_w_json) = mcp_call_json(
         &server,
         40,
         "rul_lint_and_optimize",
         &format!(
-            r#"{{"rls_path":"{in_ws_rls_esc}","output_rls_path":"{}"}}"#,
-            escape_json_string(&nested_out_rls.display().to_string())
+            r#"{{"rul_path":"{in_ws_rul_esc}","output_rul_path":"{}"}}"#,
+            escape_json_string(&nested_out_rul.display().to_string())
         ),
     )?;
     assert!(!ok_w_err && ok_w_json.field("status")?.as_str()? == "LINT_OK");
-    assert!(nested_out_rls.exists());
+    assert!(nested_out_rul.exists());
 
-    // 4b. Forbidden extensions, directories, traversal, and outside paths fail with `RLS_WRITE_ERROR`.
-    let outside_write = outside.join("pwned.rls");
-    let outside_nested_write = outside.join("new_dir").join("pwned.rls");
+    // 4b. Forbidden extensions, directories, traversal, and outside paths fail with `RUL_WRITE_ERROR`.
+    let outside_write = outside.join("pwned.rul");
+    let outside_nested_write = outside.join("new_dir").join("pwned.rul");
     let bad_write_paths = [
         ws.join(".env").display().to_string(),
         ws.join("out.pem").display().to_string(),
         ws.join("out.key").display().to_string(),
         ws.join("id_ed25519").display().to_string(),
         ws.join("no_extension").display().to_string(),
-        fake_dir_rls.display().to_string(),
-        format!("{}/", fake_dir_rls.display()),
-        "../outside/pwned.rls".to_owned(),
-        "nonexistent/../../outside/pwned.rls".to_owned(),
+        fake_dir_rul.display().to_string(),
+        format!("{}/", fake_dir_rul.display()),
+        "../outside/pwned.rul".to_owned(),
+        "nonexistent/../../outside/pwned.rul".to_owned(),
         outside_write.display().to_string(),
         outside_nested_write.display().to_string(),
     ];
@@ -2038,32 +2007,32 @@ output $s
             &server,
             41,
             "rul_lint_and_optimize",
-            &format!(r#"{{"rls_path":"{in_ws_rls_esc}","output_rls_path":"{out_esc}"}}"#),
+            &format!(r#"{{"rul_path":"{in_ws_rul_esc}","output_rul_path":"{out_esc}"}}"#),
         )?;
         assert!(
-            w_err && w_json.field("error")?.as_str()?.contains("RLS_WRITE_ERROR"),
-            "output_rls_path '{bad_out}' must fail with RLS_WRITE_ERROR, got: {w_json:?}"
+            w_err && w_json.field("error")?.as_str()?.contains("RUL_WRITE_ERROR"),
+            "output_rul_path '{bad_out}' must fail with RUL_WRITE_ERROR, got: {w_json:?}"
         );
     }
-    assert!(!outside_write.exists(), "must not create outside pwned.rls");
+    assert!(!outside_write.exists(), "must not create outside pwned.rul");
     assert!(
         !outside.join("new_dir").exists(),
         "must not create directories outside workspace"
     );
 
-    // 5. Unix symlink escapes (read + write + intra-workspace symlink to non-`.rls` + dangling symlink).
+    // 5. Unix symlink escapes (read + write + intra-workspace symlink to non-`.rul` + dangling symlink).
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
 
-        let link_escape_rls = ws.join("escape_file.rls");
-        let link_escape_env = ws.join("escape_env.rls");
-        let link_local_env = ws.join("local_env.rls");
+        let link_escape_rul = ws.join("escape_file.rul");
+        let link_escape_env = ws.join("escape_env.rul");
+        let link_local_env = ws.join("local_env.rul");
         let link_escape_dir = ws.join("escape_dir");
-        let link_dangling_escape = ws.join("dangling_escape.rls");
-        let never_create_outside = outside.join("never_create.rls");
+        let link_dangling_escape = ws.join("dangling_escape.rul");
+        let never_create_outside = outside.join("never_create.rul");
 
-        symlink(&outside_rls, &link_escape_rls).map_err(|e| format!("symlink escape_file: {e}"))?;
+        symlink(&outside_rul, &link_escape_rul).map_err(|e| format!("symlink escape_file: {e}"))?;
         symlink(&outside_env, &link_escape_env).map_err(|e| format!("symlink escape_env: {e}"))?;
         symlink(&ws_env, &link_local_env).map_err(|e| format!("symlink local_env: {e}"))?;
         symlink(&outside, &link_escape_dir).map_err(|e| format!("symlink escape_dir: {e}"))?;
@@ -2071,11 +2040,11 @@ output $s
             .map_err(|e| format!("symlink dangling_escape: {e}"))?;
 
         for sym_read in [
-            link_escape_rls.display().to_string(),
+            link_escape_rul.display().to_string(),
             link_escape_env.display().to_string(),
             link_local_env.display().to_string(),
             link_escape_dir
-                .join("secret_outside.rls")
+                .join("secret_outside.rul")
                 .display()
                 .to_string(),
         ] {
@@ -2083,7 +2052,7 @@ output $s
             for (tool, args) in [
                 (
                     "rul_assemble_and_verify",
-                    format!(r#"{{"rls_path":"{sym_esc}","format":"json"}}"#),
+                    format!(r#"{{"rul_path":"{sym_esc}","format":"json"}}"#),
                 ),
                 (
                     "rul_link_modules",
@@ -2092,25 +2061,25 @@ output $s
                 (
                     "rul_report_issue",
                     format!(
-                        r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Sym","summary":"Sym","rls_path":"{sym_esc}"}}"#
+                        r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Sym","summary":"Sym","rul_path":"{sym_esc}"}}"#
                     ),
                 ),
             ] {
                 let (s_err, s_txt) = mcp_call_text(&server, 50, tool, &args)?;
                 assert!(
-                    s_err && s_txt.contains("RLS_LOAD_ERROR"),
-                    "{tool} must reject symlink '{sym_read}' with RLS_LOAD_ERROR, got: {s_txt}"
+                    s_err && s_txt.contains("RUL_LOAD_ERROR"),
+                    "{tool} must reject symlink '{sym_read}' with RUL_LOAD_ERROR, got: {s_txt}"
                 );
             }
         }
 
         for sym_write in [
-            link_escape_rls.display().to_string(),
+            link_escape_rul.display().to_string(),
             link_local_env.display().to_string(),
             link_dangling_escape.display().to_string(),
             link_escape_dir
                 .join("new_sub")
-                .join("out.rls")
+                .join("out.rul")
                 .display()
                 .to_string(),
         ] {
@@ -2119,27 +2088,27 @@ output $s
                 &server,
                 51,
                 "rul_lint_and_optimize",
-                &format!(r#"{{"rls_path":"{in_ws_rls_esc}","output_rls_path":"{sw_esc}"}}"#),
+                &format!(r#"{{"rul_path":"{in_ws_rul_esc}","output_rul_path":"{sw_esc}"}}"#),
             )?;
             assert!(
-                sw_err && sw_json.field("error")?.as_str()?.contains("RLS_WRITE_ERROR"),
-                "output_rls_path symlink '{sym_write}' must fail with RLS_WRITE_ERROR, got: {sw_json:?}"
+                sw_err && sw_json.field("error")?.as_str()?.contains("RUL_WRITE_ERROR"),
+                "output_rul_path symlink '{sym_write}' must fail with RUL_WRITE_ERROR, got: {sw_json:?}"
             );
         }
         assert!(
             !never_create_outside.exists(),
-            "dangling symlink output_rls_path must not create outside target"
+            "dangling symlink output_rul_path must not create outside target"
         );
         assert!(
             !outside.join("new_sub").exists(),
-            "symlinked parent dir output_rls_path must not create outside subdirectory"
+            "symlinked parent dir output_rul_path must not create outside subdirectory"
         );
     }
 
     // 6. AC-2: Secret sanitization in `extract_line_snippet`, parse diagnostics, and `rul_report_issue`
     //    including raw unparsed non-comment `KEY=VALUE`, tokens, URL credentials, home paths, and PEM keys,
     //    while preserving legitimate `$token = ...` / `$password = ...` Rul SSA bindings.
-    let secret_rls = concat!(
+    let secret_rul = concat!(
         "cap NONE\n",
         "node $token = ConstI64 i64x1 const_i64=40\n",
         "node $password = ConstI64 i64x1 const_i64=2\n",
@@ -2149,14 +2118,14 @@ output $s
         "Authorization: Bearer jwt_raw_bearer_555\n",
         "https://alice:url_pass_444@db.internal.example/prod\n",
         "ghp_RawGitHubToken333333 sk-RawOpenAiKey222222 AKIAIOSFODNN7EXAMPLE\n",
-        "# path /home/alice/secrets/prod.rls and /Users/bob/.ssh/id_ed25519\n",
+        "# path /home/alice/secrets/prod.rul and /Users/bob/.ssh/id_ed25519\n",
         "-----BEGIN OPENSSH PRIVATE KEY-----\n",
         "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\n",
         "-----END OPENSSH PRIVATE KEY-----\n",
     );
-    let secret_rls_path = ws.join("leaky_repro.rls");
-    fs::write(&secret_rls_path, secret_rls).map_err(|e| format!("write leaky_repro.rls: {e}"))?;
-    let secret_rls_esc = escape_json_string(&secret_rls_path.display().to_string());
+    let secret_rul_path = ws.join("leaky_repro.rul");
+    fs::write(&secret_rul_path, secret_rul).map_err(|e| format!("write leaky_repro.rul: {e}"))?;
+    let secret_rul_esc = escape_json_string(&secret_rul_path.display().to_string());
 
     let forbidden_secrets = [
         "raw_db_secret_val_888",
@@ -2177,7 +2146,7 @@ output $s
         &server,
         60,
         "rul_assemble_and_verify",
-        &format!(r#"{{"rls_path":"{secret_rls_esc}","format":"json"}}"#),
+        &format!(r#"{{"rul_path":"{secret_rul_esc}","format":"json"}}"#),
     )?;
     assert!(asm_j_err);
     let asm_j = parse_json(&asm_j_txt)?;
@@ -2200,7 +2169,7 @@ output $s
         &server,
         61,
         "rul_assemble_and_verify",
-        &format!(r#"{{"rls_path":"{secret_rls_esc}","format":"text"}}"#),
+        &format!(r#"{{"rul_path":"{secret_rul_esc}","format":"text"}}"#),
     )?;
     assert!(asm_t_err);
     for leaked in forbidden_secrets {
@@ -2214,7 +2183,7 @@ output $s
         &server,
         62,
         "rul_diagnose_and_repair_hint",
-        &format!(r#"{{"rls_path":"{secret_rls_esc}"}}"#),
+        &format!(r#"{{"rul_path":"{secret_rul_esc}"}}"#),
     )?;
     for leaked in forbidden_secrets {
         assert!(
@@ -2227,7 +2196,7 @@ output $s
         &server,
         63,
         "rul_link_modules",
-        &format!(r#"{{"module_paths":["{secret_rls_esc}"],"format":"json"}}"#),
+        &format!(r#"{{"module_paths":["{secret_rul_esc}"],"format":"json"}}"#),
     )?;
     assert!(lnk_err);
     for leaked in forbidden_secrets {
@@ -2238,36 +2207,36 @@ output $s
     }
 
     // 6b. Verify PEM body redaction even when error line falls inside a PEM block.
-    let pem_err_rls = concat!(
+    let pem_err_rul = concat!(
         "cap NONE\n",
         "-----BEGIN OPENSSH PRIVATE KEY-----\n",
         "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\n",
         "-----END OPENSSH PRIVATE KEY-----\n",
     );
-    let pem_rls_path = ws.join("pem_in_rls.rls");
-    fs::write(&pem_rls_path, pem_err_rls).map_err(|e| format!("write pem_in_rls.rls: {e}"))?;
+    let pem_rul_path = ws.join("pem_in_rul.rul");
+    fs::write(&pem_rul_path, pem_err_rul).map_err(|e| format!("write pem_in_rul.rul: {e}"))?;
     let (pem_err, pem_txt) = mcp_call_text(
         &server,
         64,
         "rul_assemble_and_verify",
         &format!(
-            r#"{{"rls_path":"{}","format":"json"}}"#,
-            escape_json_string(&pem_rls_path.display().to_string())
+            r#"{{"rul_path":"{}","format":"json"}}"#,
+            escape_json_string(&pem_rul_path.display().to_string())
         ),
     )?;
     assert!(pem_err);
     assert!(
         !pem_txt.contains("b3BlbnNzaC1rZXktdjE") && pem_txt.contains("[REDACTED_PRIVATE_KEY]"),
-        "PEM block in .rls snippet must be redacted:\n{pem_txt}"
+        "PEM block in .rul snippet must be redacted:\n{pem_txt}"
     );
 
-    // 6c. `rul_report_issue` ingesting `rls_path` (current_project preview + rul_upstream rejected triage).
+    // 6c. `rul_report_issue` ingesting `rul_path` (current_project preview + rul_upstream rejected triage).
     let (rep_err, rep_txt) = mcp_call_text(
         &server,
         65,
         "rul_report_issue",
         &format!(
-            r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Secret repro","summary":"Check redaction","rls_path":"{secret_rls_esc}"}}"#
+            r#"{{"action":"preview","target":"current_project","repo":"acme/demo","category":"project_logic_bug","title":"Secret repro","summary":"Check redaction","rul_path":"{secret_rul_esc}"}}"#
         ),
     )?;
     assert!(!rep_err, "rul_report_issue preview failed: {rep_txt}");
@@ -2280,7 +2249,7 @@ output $s
             && body.contains("OPENAI_API_KEY=\"[REDACTED_SECRET]\"")
             && body.contains("AWS_SECRET_ACCESS_KEY=[REDACTED_SECRET]")
             && body.contains("https://[REDACTED_CREDENTIALS]@db.internal.example/prod")
-            && body.contains("<HOME>/secrets/prod.rls")
+            && body.contains("<HOME>/secrets/prod.rul")
             && body.contains("[REDACTED_PRIVATE_KEY]"),
         "rul_report_issue markdown_body missing expected redactions or preserved bindings:\n{body}"
     );
@@ -2296,7 +2265,7 @@ output $s
         66,
         "rul_report_issue",
         &format!(
-            r#"{{"action":"preview","target":"rul_upstream","category":"differential_mismatch","title":"Upstream unverified","summary":"Check upstream redaction","rls_path":"{secret_rls_esc}"}}"#
+            r#"{{"action":"preview","target":"rul_upstream","category":"differential_mismatch","title":"Upstream unverified","summary":"Check upstream redaction","rul_path":"{secret_rul_esc}"}}"#
         ),
     )?;
     assert!(up_err, "unverified upstream reproducer must be rejected");

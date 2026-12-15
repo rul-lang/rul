@@ -26,7 +26,7 @@ use crate::engine::{
     execute_tier0_export_call, execute_tier0_with_io, RuntimeValue, Tier0ExportArg, Tier0IoEnv,
 };
 use crate::linker::{link_modules, link_shared_modules, LinkError, LinkOptions};
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{verify_program, verify_shared_library, VerifyErrorKind};
 
 static V11_WFFI_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -285,13 +285,13 @@ fn compile_and_run_c_host(
 }
 
 // =========================================================================
-// AC-1: RLFF v2 Wire Codec, Canonical minor = 1 Gate, .rls, Verifier & Linker
+// AC-1: RLFF v2 Wire Codec, Canonical minor = 1 Gate, .rul, Verifier & Linker
 // =========================================================================
 
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "AC-1 thoroughly verifies RLFF v1/v2 wire codec, canonical minor=1 gate, .rls roundtrip, O(N+E) verifier FFI split, and linker non-escalation"
+    reason = "AC-1 thoroughly verifies RLFF v1/v2 wire codec, canonical minor=1 gate, .rul roundtrip, O(N+E) verifier FFI split, and linker non-escalation"
 )]
 fn test_v11_rlff_v2_codec_verifier_and_linker() -> Result<(), String> {
     // 1. Pinned version constants & minimal-version encoding (RLFF v1 vs RLFF v2).
@@ -374,20 +374,20 @@ fn test_v11_rlff_v2_codec_verifier_and_linker() -> Result<(), String> {
         Err(RulFormatError::InvalidFfiMetadata(_))
     ));
 
-    // 2. Canonical `.rl` minor = 1 container equivalence & lossless `.rls` syntax roundtrip.
-    let rls_v1 = r#"
+    // 2. Canonical `.rl` minor = 1 container equivalence & lossless `.rul` syntax roundtrip.
+    let rul_v1 = r#"
 cap FFI
 ffi 0 lib="libc.so.6" sym="abs" params=i64 ret=i64 worker_safe=false
 node $x = ConstI64 i64x1 const_i64=-5
 node $r = FfiCall i64x1 a=0 b=$x c=none d=none
 output $r
 "#;
-    let prog_v1 = assemble_rls(rls_v1).map_err(|e| format!("assemble rls_v1: {e}"))?;
+    let prog_v1 = assemble_rul(rul_v1).map_err(|e| format!("assemble rul_v1: {e}"))?;
     assert!(!prog_v1.uses_rlff_v2());
     assert!(!prog_v1.requires_v1_1_container());
     let rl_v1 = prog_v1.to_rl_bytes();
     assert_eq!(rl_v1.get(0..8), Some(&RL_MAGIC[..]));
-    let printed_v1 = program_to_rls(&prog_v1);
+    let printed_v1 = program_to_rul(&prog_v1);
     assert!(!printed_v1.contains("worker_safe"));
     assert!(!disassemble_rl(&prog_v1).contains("[worker_safe]"));
     // Stamping minor = 1 onto pure v1.0 RLFF v1 image must fail with BadMagic before HashMismatch.
@@ -400,14 +400,14 @@ output $r
         Err(RulFormatError::BadMagic)
     );
 
-    let rls_v2 = r#"
+    let rul_v2 = r#"
 cap FFI
 ffi 0 lib="libc.so.6" sym="abs" params=i64 ret=i64 worker_safe=true
 node $x = ConstI64 i64x1 const_i64=-9
 node $r = FfiCall i64x1 a=0 b=$x c=none d=none
 output $r
 "#;
-    let prog_v2 = assemble_rls(rls_v2).map_err(|e| format!("assemble rls_v2: {e}"))?;
+    let prog_v2 = assemble_rul(rul_v2).map_err(|e| format!("assemble rul_v2: {e}"))?;
     assert!(prog_v2.uses_rlff_v2());
     assert!(prog_v2.requires_v1_1_container());
     assert!(prog_v2.export_meta.is_empty());
@@ -415,11 +415,11 @@ output $r
     assert_eq!(rl_v2.get(0..8), Some(&RL_MAGIC_V1_1[..]));
     let decoded_v2 = RulProgram::from_rl_bytes(&rl_v2).map_err(|e| format!("decode rl_v2: {e}"))?;
     assert_eq!(decoded_v2, prog_v2);
-    let printed_v2 = program_to_rls(&prog_v2);
+    let printed_v2 = program_to_rul(&prog_v2);
     assert!(printed_v2.contains("worker_safe=true"));
     assert!(disassemble_rl(&prog_v2).contains("[worker_safe]"));
     let reassembled_v2 =
-        assemble_rls(&printed_v2).map_err(|e| format!("reassemble printed_v2: {e}"))?;
+        assemble_rul(&printed_v2).map_err(|e| format!("reassemble printed_v2: {e}"))?;
     assert_eq!(reassembled_v2.to_rl_bytes(), rl_v2);
 
     // Stamping minor = 0 onto RLFF v2 image must fail with BadMagic before HashMismatch.
@@ -432,12 +432,12 @@ output $r
         Err(RulFormatError::BadMagic)
     );
 
-    // Reject duplicate worker_safe and invalid booleans in .rls.
-    assert!(assemble_rls(
+    // Reject duplicate worker_safe and invalid booleans in .rul.
+    assert!(assemble_rul(
         "cap FFI\nffi 0 lib=\"libc.so.6\" sym=\"abs\" params=i64 ret=i64 worker_safe=true worker_safe=false\nnode $a = ConstI64 i64x1 const_i64=1\noutput $a\n"
     )
     .is_err());
-    assert!(assemble_rls(
+    assert!(assemble_rul(
         "cap FFI\nffi 0 lib=\"libc.so.6\" sym=\"abs\" params=i64 ret=i64 worker_safe=yes\nnode $a = ConstI64 i64x1 const_i64=1\noutput $a\n"
     )
     .is_err());
@@ -445,7 +445,7 @@ output $r
     // 3. Verifier O(N + E) FFI split:
     //    3a. Worker calling FfiBuf (ptr_nul) + worker_safe=true FfiCall directly,
     //        transitively, and via CallTable MUST verify cleanly.
-    let ok_worker_rls = r#"
+    let ok_worker_rul = r#"
 cap TASK|DIVERGE|FFI
 ffi 0 lib="libc.so.6" sym="strlen" params=ptr_nul ret=i64 worker_safe=true
 ffi 1 lib="libc.so.6" sym="abs" params=i64 ret=i64
@@ -495,13 +495,13 @@ node $end2 = End i64x1 a=$m b=1
 output $f2
 "#;
     let ok_worker_prog =
-        assemble_rls(ok_worker_rls).map_err(|e| format!("assemble ok_worker_rls: {e}"))?;
-    verify_program(&ok_worker_prog).map_err(|e| format!("verify ok_worker_rls: {e:?}"))?;
+        assemble_rul(ok_worker_rul).map_err(|e| format!("assemble ok_worker_rul: {e}"))?;
+    verify_program(&ok_worker_prog).map_err(|e| format!("verify ok_worker_rul: {e:?}"))?;
 
     //    3b. CallTable-indirect main-only FfiCall in worker MUST fail with RUL-E064.
-    let bad_direct = ok_worker_rls.replace("worker_safe=true", "worker_safe=false");
+    let bad_direct = ok_worker_rul.replace("worker_safe=true", "worker_safe=false");
     let bad_direct_prog =
-        assemble_rls(&bad_direct).map_err(|e| format!("assemble bad_direct: {e}"))?;
+        assemble_rul(&bad_direct).map_err(|e| format!("assemble bad_direct: {e}"))?;
     let err_direct = verify_program(&bad_direct_prog).err().ok_or_else(|| {
         "expected FfiInTaskWorker on CallTable-indirect main-only FfiCall".to_owned()
     })?;
@@ -515,7 +515,7 @@ output $f2
     assert!(diag_direct.example_fix.contains("worker_safe=true"));
 
     // Mixed worker calling BOTH worker_safe=true (id=0) AND main-only (id=1) transitively -> MUST reject!
-    let bad_mixed_rls = r#"
+    let bad_mixed_rul = r#"
 cap TASK|DIVERGE|FFI
 ffi 0 lib="libc.so.6" sym="abs" params=i64 ret=i64 worker_safe=true
 ffi 1 lib="libc.so.6" sym="labs" params=i64 ret=i64
@@ -546,7 +546,7 @@ node $e2 = End i64x1 a=$j b=1
 output $f2
 "#;
     let bad_mixed_prog =
-        assemble_rls(bad_mixed_rls).map_err(|e| format!("assemble bad_mixed: {e}"))?;
+        assemble_rul(bad_mixed_rul).map_err(|e| format!("assemble bad_mixed: {e}"))?;
     let err_mixed = verify_program(&bad_mixed_prog)
         .err()
         .ok_or_else(|| "expected FfiInTaskWorker on mixed transitive main-only FFI".to_owned())?;
@@ -556,7 +556,7 @@ output $f2
     ));
 
     // 4. Linker deduplication & ConflictingFfiImport on mismatched worker_safe flags.
-    let mod_lib_ws = assemble_rls(
+    let mod_lib_ws = assemble_rul(
         r#"
 cap FFI
 export func helper::abs 0
@@ -572,7 +572,7 @@ output $f
     )
     .map_err(|e| format!("assemble mod_lib_ws: {e}"))?;
 
-    let mod_app_ws = assemble_rls(
+    let mod_app_ws = assemble_rul(
         r#"
 cap TASK|DIVERGE|FFI
 import func helper::abs 0
@@ -593,7 +593,7 @@ output $f
     )
     .map_err(|e| format!("assemble mod_app_ws: {e}"))?;
 
-    let mod_app_main_only = assemble_rls(
+    let mod_app_main_only = assemble_rul(
         r#"
 cap TASK|DIVERGE|FFI
 import func helper::abs 0
@@ -699,7 +699,7 @@ fn build_tls_errno_isolation_program(with_c_export: bool) -> Result<RulProgram, 
     } else {
         "__errno_location"
     };
-    let rls = format!(
+    let rul = format!(
         r#"
 cap TASK|DIVERGE|FFI
 ffi 0 lib="libc.so.6" sym="{errno_sym}" params=none ret=i64 worker_safe=true
@@ -860,7 +860,7 @@ node $end1 = End i64x1 a=$ans b=1
 output $f1
 "#
     );
-    assemble_rls(&rls).map_err(|e| format!("assemble tls_errno: {e}"))
+    assemble_rul(&rul).map_err(|e| format!("assemble tls_errno: {e}"))
 }
 
 /// Builds a concurrent 4-worker `SQLite3` (`libsqlite3.so.0` WAL + `busy_timeout`) + OpenSSL
@@ -908,7 +908,7 @@ fn build_concurrent_sqlite_sha256_program(
     };
 
     // SQLITE_OPEN_READWRITE (2) | SQLITE_OPEN_CREATE (4) | SQLITE_OPEN_FULLMUTEX (0x00010000) = 65542
-    let rls = format!(
+    let rul = format!(
         r#"
 cap TASK|DIVERGE|FFI
 ffi 0 lib="libsqlite3.so.0" sym="sqlite3_open_v2" params=ptr_nul,ptr_mut,i64,ptr_ro ret=i64 worker_safe=true
@@ -1222,14 +1222,14 @@ node $mend = End i64x1 a=$final_ans b=1
 output $f1
 "#
     );
-    assemble_rls(&rls).map_err(|e| format!("assemble concurrent_sqlite_sha256: {e}"))
+    assemble_rul(&rul).map_err(|e| format!("assemble concurrent_sqlite_sha256: {e}"))
 }
 
 /// Builds an `ET_DYN` shared library using `TaskSpawn`/`TaskJoin` (with empty `ffi_meta`, testing
 /// D-3 automatic `pthread` lowering in `.so`) exposing normal worker join, worker traps `70`/`71`/`73`,
 /// parent trap with an unjoined live worker, and normal return with unjoined live workers.
 fn build_et_dyn_worker_trap_and_cleanup_lib() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap TASK|DIVERGE
 c_export 0 func=5 sym="rul_worker_sum" params=i64 ret=i64
 c_export 1 func=6 sym="rul_worker_trap70" params=none ret=i64
@@ -1347,7 +1347,7 @@ node $k42 = ConstI64 i64x1 const_i64=42
 node $e10 = End i64x1 a=$k42 b=1
 output $f10
 "#;
-    assemble_rls(rls).map_err(|e| format!("assemble et_dyn_worker_trap: {e}"))
+    assemble_rul(rul).map_err(|e| format!("assemble et_dyn_worker_trap: {e}"))
 }
 
 #[test]
@@ -1361,7 +1361,7 @@ fn test_v11_worker_ffi_pthread_tls_sqlite_sha256_and_so_traps() -> Result<(), St
 
     // 1. Pure non-FFI ET_EXEC with TaskSpawn preserves 100% static zero-libc SYS_clone on Linux
     //    (0 PT_INTERP, 0 PT_DYNAMIC), or valid Mach-O 64 on macOS.
-    let static_task_prog = assemble_rls(
+    let static_task_prog = assemble_rul(
         r#"
 cap TASK|DIVERGE
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -1862,7 +1862,7 @@ int main(int argc, char **argv) {
 fn test_v11_et_dyn_epilogue_gen_aba_regression() -> Result<(), String> {
     let dir = TempDirGuard::new("ac2_aba")?;
     let host_target = AotTarget::host();
-    let aba_prog = assemble_rls(
+    let aba_prog = assemble_rul(
         r#"
 cap TASK|DIVERGE
 c_export 0 func=3 sym="rul_epilogue_gen_aba_guard" params=none ret=i64
@@ -2130,7 +2130,7 @@ fn test_v11_worker_ffi_aarch64_elf64() -> Result<(), String> {
     assert!(b_syms.iter().any(|s| s == "pthread_detach"));
 
     // 5. Pure non-FFI AArch64 ET_EXEC with TaskSpawn stays 100% static zero-libc SYS_clone.
-    let static_task = assemble_rls(
+    let static_task = assemble_rul(
         r#"
 cap TASK|DIVERGE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64

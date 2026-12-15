@@ -119,7 +119,7 @@ Every design in `v1.1` and `v1.2` MUST preserve all four Core Engineering Invari
 ### 2.6. Deterministic Single-Pass `.rul` Schema / `record` & `const` Lowerer
 
 * **Architecture / SPEC Rule (`.rul` Symbolic Boundary Only — Zero `.rl` Binary Change)**:
-  - The `.rul` assembler (`assemble_rls`) and `rul-mcp` add deterministic single-pass header declarations:
+  - The `.rul` assembler (`assemble_rul`) and `rul-mcp` add deterministic single-pass header declarations:
     ```text
     const MAX_LEADS = 65536
     record Lead {

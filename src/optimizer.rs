@@ -27,7 +27,7 @@ use crate::bytecode::{
     CALL_ARG_SENTINEL, MAX_CHAN_SLOTS, MAX_REGION_SLOTS,
 };
 use crate::diagnostics::escape_json_string;
-use crate::transpiler::{program_to_compact_rls, program_to_rls};
+use crate::transpiler::{program_to_compact_rul, program_to_rul};
 use crate::verifier::{
     verify_module, verify_program, verify_shared_library, VerifiedSummary, VerifyDiagnostic,
     VerifyMode,
@@ -1999,12 +1999,12 @@ pub struct ScalarByteLoopReport {
     pub recommendation: String,
 }
 
-/// Summary findings for Advisor 5: `compact_rls_format`.
+/// Summary findings for Advisor 5: `compact_rul_format`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompactRlsFormatReport {
+pub struct CompactRulFormatReport {
     /// Character count of the current `.rul` representation (input source or canonical decompilation).
     pub current_chars: usize,
-    /// Character count of lossless Compact `.rul` shorthand (`program_to_compact_rls`).
+    /// Character count of lossless Compact `.rul` shorthand (`program_to_compact_rul`).
     pub compact_chars: usize,
     /// Characters saved by switching to Compact `.rul`.
     pub char_savings: usize,
@@ -2046,7 +2046,7 @@ pub struct LintReport {
     /// Advisor 4: `u8x1` scalar byte-at-a-time loops.
     pub scalar_byte_loop: ScalarByteLoopReport,
     /// Advisor 5: current vs Compact `.rul` character and BPE token savings.
-    pub compact_rls_format: CompactRlsFormatReport,
+    pub compact_rul_format: CompactRulFormatReport,
     /// High-level ordered list of actionable recommendations.
     pub recommendations: Vec<String>,
 }
@@ -3048,12 +3048,12 @@ fn lint_ssa_unit(
 /// Runs all 5 static cost & performance advisors over a verified [`RulProgram`] in $O(N)$ time
 /// (`< 2 ms` on single modules).
 ///
-/// When `original_rls` is provided (loaded from `rls_source` or `rls_path`), the
-/// `compact_rls_format` advisor compares `original_rls` directly against
-/// [`program_to_compact_rls`]; otherwise it compares canonical [`program_to_rls`] against
-/// [`program_to_compact_rls`].
+/// When `original_rul` is provided (loaded from `rul_source` or `rul_path`), the
+/// `compact_rul_format` advisor compares `original_rul` directly against
+/// [`program_to_compact_rul`]; otherwise it compares canonical [`program_to_rul`] against
+/// [`program_to_compact_rul`].
 #[must_use]
-pub fn lint_program(program: &RulProgram, original_rls: Option<&str>) -> LintReport {
+pub fn lint_program(program: &RulProgram, original_rul: Option<&str>) -> LintReport {
     let t0 = Instant::now();
     let chan_is_scalar = scan_chan_is_scalar(program);
     let region_elems = collect_region_elems(program);
@@ -3164,7 +3164,7 @@ pub fn lint_program(program: &RulProgram, original_rls: Option<&str>) -> LintRep
     let dup_est_token_savings = total_removable_nodes.saturating_mul(10);
     let dup_rec = if total_removable_nodes > 0 {
         format!(
-            "Run `rul_lint_and_optimize` with `output_rl_path`/`output_rls_path` (or `rul opt`) to eliminate {total_duplicate_constants} duplicate constant(s) and {total_dead_pure_nodes} dead pure SSA node(s) ({total_removable_nodes} nodes total)."
+            "Run `rul_lint_and_optimize` with `output_rl_path`/`output_rul_path` (or `rul opt`) to eliminate {total_duplicate_constants} duplicate constant(s) and {total_dead_pure_nodes} dead pure SSA node(s) ({total_removable_nodes} nodes total)."
         )
     } else {
         "No duplicate constants or dead pure SSA nodes detected.".to_owned()
@@ -3239,32 +3239,32 @@ pub fn lint_program(program: &RulProgram, original_rls: Option<&str>) -> LintRep
         recommendation: byte_loop_rec,
     };
 
-    // Advisor 5 (`compact_rls_format`).
+    // Advisor 5 (`compact_rul_format`).
     let owned_canonical;
-    let current_rls = match original_rls {
+    let current_rul = match original_rul {
         Some(src) => src,
         None => {
-            owned_canonical = program_to_rls(program);
+            owned_canonical = program_to_rul(program);
             &owned_canonical
         }
     };
-    let compact_rls = program_to_compact_rls(program);
-    let current_chars = current_rls.chars().count();
-    let compact_chars = compact_rls.chars().count();
+    let compact_rul = program_to_compact_rul(program);
+    let current_chars = current_rul.chars().count();
+    let compact_chars = compact_rul.chars().count();
     let char_savings = current_chars.saturating_sub(compact_chars);
     let char_savings_pct = rounded_pct(char_savings, current_chars);
-    let current_est_tokens = estimate_bpe_tokens(current_rls);
-    let compact_est_tokens = estimate_bpe_tokens(&compact_rls);
+    let current_est_tokens = estimate_bpe_tokens(current_rul);
+    let compact_est_tokens = estimate_bpe_tokens(&compact_rul);
     let token_savings = current_est_tokens.saturating_sub(compact_est_tokens);
     let token_savings_pct = rounded_pct(token_savings, current_est_tokens);
     let compact_rec = if token_savings > 0 || char_savings > 0 {
         format!(
-            "Emit lossless Compact .rul (`output_rls_path` with `emit_compact_rls: true` or `rul decompile --compact`) to save ~{token_savings} BPE tokens ({token_savings_pct}%) and {char_savings} chars ({char_savings_pct}%)."
+            "Emit lossless Compact .rul (`output_rul_path` with `emit_compact_rul: true` or `rul decompile --compact`) to save ~{token_savings} BPE tokens ({token_savings_pct}%) and {char_savings} chars ({char_savings_pct}%)."
         )
     } else {
         "Source is already at or below Compact .rul token density.".to_owned()
     };
-    let compact_rls_format = CompactRlsFormatReport {
+    let compact_rul_format = CompactRulFormatReport {
         current_chars,
         compact_chars,
         char_savings,
@@ -3286,7 +3286,7 @@ pub fn lint_program(program: &RulProgram, original_rls: Option<&str>) -> LintRep
         .saturating_add(compact_findings);
 
     let estimated_node_savings = dup_const_pool.total_removable_nodes;
-    let estimated_token_savings = compact_rls_format
+    let estimated_token_savings = compact_rul_format
         .token_savings
         .saturating_add(estimated_node_savings.saturating_mul(6));
 
@@ -3304,7 +3304,7 @@ pub fn lint_program(program: &RulProgram, original_rls: Option<&str>) -> LintRep
         recommendations.push(scalar_byte_loop.recommendation.clone());
     }
     if compact_findings > 0 {
-        recommendations.push(compact_rls_format.recommendation.clone());
+        recommendations.push(compact_rul_format.recommendation.clone());
     }
 
     let lint_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3320,7 +3320,7 @@ pub fn lint_program(program: &RulProgram, original_rls: Option<&str>) -> LintRep
         broken_branch_fusion,
         register_spill_pressure,
         scalar_byte_loop,
-        compact_rls_format,
+        compact_rul_format,
         recommendations,
     }
 }
@@ -3515,12 +3515,12 @@ impl LintReport {
             escape_json_string(&sbl.recommendation)
         );
 
-        // 5. compact_rls_format
-        let c = &self.compact_rls_format;
+        // 5. compact_rul_format
+        let c = &self.compact_rul_format;
         let compact_fc = usize::from(c.token_savings > 0 || c.char_savings > 0);
         let _ = write!(
             out,
-            "\"compact_rls_format\":{{\"finding_count\":{compact_fc},\"current_chars\":{},\"compact_chars\":{},\"char_savings\":{},\"char_savings_pct\":{},\"current_est_tokens\":{},\"compact_est_tokens\":{},\"token_savings\":{},\"token_savings_pct\":{},\"recommendation\":\"{}\"}}",
+            "\"compact_rul_format\":{{\"finding_count\":{compact_fc},\"current_chars\":{},\"compact_chars\":{},\"char_savings\":{},\"char_savings_pct\":{},\"current_est_tokens\":{},\"compact_est_tokens\":{},\"token_savings\":{},\"token_savings_pct\":{},\"recommendation\":\"{}\"}}",
             c.current_chars,
             c.compact_chars,
             c.char_savings,

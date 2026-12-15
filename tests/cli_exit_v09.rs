@@ -170,15 +170,15 @@ fn test_v09_cli_check_link_build_run_and_persist_sqlite_service() -> Result<(), 
     let dir = unique_dir("sqlite_svc")?;
     let rul_bin = Path::new(env!("CARGO_BIN_EXE_rul"));
 
-    let io_rls = repo.join("stdlib/io.rul");
-    let http_rls = repo.join("stdlib/http.rul");
-    let sqlite_rls = repo.join("stdlib/sqlite.rul");
-    let svc_rls = repo.join("perf/v0_9_exit/sqlite_service.rul");
+    let io_rul = repo.join("stdlib/io.rul");
+    let http_rul = repo.join("stdlib/http.rul");
+    let sqlite_rul = repo.join("stdlib/sqlite.rul");
+    let svc_rul = repo.join("perf/v0_9_exit/sqlite_service.rul");
     let linked_rl = dir.join("sqlite_service.rl");
     let db_path = dir.join("cli_ledger.db");
 
     // 1. `rul check --module` on stdlib/sqlite.rul and perf/v0_9_exit/sqlite_service.rul
-    for mod_path in [&sqlite_rls, &svc_rls] {
+    for mod_path in [&sqlite_rul, &svc_rul] {
         let chk = Command::new(rul_bin)
             .args(["check", "--module", &mod_path.to_string_lossy()])
             .output()
@@ -196,10 +196,10 @@ fn test_v09_cli_check_link_build_run_and_persist_sqlite_service() -> Result<(), 
         .current_dir(&dir)
         .args([
             "link",
-            &io_rls.to_string_lossy(),
-            &http_rls.to_string_lossy(),
-            &sqlite_rls.to_string_lossy(),
-            &svc_rls.to_string_lossy(),
+            &io_rul.to_string_lossy(),
+            &http_rul.to_string_lossy(),
+            &sqlite_rul.to_string_lossy(),
+            &svc_rul.to_string_lossy(),
             "-o",
             &linked_rl.to_string_lossy(),
             "--entry",

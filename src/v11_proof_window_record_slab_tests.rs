@@ -1,8 +1,8 @@
 //! Milestone 7 Slice 3 (`v1-1-proof-window-record-slab-3`):
 //! - Per-function proof window (`ProofRuleKind::FuncProofBase = 14`), verifier `RUL-E093`,
-//!   lossless `.rls` roundtrip, auto-relocating linker scaling beyond `> 1,000` distinct
+//!   lossless `.rul` roundtrip, auto-relocating linker scaling beyond `> 1,000` distinct
 //!   node-referenced proofs (`Tier 0 == Standalone x86_64 ELF64 == dlopen(ET_DYN .so)` + `AArch64` emission).
-//! - Deterministic single-pass `.rls` `const` & `record` byte-offset schema lowerer.
+//! - Deterministic single-pass `.rul` `const` & `record` byte-offset schema lowerer.
 //! - Generational slab allocator (`stdlib/slab.rul`) + `record` CRM workload, 10,000+ alloc/free
 //!   reuse cycles, ABA/UAF rejection & immediate trap `71`, generation saturation retirement,
 //!   `ET_DYN .so` compatibility, and `rul-mcp` integration.
@@ -35,8 +35,8 @@ use crate::engine::{
 };
 use crate::linker::{link_modules, link_shared_modules, LinkOptions};
 use crate::mcp::RulMcpServer;
-use crate::mcp_catalog::{stdlib_module_source, STDLIB_SLAB_RLS};
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls, RlsError};
+use crate::mcp_catalog::{stdlib_module_source, STDLIB_SLAB_RUL};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul, RulError};
 use crate::verifier::{
     verify_module, verify_program, verify_shared_library, ValueShape, VerifiedSummary,
     VerifyErrorKind,
@@ -196,7 +196,7 @@ fn build_worker_proof_module(
     let _ = writeln!(s, "node $end_fn = End i64x1 a=$ret b=1");
     let _ = writeln!(s, "output $fn");
 
-    assemble_rls(&s).map_err(|e| format!("assemble {export_name}: {e}"))
+    assemble_rul(&s).map_err(|e| format!("assemble {export_name}: {e}"))
 }
 
 #[test]
@@ -310,7 +310,7 @@ output $f
     ];
 
     for (name, src) in bad_func_proof_base_cases {
-        let prog = assemble_rls(src).map_err(|e| format!("{name} assemble failed: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("{name} assemble failed: {e}"))?;
         assert!(prog.uses_func_proof_base());
         assert!(prog.requires_v1_1_container());
         let res = if name == "imported_func_id" {
@@ -331,7 +331,7 @@ output $f
     }
 
     // u32 overflow in proof_base + window_len -> RUL-E093
-    let mut ovf_prog = assemble_rls(
+    let mut ovf_prog = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -355,7 +355,7 @@ output $f
     assert_eq!(diagnose_verify_error(&ovf_prog, &ovf_diag).code, "RUL-E093");
 
     // Out-of-window node proof_idx > window_len fails closed!
-    let oow_loop = assemble_rls(
+    let oow_loop = assemble_rul(
         "\
 cap NONE
 proof 1 rule=loop_bound target=0 lo=0 hi=4 witness=0
@@ -377,7 +377,7 @@ output $f
     ));
 
     // Binary minor = 0 with FuncProofBase MUST fail closed with BadMagic; minor = 1 roundtrips!
-    let valid_window_prog = assemble_rls(
+    let valid_window_prog = assemble_rul(
         "\
 cap NONE
 proof 1 rule=loop_bound target=0 lo=0 hi=5 witness=0
@@ -429,18 +429,18 @@ output $f
     }
 
     // Entry executable module calling all 6 worker modules + 50 own proofs = 1,250 total unique proofs!
-    let mut entry_rls = String::from("cap 0x0\n");
+    let mut entry_rul = String::from("cap 0x0\n");
     for m in 0..6u32 {
-        let _ = writeln!(entry_rls, "import region w{m}.buf {m}");
-        let _ = writeln!(entry_rls, "import func w{m}::run {m}");
+        let _ = writeln!(entry_rul, "import region w{m}.buf {m}");
+        let _ = writeln!(entry_rul, "import func w{m}::run {m}");
     }
-    entry_rls.push_str("export func app::main 6\n");
+    entry_rul.push_str("export func app::main 6\n");
     let mut ep = 1u32;
     let entry_loop_first = ep;
     for i in 0..50u32 {
         let bound = 5000 + i;
         let _ = writeln!(
-            entry_rls,
+            entry_rul,
             "proof {ep} rule=loop_bound target=0 lo=0 hi={bound} witness=0"
         );
         ep += 1;
@@ -448,55 +448,55 @@ output $f
     for m in 0..6u32 {
         let max_reg_hi = (10 + m * 120) + 100;
         let _ = writeln!(
-            entry_rls,
+            entry_rul,
             "proof {ep} rule=region_decl target={m} lo={max_reg_hi} hi={max_reg_hi} witness=i64:plain"
         );
         ep += 1;
     }
     for m in 0..6u32 {
         let _ = writeln!(
-            entry_rls,
+            entry_rul,
             "proof {ep} rule=func_sig target={m} lo=0 hi=0 witness=i64"
         );
         ep += 1;
     }
     let _ = writeln!(
-        entry_rls,
+        entry_rul,
         "proof {ep} rule=func_sig target=6 lo=0 hi=0 witness=i64"
     );
     ep += 1;
     for m in 0..6u32 {
         let _ = writeln!(
-            entry_rls,
+            entry_rul,
             "proof {ep} rule=func_region_effect func={m} slot={m} pre=owned post=owned"
         );
         ep += 1;
         let _ = writeln!(
-            entry_rls,
+            entry_rul,
             "proof {ep} rule=func_region_effect func=6 slot={m} pre=owned post=owned"
         );
         ep += 1;
     }
-    entry_rls.push_str("node $fn = Func i64x1 a=6 b=0\n");
+    entry_rul.push_str("node $fn = Func i64x1 a=6 b=0\n");
     for i in 0..50u32 {
         let pid = entry_loop_first + i;
-        let _ = writeln!(entry_rls, "node $lp_{i} = Loop i64x1 proof={pid} a=0 b=0");
-        let _ = writeln!(entry_rls, "node $le_{i} = End i64x1 a=0 b=0");
+        let _ = writeln!(entry_rul, "node $lp_{i} = Loop i64x1 proof={pid} a=0 b=0");
+        let _ = writeln!(entry_rul, "node $le_{i} = End i64x1 a=0 b=0");
     }
-    entry_rls.push_str("node $c0 = Call i64x1 a=0 b=none c=none\n");
-    entry_rls.push_str("node $c1 = Call i64x1 a=1 b=none c=none\n");
-    entry_rls.push_str("node $s1 = Add i64x1 a=$c0 b=$c1\n");
-    entry_rls.push_str("node $c2 = Call i64x1 a=2 b=none c=none\n");
-    entry_rls.push_str("node $s2 = Add i64x1 a=$s1 b=$c2\n");
-    entry_rls.push_str("node $c3 = Call i64x1 a=3 b=none c=none\n");
-    entry_rls.push_str("node $s3 = Add i64x1 a=$s2 b=$c3\n");
-    entry_rls.push_str("node $c4 = Call i64x1 a=4 b=none c=none\n");
-    entry_rls.push_str("node $s4 = Add i64x1 a=$s3 b=$c4\n");
-    entry_rls.push_str("node $c5 = Call i64x1 a=5 b=none c=none\n");
-    entry_rls.push_str("node $s5 = Add i64x1 a=$s4 b=$c5\n");
-    entry_rls.push_str("node $end = End i64x1 a=$s5 b=1\n");
-    entry_rls.push_str("output $fn\n");
-    let entry_mod = assemble_rls(&entry_rls).map_err(|e| format!("assemble entry: {e}"))?;
+    entry_rul.push_str("node $c0 = Call i64x1 a=0 b=none c=none\n");
+    entry_rul.push_str("node $c1 = Call i64x1 a=1 b=none c=none\n");
+    entry_rul.push_str("node $s1 = Add i64x1 a=$c0 b=$c1\n");
+    entry_rul.push_str("node $c2 = Call i64x1 a=2 b=none c=none\n");
+    entry_rul.push_str("node $s2 = Add i64x1 a=$s1 b=$c2\n");
+    entry_rul.push_str("node $c3 = Call i64x1 a=3 b=none c=none\n");
+    entry_rul.push_str("node $s3 = Add i64x1 a=$s2 b=$c3\n");
+    entry_rul.push_str("node $c4 = Call i64x1 a=4 b=none c=none\n");
+    entry_rul.push_str("node $s4 = Add i64x1 a=$s3 b=$c4\n");
+    entry_rul.push_str("node $c5 = Call i64x1 a=5 b=none c=none\n");
+    entry_rul.push_str("node $s5 = Add i64x1 a=$s4 b=$c5\n");
+    entry_rul.push_str("node $end = End i64x1 a=$s5 b=1\n");
+    entry_rul.push_str("output $fn\n");
+    let entry_mod = assemble_rul(&entry_rul).map_err(|e| format!("assemble entry: {e}"))?;
 
     let mut exec_mods = mods.clone();
     exec_mods.push(entry_mod);
@@ -542,15 +542,15 @@ output $f
         Some(&RL_MAGIC_V1_1[..])
     );
 
-    // Lossless `program_to_rls -> assemble_rls` roundtrip and clean `disassemble_rl`.
-    let rls_roundtrip = program_to_rls(&linked.program);
-    assert!(rls_roundtrip.contains("rule=func_proof_base"));
+    // Lossless `program_to_rul -> assemble_rul` roundtrip and clean `disassemble_rl`.
+    let rul_roundtrip = program_to_rul(&linked.program);
+    assert!(rul_roundtrip.contains("rule=func_proof_base"));
     let reassembled =
-        assemble_rls(&rls_roundtrip).map_err(|e| format!("roundtrip assemble failed: {e}"))?;
+        assemble_rul(&rul_roundtrip).map_err(|e| format!("roundtrip assemble failed: {e}"))?;
     assert_eq!(
         reassembled.to_rl_bytes(),
         linked.program.to_rl_bytes(),
-        "program_to_rls -> assemble_rls must be bit-identical for FuncProofBase binaries"
+        "program_to_rul -> assemble_rul must be bit-identical for FuncProofBase binaries"
     );
     let disasm = disassemble_rl(&linked.program);
     assert!(disasm.contains("Rule=FuncProofBase"));
@@ -566,19 +566,19 @@ output $f
     assert_eq!(a64_exe.get(0..4), Some(b"\x7fELF".as_slice()));
 
     // Verify shared library (`ET_DYN .so`) with > 1,250 proofs across `Tier 0 == dlopen(ET_DYN .so)` + AArch64 `.so`!
-    let mut shared_entry_rls = String::from("cap 0x0\n");
+    let mut shared_entry_rul = String::from("cap 0x0\n");
     for m in 0..6u32 {
-        let _ = writeln!(shared_entry_rls, "import region w{m}.buf {m}");
-        let _ = writeln!(shared_entry_rls, "import func w{m}::run {m}");
+        let _ = writeln!(shared_entry_rul, "import region w{m}.buf {m}");
+        let _ = writeln!(shared_entry_rul, "import func w{m}::run {m}");
     }
-    shared_entry_rls
+    shared_entry_rul
         .push_str("c_export 0 func=6 sym=\"rul_run_1250_proofs\" params=none ret=i64\n");
     let mut sp = 1u32;
     let shared_loop_first = sp;
     for i in 0..50u32 {
         let bound = 7000 + i;
         let _ = writeln!(
-            shared_entry_rls,
+            shared_entry_rul,
             "proof {sp} rule=loop_bound target=0 lo=0 hi={bound} witness=0"
         );
         sp += 1;
@@ -586,59 +586,59 @@ output $f
     for m in 0..6u32 {
         let max_reg_hi = (10 + m * 120) + 100;
         let _ = writeln!(
-            shared_entry_rls,
+            shared_entry_rul,
             "proof {sp} rule=region_decl target={m} lo={max_reg_hi} hi={max_reg_hi} witness=i64:plain"
         );
         sp += 1;
     }
     for m in 0..6u32 {
         let _ = writeln!(
-            shared_entry_rls,
+            shared_entry_rul,
             "proof {sp} rule=func_sig target={m} lo=0 hi=0 witness=i64"
         );
         sp += 1;
     }
     let _ = writeln!(
-        shared_entry_rls,
+        shared_entry_rul,
         "proof {sp} rule=func_sig target=6 lo=0 hi=0 witness=i64"
     );
     sp += 1;
     for m in 0..6u32 {
         let _ = writeln!(
-            shared_entry_rls,
+            shared_entry_rul,
             "proof {sp} rule=func_region_effect func={m} slot={m} pre=owned post=owned"
         );
         sp += 1;
         let _ = writeln!(
-            shared_entry_rls,
+            shared_entry_rul,
             "proof {sp} rule=func_region_effect func=6 slot={m} pre=owned post=owned"
         );
         sp += 1;
     }
-    shared_entry_rls.push_str("node $fn = Func i64x1 a=6 b=0\n");
+    shared_entry_rul.push_str("node $fn = Func i64x1 a=6 b=0\n");
     for i in 0..50u32 {
         let pid = shared_loop_first + i;
         let _ = writeln!(
-            shared_entry_rls,
+            shared_entry_rul,
             "node $lp_{i} = Loop i64x1 proof={pid} a=0 b=0"
         );
-        let _ = writeln!(shared_entry_rls, "node $le_{i} = End i64x1 a=0 b=0");
+        let _ = writeln!(shared_entry_rul, "node $le_{i} = End i64x1 a=0 b=0");
     }
-    shared_entry_rls.push_str("node $c0 = Call i64x1 a=0 b=none c=none\n");
-    shared_entry_rls.push_str("node $c1 = Call i64x1 a=1 b=none c=none\n");
-    shared_entry_rls.push_str("node $s1 = Add i64x1 a=$c0 b=$c1\n");
-    shared_entry_rls.push_str("node $c2 = Call i64x1 a=2 b=none c=none\n");
-    shared_entry_rls.push_str("node $s2 = Add i64x1 a=$s1 b=$c2\n");
-    shared_entry_rls.push_str("node $c3 = Call i64x1 a=3 b=none c=none\n");
-    shared_entry_rls.push_str("node $s3 = Add i64x1 a=$s2 b=$c3\n");
-    shared_entry_rls.push_str("node $c4 = Call i64x1 a=4 b=none c=none\n");
-    shared_entry_rls.push_str("node $s4 = Add i64x1 a=$s3 b=$c4\n");
-    shared_entry_rls.push_str("node $c5 = Call i64x1 a=5 b=none c=none\n");
-    shared_entry_rls.push_str("node $s5 = Add i64x1 a=$s4 b=$c5\n");
-    shared_entry_rls.push_str("node $end = End i64x1 a=$s5 b=1\n");
-    shared_entry_rls.push_str("output $fn\n");
+    shared_entry_rul.push_str("node $c0 = Call i64x1 a=0 b=none c=none\n");
+    shared_entry_rul.push_str("node $c1 = Call i64x1 a=1 b=none c=none\n");
+    shared_entry_rul.push_str("node $s1 = Add i64x1 a=$c0 b=$c1\n");
+    shared_entry_rul.push_str("node $c2 = Call i64x1 a=2 b=none c=none\n");
+    shared_entry_rul.push_str("node $s2 = Add i64x1 a=$s1 b=$c2\n");
+    shared_entry_rul.push_str("node $c3 = Call i64x1 a=3 b=none c=none\n");
+    shared_entry_rul.push_str("node $s3 = Add i64x1 a=$s2 b=$c3\n");
+    shared_entry_rul.push_str("node $c4 = Call i64x1 a=4 b=none c=none\n");
+    shared_entry_rul.push_str("node $s4 = Add i64x1 a=$s3 b=$c4\n");
+    shared_entry_rul.push_str("node $c5 = Call i64x1 a=5 b=none c=none\n");
+    shared_entry_rul.push_str("node $s5 = Add i64x1 a=$s4 b=$c5\n");
+    shared_entry_rul.push_str("node $end = End i64x1 a=$s5 b=1\n");
+    shared_entry_rul.push_str("output $fn\n");
     let shared_entry_mod =
-        assemble_rls(&shared_entry_rls).map_err(|e| format!("assemble shared entry: {e}"))?;
+        assemble_rul(&shared_entry_rul).map_err(|e| format!("assemble shared entry: {e}"))?;
 
     let mut shared_mods = mods;
     shared_mods.push(shared_entry_mod);
@@ -735,7 +735,7 @@ int main(int argc, char **argv) {
     }
 
     // Re-linking a module that ALREADY carries FuncProofBase entries must succeed cleanly!
-    let relink_mod = assemble_rls(
+    let relink_mod = assemble_rul(
         "\
 cap NONE
 export func prewin::f 0
@@ -763,12 +763,12 @@ output $f
 }
 
 #[test]
-fn v11_rls_const_and_record_schema_lowerer() -> Result<(), String> {
+fn v11_rul_const_and_record_schema_lowerer() -> Result<(), String> {
     // =========================================================================
     // 1. Positive single-pass `const` + `record` lowering (canonical alignment,
     //    operator precedence, hex, unary minus, i64::MIN, proof/chan/ConstI64)
     // =========================================================================
-    let schema_rls = "\
+    let schema_rul = "\
 cap NONE
 const MAX_LEADS = 16
 const HEX_MASK = 0x10
@@ -816,8 +816,8 @@ node $s8 = Add i64x1 a=$s7 b=$i
 node $s9 = Add i64x1 a=$s8 b=$j
 output $s9
 ";
-    let prog = assemble_rls(schema_rls).map_err(|e| format!("assemble schema_rls failed: {e}"))?;
-    // Pure `.rls` lowering MUST produce a pure v1.0 container (minor = 0)!
+    let prog = assemble_rul(schema_rul).map_err(|e| format!("assemble schema_rul failed: {e}"))?;
+    // Pure `.rul` lowering MUST produce a pure v1.0 container (minor = 0)!
     assert!(!prog.requires_v1_1_container());
     assert_eq!(prog.to_rl_bytes().get(0..8), Some(&RL_MAGIC[..]));
     let _ = verify_program(&prog).map_err(|d| d.to_string())?;
@@ -841,21 +841,21 @@ output $s9
     // Expected sum:
     // Lead.id(0) + Lead.stage(8) + Lead.flags(9) + Lead.amount_cents(16) + Lead.ALIGN(8) + Lead.SIZE(24)
     // + Tag.SIZE(16) + Byte3.SIZE(3) + FloatPair.y(8) + (14 + 20 + 16 - 7 = 43) = 135
-    let actual = run_tier0_eq_aot_i64(&prog, "rls_const_record_lower")?;
+    let actual = run_tier0_eq_aot_i64(&prog, "rul_const_record_lower")?;
     assert_eq!(actual, 135);
 
     // Verify `rul-mcp` tools (`rul_assemble_and_verify` & `rul_test_differential`) accept `const` + `record`!
     let server = RulMcpServer::new();
-    let escaped = crate::mcp::escape_json_string(schema_rls);
+    let escaped = crate::mcp::escape_json_string(schema_rul);
     let resp_verify = server.handle_line(&format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"rul_assemble_and_verify","arguments":{{"rls_source":"{escaped}"}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"rul_assemble_and_verify","arguments":{{"rul_source":"{escaped}"}}}}}}"#
     ));
     assert!(
         resp_verify.contains("VERIFIED_OK"),
         "MCP rul_assemble_and_verify failed: {resp_verify}"
     );
     let resp_diff = server.handle_line(&format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_test_differential","arguments":{{"rls_source":"{escaped}"}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_test_differential","arguments":{{"rul_source":"{escaped}"}}}}}}"#
     ));
     assert!(
         resp_diff.contains("MATCH") || resp_diff.contains("135"),
@@ -925,10 +925,10 @@ output $s9
     ];
 
     for (name, src) in bad_cases {
-        let res = assemble_rls(src);
+        let res = assemble_rul(src);
         assert!(
-            matches!(res, Err(RlsError::LineParse { .. })),
-            "{name}: expected RlsError::LineParse, got {res:?}"
+            matches!(res, Err(RulError::LineParse { .. })),
+            "{name}: expected RulError::LineParse, got {res:?}"
         );
     }
 
@@ -942,8 +942,8 @@ fn v11_stdlib_slab_generational_aba_and_record_crm() -> Result<(), String> {
     // =========================================================================
     let slab_src =
         stdlib_module_source("slab").ok_or_else(|| "missing embedded stdlib/slab".to_owned())?;
-    assert_eq!(slab_src, STDLIB_SLAB_RLS);
-    let slab_mod = assemble_rls(slab_src).map_err(|e| format!("assemble stdlib/slab: {e}"))?;
+    assert_eq!(slab_src, STDLIB_SLAB_RUL);
+    let slab_mod = assemble_rul(slab_src).map_err(|e| format!("assemble stdlib/slab: {e}"))?;
     assert_eq!(slab_mod.capability_mask, CAP_NONE);
     assert!(
         !slab_mod.nodes.iter().any(|n| n.opcode == Opcode::Loop),
@@ -959,7 +959,7 @@ fn v11_stdlib_slab_generational_aba_and_record_crm() -> Result<(), String> {
     //    - StaticCostSummary present (CAP_NONE + bounded loop)
     //    - Tier 0 == Native ELF64 AOT parity!
     // =========================================================================
-    let crm_rls = "\
+    let crm_rul = "\
 cap NONE
 record Lead {
     id: i64
@@ -1161,7 +1161,7 @@ node $t17 = Add i64x1 a=$t16 b=$lc1
 node $end_fn = End i64x1 a=$t17 b=1
 output $fn
 ";
-    let crm_mod = assemble_rls(crm_rls).map_err(|e| format!("assemble crm_rls: {e}"))?;
+    let crm_mod = assemble_rul(crm_rul).map_err(|e| format!("assemble crm_rul: {e}"))?;
     let linked_crm = link_modules(
         &[slab_mod.clone(), crm_mod],
         &LinkOptions {
@@ -1298,7 +1298,7 @@ node $init = Call i64x1 a=0 b=$stride c=$slots
 output $fn
 "
         );
-        let cmod = assemble_rls(&caller).map_err(|e| format!("{tag} assemble: {e}"))?;
+        let cmod = assemble_rul(&caller).map_err(|e| format!("{tag} assemble: {e}"))?;
         let linked = link_modules(
             &[slab_mod.clone(), cmod],
             &LinkOptions {
@@ -1354,7 +1354,7 @@ node $end = End i64x1 a=$rv b=1
 output $fn
 ";
     let shared_slab_mod =
-        assemble_rls(shared_slab_caller).map_err(|e| format!("assemble shared slab: {e}"))?;
+        assemble_rul(shared_slab_caller).map_err(|e| format!("assemble shared slab: {e}"))?;
     let shared_slab_linked = link_shared_modules(&[slab_mod, shared_slab_mod], None)
         .map_err(|e| format!("link_shared_modules slab: {e}"))?;
     let shared_summary =
@@ -1416,7 +1416,7 @@ output $fn
     let escaped_caller = crate::mcp::escape_json_string(mcp_caller);
     let escaped_rl_path = crate::mcp::escape_json_string(&out_rl.to_string_lossy());
     let link_resp = server.handle_line(&format!(
-        r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["slab"],"modules":["{escaped_caller}"],"entry":"app::entry","include_linked_rls":false,"output_rl_path":"{escaped_rl_path}"}}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["slab"],"modules":["{escaped_caller}"],"entry":"app::entry","include_linked_rul":false,"output_rl_path":"{escaped_rl_path}"}}}}}}"#
     ));
     assert!(
         link_resp.contains("LINKED_OK"),
@@ -1470,7 +1470,7 @@ node $end = End f64x1 a=$sum b=1
 output $fn
 ";
     let single_prog =
-        assemble_rls(single_src).map_err(|e| format!("assemble single_src failed: {e}"))?;
+        assemble_rul(single_src).map_err(|e| format!("assemble single_src failed: {e}"))?;
     assert!(matches!(
         verify_program(&single_prog),
         Err(d) if matches!(d.kind, VerifyErrorKind::MissingArenaToken(0))
@@ -1553,7 +1553,7 @@ node $sum = ReduceSum f64x1 a=$g b=0
 output $sum
 ";
     let top_col_prog =
-        assemble_rls(top_col_src).map_err(|e| format!("assemble top_col_src failed: {e}"))?;
+        assemble_rul(top_col_src).map_err(|e| format!("assemble top_col_src failed: {e}"))?;
     let _ =
         verify_program(&top_col_prog).map_err(|d| format!("verify top_col_prog failed: {d}"))?;
     let rep_top = execute_tier0_interpreter(&top_col_prog, &[&data, &idx_hi])
@@ -1589,7 +1589,7 @@ output $sum
     wide_src.push_str("node $end = End f64x1 a=$sum b=1\n");
     wide_src.push_str("output $fn\n");
     let wide_prog =
-        assemble_rls(&wide_src).map_err(|e| format!("assemble wide_src failed: {e}"))?;
+        assemble_rul(&wide_src).map_err(|e| format!("assemble wide_src failed: {e}"))?;
     assert!(wide_prog.proofs.len() > 255);
     let out_wide = eval_structured_tier0_unverified_for_test(&wide_prog, &[&data, &idx_hi])
         .map_err(|e| format!("tier0 wide_prog failed: {e}"))?;
@@ -1635,7 +1635,7 @@ node $sum = Add i64x1 a=$a b=$b
 node $end = End i64x1 a=$sum b=1
 output $fn
 ";
-    let entry_mod = assemble_rls(entry_src).map_err(|e| format!("assemble entry_src: {e}"))?;
+    let entry_mod = assemble_rul(entry_src).map_err(|e| format!("assemble entry_src: {e}"))?;
     let linked = link_modules(
         &[mod_a, mod_b, entry_mod],
         &LinkOptions {
@@ -1656,7 +1656,7 @@ output $fn
 
     // Windowed `Loop` back-edge in `step_func_branch_target` enforces windowed `bound_hi = 3`
     // (not decoy global `proof 1` `bound_hi = 100`).
-    let windowed_loop_exceed = assemble_rls(
+    let windowed_loop_exceed = assemble_rul(
         "\
 cap NONE
 proof 1 rule=loop_bound target=0 lo=0 hi=100 witness=0
@@ -1682,7 +1682,7 @@ output $f
     // Direct defense-in-depth fail-closed check (without calling `verify_program`):
     // `Loop` has `proof=2` while `FuncProofBase` restricts func 0 to `window_len = 1`
     // even though `program.proofs[1]` exists as a valid `LoopBound`.
-    let oow_loop = assemble_rls(
+    let oow_loop = assemble_rul(
         "\
 cap NONE
 proof 1 rule=loop_bound target=0 lo=0 hi=4 witness=0

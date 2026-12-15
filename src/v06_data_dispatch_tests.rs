@@ -19,7 +19,7 @@ use crate::cas::{CasError, CasHash, RulCasStore};
 use crate::engine::{
     execute_tier0_interpreter, execute_tier1_stencil, execute_tier2_fused, ExecError, RuntimeValue,
 };
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{verify_program, verify_program_with_join_work, VerifyErrorKind};
 
 fn test_exe_path(tag: &str) -> std::path::PathBuf {
@@ -146,7 +146,7 @@ fn legacy_v05_hash(program: &RulProgram) -> u64 {
 }
 
 #[test]
-fn test_v06_const_data_format_hash_cas_and_rls_roundtrip() -> Result<(), String> {
+fn test_v06_const_data_format_hash_cas_and_rul_roundtrip() -> Result<(), String> {
     // 1. v0.5.0 byte compatibility when const_data and link_meta are both empty.
     let base_prog = RulProgram {
         capability_mask: CAP_NONE,
@@ -299,8 +299,8 @@ fn test_v06_const_data_format_hash_cas_and_rls_roundtrip() -> Result<(), String>
     assert_eq!(coll_res, Err(CasError::HashCollision { hash: h_b }));
     assert_eq!(store.get(h_b).map(|e| &e.program), Some(&prog_a));
 
-    // 7. Lossless .rls round-trip for named & indexed `data seg` string & hex declarations.
-    let rls_named = r#"
+    // 7. Lossless .rul round-trip for named & indexed `data seg` string & hex declarations.
+    let rul_named = r#"
         cap 0x0
         data seg $greeting "Hi #1\n"
         data seg $raw hex "0102ff0010203040"
@@ -315,29 +315,29 @@ fn test_v06_const_data_format_hash_cas_and_rls_roundtrip() -> Result<(), String>
         node $out = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$sum b=$q0
         output $out
     "#;
-    let prog_rls = assemble_rls(rls_named).map_err(|e| format!("assemble named rls: {e}"))?;
-    verify_program(&prog_rls).map_err(|e| format!("verify named rls: {e}"))?;
-    let decompiled = program_to_rls(&prog_rls);
+    let prog_rul = assemble_rul(rul_named).map_err(|e| format!("assemble named rul: {e}"))?;
+    verify_program(&prog_rul).map_err(|e| format!("verify named rul: {e}"))?;
+    let decompiled = program_to_rul(&prog_rul);
     assert!(decompiled.contains("data seg 0 \"Hi #1\\n\""));
     assert!(decompiled.contains("data seg 1 hex \"0102ff0010203040\""));
     let reassembled =
-        assemble_rls(&decompiled).map_err(|e| format!("reassemble rls: {e}\n{decompiled}"))?;
-    assert_eq!(reassembled, prog_rls);
+        assemble_rul(&decompiled).map_err(|e| format!("reassemble rul: {e}\n{decompiled}"))?;
+    assert_eq!(reassembled, prog_rul);
     assert_eq!(
         reassembled.compute_graph_hash(),
-        prog_rls.compute_graph_hash()
+        prog_rul.compute_graph_hash()
     );
-    let dis = disassemble_rl(&prog_rls);
+    let dis = disassemble_rl(&prog_rul);
     assert!(dis.contains("ConstData=14B"));
 
     // 8. Reject unescaped quote inside string literal in `data seg`.
-    let bad_quote_rls = r#"
+    let bad_quote_rul = r#"
         cap 0x0
         data seg 0 "foo" "bar"
         node $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
         output $c
     "#;
-    assert!(assemble_rls(bad_quote_rls).is_err());
+    assert!(assemble_rul(bad_quote_rul).is_err());
 
     Ok(())
 }
@@ -354,7 +354,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
     const_data.extend_from_slice(&val_a.to_le_bytes());
     const_data.extend_from_slice(&val_b.to_le_bytes()); // 16 bytes at offset 9
 
-    let rls_proven = format!(
+    let rul_proven = format!(
         r#"
         cap 0x0
         data seg 0 "Rul-v0.6!"
@@ -387,7 +387,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
             hex
         }
     );
-    let prog_proven = assemble_rls(&rls_proven).map_err(|e| format!("assemble proven: {e}"))?;
+    let prog_proven = assemble_rul(&rul_proven).map_err(|e| format!("assemble proven: {e}"))?;
     let summary_proven = verify_program(&prog_proven).map_err(|e| format!("verify proven: {e}"))?;
     assert!(
         summary_proven.zero_runtime_bounds_checks,
@@ -476,7 +476,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
     );
 
     // 4. Per-segment isolation: reading offset 4 from seg 0 (len=4) MUST trap even though seg 1 follows at offset 4!
-    let cross_seg_rls = r#"
+    let cross_seg_rul = r#"
         cap 0x0
         data seg 0 "ABCD"
         data seg 1 "SECRET_DATA"
@@ -485,7 +485,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
         node $out = Cast i64x1 fg=0 pol=l1 proof=0 tok=pure a=$b b=0
         output $out
     "#;
-    let prog_cross = assemble_rls(cross_seg_rls).map_err(|e| format!("assemble cross: {e}"))?;
+    let prog_cross = assemble_rul(cross_seg_rul).map_err(|e| format!("assemble cross: {e}"))?;
     let summary_cross = verify_program(&prog_cross).map_err(|e| format!("verify cross: {e}"))?;
     assert!(!summary_cross.zero_runtime_bounds_checks);
     assert!(matches!(
@@ -511,7 +511,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
         ("const_i64_min_oob", i64::MIN),
         ("const_i64_max_oob", i64::MAX),
     ] {
-        let oob_rls = format!(
+        let oob_rul = format!(
             r#"
             cap 0x0
             data seg 0 hex "0102030405060708"
@@ -521,7 +521,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
             output $v
             "#
         );
-        let prog_oob = assemble_rls(&oob_rls).map_err(|e| format!("assemble {tag}: {e}"))?;
+        let prog_oob = assemble_rul(&oob_rul).map_err(|e| format!("assemble {tag}: {e}"))?;
         assert!(matches!(
             execute_tier0_interpreter(&prog_oob, &[]),
             Err(ExecError::ConstDataOutOfBounds {
@@ -537,7 +537,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
     }
 
     // 6. Reject unprovable ConstDataInBounds witness (never silently fall back).
-    let bad_witness_rls = r#"
+    let bad_witness_rul = r#"
         cap 0x0
         data seg 0 "ABCDEFGH"
         proof 2 rule=const_data_in_bounds target=0 lo=0 hi=8 witness=0
@@ -548,14 +548,14 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
         node $out = Cast i64x1 fg=0 pol=l1 proof=0 tok=pure a=$v b=0
         output $out
     "#;
-    let prog_bad_wit = assemble_rls(bad_witness_rls).map_err(|e| format!("{e}"))?;
+    let prog_bad_wit = assemble_rul(bad_witness_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         verify_program(&prog_bad_wit).map_err(|d| d.kind),
         Err(VerifyErrorKind::InvalidRefinementProof { .. })
     ));
 
     // 7. Reject ConstDataInBounds for i64x1 when idx + 8 > bound_hi (even though idx < bound_hi!).
-    let bad_i64_room_rls = r#"
+    let bad_i64_room_rul = r#"
         cap 0x0
         data seg 0 "0123456789abcdef"
         proof 2 rule=const_data_in_bounds target=0 lo=0 hi=16 witness=0
@@ -563,7 +563,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
         node $v = ConstDataLoad i64x1 fg=0 pol=l1 proof=2 tok=pure a=0 b=$c9
         output $v
     "#;
-    let prog_bad_room = assemble_rls(bad_i64_room_rls).map_err(|e| format!("{e}"))?;
+    let prog_bad_room = assemble_rul(bad_i64_room_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         verify_program(&prog_bad_room).map_err(|d| d.kind),
         Err(VerifyErrorKind::InvalidRefinementProof { .. })
@@ -590,7 +590,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
     ));
 
     // 9. Function-mode program reading const_data in both helper and entry functions.
-    let func_const_rls = r#"
+    let func_const_rul = r#"
         cap 0x0
         data seg 0 "HELLO"
         proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -608,7 +608,7 @@ fn test_v06_const_data_segments_tier0_vs_aot() -> Result<(), String> {
         node $f1_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$last_ch b=1
         output $f1
     "#;
-    let prog_fn_const = assemble_rls(func_const_rls).map_err(|e| format!("{e}"))?;
+    let prog_fn_const = assemble_rul(func_const_rul).map_err(|e| format!("{e}"))?;
     assert_eq!(
         run_tier0_eq_aot_i64(&prog_fn_const, "const_func_mode")?,
         i64::from(b'O')
@@ -631,7 +631,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         //     End $b1 -> local0 = 20; Br 1 ($done)
         //   End $b2 -> local0 = 30; Br 0 ($done)
         // End $done -> return local0
-        let rls = format!(
+        let rul = format!(
             r#"
             cap 0x0
             br_table 0 default=3 targets=0,1,2,1
@@ -659,7 +659,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
             output $out
             "#
         );
-        assemble_rls(&rls).map_err(|e| format!("assemble switch: {e}"))
+        assemble_rul(&rul).map_err(|e| format!("assemble switch: {e}"))
     };
 
     for (sel, want) in [
@@ -678,10 +678,10 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         let got = run_tier0_eq_aot_i64(&prog, &format!("br_table_i64_{}", sel.unsigned_abs()))?;
         assert_eq!(got, want, "BrTable mismatch for selector {sel}");
         if sel == 0 {
-            // Lossless .rls round-trip check
-            let rls_text = program_to_rls(&prog);
-            assert!(rls_text.contains("br_table 0 default=3 targets=0,1,2,1"));
-            let round = assemble_rls(&rls_text).map_err(|e| format!("roundtrip br_table: {e}"))?;
+            // Lossless .rul round-trip check
+            let rul_text = program_to_rul(&prog);
+            assert!(rul_text.contains("br_table 0 default=3 targets=0,1,2,1"));
+            let round = assemble_rul(&rul_text).map_err(|e| format!("roundtrip br_table: {e}"))?;
             assert_eq!(round, prog);
             assert_eq!(
                 execute_tier1_stencil(&prog, &[]),
@@ -696,7 +696,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
 
     // 2. BrTable with U8 selector + unbounded Loop back-edge under CAP_DIVERGE.
     // Loop increments local0 from 0 -> 3 using BrTable on U8: 0,1,2 -> continue loop (depth 0), default -> exit block (depth 1).
-    let loop_brtable_rls = r#"
+    let loop_brtable_rul = r#"
         cap diverge
         br_table 0 default=1 targets=0,0,0
         node $z = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
@@ -714,11 +714,11 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $res = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
         output $res
     "#;
-    let prog_loop_sw = assemble_rls(loop_brtable_rls).map_err(|e| format!("{e}"))?;
+    let prog_loop_sw = assemble_rul(loop_brtable_rul).map_err(|e| format!("{e}"))?;
     assert_eq!(run_tier0_eq_aot_i64(&prog_loop_sw, "br_table_u8_loop")?, 4);
 
     // 3. Adversarial: Reject BrTableSpec reuse across two BrTable sites (DuplicateBrTableUse).
-    let dup_rls = r#"
+    let dup_rul = r#"
         cap 0x0
         br_table 0 default=0 targets=0
         node $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
@@ -730,7 +730,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $e2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
         output $c
     "#;
-    let prog_dup = assemble_rls(dup_rls).map_err(|e| format!("{e}"))?;
+    let prog_dup = assemble_rul(dup_rul).map_err(|e| format!("{e}"))?;
     assert_eq!(
         verify_program(&prog_dup).map_err(|d| d.kind),
         Err(VerifyErrorKind::DuplicateBrTableUse { br_table_id: 0 })
@@ -760,7 +760,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
     //    (whether targeted via both, case-only, or default-only)!
     for cap in ["0x0", "diverge"] {
         for (def_d, tgt) in [(0u32, "0"), (1u32, "0"), (0u32, "1")] {
-            let bounded_loop_rls = format!(
+            let bounded_loop_rul = format!(
                 r#"
                 cap {cap}
                 proof 1 rule=loop_bound target=0 lo=0 hi=10 witness=0
@@ -774,7 +774,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
                 output $c
                 "#
             );
-            let prog_bl = assemble_rls(&bounded_loop_rls).map_err(|e| format!("{e}"))?;
+            let prog_bl = assemble_rul(&bounded_loop_rul).map_err(|e| format!("{e}"))?;
             assert!(
                 matches!(
                     verify_program(&prog_bl).map_err(|d| d.kind),
@@ -786,7 +786,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
     }
 
     // 6. Adversarial: Reject BrTable targeting a Block with mismatched region typestate on another exit.
-    let bad_region_bt_rls = r#"
+    let bad_region_bt_rul = r#"
         cap 0x0
         proof 1 rule=region_decl target=0 lo=0 hi=8 witness=i64:plain
         br_table 0 default=0 targets=0
@@ -800,14 +800,14 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $eb = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
         output $c0
     "#;
-    let prog_bad_reg = assemble_rls(bad_region_bt_rls).map_err(|e| format!("{e}"))?;
+    let prog_bad_reg = assemble_rul(bad_region_bt_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         verify_program(&prog_bad_reg).map_err(|d| d.kind),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
     // 6b. Adversarial: Reject reading a local not initialized on all BrTable paths.
-    let uninit_bt_rls = r#"
+    let uninit_bt_rul = r#"
         cap 0x0
         br_table 0 default=1 targets=0
         node $c0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
@@ -820,7 +820,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $g0 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
         output $g0
     "#;
-    let prog_uninit_bt = assemble_rls(uninit_bt_rls).map_err(|e| format!("{e}"))?;
+    let prog_uninit_bt = assemble_rul(uninit_bt_rul).map_err(|e| format!("{e}"))?;
     assert_eq!(
         verify_program(&prog_uninit_bt).map_err(|d| d.kind),
         Err(VerifyErrorKind::UninitializedLocalRead { slot: 0 })
@@ -943,7 +943,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
     );
 
     // 9. BrTable inside Func (testing func_mode AOT relocation + eval_functions_tier0) and rejecting BrTable targeting Func scope.
-    let func_bt_rls = r#"
+    let func_bt_rul = r#"
         cap diverge
         proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
         proof 2 rule=func_sig target=1 lo=0 hi=0 witness=i64
@@ -992,13 +992,13 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $f1_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ans b=1
         output $f1
     "#;
-    let prog_func_bt = assemble_rls(func_bt_rls).map_err(|e| format!("{e}"))?;
+    let prog_func_bt = assemble_rul(func_bt_rul).map_err(|e| format!("{e}"))?;
     assert_eq!(
         run_tier0_eq_aot_i64(&prog_func_bt, "br_table_in_func")?,
         600
     );
 
-    let bad_func_target_rls = r#"
+    let bad_func_target_rul = r#"
         cap 0x0
         proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
         br_table 0 default=0 targets=0
@@ -1008,7 +1008,7 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $e0 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
         output $f0
     "#;
-    let prog_bad_fn_bt = assemble_rls(bad_func_target_rls).map_err(|e| format!("{e}"))?;
+    let prog_bad_fn_bt = assemble_rul(bad_func_target_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         verify_program(&prog_bad_fn_bt).map_err(|d| d.kind),
         Err(VerifyErrorKind::InvalidControlFlow(_))
@@ -1020,8 +1020,8 @@ fn test_v06_br_table_verifier_dos_tier0_and_aot() -> Result<(), String> {
 #[test]
 fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
     // 1. Arity-4 CallIndirect (testing rdi, rsi, rdx, rcx register preservation when index & live values are in registers)
-    //    plus arity-0 and arity-2 CallTables, plus lossless .rls round-trip!
-    let arity4_rls = r#"
+    //    plus arity-0 and arity-2 CallTables, plus lossless .rul round-trip!
+    let arity4_rul = r#"
         cap 0x0
         proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
         proof 2 rule=func_sig target=1 lo=4 hi=i64,i64,i64,i64 witness=i64
@@ -1094,7 +1094,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $f3_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$total b=1
         output $f3
     "#;
-    let prog_a4 = assemble_rls(arity4_rls).map_err(|e| format!("assemble arity4: {e}"))?;
+    let prog_a4 = assemble_rul(arity4_rul).map_err(|e| format!("assemble arity4: {e}"))?;
     let summary_a4 = verify_program(&prog_a4).map_err(|e| format!("verify arity4: {e}"))?;
     let cost = summary_a4
         .static_cost
@@ -1107,11 +1107,11 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         5566
     );
 
-    // Lossless .rls round-trip & columnar fail-closed checks
-    let rls_out = program_to_rls(&prog_a4);
-    assert!(rls_out.contains("call_table 1 funcs=1,2"));
-    assert!(rls_out.contains("CallIndirect"));
-    let round_a4 = assemble_rls(&rls_out).map_err(|e| format!("roundtrip arity4: {e}"))?;
+    // Lossless .rul round-trip & columnar fail-closed checks
+    let rul_out = program_to_rul(&prog_a4);
+    assert!(rul_out.contains("call_table 1 funcs=1,2"));
+    assert!(rul_out.contains("CallIndirect"));
+    let round_a4 = assemble_rul(&rul_out).map_err(|e| format!("roundtrip arity4: {e}"))?;
     assert_eq!(round_a4, prog_a4);
     assert_eq!(
         execute_tier1_stencil(&prog_a4, &[]),
@@ -1127,7 +1127,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         ("call_indirect_oob_neg", -1i64),
         ("call_indirect_oob_hi", 2i64),
     ] {
-        let oob_rls = format!(
+        let oob_rul = format!(
             r#"
             cap 0x0
             proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -1147,7 +1147,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
             output $f2
             "#
         );
-        let prog_oob = assemble_rls(&oob_rls).map_err(|e| format!("{e}"))?;
+        let prog_oob = assemble_rul(&oob_rul).map_err(|e| format!("{e}"))?;
         assert!(matches!(
             execute_tier0_interpreter(&prog_oob, &[]),
             Err(ExecError::IndirectCallOutOfBounds {
@@ -1170,7 +1170,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
     }
 
     // 2b. Verify StaticCostSummary takes the worst-case max across heterogeneous-cost callees in a CallTable.
-    let hetero_cost_rls = r#"
+    let hetero_cost_rul = r#"
         cap 0x0
         proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
         proof 2 rule=func_sig target=1 lo=0 hi=0 witness=i64
@@ -1206,7 +1206,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $e2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$res b=1
         output $f2
     "#;
-    let prog_hetero = assemble_rls(hetero_cost_rls).map_err(|e| format!("{e}"))?;
+    let prog_hetero = assemble_rul(hetero_cost_rul).map_err(|e| format!("{e}"))?;
     let hetero_sum = verify_program(&prog_hetero).map_err(|e| format!("{e}"))?;
     let hetero_cost = hetero_sum
         .static_cost
@@ -1222,7 +1222,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
     );
 
     // 3. Recursive CallIndirect under CAP_DIVERGE exceeding MAX_CALL_DEPTH -> Tier 0 CallDepthExceeded, AOT exit 75.
-    let rec_rls = r#"
+    let rec_rul = r#"
         cap diverge
         proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
         proof 2 rule=func_sig target=1 lo=0 hi=0 witness=i64
@@ -1240,7 +1240,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $e1 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$r1 b=1
         output $f1
     "#;
-    let prog_rec = assemble_rls(rec_rls).map_err(|e| format!("{e}"))?;
+    let prog_rec = assemble_rul(rec_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         execute_tier0_interpreter(&prog_rec, &[]),
         Err(ExecError::CallDepthExceeded { .. })
@@ -1253,7 +1253,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
 
     // 4. Frame-rule lease preservation across CallIndirect:
     //    slot 0 is mutated by table 0 (`dom={0}, owned->owned`), while caller holds a live ReadLease on slot 1!
-    let frame_rule_rls = r#"
+    let frame_rule_rul = r#"
         cap 0x0
         proof 1 rule=region_decl target=0 lo=1 hi=4 witness=i64:plain
         proof 2 rule=region_decl target=1 lo=1 hi=4 witness=i64:plain
@@ -1295,7 +1295,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $f2_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$out b=1
         output $f2
     "#;
-    let prog_frame = assemble_rls(frame_rule_rls).map_err(|e| format!("{e}"))?;
+    let prog_frame = assemble_rul(frame_rule_rul).map_err(|e| format!("{e}"))?;
     // f1(42) = 52, region[1][0] = 42 -> 94
     assert_eq!(
         run_tier0_eq_aot_i64(&prog_frame, "call_indirect_frame_rule")?,
@@ -1303,7 +1303,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
     );
 
     // 4b. Arities 1, 2, 3, 4 (with incoming arg3 in `rcx` used as BOTH CallIndirect index AND permuted arg!) + void CallIndirect.
-    let all_arities_rls = r#"
+    let all_arities_rul = r#"
         cap 0x0
         proof 1 rule=region_decl target=0 lo=1 hi=4 witness=i64:plain
         proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=void
@@ -1412,7 +1412,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $f6_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$out b=1
         output $f6
     "#;
-    let prog_arities = assemble_rls(all_arities_rls).map_err(|e| format!("{e}"))?;
+    let prog_arities = assemble_rul(all_arities_rul).map_err(|e| format!("{e}"))?;
     // r_reg = 7; r_ar2 = 35; r_ar3 = 237; r_ar4 = f4(1, 3, 2, 5) = 1325 -> total = 1604
     assert_eq!(
         run_tier0_eq_aot_i64(&prog_arities, "call_indirect_all_arities")?,
@@ -1420,7 +1420,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
     );
 
     // 4c. Negative frame-rule checks on CallIndirect: leased slot violation + callee footprint exceeding caller.
-    let bad_lease_call_rls = r#"
+    let bad_lease_call_rul = r#"
         cap 0x0
         proof 1 rule=region_decl target=0 lo=1 hi=4 witness=i64:plain
         proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -1439,13 +1439,13 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $e1 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci b=1
         output $f1
     "#;
-    let prog_bad_lease = assemble_rls(bad_lease_call_rls).map_err(|e| format!("{e}"))?;
+    let prog_bad_lease = assemble_rul(bad_lease_call_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         verify_program(&prog_bad_lease).map_err(|d| d.kind),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
-    let bad_dom_call_rls = r#"
+    let bad_dom_call_rul = r#"
         cap 0x0
         proof 1 rule=region_decl target=0 lo=1 hi=4 witness=i64:plain
         proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -1462,7 +1462,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $e1 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci b=1
         output $f1
     "#;
-    let prog_bad_dom = assemble_rls(bad_dom_call_rls).map_err(|e| format!("{e}"))?;
+    let prog_bad_dom = assemble_rul(bad_dom_call_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         verify_program(&prog_bad_dom).map_err(|d| d.kind),
         Err(VerifyErrorKind::CalleeFootprintExceedsCaller {
@@ -1472,7 +1472,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
     ));
 
     // 5. Reject CallTable whose entries disagree on FuncSig or FuncRegionContract.
-    let bad_sig_table_rls = r#"
+    let bad_sig_table_rul = r#"
         cap 0x0
         proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
         proof 2 rule=func_sig target=1 lo=1 hi=i64 witness=i64
@@ -1489,13 +1489,13 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $e2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$c2 b=1
         output $f2
     "#;
-    let prog_bad_sig = assemble_rls(bad_sig_table_rls).map_err(|e| format!("{e}"))?;
+    let prog_bad_sig = assemble_rul(bad_sig_table_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         verify_program(&prog_bad_sig).map_err(|d| d.kind),
         Err(VerifyErrorKind::InvalidConstDataTable { .. })
     ));
 
-    let bad_contract_table_rls = r#"
+    let bad_contract_table_rul = r#"
         cap 0x0
         proof 1 rule=region_decl target=0 lo=1 hi=4 witness=i64:plain
         proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -1515,14 +1515,14 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $e2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$c2 b=1
         output $f2
     "#;
-    let prog_bad_contract = assemble_rls(bad_contract_table_rls).map_err(|e| format!("{e}"))?;
+    let prog_bad_contract = assemble_rul(bad_contract_table_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         verify_program(&prog_bad_contract).map_err(|d| d.kind),
         Err(VerifyErrorKind::InvalidConstDataTable { .. })
     ));
 
     // 6. Reject sandbox CallIndirect when CallTable contains max_func_id >= caller_func_id without CAP_DIVERGE.
-    let bad_dag_rls = r#"
+    let bad_dag_rul = r#"
         cap 0x0
         proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
         proof 2 rule=func_sig target=1 lo=0 hi=0 witness=i64
@@ -1536,7 +1536,7 @@ fn test_v06_call_indirect_verifier_dos_tier0_and_aot() -> Result<(), String> {
         node $e1 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$c1 b=1
         output $f1
     "#;
-    let prog_bad_dag = assemble_rls(bad_dag_rls).map_err(|e| format!("{e}"))?;
+    let prog_bad_dag = assemble_rul(bad_dag_rul).map_err(|e| format!("{e}"))?;
     assert!(matches!(
         verify_program(&prog_bad_dag).map_err(|d| d.kind),
         Err(VerifyErrorKind::MissingCapability {

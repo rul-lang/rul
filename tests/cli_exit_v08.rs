@@ -93,9 +93,9 @@ fn test_v08_cli_link_build_and_run_http_kv_server() -> Result<(), String> {
     let dir = unique_dir("http_kv")?;
     let rul_bin = Path::new(env!("CARGO_BIN_EXE_rul"));
 
-    let io_rls = repo.join("stdlib/io.rul");
-    let http_rls = repo.join("stdlib/http.rul");
-    let srv_rls = repo.join("perf/v0_8_exit/http_kv_server.rul");
+    let io_rul = repo.join("stdlib/io.rul");
+    let http_rul = repo.join("stdlib/http.rul");
+    let srv_rul = repo.join("perf/v0_8_exit/http_kv_server.rul");
     let linked_rl = dir.join("http_kv.rl");
 
     // 1. `rul link stdlib/io.rul stdlib/http.rul perf/v0_8_exit/http_kv_server.rul -o http_kv.rl --entry http_kv::main --cap 0x348`
@@ -103,9 +103,9 @@ fn test_v08_cli_link_build_and_run_http_kv_server() -> Result<(), String> {
         .current_dir(&dir)
         .args([
             "link",
-            &io_rls.to_string_lossy(),
-            &http_rls.to_string_lossy(),
-            &srv_rls.to_string_lossy(),
+            &io_rul.to_string_lossy(),
+            &http_rul.to_string_lossy(),
+            &srv_rul.to_string_lossy(),
             "-o",
             &linked_rl.to_string_lossy(),
             "--entry",

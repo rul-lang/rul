@@ -18,7 +18,7 @@ fn test_cli_rul_run_io_regions_stdin_stdout_forwarding() -> Result<(), String> {
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
 
     // Program that copies stdin bytes XOR 0x01 into the declared output region (max_len = 64).
-    let prog_rls = "\
+    let prog_rul = "\
 cap DIVERGE
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:input
 proof 2 rule=region_decl target=1 lo=0 hi=64 witness=u8:output
@@ -43,15 +43,15 @@ node $el = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $eb = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $g
 ";
-    let rls_path = work_dir.join("echo_xor.rls");
-    std::fs::write(&rls_path, prog_rls).map_err(|e| e.to_string())?;
+    let rul_path = work_dir.join("echo_xor.rul");
+    std::fs::write(&rul_path, prog_rul).map_err(|e| e.to_string())?;
 
     // 1. Valid payload forwarded via stdin -> exact transformed bytes on stdout (status banner on stderr).
     let payload = b"Rul-v0.5-IO";
     let expected: Vec<u8> = payload.iter().map(|&b| b ^ 1).collect();
     let mut child = Command::new(rul_bin)
         .arg("run")
-        .arg(&rls_path)
+        .arg(&rul_path)
         .current_dir(&work_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -73,7 +73,7 @@ output $g
     let oversized = vec![b'Z'; 1000];
     let mut child_over = Command::new(rul_bin)
         .arg("run")
-        .arg(&rls_path)
+        .arg(&rul_path)
         .current_dir(&work_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -10,7 +10,7 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_interpreter, ExecError};
 use crate::linker::{link_modules, LinkError, LinkOptions};
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{verify_module, verify_program, VerifyErrorKind};
 
 fn make_import(
@@ -36,9 +36,9 @@ fn make_import(
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "AC-1 thoroughly validates CAP_FFI, 105-opcode ISA, RLFF v1 codec, hash domain separation, negative wire corruption, and lossless .rls round-trip"
+    reason = "AC-1 thoroughly validates CAP_FFI, 105-opcode ISA, RLFF v1 codec, hash domain separation, negative wire corruption, and lossless .rul round-trip"
 )]
-fn test_v09_ffi_section5c_codec_hash_and_rls_roundtrip() -> Result<(), String> {
+fn test_v09_ffi_section5c_codec_hash_and_rul_roundtrip() -> Result<(), String> {
     // 1. Capability bit layout and 105-opcode ISA numbering.
     assert_eq!(CAP_FFI, 0x400);
     assert_ne!(CAP_OS_IO_MASK & CAP_FFI, 0);
@@ -59,14 +59,14 @@ fn test_v09_ffi_section5c_codec_hash_and_rls_roundtrip() -> Result<(), String> {
     assert_eq!(total_opcodes, 105, "v0.9 ISA must have exactly 105 opcodes");
 
     // 2. Empty ffi_meta preserves exact v0.8.0 binary layout and graph_hash.
-    let v08_rls = "\
+    let v08_rul = "\
 cap 0x0
 node $a = ConstI64 i64x1 const_i64=40
 node $b = ConstI64 i64x1 const_i64=2
 node $s = Add i64x1 a=$a b=$b
 output $s
 ";
-    let p_empty = assemble_rls(v08_rls).map_err(|e| format!("assemble empty ffi: {e}"))?;
+    let p_empty = assemble_rul(v08_rul).map_err(|e| format!("assemble empty ffi: {e}"))?;
     assert!(p_empty.ffi_meta.is_empty());
     let bytes_empty = p_empty.to_rl_bytes();
     assert_eq!(bytes_empty.get(48..64), Some([0u8; 16].as_slice()));
@@ -182,8 +182,8 @@ output $s
         Err(RulFormatError::SectionTooLarge)
     );
 
-    // 5. Lossless `.rls` <-> `.rl` round-trip covering `cap FFI`, `ffi`, `FfiBuf`, `FfiCall`, `CallArg(proof=1)`, and `disassemble_rl`.
-    let rls_src = r#"
+    // 5. Lossless `.rul` <-> `.rl` round-trip covering `cap FFI`, `ffi`, `FfiBuf`, `FfiCall`, `CallArg(proof=1)`, and `disassemble_rl`.
+    let rul_src = r#"
 cap FFI
 ffi 0 lib="libc.so.6" sym="getpid" params=none ret=i64
 ffi 1 lib="libc.so.6" sym="strlen" params=ptr_nul ret=i64
@@ -220,21 +220,21 @@ node $ret = Return i64x1 a=$sum3 b=0
 node $end = End i64x1 a=0 b=0
 output $f0
 "#;
-    let p1 = assemble_rls(rls_src).map_err(|e| format!("assemble rls_src: {e}"))?;
-    verify_program(&p1).map_err(|e| format!("verify rls_src: {e}"))?;
+    let p1 = assemble_rul(rul_src).map_err(|e| format!("assemble rul_src: {e}"))?;
+    verify_program(&p1).map_err(|e| format!("verify rul_src: {e}"))?;
     let b1 = p1.to_rl_bytes();
     let p1_dec = RulProgram::from_rl_bytes(&b1).map_err(|e| format!("decode b1: {e}"))?;
     assert_eq!(p1_dec, p1);
-    let rls_decompiled = program_to_rls(&p1_dec);
-    assert!(rls_decompiled.contains("ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64"));
-    assert!(rls_decompiled.contains("ffi 3 lib=\"libcrypto.so.3\" sym=\"EVP_Digest\" params=ptr_ro,i64,ptr_mut,ptr_mut,i64,i64 ret=i64"));
-    assert!(rls_decompiled.contains("FfiBuf"));
-    assert!(rls_decompiled.contains("FfiCall"));
-    let p2 = assemble_rls(&rls_decompiled).map_err(|e| format!("reassemble rls: {e}"))?;
+    let rul_decompiled = program_to_rul(&p1_dec);
+    assert!(rul_decompiled.contains("ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64"));
+    assert!(rul_decompiled.contains("ffi 3 lib=\"libcrypto.so.3\" sym=\"EVP_Digest\" params=ptr_ro,i64,ptr_mut,ptr_mut,i64,i64 ret=i64"));
+    assert!(rul_decompiled.contains("FfiBuf"));
+    assert!(rul_decompiled.contains("FfiCall"));
+    let p2 = assemble_rul(&rul_decompiled).map_err(|e| format!("reassemble rul: {e}"))?;
     assert_eq!(
         p2.to_rl_bytes(),
         b1,
-        ".rls <-> .rl round-trip must be byte-for-byte identical"
+        ".rul <-> .rl round-trip must be byte-for-byte identical"
     );
 
     let disasm = disassemble_rl(&p1);
@@ -357,7 +357,7 @@ output $f0
         Err(RulFormatError::InvalidFfiMetadata(_))
     ));
 
-    // 6i. Duplicate (lib, sym) within a single module (both wire and .rls).
+    // 6i. Duplicate (lib, sym) within a single module (both wire and .rul).
     let dup_meta = FfiMetadata {
         libs: vec!["libc.so.6".to_owned()],
         imports: vec![
@@ -369,14 +369,14 @@ output $f0
         dup_meta.to_bytes(),
         Err(RulFormatError::InvalidFfiMetadata(_))
     ));
-    let dup_rls = "\
+    let dup_rul = "\
 cap FFI
 ffi 0 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_nul ret=i64
 ffi 1 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_nul ret=i64
 node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
-    assert!(assemble_rls(dup_rls).is_err());
+    assert!(assemble_rul(dup_rul).is_err());
 
     // 6j. Raw wire with invalid param discriminant & non-zero unused param slot.
     let simple_wire = FfiMetadata {
@@ -420,7 +420,7 @@ ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64
 node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
-    let p_no_cap_meta = assemble_rls(no_cap_meta).map_err(|e| format!("assemble: {e}"))?;
+    let p_no_cap_meta = assemble_rul(no_cap_meta).map_err(|e| format!("assemble: {e}"))?;
     assert!(matches!(
         verify_program(&p_no_cap_meta).map_err(|e| e.kind),
         Err(VerifyErrorKind::MissingCapability {
@@ -444,7 +444,7 @@ node $z = ConstI64 i64x1 const_i64=0
 node $b = FfiBuf i64x1 a=0 b=ptr_mut c=$z d=$z
 output $z
 ";
-    let p_no_cap_buf = assemble_rls(no_cap_buf).map_err(|e| format!("assemble: {e}"))?;
+    let p_no_cap_buf = assemble_rul(no_cap_buf).map_err(|e| format!("assemble: {e}"))?;
     assert!(matches!(
         verify_program(&p_no_cap_buf).map_err(|e| e.kind),
         Err(VerifyErrorKind::MissingCapability {
@@ -467,7 +467,7 @@ node $ret = Return f64x1 a=$sum b=0
 node $end = End f64x1 a=0 b=0
 output $f0
 ";
-    let p_col = assemble_rls(col_kernel_ffi).map_err(|e| format!("assemble: {e}"))?;
+    let p_col = assemble_rul(col_kernel_ffi).map_err(|e| format!("assemble: {e}"))?;
     assert!(matches!(
         verify_program(&p_col).map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidControlFlow(_))
@@ -506,7 +506,7 @@ node $mret = Return i64x1 a=$tot2 b=0
 node $mend = End i64x1 a=0 b=0
 output $main
 ";
-    let p_ok = assemble_rls(valid_main_plus_pure_worker).map_err(|e| format!("assemble: {e}"))?;
+    let p_ok = assemble_rul(valid_main_plus_pure_worker).map_err(|e| format!("assemble: {e}"))?;
     verify_program(&p_ok).map_err(|e| format!("verify valid_main_plus_pure_worker: {e}"))?;
 
     // Milestone 5b: AOT compiles to dynamic ELF64, and Tier 0 fails closed on the
@@ -537,7 +537,7 @@ node $mr = Return i64x1 a=$j b=0
 node $me = End i64x1 a=0 b=0
 output $main
 ";
-    let p_w_direct = assemble_rls(worker_direct_ffi).map_err(|e| format!("assemble: {e}"))?;
+    let p_w_direct = assemble_rul(worker_direct_ffi).map_err(|e| format!("assemble: {e}"))?;
     assert_eq!(
         verify_program(&p_w_direct).map_err(|e| e.kind),
         Err(VerifyErrorKind::FfiInTaskWorker { func_id: 0 })
@@ -565,7 +565,7 @@ node $mr = Return i64x1 a=$j b=0
 node $me = End i64x1 a=0 b=0
 output $main
 ";
-    let p_w_trans = assemble_rls(worker_transitive_ffi).map_err(|e| format!("assemble: {e}"))?;
+    let p_w_trans = assemble_rul(worker_transitive_ffi).map_err(|e| format!("assemble: {e}"))?;
     assert_eq!(
         verify_program(&p_w_trans).map_err(|e| e.kind),
         Err(VerifyErrorKind::FfiInTaskWorker { func_id: 1 })
@@ -600,7 +600,7 @@ node $rm = Return i64x1 a=$j b=0
 node $em = End i64x1 a=0 b=0
 output $main
 ";
-    let p_w_ind = assemble_rls(worker_indirect_ffi).map_err(|e| format!("assemble: {e}"))?;
+    let p_w_ind = assemble_rul(worker_indirect_ffi).map_err(|e| format!("assemble: {e}"))?;
     assert_eq!(
         verify_program(&p_w_ind).map_err(|e| e.kind),
         Err(VerifyErrorKind::FfiInTaskWorker { func_id: 2 })
@@ -618,7 +618,7 @@ node $r = FfiCall i64x1 a=0 b=$b c=none d=none
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(ptr_ro_on_owned).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(ptr_ro_on_owned).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
@@ -636,7 +636,7 @@ node $u = RegionEndLease i64x1 a=0 b=0
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(ptr_nul_on_i64).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(ptr_nul_on_i64).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::ElementTypeMismatch { .. })
     ));
@@ -652,7 +652,7 @@ node $r = FfiCall i64x1 a=0 b=$b c=none d=none
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(ptr_mut_on_input).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(ptr_mut_on_input).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -668,7 +668,7 @@ node $r = FfiCall i64x1 a=0 b=$b c=none d=none
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(ptr_mut_on_f64).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(ptr_mut_on_f64).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::ElementTypeMismatch { .. })
     ));
@@ -686,7 +686,7 @@ node $u = RegionEndLease u8x1 a=0 b=0
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(ptr_mut_on_leased).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(ptr_mut_on_leased).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::MutationUnderLiveLease { slot: 0 })
     ));
@@ -701,7 +701,7 @@ node $b = FfiBuf i64x1 a=0 b=ptr_mut c=$z d=$z
 node $r = FfiCall i64x1 a=0 b=$b c=none d=none
 output $r
 ";
-    verify_program(&assemble_rls(ptr_mut_on_output).map_err(|e| e.to_string())?)
+    verify_program(&assemble_rul(ptr_mut_on_output).map_err(|e| e.to_string())?)
         .map_err(|e| format!("PtrMut on Output U8 should succeed: {e}"))?;
 
     // 6g. FfiBuf escaping into LocalSet, Return, BrIf, Add, or output_node must all fail.
@@ -714,7 +714,7 @@ node $ls = LocalSet i64x1 a=0 b=$b
 output $z
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(escape_local).map_err(|e| e.to_string())?).map_err(|e| e.kind),
+        verify_program(&assemble_rul(escape_local).map_err(|e| e.to_string())?).map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
 
@@ -730,7 +730,7 @@ node $e = End i64x1 a=0 b=0
 output $f
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(escape_return).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(escape_return).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -746,7 +746,7 @@ node $end = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(escape_branch).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(escape_branch).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -759,7 +759,7 @@ node $b = FfiBuf i64x1 a=0 b=ptr_mut c=$z d=$z
 output $b
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(escape_output).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(escape_output).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -777,7 +777,7 @@ node $r = FfiCall i64x1 a=0 b=$b c=none d=none
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(stale_after_end_lease).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(stale_after_end_lease).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
@@ -794,7 +794,7 @@ node $r = FfiCall i64x1 a=0 b=$b c=none d=none
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(stale_after_grow).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(stale_after_grow).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -812,7 +812,7 @@ node $r = FfiCall i64x1 a=0 b=$b c=none d=none
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(stale_after_drop_new).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(stale_after_drop_new).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -837,7 +837,7 @@ node $le = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(loop_outer_drop_new).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(loop_outer_drop_new).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -862,7 +862,7 @@ node $uf = RegionEndLease u8x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(loop_outer_end_lease_grow_lease).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(loop_outer_end_lease_grow_lease).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -887,7 +887,7 @@ node $be = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(loop_outer_grow).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(loop_outer_grow).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -918,7 +918,7 @@ output $z
 ";
     assert!(matches!(
         verify_program(
-            &assemble_rls(loop_outer_ptr_nul_store_re_lease).map_err(|e| e.to_string())?
+            &assemble_rul(loop_outer_ptr_nul_store_re_lease).map_err(|e| e.to_string())?
         )
         .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
@@ -945,7 +945,7 @@ node $be = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(loop_outer_recreate_smaller).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(loop_outer_recreate_smaller).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -969,7 +969,7 @@ node $e1 = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(loop_nested_outer_buf).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(loop_nested_outer_buf).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -994,7 +994,7 @@ node $r = FfiCall i64x1 a=0 b=$b c=none d=none
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(stale_after_mutating_loop).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(stale_after_mutating_loop).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -1019,7 +1019,7 @@ node $le = End i64x1 a=0 b=0
 node $be = End i64x1 a=0 b=0
 output $z
 ";
-    verify_program(&assemble_rls(valid_in_loop_ffi_buf_and_grow).map_err(|e| e.to_string())?)
+    verify_program(&assemble_rul(valid_in_loop_ffi_buf_and_grow).map_err(|e| e.to_string())?)
         .map_err(|e| format!("valid_in_loop_ffi_buf_and_grow should succeed: {e}"))?;
 
     // 6i-9. Positive: outer FfiBuf used AFTER a non-mutating Loop at the same loop depth is valid.
@@ -1040,7 +1040,7 @@ node $be = End i64x1 a=0 b=0
 node $r = FfiCall i64x1 a=0 b=$b c=none d=none
 output $r
 ";
-    verify_program(&assemble_rls(valid_outer_ffi_buf_across_pure_loop).map_err(|e| e.to_string())?)
+    verify_program(&assemble_rul(valid_outer_ffi_buf_across_pure_loop).map_err(|e| e.to_string())?)
         .map_err(|e| format!("valid_outer_ffi_buf_across_pure_loop should succeed: {e}"))?;
 
     // 6j. Cross-call invalidation: a callee whose footprint includes a leased slot can internally
@@ -1075,7 +1075,7 @@ output $main
 ";
     assert!(matches!(
         verify_program(
-            &assemble_rls(stale_after_call_leased_footprint).map_err(|e| e.to_string())?
+            &assemble_rul(stale_after_call_leased_footprint).map_err(|e| e.to_string())?
         )
         .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
@@ -1095,7 +1095,7 @@ node $r = FfiCall i64x1 a=0 b=$b1 c=$b2 d=none
 output $r
 ";
     assert_eq!(
-        verify_program(&assemble_rls(alias_mut_mut).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(alias_mut_mut).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::FfiAliasingViolation { slot: 0 })
     );
@@ -1114,7 +1114,7 @@ node $r = FfiCall i64x1 a=0 b=$b1 c=$z d=$z
 output $r
 ";
     assert_eq!(
-        verify_program(&assemble_rls(alias_across_callarg).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(alias_across_callarg).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::FfiAliasingViolation { slot: 0 })
     );
@@ -1128,7 +1128,7 @@ node $r = FfiCall i64x1 a=0 b=$z c=none d=none
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(scalar_for_ptr).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(scalar_for_ptr).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -1145,7 +1145,7 @@ node $u = RegionEndLease u8x1 a=0 b=0
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(wrong_buf_mode).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(wrong_buf_mode).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
     ));
@@ -1158,7 +1158,7 @@ node $r = FfiCall i64x1 a=0 b=$x c=none d=none
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(wrong_ret_lane).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(wrong_ret_lane).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::ElementTypeMismatch { .. })
     ));
@@ -1172,7 +1172,7 @@ node $r = FfiCall i64x1 a=0 b=$z c=$z d=$z
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(bad_callarg_proof0).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(bad_callarg_proof0).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidControlFlow(_))
     ));
@@ -1184,7 +1184,7 @@ node $r = FfiCall i64x1 a=1 b=none c=none d=none
 output $r
 ";
     assert_eq!(
-        verify_program(&assemble_rls(unknown_ffi_id).map_err(|e| e.to_string())?)
+        verify_program(&assemble_rul(unknown_ffi_id).map_err(|e| e.to_string())?)
             .map_err(|e| e.kind),
         Err(VerifyErrorKind::UnknownFfiImport(1))
     );
@@ -1200,7 +1200,7 @@ output $r
 fn test_v09_ffi_linker_dedup_relocation_and_conflict() -> Result<(), String> {
     // Module A: imports strlen (ffi 0), sin (ffi 1), EVP_Digest (ffi 2, 6 args with CallArg proof=1);
     // exports regions `buf_a0` (slot 0) and `buf_a1` (slot 1) and function `mod_a_work`.
-    let mod_a_rls = r#"
+    let mod_a_rul = r#"
 cap FFI
 export func mod_a_work 0
 export region buf_a0 0
@@ -1234,7 +1234,7 @@ output $f0
 
     // Module B: imports sin (ffi 0 — same as A's ffi 1!), memcpy_buf (ffi 1 — new!);
     // exports regions `buf_b0`/`buf_b1`, channel `ch_b`, and `mod_b_work`.
-    let mod_b_rls = r#"
+    let mod_b_rul = r#"
 cap FFI|TASK
 export func mod_b_work 0
 export region buf_b0 0
@@ -1266,7 +1266,7 @@ output $f0
 
     // Entry module: imports `mod_a_work`, `mod_b_work`, their regions (in permuted local slots!),
     // and also imports `("libc.so.6", "strlen")` as its own local ffi 0 (deduplicated with A's ffi 0!).
-    let mod_entry_rls = r#"
+    let mod_entry_rul = r#"
 cap FFI|TASK|DIVERGE
 import func mod_a_work 0
 import func mod_b_work 1
@@ -1317,9 +1317,9 @@ node $me = End i64x1 a=0 b=0
 output $main
 "#;
 
-    let ma = assemble_rls(mod_a_rls).map_err(|e| format!("assemble mod_a: {e}"))?;
-    let mb = assemble_rls(mod_b_rls).map_err(|e| format!("assemble mod_b: {e}"))?;
-    let me = assemble_rls(mod_entry_rls).map_err(|e| format!("assemble mod_entry: {e}"))?;
+    let ma = assemble_rul(mod_a_rul).map_err(|e| format!("assemble mod_a: {e}"))?;
+    let mb = assemble_rul(mod_b_rul).map_err(|e| format!("assemble mod_b: {e}"))?;
+    let me = assemble_rul(mod_entry_rul).map_err(|e| format!("assemble mod_entry: {e}"))?;
 
     // Link successfully and inspect deduplicated Section 5c + relocated FfiCall/FfiBuf operands.
     let report = link_modules(
@@ -1379,18 +1379,18 @@ output $main
         "every deduplicated global FFI import id (0..4) must be referenced after relocation"
     );
 
-    // Linked executable must round-trip losslessly through .rl and .rls and pass verify_program.
+    // Linked executable must round-trip losslessly through .rl and .rul and pass verify_program.
     let linked_bytes = report.program.to_rl_bytes();
     let linked_dec =
         RulProgram::from_rl_bytes(&linked_bytes).map_err(|e| format!("decode linked: {e}"))?;
     assert_eq!(linked_dec, report.program);
-    let linked_rls = program_to_rls(&linked_dec);
-    let linked_re = assemble_rls(&linked_rls).map_err(|e| format!("reassemble linked: {e}"))?;
+    let linked_rul = program_to_rul(&linked_dec);
+    let linked_re = assemble_rul(&linked_rul).map_err(|e| format!("reassemble linked: {e}"))?;
     assert_eq!(linked_re.to_rl_bytes(), linked_bytes);
     verify_program(&linked_re).map_err(|e| format!("reverify linked: {e}"))?;
 
     // 2. Capability escalation rejection: entry lacks CAP_FFI while dependency requests CAP_FFI.
-    let pure_entry_rls = "\
+    let pure_entry_rul = "\
 cap 0x0
 import func mod_a_work 0
 import region buf_a0 0
@@ -1409,7 +1409,7 @@ node $mr = Return i64x1 a=$r b=0
 node $me = End i64x1 a=0 b=0
 output $main
 ";
-    let pure_entry = assemble_rls(pure_entry_rls).map_err(|e| format!("assemble: {e}"))?;
+    let pure_entry = assemble_rul(pure_entry_rul).map_err(|e| format!("assemble: {e}"))?;
     assert!(matches!(
         link_modules(&[ma.clone(), pure_entry.clone()], &LinkOptions::default()),
         Err(LinkError::CapabilityEscalation {
@@ -1431,7 +1431,7 @@ output $main
     ));
 
     // 3. Conflicting FFI signatures for the same (lib, sym) across modules.
-    let conflict_param_rls = "\
+    let conflict_param_rul = "\
 cap FFI
 export func conflict_fn 0
 ffi 0 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_ro ret=i64
@@ -1443,7 +1443,7 @@ node $e = End i64x1 a=0 b=0
 output $f0
 ";
     let mod_conflict_param =
-        assemble_rls(conflict_param_rls).map_err(|e| format!("assemble conflict: {e}"))?;
+        assemble_rul(conflict_param_rul).map_err(|e| format!("assemble conflict: {e}"))?;
     assert!(matches!(
         link_modules(
             &[ma.clone(), mb.clone(), mod_conflict_param, me.clone()],
@@ -1457,7 +1457,7 @@ output $f0
         }) if lib == "libc.so.6" && sym == "strlen"
     ));
 
-    let conflict_ret_rls = "\
+    let conflict_ret_rul = "\
 cap FFI
 export func conflict_ret 0
 ffi 0 lib=\"libm.so.6\" sym=\"sin\" params=f64 ret=i64
@@ -1469,7 +1469,7 @@ node $e = End i64x1 a=0 b=0
 output $f0
 ";
     let mod_conflict_ret =
-        assemble_rls(conflict_ret_rls).map_err(|e| format!("assemble conflict ret: {e}"))?;
+        assemble_rul(conflict_ret_rul).map_err(|e| format!("assemble conflict ret: {e}"))?;
     assert!(matches!(
         link_modules(
             &[ma.clone(), mb.clone(), mod_conflict_ret, me.clone()],
@@ -1485,7 +1485,7 @@ output $f0
 
     // 4. Cross-module transitive TaskSpawn FFI rejection:
     //    `mod_entry_bad_worker` imports `mod_a_work` (which executes FFI) and spawns a worker that calls it.
-    let bad_worker_entry_rls = "\
+    let bad_worker_entry_rul = "\
 cap FFI|TASK|DIVERGE
 import func mod_a_work 0
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -1506,7 +1506,7 @@ node $me = End i64x1 a=0 b=0
 output $main
 ";
     // Use a self-contained FFI exporter with empty region footprint so the only violation is FfiInTaskWorker.
-    let ffi_helper_mod_rls = "\
+    let ffi_helper_mod_rul = "\
 cap FFI
 export func mod_a_work 0
 ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64
@@ -1518,9 +1518,9 @@ node $r = Return i64x1 a=$p b=0
 node $e = End i64x1 a=0 b=0
 output $f0
 ";
-    let m_helper = assemble_rls(ffi_helper_mod_rls).map_err(|e| format!("assemble helper: {e}"))?;
+    let m_helper = assemble_rul(ffi_helper_mod_rul).map_err(|e| format!("assemble helper: {e}"))?;
     let m_bad_worker =
-        assemble_rls(bad_worker_entry_rls).map_err(|e| format!("assemble bad worker: {e}"))?;
+        assemble_rul(bad_worker_entry_rul).map_err(|e| format!("assemble bad worker: {e}"))?;
     verify_module(&m_bad_worker).map_err(|e| format!("verify_module bad worker: {e}"))?;
     assert!(matches!(
         link_modules(&[m_helper, m_bad_worker], &LinkOptions::default()),

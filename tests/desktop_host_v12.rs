@@ -80,9 +80,9 @@ fn test_desktop_host_v12_end_to_end_core_and_ai_plugin_isolation() -> Result<(),
     let stdlib_json = repo_root.join("stdlib/json_tape.rul");
     let stdlib_httpc = repo_root.join("stdlib/http_client.rul");
     let stdlib_ws = repo_root.join("stdlib/ws_frame.rul");
-    let core_rls = repo_root.join("examples/desktop_host/rul_core/desktop_core.rul");
-    let ai_good_rls = repo_root.join("examples/desktop_host/rul_core/ai_rule_plugin.rul");
-    let ai_bad_rls = repo_root.join("examples/desktop_host/rul_core/ai_faulty_plugin.rul");
+    let core_rul = repo_root.join("examples/desktop_host/rul_core/desktop_core.rul");
+    let ai_good_rul = repo_root.join("examples/desktop_host/rul_core/ai_rule_plugin.rul");
+    let ai_bad_rul = repo_root.join("examples/desktop_host/rul_core/ai_faulty_plugin.rul");
     let host_manifest = repo_root.join("examples/desktop_host/Cargo.toml");
 
     // 1. Link `desktop_core.rul` + 4 CAP_NONE stdlib modules into a verified RLFX `.rl`.
@@ -95,7 +95,7 @@ fn test_desktop_host_v12_end_to_end_core_and_ai_plugin_isolation() -> Result<(),
             .arg(&stdlib_json)
             .arg(&stdlib_httpc)
             .arg(&stdlib_ws)
-            .arg(&core_rls)
+            .arg(&core_rul)
             .arg("-o")
             .arg(&linked_core_rl),
         "rul link --shared desktop_core",
@@ -108,8 +108,8 @@ fn test_desktop_host_v12_end_to_end_core_and_ai_plugin_isolation() -> Result<(),
     // 2. Verify finite StaticCostSummary on linked core & both AI plugins via `rul check --shared`.
     for (label, path) in [
         ("desktop_core.rl", linked_core_rl.as_path()),
-        ("ai_rule_plugin.rul", ai_good_rls.as_path()),
-        ("ai_faulty_plugin.rul", ai_bad_rls.as_path()),
+        ("ai_rule_plugin.rul", ai_good_rul.as_path()),
+        ("ai_faulty_plugin.rul", ai_bad_rul.as_path()),
     ] {
         let check_out = run_checked(
             Command::new(rul_bin).arg("check").arg("--shared").arg(path),
@@ -193,7 +193,7 @@ fn test_desktop_host_v12_end_to_end_core_and_ai_plugin_isolation() -> Result<(),
         Command::new(rul_bin)
             .arg("build")
             .arg("--shared")
-            .arg(&ai_good_rls)
+            .arg(&ai_good_rul)
             .arg("-o")
             .arg(&ai_good_so),
         "rul build --shared host ai_rule_plugin",
@@ -202,7 +202,7 @@ fn test_desktop_host_v12_end_to_end_core_and_ai_plugin_isolation() -> Result<(),
         Command::new(rul_bin)
             .arg("build")
             .arg("--shared")
-            .arg(&ai_bad_rls)
+            .arg(&ai_bad_rul)
             .arg("-o")
             .arg(&ai_bad_so),
         "rul build --shared host ai_faulty_plugin",

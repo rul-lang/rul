@@ -1,5 +1,5 @@
 //! Milestone 2a (`v0.6`) tests: Statically named region typestate, frame-rule ownership
-//! across control-flow joins and calls, Tier 0 == ELF64 AOT equivalence, `.rls` lossless
+//! across control-flow joins and calls, Tier 0 == ELF64 AOT equivalence, `.rul` lossless
 //! round-trip, and single-pass `StaticCostSummary`.
 
 use crate::aot::{compile_rl_to_executable, run_compiled_scalar_executable};
@@ -11,13 +11,13 @@ use crate::engine::{
     execute_tier0_interpreter, execute_tier1_stencil, execute_tier2_fused, ExecError, RuntimeValue,
     TypedScalar,
 };
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{
     verify_program, verify_program_with_join_work, StaticCostSummary, ValueShape, VerifyErrorKind,
 };
 
-fn verify_rls(src: &str) -> Result<crate::verifier::VerifiedSummary, VerifyErrorKind> {
-    let prog = assemble_rls(src).unwrap_or_else(|e| {
+fn verify_rul(src: &str) -> Result<crate::verifier::VerifiedSummary, VerifyErrorKind> {
+    let prog = assemble_rul(src).unwrap_or_else(|e| {
         // Test helper: avoid unwrap/panic lints by returning a sentinel via Err on parse failure.
         let _ = e;
         RulProgram {
@@ -34,7 +34,7 @@ fn verify_rls(src: &str) -> Result<crate::verifier::VerifiedSummary, VerifyError
     });
     assert!(
         !prog.nodes.is_empty(),
-        "test .rls program failed to assemble:\n{src}"
+        "test .rul program failed to assemble:\n{src}"
     );
     verify_program(&prog).map_err(|d| d.kind)
 }
@@ -84,7 +84,7 @@ node $out = RegionLoad i64x1 a=0 b=$z
 node $e2 = End i64x1 a=$out b=1
 output $f2
 ";
-    assert!(verify_rls(frame_rule_ok).is_ok());
+    assert!(verify_rul(frame_rule_ok).is_ok());
 
     // 2. Entry function precondition MUST be Owned on dom(entry).
     let entry_pre_leased = "\
@@ -98,7 +98,7 @@ node $e0 = End i64x1 a=$z b=1
 output $f0
 ";
     assert!(matches!(
-        verify_rls(entry_pre_leased),
+        verify_rul(entry_pre_leased),
         Err(VerifyErrorKind::InvalidRegionEffect { func_id: 0, .. })
     ));
 
@@ -113,7 +113,7 @@ node $e0 = End i64x1 a=$z b=1
 output $f0
 ";
     assert!(matches!(
-        verify_rls(entry_pre_moved),
+        verify_rul(entry_pre_moved),
         Err(VerifyErrorKind::InvalidRegionEffect { func_id: 0, .. })
     ));
 
@@ -147,7 +147,7 @@ output $v
 "
         );
         assert_eq!(
-            verify_rls(&src),
+            verify_rul(&src),
             Err(VerifyErrorKind::MutationUnderLiveLease { slot: 0 }),
             "expected MutationUnderLiveLease for {label}"
         );
@@ -164,7 +164,7 @@ node $mv = RegionMove i64x1 a=0 b=1
 output $v
 ";
     assert_eq!(
-        verify_rls(move_into_leased),
+        verify_rul(move_into_leased),
         Err(VerifyErrorKind::MutationUnderLiveLease { slot: 1 })
     );
 
@@ -195,7 +195,7 @@ output $v
 "
         );
         assert_eq!(
-            verify_rls(&src),
+            verify_rul(&src),
             Err(VerifyErrorKind::UseOfMovedRegion { slot: 0 }),
             "expected UseOfMovedRegion for {label}"
         );
@@ -217,7 +217,7 @@ node $l1 = RegionLen i64x1 a=1 b=0
 node $sum = Add i64x1 a=$l0 b=$l1
 output $sum
 ";
-    assert!(verify_rls(restore_moved_ok).is_ok());
+    assert!(verify_rul(restore_moved_ok).is_ok());
 
     // 6. RegionEndLease on Owned slot, RegionMove into Owned slot, mismatched elem/role/max_len/min_len, RegionDrop non-plain/min_len>0.
     let end_lease_owned = "\
@@ -228,7 +228,7 @@ node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(end_lease_owned),
+        verify_rul(end_lease_owned),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
@@ -241,7 +241,7 @@ node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(move_into_owned),
+        verify_rul(move_into_owned),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
@@ -255,7 +255,7 @@ node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
     assert_eq!(
-        verify_rls(move_elem_mismatch),
+        verify_rul(move_elem_mismatch),
         Err(VerifyErrorKind::ElementTypeMismatch {
             expected: ElemType::I64,
             actual: ElemType::U8,
@@ -272,7 +272,7 @@ node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(move_max_len_exceeded),
+        verify_rul(move_max_len_exceeded),
         Err(VerifyErrorKind::InvalidRegionDecl { slot: 1, .. })
     ));
 
@@ -285,7 +285,7 @@ node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(move_dst_min_len_nonzero),
+        verify_rul(move_dst_min_len_nonzero),
         Err(VerifyErrorKind::InvalidRegionDecl { slot: 1, .. })
     ));
 
@@ -297,7 +297,7 @@ node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(drop_non_plain),
+        verify_rul(drop_non_plain),
         Err(VerifyErrorKind::InvalidRegionDecl { slot: 0, .. })
     ));
 
@@ -309,7 +309,7 @@ node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(drop_min_len_nonzero),
+        verify_rul(drop_min_len_nonzero),
         Err(VerifyErrorKind::InvalidRegionDecl { slot: 0, .. })
     ));
 
@@ -325,7 +325,7 @@ node $e0 = End i64x1 a=$l b=1
 output $f0
 ";
     assert_eq!(
-        verify_rls(outside_footprint),
+        verify_rul(outside_footprint),
         Err(VerifyErrorKind::RegionOutsideFootprint { slot: 0 })
     );
 
@@ -346,7 +346,7 @@ node $e1 = End i64x1 a=$c b=1
 output $f1
 ";
     assert_eq!(
-        verify_rls(callee_exceeds_caller),
+        verify_rul(callee_exceeds_caller),
         Err(VerifyErrorKind::CalleeFootprintExceedsCaller {
             callee_func_id: 0,
             extra_mask: 1u64 << 1,
@@ -378,7 +378,7 @@ node $len = RegionLen i64x1 a=0 b=0
 node $e0 = End i64x1 a=$len b=1
 output $f0
 ";
-    assert!(verify_rls(unreachable_bottom_ok).is_ok());
+    assert!(verify_rul(unreachable_bottom_ok).is_ok());
 
     // 9. Branch join mismatch (If/Else and If without Else) -> RegionTypestateMismatch.
     let if_else_mismatch = "\
@@ -394,7 +394,7 @@ node $end_if = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(if_else_mismatch),
+        verify_rul(if_else_mismatch),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
@@ -410,7 +410,7 @@ node $end_if = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(if_no_else_mismatch),
+        verify_rul(if_no_else_mismatch),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
@@ -426,7 +426,7 @@ node $end_lp = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(loop_fallthrough_violation),
+        verify_rul(loop_fallthrough_violation),
         Err(VerifyErrorKind::LoopTypestateInvariantViolation { .. })
     ));
 
@@ -445,7 +445,7 @@ node $end_lp = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(loop_backedge_violation),
+        verify_rul(loop_backedge_violation),
         Err(VerifyErrorKind::LoopTypestateInvariantViolation { .. })
     ));
 
@@ -472,7 +472,7 @@ node $sum = Add f64x8 a=$r0 b=$r1
 node $out = ReduceSum f64x1 a=$sum b=0
 output $out
 ";
-    assert!(verify_rls(multi_arena_join_ok).is_ok());
+    assert!(verify_rul(multi_arena_join_ok).is_ok());
 
     let multi_arena_join_mismatch = "\
 cap NONE
@@ -492,7 +492,7 @@ node $end_if = End i64x1 a=0 b=0
 output $k1
 ";
     assert_eq!(
-        verify_rls(multi_arena_join_mismatch),
+        verify_rul(multi_arena_join_mismatch),
         Err(VerifyErrorKind::StaleOrConsumedToken {
             arena_id: 1,
             provided_version: 1,
@@ -523,7 +523,7 @@ node $s = Add f64x8 a=$r0 b=$r1
 node $out = ReduceSum f64x1 a=$s b=0
 output $out
 ";
-    assert!(verify_rls(brif_multi_arena_ok).is_ok());
+    assert!(verify_rul(brif_multi_arena_ok).is_ok());
 
     let brif_region_mismatch = "\
 cap NONE
@@ -538,7 +538,7 @@ node $end_blk = End i64x1 a=0 b=0
 output $z
 ";
     assert!(matches!(
-        verify_rls(brif_region_mismatch),
+        verify_rul(brif_region_mismatch),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
@@ -559,7 +559,7 @@ node $e1 = End i64x1 a=$c b=1
 output $f1
 ";
     assert!(matches!(
-        verify_rls(call_pre_mismatch),
+        verify_rul(call_pre_mismatch),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
@@ -576,7 +576,7 @@ node $e0 = End i64x1 a=0 b=0
 output $f0
 ";
     assert!(matches!(
-        verify_rls(func_post_mismatch),
+        verify_rul(func_post_mismatch),
         Err(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
@@ -592,7 +592,7 @@ node $e0 = End i64x1 a=$z b=1
 output $f0
 ";
     assert!(matches!(
-        verify_rls(dup_effect),
+        verify_rul(dup_effect),
         Err(VerifyErrorKind::InvalidRegionEffect { func_id: 0, .. })
     ));
 
@@ -608,7 +608,7 @@ node $e0 = End i64x1 a=$z b=1
 output $f0
 ";
     assert!(matches!(
-        verify_rls(sentinel_plus_slot),
+        verify_rul(sentinel_plus_slot),
         Err(VerifyErrorKind::InvalidRegionEffect { func_id: 0, .. })
     ));
 
@@ -629,7 +629,7 @@ node $end_if = End i64x1 a=0 b=0
 output $k1
 ";
     assert_eq!(
-        verify_rls(then_empty_else_mut),
+        verify_rul(then_empty_else_mut),
         Err(VerifyErrorKind::StaleOrConsumedToken {
             arena_id: 1,
             provided_version: 2,
@@ -672,7 +672,7 @@ node $s012 = Add f64x8 a=$s01 b=$r2
 node $out = ReduceSum f64x1 a=$s012 b=0
 output $out
 ";
-    assert!(verify_rls(nested_replay_3arenas_ok).is_ok());
+    assert!(verify_rul(nested_replay_3arenas_ok).is_ok());
 
     // 15. Linear-time O(N) join regression checks (pinning O(1) per mutated arena across exits
     //     and per-scope undo deduplication for large mutation & branch counts).
@@ -1397,11 +1397,11 @@ output $out
 }
 
 #[test]
-fn test_v06_ownership_tier0_aot_and_rls_roundtrip() -> Result<(), String> {
+fn test_v06_ownership_tier0_aot_and_rul_roundtrip() -> Result<(), String> {
     // Program exercising RegionLease, RegionEndLease, RegionMove, RegionDrop, and FuncRegionEffect
     // (including `slot=none` pure helper, leased-region reader, and ownership-transferring callee)
     // across a bounded loop, branches, and nested calls.
-    let rls = "\
+    let rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
 proof 2 rule=region_decl target=1 lo=0 hi=64 witness=i64:plain
@@ -1461,22 +1461,22 @@ node $e2 = End i64x1 a=$t2 b=1
 output $f2
 ";
 
-    let prog = assemble_rls(rls).map_err(|e| e.to_string())?;
+    let prog = assemble_rul(rul).map_err(|e| e.to_string())?;
     let summary = verify_program(&prog).map_err(|e| e.to_string())?;
     assert!(summary.static_cost.is_some());
 
-    // 1. Lossless binary + `.rls` round-trip check (including `slot=none` and all 4 new opcodes).
+    // 1. Lossless binary + `.rul` round-trip check (including `slot=none` and all 4 new opcodes).
     let bin = prog.to_rl_bytes();
     let decoded = RulProgram::from_rl_bytes(&bin).map_err(|e| e.to_string())?;
     assert_eq!(prog, decoded);
-    let rls_out = program_to_rls(&decoded);
-    assert!(rls_out.contains("rule=func_region_effect"));
-    assert!(rls_out.contains("slot=none"));
-    assert!(rls_out.contains("RegionLease"));
-    assert!(rls_out.contains("RegionEndLease"));
-    assert!(rls_out.contains("RegionMove"));
-    assert!(rls_out.contains("RegionDrop"));
-    let reassembled = assemble_rls(&rls_out).map_err(|e| e.to_string())?;
+    let rul_out = program_to_rul(&decoded);
+    assert!(rul_out.contains("rule=func_region_effect"));
+    assert!(rul_out.contains("slot=none"));
+    assert!(rul_out.contains("RegionLease"));
+    assert!(rul_out.contains("RegionEndLease"));
+    assert!(rul_out.contains("RegionMove"));
+    assert!(rul_out.contains("RegionDrop"));
+    let reassembled = assemble_rul(&rul_out).map_err(|e| e.to_string())?;
     assert_eq!(prog, reassembled);
     assert!(prog
         .proofs
@@ -1543,8 +1543,8 @@ node $ld = RegionLoad i64x1 a=0 b=$c0
 node $el = RegionEndLease i64x1 a=0 b=0
 output $ld
 ";
-    let p_base = assemble_rls(base_no_lease).map_err(|e| e.to_string())?;
-    let p_lease = assemble_rls(with_lease).map_err(|e| e.to_string())?;
+    let p_base = assemble_rul(base_no_lease).map_err(|e| e.to_string())?;
+    let p_lease = assemble_rul(with_lease).map_err(|e| e.to_string())?;
     for target in [
         crate::aot::AotTarget::X86_64Linux,
         crate::aot::AotTarget::AArch64Linux,
@@ -1607,7 +1607,7 @@ output $ld
     }
 
     // Non-aliasing check: move slot 0 -> slot 1, then re-allocate slot 0 with different data.
-    let move_reinit_rls = "\
+    let move_reinit_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=i64:plain
 proof 2 rule=region_decl target=1 lo=0 hi=16 witness=i64:plain
@@ -1627,7 +1627,7 @@ node $b = RegionLoad i64x1 a=0 b=$c1
 node $out = Add i64x1 a=$a b=$b
 output $out
 ";
-    let p_mv = assemble_rls(move_reinit_rls).map_err(|e| e.to_string())?;
+    let p_mv = assemble_rul(move_reinit_rul).map_err(|e| e.to_string())?;
     let t0_mv = execute_tier0_interpreter(&p_mv, &[]).map_err(|e| e.to_string())?;
     assert_eq!(
         t0_mv.output,
@@ -1646,7 +1646,7 @@ output $out
 
     // 5. Tier 0 == ELF64 AOT parity for RegionLease/RegionEndLease/RegionMove/RegionDrop across If/Else arms.
     for (take_then, expected_branch) in [(1i64, 507i64), (0i64, 809i64)] {
-        let if_else_rls = format!(
+        let if_else_rul = format!(
             "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=8 witness=i64:plain
@@ -1680,7 +1680,7 @@ node $sum = Add i64x1 a=$x0 b=$x1
 output $sum
 "
         );
-        let p_br = assemble_rls(&if_else_rls).map_err(|e| e.to_string())?;
+        let p_br = assemble_rul(&if_else_rul).map_err(|e| e.to_string())?;
         let t0_br = execute_tier0_interpreter(&p_br, &[]).map_err(|e| e.to_string())?;
         assert_eq!(
             t0_br.output,
@@ -1709,7 +1709,7 @@ output $sum
 fn test_v06_static_cost_summary() -> Result<(), String> {
     // 1. Columnar DAG (`len = 1024`): columnar ops add `1024` (NOT `1`), `ReduceSum` adds `1024`,
     //    `max_region_bytes == 1024 * 8`.
-    let columnar_rls = "\
+    let columnar_rul = "\
 cap NONE
 arena 0 len=1024 lane=f64x8 mut=false align=64 ver=1
 node $a = ArenaInput f64x8 tok=read(0,1) a=0 b=0
@@ -1718,7 +1718,7 @@ node $p = Mul f64x8 a=$a b=$k
 node $s = ReduceSum f64x1 a=$p b=0
 output $s
 ";
-    let col_prog = assemble_rls(columnar_rls).map_err(|e| e.to_string())?;
+    let col_prog = assemble_rul(columnar_rul).map_err(|e| e.to_string())?;
     let col_sum = verify_program(&col_prog).map_err(|e| e.to_string())?;
     assert_eq!(col_sum.output_shape, ValueShape::Scalar);
     assert_eq!(
@@ -1734,7 +1734,7 @@ output $s
 
     // 2. Nested If/Else (asymmetric arms: then=4 ops, else=1 op) + nested bounded Loops
     //    (outer bound_hi=3 -> 4 iters; inner bound_hi=4 -> 5 iters).
-    let control_rls = "\
+    let control_rul = "\
 cap NONE
 proof 1 rule=loop_bound target=0 lo=0 hi=3 witness=0
 proof 2 rule=loop_bound target=0 lo=0 hi=4 witness=0
@@ -1756,7 +1756,7 @@ node $end_in = End i64x1 a=0 b=0
 node $end_out = End i64x1 a=0 b=0
 output $c1
 ";
-    let ctrl_prog = assemble_rls(control_rls).map_err(|e| e.to_string())?;
+    let ctrl_prog = assemble_rul(control_rul).map_err(|e| e.to_string())?;
     let ctrl_sum = verify_program(&ctrl_prog).map_err(|e| e.to_string())?;
     // Before If: 3 steps ($c0, $c1, $cond) + 1 ($if) + max(4, 1) = 8.
     // Outer loop: + 1 ($lp_out) + 4 * (1 ($lp_in) + 5 * 1 ($x)) = 1 + 4 * 6 = 25.
@@ -1778,7 +1778,7 @@ output $c1
     //    Region 2: u8, max_len=0 -> align_up_4096(0) = 0
     //    r15 descriptor page: + 4096
     //    Total max_region_bytes = 4096 + 8192 + 0 + 4096 = 16384.
-    let dag_rls = "\
+    let dag_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=1 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=0 hi=513 witness=i64:plain
@@ -1803,7 +1803,7 @@ node $a0 = Call i64x1 a=0 b=$a1
 node $e2 = End i64x1 a=$a0 b=1
 output $f2
 ";
-    let dag_prog = assemble_rls(dag_rls).map_err(|e| e.to_string())?;
+    let dag_prog = assemble_rul(dag_rul).map_err(|e| e.to_string())?;
     let dag_sum = verify_program(&dag_prog).map_err(|e| e.to_string())?;
     // f0: 5 nodes, steps = 3 ($p0, $k1, $r0), depth = 1, stack = func_frame_units(5) = 77
     // f1: 5 nodes, steps = 1 ($p1) + (1 + 3) ($c0) + 1 ($r1) = 6, depth = 2, stack = 77 + 77 = 154
@@ -1822,12 +1822,12 @@ output $f2
     );
 
     // 4. CAP_DIVERGE returns static_cost == None.
-    let diverge_rls = "\
+    let diverge_rul = "\
 cap DIVERGE
 node $c = ConstI64 i64x1 const_i64=42
 output $c
 ";
-    let div_prog = assemble_rls(diverge_rls).map_err(|e| e.to_string())?;
+    let div_prog = assemble_rul(diverge_rul).map_err(|e| e.to_string())?;
     let div_sum = verify_program(&div_prog).map_err(|e| e.to_string())?;
     assert_eq!(div_sum.static_cost, None);
 

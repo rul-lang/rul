@@ -13,38 +13,38 @@ use crate::diagnostics::escape_json_string;
 pub const RUL_ISA_CARD_V1: &str = include_str!("../docs/rul_isa_card_v1.md");
 
 /// Verbatim embedded `stdlib/vec.rul` module source.
-pub const STDLIB_VEC_RLS: &str = include_str!("../stdlib/vec.rul");
+pub const STDLIB_VEC_RUL: &str = include_str!("../stdlib/vec.rul");
 /// Verbatim embedded `stdlib/string.rul` module source.
-pub const STDLIB_STRING_RLS: &str = include_str!("../stdlib/string.rul");
+pub const STDLIB_STRING_RUL: &str = include_str!("../stdlib/string.rul");
 /// Verbatim embedded `stdlib/str_buf.rul` module source.
-pub const STDLIB_STR_BUF_RLS: &str = include_str!("../stdlib/str_buf.rul");
+pub const STDLIB_STR_BUF_RUL: &str = include_str!("../stdlib/str_buf.rul");
 /// Verbatim embedded `stdlib/hashmap.rul` module source.
-pub const STDLIB_HASHMAP_RLS: &str = include_str!("../stdlib/hashmap.rul");
+pub const STDLIB_HASHMAP_RUL: &str = include_str!("../stdlib/hashmap.rul");
 /// Verbatim embedded `stdlib/io.rul` module source.
-pub const STDLIB_IO_RLS: &str = include_str!("../stdlib/io.rul");
+pub const STDLIB_IO_RUL: &str = include_str!("../stdlib/io.rul");
 /// Verbatim embedded `stdlib/http.rul` module source.
-pub const STDLIB_HTTP_RLS: &str = include_str!("../stdlib/http.rul");
+pub const STDLIB_HTTP_RUL: &str = include_str!("../stdlib/http.rul");
 /// Verbatim embedded `stdlib/sqlite.rul` module source.
-pub const STDLIB_SQLITE_RLS: &str = include_str!("../stdlib/sqlite.rul");
+pub const STDLIB_SQLITE_RUL: &str = include_str!("../stdlib/sqlite.rul");
 
 /// Verbatim embedded `stdlib/sqlite_stmt.rul` module source.
-pub const STDLIB_SQLITE_STMT_RLS: &str = include_str!("../stdlib/sqlite_stmt.rul");
+pub const STDLIB_SQLITE_STMT_RUL: &str = include_str!("../stdlib/sqlite_stmt.rul");
 /// Verbatim embedded `stdlib/slab.rul` module source.
-pub const STDLIB_SLAB_RLS: &str = include_str!("../stdlib/slab.rul");
+pub const STDLIB_SLAB_RUL: &str = include_str!("../stdlib/slab.rul");
 /// Verbatim embedded `stdlib/json_tape.rul` module source.
-pub const STDLIB_JSON_TAPE_RLS: &str = include_str!("../stdlib/json_tape.rul");
+pub const STDLIB_JSON_TAPE_RUL: &str = include_str!("../stdlib/json_tape.rul");
 /// Verbatim embedded `stdlib/http_client.rul` module source.
-pub const STDLIB_HTTP_CLIENT_RLS: &str = include_str!("../stdlib/http_client.rul");
+pub const STDLIB_HTTP_CLIENT_RUL: &str = include_str!("../stdlib/http_client.rul");
 /// Verbatim embedded `stdlib/ws_frame.rul` module source.
-pub const STDLIB_WS_FRAME_RLS: &str = include_str!("../stdlib/ws_frame.rul");
+pub const STDLIB_WS_FRAME_RUL: &str = include_str!("../stdlib/ws_frame.rul");
 /// Verbatim embedded `stdlib/tls.rul` module source.
-pub const STDLIB_TLS_RLS: &str = include_str!("../stdlib/tls.rul");
+pub const STDLIB_TLS_RUL: &str = include_str!("../stdlib/tls.rul");
 /// Verbatim embedded `stdlib/hex.rul` module source.
-pub const STDLIB_HEX_RLS: &str = include_str!("../stdlib/hex.rul");
+pub const STDLIB_HEX_RUL: &str = include_str!("../stdlib/hex.rul");
 /// Verbatim embedded `stdlib/base64.rul` module source.
-pub const STDLIB_BASE64_RLS: &str = include_str!("../stdlib/base64.rul");
+pub const STDLIB_BASE64_RUL: &str = include_str!("../stdlib/base64.rul");
 /// Verbatim embedded `stdlib/sha256.rul` module source.
-pub const STDLIB_SHA256_RLS: &str = include_str!("../stdlib/sha256.rul");
+pub const STDLIB_SHA256_RUL: &str = include_str!("../stdlib/sha256.rul");
 
 /// Concise MCP `2024-11-05` `initialize` instructions teaching cold-start AI agents
 /// how to discover the Rul `.rul` ISA, repair diagnostics, link stdlib modules,
@@ -59,10 +59,10 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "(2) Validate and iteratively repair .rul using `rul_diagnose_and_repair_hint` or `rul_assemble_and_verify` (`rul_path` <= 16 MiB or `rul_source`, `mode`: \"executable\" | \"module\" | \"shared\", optional `output_rl_path` and `perf_hints: true`) ",
     "which return structured `RUL-E001..RUL-E093` diagnostics with compact `line_snippet`, `repair_hint`, and `example_fix`; ",
     "(3) Link up to 256 multi-module programs and built-in stdlib (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) ",
-    "via `rul_link_modules` using file-path inputs (`module_paths`, deterministic order `stdlib -> module_paths -> modules`) and zero-token-copy `.rl` binary handoff (`include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
-    "(4) Audit and peephole-optimize verified programs in < 2 ms via `rul_lint_and_optimize` (`dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, `compact_rls_format`; optional `output_rl_path` / `output_rul_path` with `emit_compact_rls: true`); ",
+    "via `rul_link_modules` using file-path inputs (`module_paths`, deterministic order `stdlib -> module_paths -> modules`) and zero-token-copy `.rl` binary handoff (`include_linked_rul: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
+    "(4) Audit and peephole-optimize verified programs in < 2 ms via `rul_lint_and_optimize` (`dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, `compact_rul_format`; optional `output_rl_path` / `output_rul_path` with `emit_compact_rul: true`); ",
     "(5) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path`, `rul_path`, `rl_hex`, or `rul_source` to `rul_test_differential` ",
-    "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect` (pass `compact: true` or `format: \"compact_rls\"` for lossless Compact `.rul`), `rul_trace`, or `rul_autotune_schedule`; ",
+    "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect` (pass `compact: true` or `format: \"compact_rul\"` for lossless Compact `.rul`), `rul_trace`, or `rul_autotune_schedule`; ",
     "(6) Emit standalone native binaries (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` / `rul_path` / `rl_hex` / `rul_source` via `rul_compile_standalone`; ",
     "(7) If you encounter a genuine Rul toolchain/stdlib defect (on a verified program, `RUL-E088`, or `stdlib_bug`) or an application bug in the active project, call `rul_report_issue` in `action: \"preview\"` mode first, show `target_repo`, `title`, `duplicate_issues`, and `markdown_body` to the user, and ONLY call `action: \"submit\"` with `user_confirmed: true` and the exact `confirm_token` after explicit user approval."
 );
@@ -200,7 +200,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 16 rule=func_region_effect func=4 slot=1 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_VEC_RLS,
+        source: STDLIB_VEC_RUL,
     },
     StdlibModuleInfo {
         name: "string",
@@ -242,7 +242,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 11 rule=func_region_effect func=3 slot=1 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_STRING_RLS,
+        source: STDLIB_STRING_RUL,
     },
     StdlibModuleInfo {
         name: "str_buf",
@@ -288,7 +288,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 11 rule=func_region_effect func=3 slot=1 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_STR_BUF_RLS,
+        source: STDLIB_STR_BUF_RUL,
     },
     StdlibModuleInfo {
         name: "hashmap",
@@ -374,7 +374,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 49 rule=func_region_effect func=3 slot=9 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_HASHMAP_RLS,
+        source: STDLIB_HASHMAP_RUL,
     },
     StdlibModuleInfo {
         name: "io",
@@ -413,7 +413,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 11 rule=func_region_effect func=3 slot=1 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_IO_RLS,
+        source: STDLIB_IO_RUL,
     },
     StdlibModuleInfo {
         name: "http",
@@ -430,7 +430,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "`http::kv_put`, `http::kv_get`, `http::kv_del`, `http::pack_shard_resp`, `http::kv_put_rx`, `http::kv_get_rx`, ",
             "`http::kv_del_rx`, `http::fmt_resp_kv`, `http::kv_count`, `http::kv_cap`.\n"
         ),
-        source: STDLIB_HTTP_RLS,
+        source: STDLIB_HTTP_RUL,
     },
     StdlibModuleInfo {
         name: "sqlite",
@@ -501,7 +501,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 39 rule=func_region_effect func=6 slot=5 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_SQLITE_RLS,
+        source: STDLIB_SQLITE_RUL,
     },
     StdlibModuleInfo {
         name: "sqlite_stmt",
@@ -622,7 +622,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 70 rule=func_region_effect func=23 slot=3 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_SQLITE_STMT_RLS,
+        source: STDLIB_SQLITE_STMT_RUL,
     },
     StdlibModuleInfo {
         name: "slab",
@@ -689,7 +689,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 29 rule=func_region_effect func=9 slot=1 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_SLAB_RLS,
+        source: STDLIB_SLAB_RUL,
     },
     StdlibModuleInfo {
         name: "json_tape",
@@ -762,7 +762,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 33 rule=func_region_effect func=7 slot=3 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_JSON_TAPE_RLS,
+        source: STDLIB_JSON_TAPE_RUL,
     },
     StdlibModuleInfo {
         name: "http_client",
@@ -841,7 +841,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 39 rule=func_region_effect func=9 slot=4 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_HTTP_CLIENT_RLS,
+        source: STDLIB_HTTP_CLIENT_RUL,
     },
     StdlibModuleInfo {
         name: "ws_frame",
@@ -907,7 +907,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 30 rule=func_region_effect func=7 slot=3 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_WS_FRAME_RLS,
+        source: STDLIB_WS_FRAME_RUL,
     },
     StdlibModuleInfo {
         name: "tls",
@@ -978,7 +978,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 35 rule=func_region_effect func=9 slot=3 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_TLS_RLS,
+        source: STDLIB_TLS_RUL,
     },
     StdlibModuleInfo {
         name: "hex",
@@ -1024,7 +1024,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 17 rule=func_region_effect func=4 slot=1 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_HEX_RLS,
+        source: STDLIB_HEX_RUL,
     },
     StdlibModuleInfo {
         name: "base64",
@@ -1075,7 +1075,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 20 rule=func_region_effect func=5 slot=1 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_BASE64_RLS,
+        source: STDLIB_BASE64_RUL,
     },
     StdlibModuleInfo {
         name: "sha256",
@@ -1142,7 +1142,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "proof 32 rule=func_region_effect func=5 slot=3 pre=owned post=owned\n",
             "```\n"
         ),
-        source: STDLIB_SHA256_RLS,
+        source: STDLIB_SHA256_RUL,
     },
 ];
 
@@ -1241,11 +1241,11 @@ pub fn get_prompt_json(name: &str, goal: Option<&str>) -> Result<String, String>
     prompt_text.push_str(
         "## Required Agent Workflow\n\
 1. Follow the frozen Rul `v1.0` `.rul` ISA Reference Card below strictly (forward SSA order, explicit `cap`, correct `proof` numbering).\n\
-2. Verify your `.rul` with `rul_diagnose_and_repair_hint` or `rul_assemble_and_verify` (`rls_path` or `rls_source`, `mode: \"executable\"`, `\"module\"`, or `\"shared\"`, optional `output_rl_path` and `perf_hints: true`). If an error occurs, apply the returned `RUL-E*` `repair_hint`, `line_snippet`, and `example_fix`.\n\
-3. If using built-in `stdlib` (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) or multiple modules (up to 256), copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link with `rul_link_modules` using `module_paths` and zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
-4. Audit and optimize verified programs in < 2 ms via `rul_lint_and_optimize` (`dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, `compact_rls_format`; optional `output_rl_path` / `output_rls_path` with `emit_compact_rls: true`).\n\
-5. Prove semantic equivalence (`Tier 0 == native ELF64 AOT`) by passing `rl_path: \"/tmp/app.rl\"` (or `rls_path` / `rl_hex` / `rls_source`) to `rul_test_differential` with realistic `stdin_utf8`/`stdin_hex`/`args` (or `sample_size` for columnar pipelines).\n\
-6. Emit a standalone native binary (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rls_path` / `rl_hex` / `rls_source`) using `rul_compile_standalone`, and optionally inspect/trace/autotune `.rl` output with `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`.\n\
+2. Verify your `.rul` with `rul_diagnose_and_repair_hint` or `rul_assemble_and_verify` (`rul_path` or `rul_source`, `mode: \"executable\"`, `\"module\"`, or `\"shared\"`, optional `output_rl_path` and `perf_hints: true`). If an error occurs, apply the returned `RUL-E*` `repair_hint`, `line_snippet`, and `example_fix`.\n\
+3. If using built-in `stdlib` (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) or multiple modules (up to 256), copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link with `rul_link_modules` using `module_paths` and zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rul: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
+4. Audit and optimize verified programs in < 2 ms via `rul_lint_and_optimize` (`dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, `compact_rul_format`; optional `output_rl_path` / `output_rul_path` with `emit_compact_rul: true`).\n\
+5. Prove semantic equivalence (`Tier 0 == native ELF64 AOT`) by passing `rl_path: \"/tmp/app.rl\"` (or `rul_path` / `rl_hex` / `rul_source`) to `rul_test_differential` with realistic `stdin_utf8`/`stdin_hex`/`args` (or `sample_size` for columnar pipelines).\n\
+6. Emit a standalone native binary (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rul_path` / `rl_hex` / `rul_source`) using `rul_compile_standalone`, and optionally inspect/trace/autotune `.rl` output with `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`.\n\
 7. If you discover a genuine Rul toolchain/stdlib defect or an application bug in the active project, draft a sanitized report with `rul_report_issue` (`action: \"preview\"`), present `target_repo`, `title`, `duplicate_issues`, and `markdown_body` to the user, and ONLY call `action: \"submit\"` with `user_confirmed: true` and the returned `confirm_token` after explicit user confirmation.\n\n",
     );
     prompt_text.push_str("---\n\n");

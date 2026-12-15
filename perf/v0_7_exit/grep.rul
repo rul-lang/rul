@@ -141,7 +141,7 @@ node $lg_5_10 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
 node $ci_5_11 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=32768
 node $op_5_12 = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$lg_5_10 b=$ci_5_11
 node $if_5_13 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$op_5_12 b=0
-node $rls_5_14 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lease_5_14 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $ci_5_15 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
 node $lg_5_16 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $lg_5_17 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0

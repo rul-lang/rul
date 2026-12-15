@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rul::suite10::save_rl_file;
-use rul::transpiler::assemble_rls;
+use rul::transpiler::assemble_rul;
 
 static CLI_ISSUE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -97,7 +97,7 @@ fn cli_report_issue_preview_and_submit() -> Result<(), String> {
     let child_path = build_child_path_with_prefix(&mock_bin_dir)?;
 
     // Build a valid `.rl` binary reproducer to exercise `--file <path.rl>` decompilation.
-    let prog = assemble_rls(
+    let prog = assemble_rul(
         "cap 0x0\nnode $a = ConstI64 i64x1 const_i64=10\nnode $b = ConstI64 i64x1 const_i64=32\nnode $s = Add i64x1 a=$a b=$b\noutput $s\n",
     )
     .map_err(|e| e.to_string())?;

@@ -558,9 +558,9 @@ impl ProgramGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transpiler::assemble_rls;
+    use crate::transpiler::assemble_rul;
 
-    const SMALL_RLS: &str = "\
+    const SMALL_RUL: &str = "\
 arena 0 len=4 lane=f64x8
 node $a = ArenaInput f64x8 a=0
 node $p = Mul f64x8 a=$a b=$a
@@ -568,7 +568,7 @@ node $s = ReduceSum f64x1 a=$p
 output $s
 ";
 
-    const PIPELINE_RLS: &str = "\
+    const PIPELINE_RUL: &str = "\
 cap 0x0
 arena 0 len=4096 lane=f64x8 mut=false align=64 ver=1
 node $n0 = ArenaInput f64x8 fg=1 pol=simd proof=0 tok=read(0,1) a=0 b=0
@@ -580,14 +580,14 @@ node $n5 = ReduceSum f64x1 fg=1 pol=simd proof=0 tok=pure a=$n4 b=0
 output $n5
 ";
 
-    fn graph_of(rls: &str) -> Result<ProgramGraph, String> {
-        let prog = assemble_rls(rls).map_err(|e| e.to_string())?;
+    fn graph_of(rul: &str) -> Result<ProgramGraph, String> {
+        let prog = assemble_rul(rul).map_err(|e| e.to_string())?;
         Ok(build_program_graph(&prog))
     }
 
     #[test]
     fn test_graph_small_program_edges_follow_operand_semantics() -> Result<(), String> {
-        let graph = graph_of(SMALL_RLS)?;
+        let graph = graph_of(SMALL_RUL)?;
         assert_eq!(graph.node_count, 3);
         assert_eq!(graph.arena_count, 1);
         // ArenaInput's `in_a` is an arena id (no edge); Mul references node 0
@@ -615,7 +615,7 @@ output $n5
 
     #[test]
     fn test_graph_const_nodes_have_no_edges() -> Result<(), String> {
-        let graph = graph_of(PIPELINE_RLS)?;
+        let graph = graph_of(PIPELINE_RUL)?;
         assert_eq!(graph.node_count, 6);
         // No edge may originate from the ConstF64 node (index 1): its slots
         // hold the constant's bit halves. CmpGt (2) reads nodes 0 and 1,
@@ -640,7 +640,7 @@ output $n5
 
     #[test]
     fn test_graph_json_golden() -> Result<(), String> {
-        let graph = graph_of(SMALL_RLS)?;
+        let graph = graph_of(SMALL_RUL)?;
         let expected = "\
 {
   \"rl_format_version\": \"1.0\",
@@ -665,7 +665,7 @@ output $n5
 
     #[test]
     fn test_graph_dot_golden() -> Result<(), String> {
-        let graph = graph_of(SMALL_RLS)?;
+        let graph = graph_of(SMALL_RUL)?;
         let expected = "\
 digraph rul {
   rankdir=TD;
@@ -684,7 +684,7 @@ digraph rul {
 
     #[test]
     fn test_graph_mermaid_golden() -> Result<(), String> {
-        let graph = graph_of(SMALL_RLS)?;
+        let graph = graph_of(SMALL_RUL)?;
         let expected = "\
 flowchart TD
   n0[\"#0 ArenaInput f64x8\"]
@@ -700,7 +700,7 @@ flowchart TD
 
     #[test]
     fn test_graph_render_is_deterministic() -> Result<(), String> {
-        let prog = assemble_rls(PIPELINE_RLS).map_err(|e| e.to_string())?;
+        let prog = assemble_rul(PIPELINE_RUL).map_err(|e| e.to_string())?;
         let first = build_program_graph(&prog);
         let second = build_program_graph(&prog);
         for format in [GraphFormat::Json, GraphFormat::Dot, GraphFormat::Mermaid] {
@@ -715,7 +715,7 @@ flowchart TD
         // Inside a `Func` scope, value operands are function-relative: the
         // `End` node's result operand names the `ConstI64` node by its
         // function-relative index, which must resolve to absolute node 1.
-        let rls = "\
+        let rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=i64:plain
 proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -724,7 +724,7 @@ node $v = ConstI64 i64x1 const_i64=42
 node $e0 = End i64x1 a=$v b=1
 output $f0
 ";
-        let graph = graph_of(rls)?;
+        let graph = graph_of(rul)?;
         assert_eq!(
             graph.edges.as_slice(),
             [GraphEdge {

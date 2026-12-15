@@ -35,15 +35,15 @@ node $v1 = ChanRecvVal i64x1 a=0 b=0
 node $sum = Add i64x1 a=$v0 b=$v1
 output $sum
 "#;
-    let rls_path = tmp_dir.join("chan_diff_ro.rls");
-    std::fs::write(&rls_path, diff_ro_src).map_err(|e| format!("write rls: {e}"))?;
+    let rul_path = tmp_dir.join("chan_diff_ro.rul");
+    std::fs::write(&rul_path, diff_ro_src).map_err(|e| format!("write rul: {e}"))?;
 
     let rul_bin = env!("CARGO_BIN_EXE_rul");
 
     // 1. `rul check` passes on pure CAP_TASK program.
     let chk = Command::new(rul_bin)
         .arg("check")
-        .arg(&rls_path)
+        .arg(&rul_path)
         .output()
         .map_err(|e| format!("spawn rul check: {e}"))?;
     if !chk.status.success() {
@@ -58,7 +58,7 @@ output $sum
     // 2. `rul run` (default dual Tier 0 == ELF64 AOT mode since CAP_TASK is outside CAP_OS_IO_MASK).
     let run_default = Command::new(rul_bin)
         .arg("run")
-        .arg(&rls_path)
+        .arg(&rul_path)
         .output()
         .map_err(|e| format!("spawn rul run: {e}"))?;
     if !run_default.status.success() {
@@ -81,7 +81,7 @@ output $sum
     let run_diff_ro = Command::new(rul_bin)
         .arg("run")
         .arg("--diff-ro")
-        .arg(&rls_path)
+        .arg(&rul_path)
         .output()
         .map_err(|e| format!("spawn rul run --diff-ro: {e}"))?;
     let _ = std::fs::remove_dir_all(&tmp_dir);

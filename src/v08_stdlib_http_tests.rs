@@ -3,7 +3,7 @@
 //!
 //! - AC-1: Independent `verify_module`, `CAP_NONE` (`cap 0x0`), zero new opcodes (103-opcode ISA),
 //!   all `RegionRole::Plain` (`min_len == 0`), `TaskSpawn` share-nothing compatibility alongside
-//!   `stdlib/{vec,string,hashmap,io}.rul`, and lossless `.rl` / `.rls` round-trip.
+//!   `stdlib/{vec,string,hashmap,io}.rul`, and lossless `.rl` / `.rul` round-trip.
 //! - AC-2: Streaming partial-segment 1-byte and multi-chunk HTTP/1.1 parsing (`NEED_MORE`),
 //!   `MAX_HEADER_BYTES = 8192` boundary, pipelined requests, case-insensitive `Content-Length`
 //!   and `Connection`, route/method/key/body validation (`400`/`404`/`405`/`413`), and canonical
@@ -31,7 +31,7 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_interpreter_with_input, RuntimeValue};
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, program_to_rls};
+use crate::transpiler::{assemble_rul, program_to_rul};
 use crate::verifier::{verify_module, verify_program};
 
 const MAX_HEADER_BYTES: usize = 8192;
@@ -42,10 +42,10 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn load_rls(rel_path: &str) -> Result<RulProgram, String> {
+fn load_rul(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    assemble_rls(&src).map_err(|e| format!("assemble {}: {e}", full.display()))
+    assemble_rul(&src).map_err(|e| format!("assemble {}: {e}", full.display()))
 }
 
 fn unique_tmp_path(tag: &str) -> PathBuf {
@@ -512,7 +512,7 @@ fn test_v08_stdlib_http_verify_link_and_roundtrip() -> Result<(), String> {
 
     // 2. Assemble, verify_module (cap 0x0 + StaticCostSummary), zero syscalls/chans/tasks,
     //    and lossless round-trip.
-    let mod_http = load_rls("stdlib/http.rul")?;
+    let mod_http = load_rul("stdlib/http.rul")?;
     assert_eq!(
         mod_http.capability_mask, CAP_NONE,
         "stdlib/http.rul must be CAP_NONE (cap 0x0)"
@@ -655,7 +655,7 @@ fn test_v08_stdlib_http_verify_link_and_roundtrip() -> Result<(), String> {
         "all 19 exported http::* functions must be accounted for in pre_leased audit"
     );
 
-    // 5. Lossless `.rl` binary and `.rls` text round-trip.
+    // 5. Lossless `.rl` binary and `.rul` text round-trip.
     let rl_bytes = mod_http.to_rl_bytes();
     let decoded =
         RulProgram::from_rl_bytes(&rl_bytes).map_err(|e| format!("from_rl_bytes: {e}"))?;
@@ -663,22 +663,22 @@ fn test_v08_stdlib_http_verify_link_and_roundtrip() -> Result<(), String> {
         decoded, mod_http,
         "stdlib/http.rul binary round-trip mismatch"
     );
-    let rls_roundtrip = program_to_rls(&decoded);
+    let rul_roundtrip = program_to_rul(&decoded);
     let reassembled =
-        assemble_rls(&rls_roundtrip).map_err(|e| format!("reassemble roundtrip: {e}"))?;
+        assemble_rul(&rul_roundtrip).map_err(|e| format!("reassemble roundtrip: {e}"))?;
     assert_eq!(
         reassembled, mod_http,
-        "stdlib/http.rul .rls round-trip mismatch"
+        "stdlib/http.rul .rul round-trip mismatch"
     );
 
     // 6. Link stdlib/http.rul alongside stdlib/{vec,string,hashmap,io}.rul + a TaskSpawn worker
     //    and main module, proving zero symbol collisions and TaskSpawn O(1) region isolation.
-    let mod_vec = load_rls("stdlib/vec.rul")?;
-    let mod_str = load_rls("stdlib/string.rul")?;
-    let mod_map = load_rls("stdlib/hashmap.rul")?;
-    let mod_io = load_rls("stdlib/io.rul")?;
+    let mod_vec = load_rul("stdlib/vec.rul")?;
+    let mod_str = load_rul("stdlib/string.rul")?;
+    let mod_map = load_rul("stdlib/hashmap.rul")?;
+    let mod_io = load_rul("stdlib/io.rul")?;
 
-    let app_rls = r#"
+    let app_rul = r#"
 cap TASK|STDIO|DIVERGE
 export region std.io.in 0
 export region std.io.out 1
@@ -841,7 +841,7 @@ node $ret9 = Return i64x1 a=$a2 b=0
 node $end9 = End i64x1 a=0 b=0
 output $f9
 "#;
-    let mod_app = assemble_rls(app_rls).map_err(|e| format!("assemble app: {e}"))?;
+    let mod_app = assemble_rul(app_rul).map_err(|e| format!("assemble app: {e}"))?;
     let linked = link_modules(
         &[mod_http, mod_vec, mod_str, mod_map, mod_io, mod_app],
         &LinkOptions::default(),
@@ -866,7 +866,7 @@ output $f9
 // =========================================================================
 
 fn build_ac2_parser_formatter_harness() -> Result<RulProgram, String> {
-    let mod_http = load_rls("stdlib/http.rul")?;
+    let mod_http = load_rul("stdlib/http.rul")?;
 
     // Harness binary input protocol on std.io.in:
     //   Sequence of framed test cases: [u32_le payload_len][payload_bytes...]
@@ -887,7 +887,7 @@ fn build_ac2_parser_formatter_harness() -> Result<RulProgram, String> {
     //        Append [resp_len:u32_le][resp_bytes...] to std.io.out.
     //      - If status == 400 || status == 413 || consumed == 0: break out of case loop.
     //      - Else cursor += consumed, rem -= consumed; if rem == 0 break.
-    let harness_rls = r#"
+    let harness_rul = r#"
 cap DIVERGE
 export region std.io.in 0
 export region std.io.out 1
@@ -1197,7 +1197,7 @@ output $f5
 "#;
 
     let mod_harness =
-        assemble_rls(harness_rls).map_err(|e| format!("assemble ac2 harness: {e}"))?;
+        assemble_rul(harness_rul).map_err(|e| format!("assemble ac2 harness: {e}"))?;
     let linked = link_modules(&[mod_http, mod_harness], &LinkOptions::default())
         .map_err(|e| format!("link ac2 harness: {e}"))?;
     verify_program(&linked.program).map_err(|e| format!("verify ac2 harness: {e}"))?;
@@ -1421,7 +1421,7 @@ fn test_v08_stdlib_http_streaming_pipelined_and_errors_tier0_vs_aot() -> Result<
 // =========================================================================
 
 fn build_ac3_sharded_kv_harness() -> Result<RulProgram, String> {
-    let mod_http = load_rls("stdlib/http.rul")?;
+    let mod_http = load_rul("stdlib/http.rul")?;
 
     // 4 shard request channels (0..3) + 1 response channel (4), all kind=region:u8 max=73728.
     // Main (fn 12) reads pipelined HTTP/1.1 requests from std.io.in, parses each via http::parse_req,
@@ -1431,7 +1431,7 @@ fn build_ac3_sharded_kv_harness() -> Result<RulProgram, String> {
     // http::unpack_shard_resp, formats canonical HTTP/1.1 response via http::fmt_resp_env(0),
     // appends response bytes to std.io.out, and drops http.env (Owned -> Moved).
     // At end, closes channels 0..3, joins all 4 workers, and returns sum of worker live_counts.
-    let harness_rls = r#"
+    let harness_rul = r#"
 cap TASK|DIVERGE
 export region std.io.in 0
 export region std.io.out 1
@@ -1849,7 +1849,7 @@ output $f14
 "#;
 
     let mod_harness =
-        assemble_rls(harness_rls).map_err(|e| format!("assemble ac3 harness: {e}"))?;
+        assemble_rul(harness_rul).map_err(|e| format!("assemble ac3 harness: {e}"))?;
     let linked = link_modules(&[mod_http, mod_harness], &LinkOptions::default())
         .map_err(|e| format!("link ac3 harness: {e}"))?;
     verify_program(&linked.program).map_err(|e| format!("verify ac3 harness: {e}"))?;
@@ -1914,8 +1914,8 @@ fn push_kv_req(
 fn test_v08_stdlib_http_sharded_channel_roundtrip_tier0_vs_aot() -> Result<(), String> {
     // Part A: Verify http::key_shard matches unsigned 64-bit FNV-1a % W for W in {1, 3, 4, 5, 7, 16}
     //         including keys whose 64-bit FNV-1a hash has bit 63 set (negative as signed i64!).
-    let mod_http = load_rls("stdlib/http.rul")?;
-    let shard_check_rls = r#"
+    let mod_http = load_rul("stdlib/http.rul")?;
+    let shard_check_rul = r#"
 cap 0x0
 export region std.io.in 0
 export region std.io.out 1
@@ -1990,7 +1990,7 @@ node $ret1 = Return i64x1 a=$fin b=0
 node $end1 = End i64x1 a=0 b=0
 output $f1
 "#;
-    let mod_sc = assemble_rls(shard_check_rls).map_err(|e| format!("assemble shard_check: {e}"))?;
+    let mod_sc = assemble_rul(shard_check_rul).map_err(|e| format!("assemble shard_check: {e}"))?;
     let linked_sc = link_modules(&[mod_http, mod_sc], &LinkOptions::default())
         .map_err(|e| format!("link shard_check: {e}"))?;
     let mut sc_in = Vec::new();
@@ -2333,8 +2333,8 @@ output $f1
 
     // Part C: Local-shard zero-copy fast path (`http::kv_{put,get,del}_rx` + `http::fmt_resp_kv`)
     //         and tombstone-only compaction (`cap` stays 8 when `live*2 < cap` on rehash).
-    let mod_http_c = load_rls("stdlib/http.rul")?;
-    let local_rx_rls = r#"
+    let mod_http_c = load_rul("stdlib/http.rul")?;
+    let local_rx_rul = r#"
 cap 0x0
 export region std.io.in 0
 export region std.io.out 1
@@ -2524,7 +2524,7 @@ node $ret7 = Return i64x1 a=$res b=0
 node $end7 = End i64x1 a=0 b=0
 output $f7
 "#;
-    let mod_local = assemble_rls(local_rx_rls).map_err(|e| format!("assemble local_rx: {e}"))?;
+    let mod_local = assemble_rul(local_rx_rul).map_err(|e| format!("assemble local_rx: {e}"))?;
     let linked_local = link_modules(&[mod_http_c, mod_local], &LinkOptions::default())
         .map_err(|e| format!("link local_rx: {e}"))?;
     let (local_res, local_out) =

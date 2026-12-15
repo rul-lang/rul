@@ -24,7 +24,7 @@ use crate::aot::{compile_rl_to_executable, compile_to_elf64_bytes};
 use crate::bytecode::{RulProgram, CAP_DIVERGE, CAP_NONE};
 use crate::engine::{execute_tier0_interpreter_with_input, RuntimeValue};
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, program_to_rls};
+use crate::transpiler::{assemble_rul, program_to_rul};
 use crate::verifier::{verify_module, verify_program};
 
 fn repo_root() -> PathBuf {
@@ -43,10 +43,10 @@ fn unique_tmp_path(tag: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn load_rls(rel_path: &str) -> Result<RulProgram, String> {
+fn load_rul(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    assemble_rls(&src).map_err(|e| format!("assemble {}: {e}", full.display()))
+    assemble_rul(&src).map_err(|e| format!("assemble {}: {e}", full.display()))
 }
 
 /// Spawns `exe` with `stdin_bytes` piped to stdin, retrying transient Linux `ETXTBSY` (os error 26)
@@ -212,9 +212,9 @@ fn run_tier0_eq_aot_scalar_only(prog: &RulProgram, tag: &str) -> Result<i64, Str
 #[test]
 fn test_v06_stdlib_modules_verify_and_unit_suite() -> Result<(), String> {
     // 1. Independently assemble, verify_module, and round-trip all 3 stdlib modules.
-    let mod_vec = load_rls("stdlib/vec.rul")?;
-    let mod_str = load_rls("stdlib/string.rul")?;
-    let mod_map = load_rls("stdlib/hashmap.rul")?;
+    let mod_vec = load_rul("stdlib/vec.rul")?;
+    let mod_str = load_rul("stdlib/string.rul")?;
+    let mod_map = load_rul("stdlib/hashmap.rul")?;
 
     for (name, prog) in [
         ("stdlib/vec.rul", &mod_vec),
@@ -230,15 +230,15 @@ fn test_v06_stdlib_modules_verify_and_unit_suite() -> Result<(), String> {
         let decoded = RulProgram::from_rl_bytes(&rl_bytes)
             .map_err(|e| format!("from_rl_bytes({name}) failed: {e}"))?;
         assert_eq!(&decoded, prog, "{name} binary round-trip mismatch");
-        let rls_roundtrip = program_to_rls(&decoded);
+        let rul_roundtrip = program_to_rul(&decoded);
         let reassembled =
-            assemble_rls(&rls_roundtrip).map_err(|e| format!("reassemble({name}) failed: {e}"))?;
-        assert_eq!(&reassembled, prog, "{name} .rls round-trip mismatch");
+            assemble_rul(&rul_roundtrip).map_err(|e| format!("reassemble({name}) failed: {e}"))?;
+        assert_eq!(&reassembled, prog, "{name} .rul round-trip mismatch");
     }
 
     // 2. Concurrent multi-instance Vec (2 I64Vecs + 2 U8Vecs interleaved across growth/relocation)
     //    in CAP_NONE sandbox mode verifying StaticCostSummary + Tier 0 == ELF64 AOT.
-    let vec_harness_rls = "\
+    let vec_harness_rul = "\
 cap 0x0
 import region vec.meta 0
 import region vec.i64_data 1
@@ -394,7 +394,7 @@ node $tot = Add i64x1 a=$s11 b=$uclr
 node $e14 = End i64x1 a=$tot b=1
 output $f14
 ";
-    let vec_harness = assemble_rls(vec_harness_rls).map_err(|e| format!("vec harness: {e}"))?;
+    let vec_harness = assemble_rul(vec_harness_rul).map_err(|e| format!("vec harness: {e}"))?;
     let vec_link = link_modules(&[mod_vec.clone(), vec_harness], &LinkOptions::default())
         .map_err(|e| format!("link vec harness: {e}"))?;
     assert_eq!(vec_link.capability_mask, CAP_NONE);
@@ -410,7 +410,7 @@ output $f14
     );
 
     // 3. Exhaustive RFC 3629 UTF-8 validation + live RegionLease(std.io.in) + CAP_NONE StaticCostSummary.
-    let utf8_harness_rls = "\
+    let utf8_harness_rul = "\
 cap 0x0
 export region std.io.in 0
 export region std.io.out 1
@@ -435,7 +435,7 @@ node $el = RegionEndLease u8x1 a=0 b=0
 node $e2 = End i64x1 a=$ok b=1
 output $f2
 ";
-    let utf8_harness = assemble_rls(utf8_harness_rls).map_err(|e| format!("utf8 harness: {e}"))?;
+    let utf8_harness = assemble_rul(utf8_harness_rul).map_err(|e| format!("utf8 harness: {e}"))?;
     let utf8_link = link_modules(&[mod_str.clone(), utf8_harness], &LinkOptions::default())
         .map_err(|e| format!("link utf8 harness: {e}"))?;
     assert_eq!(utf8_link.capability_mask, CAP_NONE);
@@ -481,7 +481,7 @@ output $f2
     //    - Tests map::init(8) tiny capacity forcing collisions, tombstones, lookup past tombstones,
     //      tombstone slot reuse, i64::MIN / -1 / 0 values with map::last_found(), and rehash (>10 keys)
     //      via RegionDrop + RegionMove -- ALL while holding live RegionLease(std.io.in)!
-    let map_str_harness_rls = "\
+    let map_str_harness_rul = "\
 cap 0x0
 export region std.io.in 0
 export region std.io.out 1
@@ -694,7 +694,7 @@ node $e10 = End i64x1 a=$tot b=1
 output $f10
 ";
     let map_str_harness =
-        assemble_rls(map_str_harness_rls).map_err(|e| format!("map_str harness: {e}"))?;
+        assemble_rul(map_str_harness_rul).map_err(|e| format!("map_str harness: {e}"))?;
     let map_str_link = link_modules(
         &[mod_str, mod_map, map_str_harness],
         &LinkOptions::default(),
@@ -728,9 +728,9 @@ output $f10
 // Helper: Link the 3 v0.6 Exit Programs
 // =========================================================================
 fn link_exit_json_parser() -> Result<RulProgram, String> {
-    let m_str = load_rls("stdlib/string.rul")?;
-    let m_vec = load_rls("stdlib/vec.rul")?;
-    let m_app = load_rls("perf/v0_6_exit/json_parser.rul")?;
+    let m_str = load_rul("stdlib/string.rul")?;
+    let m_vec = load_rul("stdlib/vec.rul")?;
+    let m_app = load_rul("perf/v0_6_exit/json_parser.rul")?;
     let rep = link_modules(&[m_str, m_vec, m_app], &LinkOptions::default())
         .map_err(|e| format!("link json_parser: {e}"))?;
     assert_eq!(rep.capability_mask, CAP_DIVERGE);
@@ -738,9 +738,9 @@ fn link_exit_json_parser() -> Result<RulProgram, String> {
 }
 
 fn link_exit_kv_store() -> Result<RulProgram, String> {
-    let m_map = load_rls("stdlib/hashmap.rul")?;
-    let m_str = load_rls("stdlib/string.rul")?;
-    let m_app = load_rls("perf/v0_6_exit/kv_store.rul")?;
+    let m_map = load_rul("stdlib/hashmap.rul")?;
+    let m_str = load_rul("stdlib/string.rul")?;
+    let m_app = load_rul("perf/v0_6_exit/kv_store.rul")?;
     let rep = link_modules(&[m_map, m_str, m_app], &LinkOptions::default())
         .map_err(|e| format!("link kv_store: {e}"))?;
     assert_eq!(rep.capability_mask, CAP_DIVERGE);
@@ -748,8 +748,8 @@ fn link_exit_kv_store() -> Result<RulProgram, String> {
 }
 
 fn link_exit_wc_grep() -> Result<RulProgram, String> {
-    let m_str = load_rls("stdlib/string.rul")?;
-    let m_app = load_rls("perf/v0_6_exit/wc_grep.rul")?;
+    let m_str = load_rul("stdlib/string.rul")?;
+    let m_app = load_rul("perf/v0_6_exit/wc_grep.rul")?;
     let rep = link_modules(&[m_str, m_app], &LinkOptions::default())
         .map_err(|e| format!("link wc_grep: {e}"))?;
     assert_eq!(rep.capability_mask, CAP_DIVERGE);
@@ -766,12 +766,12 @@ fn link_exit_wc_grep() -> Result<RulProgram, String> {
 // =========================================================================
 #[test]
 fn test_v06_stdlib_str_buf_plain_region_variant() -> Result<(), String> {
-    let mod_buf = load_rls("stdlib/str_buf.rul")?;
+    let mod_buf = load_rul("stdlib/str_buf.rul")?;
     assert_eq!(mod_buf.capability_mask, CAP_NONE);
     verify_module(&mod_buf).map_err(|e| format!("verify_module(str_buf): {e}"))?;
 
-    let harness_rls = "cap 0x0\nimport region str.in 0\nimport region str.out 1\nimport func str::utf8_validate 0\nimport func str::parse_i64 1\nimport func str::fmt_i64 2\nproof 1 rule=region_decl target=0 lo=0 hi=134217728 witness=u8:plain\nproof 2 rule=region_decl target=1 lo=0 hi=268435456 witness=u8:plain\nproof 3 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64\nproof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64\nproof 5 rule=func_sig target=2 lo=1 hi=i64 witness=i64\nproof 6 rule=func_sig target=3 lo=0 hi=0 witness=i64\nproof 7 rule=func_region_effect func=0 slot=0 pre=leased post=leased\nproof 8 rule=func_region_effect func=1 slot=0 pre=leased post=leased\nproof 9 rule=func_region_effect func=2 slot=1 pre=owned post=owned\nproof 10 rule=func_region_effect func=3 slot=0 pre=owned post=owned\nproof 11 rule=func_region_effect func=3 slot=1 pre=owned post=owned\nnode $f3 = Func i64x1 a=3 b=0\nnode $six0 = ConstI64 i64x1 const_i64=6\nnode $g0 = RegionGrow i64x1 a=0 b=$six0\nnode $i0 = ConstI64 i64x1 const_i64=0\nnode $c0 = ConstI64 i64x1 const_i64=45\nnode $u0 = Cast u8x1 a=$c0\nnode $s0 = RegionStore u8x1 a=0 b=$i0 c=$u0\nnode $i1 = ConstI64 i64x1 const_i64=1\nnode $c1 = ConstI64 i64x1 const_i64=49\nnode $u1 = Cast u8x1 a=$c1\nnode $s1 = RegionStore u8x1 a=0 b=$i1 c=$u1\nnode $i2 = ConstI64 i64x1 const_i64=2\nnode $c2 = ConstI64 i64x1 const_i64=50\nnode $u2 = Cast u8x1 a=$c2\nnode $s2 = RegionStore u8x1 a=0 b=$i2 c=$u2\nnode $i3 = ConstI64 i64x1 const_i64=3\nnode $c3 = ConstI64 i64x1 const_i64=51\nnode $u3 = Cast u8x1 a=$c3\nnode $s3 = RegionStore u8x1 a=0 b=$i3 c=$u3\nnode $i4 = ConstI64 i64x1 const_i64=4\nnode $c4 = ConstI64 i64x1 const_i64=52\nnode $u4 = Cast u8x1 a=$c4\nnode $s4 = RegionStore u8x1 a=0 b=$i4 c=$u4\nnode $i5 = ConstI64 i64x1 const_i64=5\nnode $c5 = ConstI64 i64x1 const_i64=53\nnode $u5 = Cast u8x1 a=$c5\nnode $s5 = RegionStore u8x1 a=0 b=$i5 c=$u5\nnode $z = ConstI64 i64x1 const_i64=0\nnode $six = ConstI64 i64x1 const_i64=6\nnode $l = RegionLease u8x1 a=0 b=0\nnode $val = Call i64x1 a=0 b=$z c=$six\nnode $parsed = Call i64x1 a=1 b=$z c=$six\nnode $el = RegionEndLease u8x1 a=0 b=0\nnode $fmt = Call i64x1 a=2 b=$parsed c=none\nnode $b0 = RegionLoad u8x1 a=1 b=$z\nnode $b0i = Cast i64x1 a=$b0\nnode $k1 = ConstI64 i64x1 const_i64=1000000\nnode $t1 = Mul i64x1 a=$val b=$k1\nnode $k2 = ConstI64 i64x1 const_i64=100\nnode $t2 = Mul i64x1 a=$fmt b=$k2\nnode $sum = Add i64x1 a=$parsed b=$t1\nnode $sum2 = Add i64x1 a=$sum b=$t2\nnode $total = Add i64x1 a=$sum2 b=$b0i\nnode $e = End i64x1 a=$total b=1\noutput $f3\n";
-    let harness = assemble_rls(harness_rls).map_err(|e| format!("str_buf harness: {e}"))?;
+    let harness_rul = "cap 0x0\nimport region str.in 0\nimport region str.out 1\nimport func str::utf8_validate 0\nimport func str::parse_i64 1\nimport func str::fmt_i64 2\nproof 1 rule=region_decl target=0 lo=0 hi=134217728 witness=u8:plain\nproof 2 rule=region_decl target=1 lo=0 hi=268435456 witness=u8:plain\nproof 3 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64\nproof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64\nproof 5 rule=func_sig target=2 lo=1 hi=i64 witness=i64\nproof 6 rule=func_sig target=3 lo=0 hi=0 witness=i64\nproof 7 rule=func_region_effect func=0 slot=0 pre=leased post=leased\nproof 8 rule=func_region_effect func=1 slot=0 pre=leased post=leased\nproof 9 rule=func_region_effect func=2 slot=1 pre=owned post=owned\nproof 10 rule=func_region_effect func=3 slot=0 pre=owned post=owned\nproof 11 rule=func_region_effect func=3 slot=1 pre=owned post=owned\nnode $f3 = Func i64x1 a=3 b=0\nnode $six0 = ConstI64 i64x1 const_i64=6\nnode $g0 = RegionGrow i64x1 a=0 b=$six0\nnode $i0 = ConstI64 i64x1 const_i64=0\nnode $c0 = ConstI64 i64x1 const_i64=45\nnode $u0 = Cast u8x1 a=$c0\nnode $s0 = RegionStore u8x1 a=0 b=$i0 c=$u0\nnode $i1 = ConstI64 i64x1 const_i64=1\nnode $c1 = ConstI64 i64x1 const_i64=49\nnode $u1 = Cast u8x1 a=$c1\nnode $s1 = RegionStore u8x1 a=0 b=$i1 c=$u1\nnode $i2 = ConstI64 i64x1 const_i64=2\nnode $c2 = ConstI64 i64x1 const_i64=50\nnode $u2 = Cast u8x1 a=$c2\nnode $s2 = RegionStore u8x1 a=0 b=$i2 c=$u2\nnode $i3 = ConstI64 i64x1 const_i64=3\nnode $c3 = ConstI64 i64x1 const_i64=51\nnode $u3 = Cast u8x1 a=$c3\nnode $s3 = RegionStore u8x1 a=0 b=$i3 c=$u3\nnode $i4 = ConstI64 i64x1 const_i64=4\nnode $c4 = ConstI64 i64x1 const_i64=52\nnode $u4 = Cast u8x1 a=$c4\nnode $s4 = RegionStore u8x1 a=0 b=$i4 c=$u4\nnode $i5 = ConstI64 i64x1 const_i64=5\nnode $c5 = ConstI64 i64x1 const_i64=53\nnode $u5 = Cast u8x1 a=$c5\nnode $s5 = RegionStore u8x1 a=0 b=$i5 c=$u5\nnode $z = ConstI64 i64x1 const_i64=0\nnode $six = ConstI64 i64x1 const_i64=6\nnode $l = RegionLease u8x1 a=0 b=0\nnode $val = Call i64x1 a=0 b=$z c=$six\nnode $parsed = Call i64x1 a=1 b=$z c=$six\nnode $el = RegionEndLease u8x1 a=0 b=0\nnode $fmt = Call i64x1 a=2 b=$parsed c=none\nnode $b0 = RegionLoad u8x1 a=1 b=$z\nnode $b0i = Cast i64x1 a=$b0\nnode $k1 = ConstI64 i64x1 const_i64=1000000\nnode $t1 = Mul i64x1 a=$val b=$k1\nnode $k2 = ConstI64 i64x1 const_i64=100\nnode $t2 = Mul i64x1 a=$fmt b=$k2\nnode $sum = Add i64x1 a=$parsed b=$t1\nnode $sum2 = Add i64x1 a=$sum b=$t2\nnode $total = Add i64x1 a=$sum2 b=$b0i\nnode $e = End i64x1 a=$total b=1\noutput $f3\n";
+    let harness = assemble_rul(harness_rul).map_err(|e| format!("str_buf harness: {e}"))?;
     let link = link_modules(&[mod_buf, harness], &LinkOptions::default())
         .map_err(|e| format!("link str_buf harness: {e}"))?;
     assert_eq!(link.capability_mask, CAP_NONE);
@@ -1407,20 +1407,20 @@ fn build_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram>, S
     );
     s1.push_str("output $f1\n");
 
-    let m0 = assemble_rls(&s0).map_err(|e| format!("assemble syn m0 ({total_nodes}): {e}"))?;
-    let m1 = assemble_rls(&s1).map_err(|e| format!("assemble syn m1 ({total_nodes}): {e}"))?;
+    let m0 = assemble_rul(&s0).map_err(|e| format!("assemble syn m0 ({total_nodes}): {e}"))?;
+    let m1 = assemble_rul(&s1).map_err(|e| format!("assemble syn m1 ({total_nodes}): {e}"))?;
     Ok(vec![m0, m1])
 }
 
 #[test]
 #[ignore = "AC-4 release linearity gate; run with cargo test --release test_v06_linear_verify_link_codegen -- --ignored --nocapture --test-threads=1"]
 fn test_v06_linear_verify_link_codegen() -> Result<(), String> {
-    let m_str = load_rls("stdlib/string.rul")?;
-    let m_vec = load_rls("stdlib/vec.rul")?;
-    let m_map = load_rls("stdlib/hashmap.rul")?;
-    let m_json = load_rls("perf/v0_6_exit/json_parser.rul")?;
-    let m_kv = load_rls("perf/v0_6_exit/kv_store.rul")?;
-    let m_wc = load_rls("perf/v0_6_exit/wc_grep.rul")?;
+    let m_str = load_rul("stdlib/string.rul")?;
+    let m_vec = load_rul("stdlib/vec.rul")?;
+    let m_map = load_rul("stdlib/hashmap.rul")?;
+    let m_json = load_rul("perf/v0_6_exit/json_parser.rul")?;
+    let m_kv = load_rul("perf/v0_6_exit/kv_store.rul")?;
+    let m_wc = load_rul("perf/v0_6_exit/wc_grep.rul")?;
 
     let syn_6k = build_synthetic_multi_module(6_000)?;
     let syn_60k = build_synthetic_multi_module(60_000)?;
