@@ -253,7 +253,9 @@ fn test_cli_new_rul_source_and_gitattributes_scaffold() -> Result<(), String> {
     assert!(
         gitattr_txt.contains("*.rul text eol=lf linguist-language=Rul")
             && gitattr_txt.contains("*.rl binary diff=rul")
-            && gitattr_txt.contains("tests/**/*.ts -linguist-detectable"),
+            && gitattr_txt.contains("tests/*.ts -linguist-detectable")
+            && gitattr_txt.contains("tests/**/*.ts -linguist-detectable")
+            && gitattr_txt.contains("scripts/*.sh -linguist-detectable"),
         "unexpected .gitattributes:\n{gitattr_txt}"
     );
     let toml_txt = std::fs::read_to_string(&rul_toml).map_err(|e| e.to_string())?;

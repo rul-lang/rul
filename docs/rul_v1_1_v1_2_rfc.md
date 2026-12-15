@@ -3,7 +3,7 @@
 - **Status**: `DRAFT` (Post-`v1.0.0` Engineering RFC — Scheduled strictly after official `v1.0.0` binary freeze release)
 - **Canonical Baseline Authority**: [`docs/rul_spec_v1.md`](./rul_spec_v1.md) (`v1.0.0` Frozen 105-Opcode Binary Specification & §6 `v1.x` Compatibility Contract) and [`ROADMAP.md`](../ROADMAP.md) (§4 Core Engineering Invariants)
 - **Target Releases**:
-  - **Milestone 7 (`v1.1.0`, `RL_MAGIC[5] = 0x01`)**: Section 5d (`RLFX` v1) C-ABI Shared Library Export (`ET_DYN` `.so`), `pthread`-Backed Worker FFI (`RLFF` v2), Per-Function Proof Windows (`ProofRuleKind = 14`), Generational Slab Stdlib (`stdlib/slab.rul`), and Deterministic `.rls` Record/Schema Lowering.
+  - **Milestone 7 (`v1.1.0`, `RL_MAGIC[5] = 0x01`)**: Section 5d (`RLFX` v1) C-ABI Shared Library Export (`ET_DYN` `.so`), `pthread`-Backed Worker FFI (`RLFF` v2), Per-Function Proof Windows (`ProofRuleKind = 14`), Generational Slab Stdlib (`stdlib/slab.rul`), and Deterministic `.rul` Record/Schema Lowering.
   - **Milestone 8 (`v1.2.0`)**: Cross-OS Native Containers (`AArch64Macos` `Mach-O` + `kqueue`, `X86_64Windows` / `AArch64Windows` `PE32+` + `WSAPoll`/Win64 ABI) and Zero-Copy Client Protocol Stdlib (`json_tape`, `http_client`, `ws_frame`, C-ABI TLS wrapper).
 
 ---
@@ -20,7 +20,7 @@ However, embedding Rul as the business-logic, storage, sync, and hot-synthesized
 2. **Concurrent Worker FFI**: Allowing `TaskSpawn` worker threads to invoke thread-safe C libraries (such as `SQLite3` connections in `SQLITE_OPEN_NOMUTEX` mode or TLS cipher contexts) under full OS thread-local storage (`TLS`) initialization.
 3. **Scaling Beyond Microservice Proof & Object Ceilings**: Supporting `> 255` node-attached proofs per linked binary (`u8` `NodeFrame.proof_idx`) and millions of dynamically allocated domain records without exceeding the 64-slot region bitmask (`[u64; 2]`) that makes single-pass $O(N)$ verification and Kani proofs tractable.
 4. **Cross-OS Desktop Execution (`macOS` & `Windows`)**: Emitting native `Mach-O` and `PE32+` binaries/libraries from the same platform-neutral `.rl` graph while preserving `Tier 0 == AOT` semantics.
-5. **Schema-Level Ergonomics at `100k+`-Node Scale**: Eliminating manual byte-offset arithmetic in `.rls` across hundreds of domain tables while keeping `.rl` binary frames as the single source of truth.
+5. **Schema-Level Ergonomics at `100k+`-Node Scale**: Eliminating manual byte-offset arithmetic in `.rul` across hundreds of domain tables while keeping `.rl` binary frames as the single source of truth.
 
 ### 1.2. Protected Core Engineering Invariants (Hard Rules)
 
@@ -86,7 +86,7 @@ Every design in `v1.1` and `v1.2` MUST preserve all four Core Engineering Invari
 * **Architecture / SPEC Rule**:
   - **Section 5c `RLFF` v2 (`FFI_META_VERSION = 2`, requires `RL_MAGIC[5] >= 1`)**:
     - Extends each import record with a 16-bit `import_flags: u16` field (`0x0001 = FFI_IMPORT_WORKER_SAFE`; bits `1..16` reserved `0`, failing closed with `InvalidFfiMetadata` if non-zero). `RLFF` v1 continues to decode identically with `import_flags = 0` (main-thread only).
-    - Symbolic `.rls` syntax adds optional `worker_safe=true` on `ffi` directives (`ffi 0 lib="libsqlite3.so.0" sym="sqlite3_step" params=i64 ret=i64 worker_safe=true`).
+    - Symbolic `.rul` syntax adds optional `worker_safe=true` on `ffi` directives (`ffi 0 lib="libsqlite3.so.0" sym="sqlite3_step" params=i64 ret=i64 worker_safe=true`).
   - **$O(N + E)$ Static Verifier Separation**:
     - Reverse-BFS reachability tracks two boolean flags per function: `has_main_only_ffi` (reaches `FfiCall` with `FFI_IMPORT_WORKER_SAFE == 0`) and `has_worker_safe_ffi`.
     - `TaskSpawn` rejects `has_main_only_ffi` with `FfiInTaskWorker` (`RUL-E064`) in $O(1)$, while permitting `has_worker_safe_ffi` under the existing share-nothing region contract (`no Input/Output`, `pre_leased == 0`, `no pre_owned on min_len > 0`).
@@ -116,10 +116,10 @@ Every design in `v1.1` and `v1.2` MUST preserve all four Core Engineering Invari
   - `slab::alloc() -> handle` pops from an intrusive $O(1)$ free-list (or bumps high-water capacity via `RegionGrow`); `slab::free(handle) -> status` increments the slot's 32-bit generation counter and pushes onto the free-list; `slab::offset(handle) -> byte_off` verifies `slot < live_cap && slot_gen[slot] == (handle >> 32)` in $O(1)$ and traps / returns `-1` on stale handles — preventing Use-After-Free and ABA bugs with zero GC and zero lifetime-solver backtracking.
   - Functions requiring `> 4` logical parameters pass a single `GenHandle` or scratch-region byte offset accompanied by an explicit `FuncRegionEffect` (`pre=leased` for read-only DTOs, `pre=owned` for mutable commands).
 
-### 2.6. Deterministic Single-Pass `.rls` Schema / `record` & `const` Lowerer
+### 2.6. Deterministic Single-Pass `.rul` Schema / `record` & `const` Lowerer
 
-* **Architecture / SPEC Rule (`.rls` Symbolic Boundary Only — Zero `.rl` Binary Change)**:
-  - The `.rls` assembler (`assemble_rls`) and `rul-mcp` add deterministic single-pass header declarations:
+* **Architecture / SPEC Rule (`.rul` Symbolic Boundary Only — Zero `.rl` Binary Change)**:
+  - The `.rul` assembler (`assemble_rls`) and `rul-mcp` add deterministic single-pass header declarations:
     ```text
     const MAX_LEADS = 65536
     record Lead {
@@ -130,7 +130,7 @@ Every design in `v1.1` and `v1.2` MUST preserve all four Core Engineering Invari
     }
     ```
   - **Canonical Deterministic Layout Rule**: Fields are laid out in declaration order using natural primitive alignment (`u8`/`mask` = 1-byte aligned, `i64`/`f64` = 8-byte aligned), with total `Lead.SIZE` padded up to a multiple of the record's maximum field alignment (`1` or `8` bytes; e.g., `Lead.id = 0`, `Lead.stage = 8`, `Lead.flags = 9`, `Lead.amount_cents = 16`, `Lead.SIZE = 24`).
-  - Symbolic constant expressions `Lead.SIZE`, `Lead.amount_cents`, and `MAX_LEADS` fold in $O(1)$ during single-pass `.rls` assembly into standard `ConstI64` / `ProofEntry` literals (`RegionDecl`, `RegionIndexInBounds`). No global type inference or multi-pass AST transformation is permitted.
+  - Symbolic constant expressions `Lead.SIZE`, `Lead.amount_cents`, and `MAX_LEADS` fold in $O(1)$ during single-pass `.rul` assembly into standard `ConstI64` / `ProofEntry` literals (`RegionDecl`, `RegionIndexInBounds`). No global type inference or multi-pass AST transformation is permitted.
 
 ---
 
@@ -192,7 +192,7 @@ Every design in `v1.1` and `v1.2` MUST preserve all four Core Engineering Invari
 
 1. **`v1-1-rlfx-shared-lib-1`**: `.rl` `minor = 1` header gate, Section 5d `RLFX` v1 codec/verifier/linker, trap-isolated `rul_abi_result_t` landing pad, and `rul build --shared [--header]` `ET_DYN .so` emission on Linux `x86_64` & `AArch64` + Kani proof extension.
 2. **`v1-1-worker-ffi-pthread-2`**: Section 5c `RLFF` v2 `worker_safe` flag, split `propagate_func_has_ffi` verifier check, and `pthread_create`/`pthread_join` worker TLS lifecycle on `x86_64` & `AArch64` (verified with concurrent multi-worker `SQLite3` + `SHA-256`).
-3. **`v1-1-proof-window-record-slab-3`**: `ProofRuleKind = 14` (`FuncProofBase`) verifier + auto-relocating `link_modules` (`> 1,000` proofs integration test), single-pass `.rls` `const`/`record` schema lowerer in `transpiler.rs` & `rul-mcp`, and `stdlib/slab.rul` (`GenHandle` `[gen:32 | slot:32]`).
+3. **`v1-1-proof-window-record-slab-3`**: `ProofRuleKind = 14` (`FuncProofBase`) verifier + auto-relocating `link_modules` (`> 1,000` proofs integration test), single-pass `.rul` `const`/`record` schema lowerer in `transpiler.rs` & `rul-mcp`, and `stdlib/slab.rul` (`GenHandle` `[gen:32 | slot:32]`).
 4. **`v1-2-macos-macho-kqueue-1`**: `AotTarget::AArch64Macos` (`MH_EXECUTE` + `MH_DYLIB` `.dylib` + ad-hoc `LC_CODE_SIGNATURE` + `kqueue` readiness shim) and `macos-14` ARM64 CI.
 5. **`v1-2-windows-pe64-wsapoll-2`**: `AotTarget::X86_64Windows` (`PE32+` `.exe` + `.dll` + Win64 ABI shim + `WaitOnAddress` futex + `WSAPoll` readiness shim) and `windows-latest` CI.
 6. **`v1-2-client-protocols-tls-3`**: `stdlib/{json_tape, http_client, ws_frame, tls}.rul` + reference Rust host embedding a compiled Rul `.so`/`.dylib`/`.dll` desktop core.

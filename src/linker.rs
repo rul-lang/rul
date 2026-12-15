@@ -1,4 +1,4 @@
-//! Zero-dependency verified module linker for Rul (`.rl` / `.rls`) libraries.
+//! Zero-dependency verified module linker for Rul (`.rl` / `.rul`) libraries.
 //!
 //! Combines two or more separately verified modules into a single self-contained, verified `.rl`
 //! executable image with:

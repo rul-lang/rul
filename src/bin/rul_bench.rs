@@ -371,7 +371,7 @@ fn read_bounded_utf8(path: &str) -> Result<String, String> {
 }
 
 fn load_rl_or_rls(path: &str) -> Result<RulProgram, String> {
-    if path.ends_with(".rul") || path.ends_with(".rls") {
+    if path.ends_with(".rul") || path.ends_with(".rul") {
         let text = read_bounded_utf8(path)?;
         assemble_rls(&text).map_err(|e| e.to_string())
     } else {
@@ -556,7 +556,7 @@ fn handle_cli(args: &[String]) -> Result<bool, String> {
             let out_path = args
                 .get(3)
                 .map(String::as_str)
-                .ok_or_else(|| "usage: rul_bench pack <input.rls> <output.rl>".to_owned())?;
+                .ok_or_else(|| "usage: rul_bench pack <input.rul> <output.rl>".to_owned())?;
             let text = read_bounded_utf8(path)?;
             let t0 = Instant::now();
             let prog = assemble_rls(&text).map_err(|e| e.to_string())?;
@@ -571,7 +571,7 @@ fn handle_cli(args: &[String]) -> Result<bool, String> {
         }
         "compile" => {
             let out_exe = args.get(3).map(String::as_str).ok_or_else(|| {
-                "usage: rul_bench compile <input.rl|.rls> <output_exe>".to_owned()
+                "usage: rul_bench compile <input.rl|.rul> <output_exe>".to_owned()
             })?;
             let prog = load_rl_or_rls(path)?;
             let rep = compile_rl_to_executable(&prog, out_exe).map_err(|e| e.to_string())?;
@@ -609,11 +609,11 @@ fn main() -> Result<(), String> {
     let threshold = 1000.0_f64;
     let soa_bytes = (record_count as usize) * std::mem::size_of::<f64>();
 
-    // 1. Emit, save to disk (.rl & .rls), reload, and inspect the canonical .rl binary program
+    // 1. Emit, save to disk (.rl & .rul), reload, and inspect the canonical .rl binary program
     let simd_prog = build_rl_pipeline(record_count, threshold, ExecPolicy::SimdStream)?;
     let multicore_prog = build_rl_pipeline(record_count, threshold, ExecPolicy::MultiCore)?;
     let rl_path = "target/risk_pipeline.rl";
-    let rls_path = "target/risk_pipeline.rls";
+    let rls_path = "target/risk_pipeline.rul";
     let aot_exe_path = "target/risk_pipeline_aot";
     std::fs::create_dir_all("target")
         .map_err(|e| format!("failed to create target/ for benchmark artifacts: {e}"))?;
@@ -622,7 +622,7 @@ fn main() -> Result<(), String> {
     std::fs::write(rls_path, &rls_text).map_err(|e| e.to_string())?;
     let reloaded_prog = load_rl_file(rl_path).map_err(|e| e.to_string())?;
 
-    // Measure .rls -> .rl assembly speed and Zero-Runtime ELF64 AOT compilation speed
+    // Measure .rul -> .rl assembly speed and Zero-Runtime ELF64 AOT compilation speed
     let t_rls = Instant::now();
     let rls_assembled = assemble_rls(black_box(&rls_text)).map_err(|e| e.to_string())?;
     let rls_assemble_ns = t_rls.elapsed().as_nanos();

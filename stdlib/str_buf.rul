@@ -5,7 +5,7 @@
 # into CAP_NONE C-ABI shared libraries with no CAP_STDIO provider module (see issue #71).
 # The exported str::* functions, signatures, and FuncRegionEffect discipline are identical to
 # stdlib/string.rul (read-only span routines: str.in Leased -> Leased, called under an active
-# RegionLease; str.out Owned -> Owned). Link EITHER string.rls OR str_buf.rls into a program,
+# RegionLease; str.out Owned -> Owned). Link EITHER string.rul OR str_buf.rul into a program,
 # never both: they export the same str::* symbols (RUL-E073 on duplicates).
 # Callers fill str.in (host memory for RLFX exports, or RegionStore in-process), lease it,
 # call the span routines, and read formatted output bytes back from str.out.

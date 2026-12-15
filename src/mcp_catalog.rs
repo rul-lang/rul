@@ -47,30 +47,30 @@ pub const STDLIB_BASE64_RLS: &str = include_str!("../stdlib/base64.rul");
 pub const STDLIB_SHA256_RLS: &str = include_str!("../stdlib/sha256.rul");
 
 /// Concise MCP `2024-11-05` `initialize` instructions teaching cold-start AI agents
-/// how to discover the Rul `.rls` ISA, repair diagnostics, link stdlib modules,
+/// how to discover the Rul `.rul` ISA, repair diagnostics, link stdlib modules,
 /// differentially test, and AOT-compile standalone Linux `ELF64` binaries.
 pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "rul-mcp is the in-memory compiler, O(N) verifier, linker, differential tester, and ",
-    "x86_64/aarch64 Linux ELF64, aarch64-macos Apple Silicon Mach-O 64 & x86_64-windows PE32+ AOT server for Rul (.rls/.rl v1.0/v1.1, 105 frozen opcodes, 14 ProofRuleKinds including FuncProofBase). ",
+    "x86_64/aarch64 Linux ELF64, aarch64-macos Apple Silicon Mach-O 64 & x86_64-windows PE32+ AOT server for Rul (.rul/.rl v1.0/v1.1, 105 frozen opcodes, 14 ProofRuleKinds including FuncProofBase). ",
     "Recommended cold-start workflow: ",
-    "(1) Read the embedded ISA reference via `rul_isa_reference` (accepts `topic` aliases `overview`/`quickstart`/`intro`/`summary`/`all` -> `isa_card` including Compact `.rls` shorthand grammar, ",
+    "(1) Read the embedded ISA reference via `rul_isa_reference` (accepts `topic` aliases `overview`/`quickstart`/`intro`/`summary`/`all` -> `isa_card` including Compact `.rul` shorthand grammar, ",
     "`stdlib_module` with ready-to-paste caller import templates, or MCP resources `rul://spec/isa-card`, `rul://stdlib/catalog`, `rul://spec/diagnostics`, ",
-    "or prompt `write_verified_rul_program`) before authoring .rls; ",
-    "(2) Validate and iteratively repair .rls using `rul_diagnose_and_repair_hint` or `rul_assemble_and_verify` (`rls_path` <= 16 MiB or `rls_source`, `mode`: \"executable\" | \"module\" | \"shared\", optional `output_rl_path` and `perf_hints: true`) ",
+    "or prompt `write_verified_rul_program`) before authoring .rul; ",
+    "(2) Validate and iteratively repair .rul using `rul_diagnose_and_repair_hint` or `rul_assemble_and_verify` (`rul_path` <= 16 MiB or `rul_source`, `mode`: \"executable\" | \"module\" | \"shared\", optional `output_rl_path` and `perf_hints: true`) ",
     "which return structured `RUL-E001..RUL-E093` diagnostics with compact `line_snippet`, `repair_hint`, and `example_fix`; ",
     "(3) Link up to 256 multi-module programs and built-in stdlib (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) ",
     "via `rul_link_modules` using file-path inputs (`module_paths`, deterministic order `stdlib -> module_paths -> modules`) and zero-token-copy `.rl` binary handoff (`include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
-    "(4) Audit and peephole-optimize verified programs in < 2 ms via `rul_lint_and_optimize` (`dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, `compact_rls_format`; optional `output_rl_path` / `output_rls_path` with `emit_compact_rls: true`); ",
-    "(5) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path`, `rls_path`, `rl_hex`, or `rls_source` to `rul_test_differential` ",
-    "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect` (pass `compact: true` or `format: \"compact_rls\"` for lossless Compact `.rls`), `rul_trace`, or `rul_autotune_schedule`; ",
-    "(6) Emit standalone native binaries (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` / `rls_path` / `rl_hex` / `rls_source` via `rul_compile_standalone`; ",
+    "(4) Audit and peephole-optimize verified programs in < 2 ms via `rul_lint_and_optimize` (`dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, `compact_rls_format`; optional `output_rl_path` / `output_rul_path` with `emit_compact_rls: true`); ",
+    "(5) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path`, `rul_path`, `rl_hex`, or `rul_source` to `rul_test_differential` ",
+    "(supports `stdin_utf8`, `stdin_hex`, `args`, `sample_size`), and inspect/trace/autotune via `rul_decompile_and_inspect` (pass `compact: true` or `format: \"compact_rls\"` for lossless Compact `.rul`), `rul_trace`, or `rul_autotune_schedule`; ",
+    "(6) Emit standalone native binaries (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` / `rul_path` / `rl_hex` / `rul_source` via `rul_compile_standalone`; ",
     "(7) If you encounter a genuine Rul toolchain/stdlib defect (on a verified program, `RUL-E088`, or `stdlib_bug`) or an application bug in the active project, call `rul_report_issue` in `action: \"preview\"` mode first, show `target_repo`, `title`, `duplicate_issues`, and `markdown_body` to the user, and ONLY call `action: \"submit\"` with `user_confirmed: true` and the exact `confirm_token` after explicit user approval."
 );
 
 /// Structured diagnostics & repair loop guide served by `rul://spec/diagnostics` and `rul_isa_reference`.
 pub const DIAGNOSTICS_GUIDE_MD: &str = r#"# Rul (`RUL-E001`..=`RUL-E093`) Structured Diagnostics & Repair Loop
 
-Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$ verification, and multi-module linking emits a deterministic `StructuredDiagnostic` JSON object:
+Every static failure across binary decoding, `.rul` assembly, single-pass $O(N)$ verification, and multi-module linking emits a deterministic `StructuredDiagnostic` JSON object:
 
 ```json
 {
@@ -91,7 +91,7 @@ Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$
 ## Diagnostic Code Ranges
 
 - **`RUL-E001`..=`RUL-E013` (`stage: "format"`)**: Binary `.rl` container decoding errors (`BadMagic`, `TruncatedSection`, `SectionTooLarge`, `LengthMismatch`, `HashMismatch`, `UnknownOpcode`, `InvalidTypeLane`, `InvalidScheduleHint`, `InvalidTokenMode`, `InvalidProofRule`, `InvalidReservedHeader`, `InvalidLinkMetadata`, `InvalidFfiMetadata`). Surfaced by `rul_decompile_and_inspect`.
-- **`RUL-E014`..=`RUL-E018` (`stage: "assemble"`)**: Flat `.rls` syntax, directive, symbol, or operand assembly errors (`LineParse`, `EmptyProgram`, `Symbol(TranspileError)`). Surfaced by `rul_diagnose_and_repair_hint`, `rul_assemble_and_verify`, `rul_link_modules`, and all execution/compile tools.
+- **`RUL-E014`..=`RUL-E018` (`stage: "assemble"`)**: Flat `.rul` syntax, directive, symbol, or operand assembly errors (`LineParse`, `EmptyProgram`, `Symbol(TranspileError)`). Surfaced by `rul_diagnose_and_repair_hint`, `rul_assemble_and_verify`, `rul_link_modules`, and all execution/compile tools.
 - **`RUL-E019`..=`RUL-E064` (`stage: "verify"`)**: Single-pass $O(N)$ verifier errors covering SSA order, types/shapes, linear `AffineToken` versions, `CapabilityMask` sandboxing (`RUL-E033`), `LoopBound` (`RUL-E038`), `FuncSig` (`RUL-E041..E042`), region typestate/leases (`RUL-E046..E050`), `ConstData`/`BrTable`/`CallIndirect` (`RUL-E051..E054`), syscalls/channels/tasks (`RUL-E055..E061`), and `CAP_FFI` `FfiBuf`/`FfiCall` aliasing & lease checks (`RUL-E062..E064`).
 - **`RUL-E065`..=`RUL-E088` (`stage: "link"`)**: Verified module linker errors (`EmptyInput`, `ModuleVerifyFailed` `RUL-E066` wrapping inner `RUL-E019..E064`, `ConflictingFfiImport` `RUL-E069`, `CapabilityEscalation` `RUL-E072`, `DuplicateExport` `RUL-E073`, `UnresolvedSymbol` `RUL-E074`, `UnknownEntryExport` `RUL-E075`, `InvalidEntryFunction` `RUL-E076`, `FuncSigMismatch` `RUL-E077`, `FuncRegionEffectMismatch` `RUL-E078`, `RegionDeclMismatch` `RUL-E079`, `ChanDeclMismatch` `RUL-E080`, `ConflictingIoRegion` `RUL-E083`, `ProofIndexOverflow` `RUL-E085`, `CycleWithoutDiverge` `RUL-E086`, `LinkedVerifyFailed` `RUL-E088`).
 - **`RUL-E089`..=`RUL-E092` (`v1.1` Section 5d `RLFX` v1 C-ABI Exports)**: Binary `export_meta` format error (`RUL-E089`, `stage: "format"`), verifier C-ABI export contract mismatch (`RUL-E090`, `stage: "verify"`), linker malformed `export_meta` (`RUL-E091`, `stage: "link"`), and duplicate C-ABI export symbol across linked modules (`RUL-E092`, `stage: "link"`).
@@ -108,7 +108,7 @@ Every static failure across binary decoding, `.rls` assembly, single-pass $O(N)$
 /// Built-in zero-new-opcode standard library catalog served by `rul://stdlib/catalog` and `rul_isa_reference`.
 pub const STDLIB_CATALOG_MD: &str = r#"# Rul v1.3 Embedded Standard Library Catalog
 
-All sixteen standard library modules are written in pure Rul (`.rls`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["hex", "base64", "sha256"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
+All sixteen standard library modules are written in pure Rul (`.rul`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["hex", "base64", "sha256"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
 
 | Module | Cap | Regions (Export / Import) | Key Exported Functions |
 | :--- | :--- | :--- | :--- |
@@ -148,7 +148,7 @@ pub struct StdlibModuleInfo {
     pub cap: &'static str,
     /// Concise summary of regions, exported functions, and usage rules.
     pub summary: &'static str,
-    /// Verbatim embedded `.rls` source.
+    /// Verbatim embedded `.rul` source.
     pub source: &'static str,
 }
 
@@ -172,7 +172,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "`vec::set_i64(id, idx, val) -> i64`, `vec::append_i64(dst, src) -> i64` (touches `vec.meta`, `vec.i64_data`)\n",
             "- `vec::push_u8(id, b: u8) -> i64`, `vec::pop_u8(id) -> u8`, `vec::get_u8(id, idx) -> u8`, ",
             "`vec::set_u8(id, idx, b: u8) -> i64`, `vec::append_u8(dst, src) -> i64` (touches `vec.meta`, `vec.u8_data`)\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "import region vec.meta 0\n",
@@ -220,7 +220,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `str::fmt_i64(val: i64) -> i64` (`std.io.out: owned->owned`)\n",
             "- `str::append_input_span(off: i64, len: i64) -> i64` (`std.io.in: leased->leased`, `std.io.out: owned->owned`)\n",
             "Note: Wrap calls touching `std.io.in` inside `RegionLease` .. `RegionEndLease`.\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "export region std.io.in 0\n",
@@ -266,7 +266,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `str::fmt_i64(val: i64) -> i64` (`str.out: owned->owned`)\n",
             "- `str::append_input_span(off: i64, len: i64) -> i64` (`str.in: leased->leased`, `str.out: owned->owned`)\n",
             "Note: Wrap calls touching `str.in` inside `RegionLease` .. `RegionEndLease`; in-process callers must `RegionGrow` `str.in` to the span length before storing bytes (Plain regions start at length 0).\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "import region str.in 0\n",
@@ -306,7 +306,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `map::get_span(koff: i64, klen: i64) -> i64` (`std.io.in: leased->leased` + `map.{meta,kmeta,hash,val,keys}`)\n",
             "- `map::del_span(koff: i64, klen: i64) -> i64` (`std.io.in: leased->leased` + `map.{meta,kmeta,hash,val,keys}`)\n",
             "- `map::count() -> i64`, `map::last_found() -> i64` (`map.meta: owned->owned`)\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "export region std.io.in 0\n",
@@ -391,7 +391,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `io::fmt_u64_out(val, off) -> i64` (`io.out: owned->owned`)\n",
             "- `io::fmt_cents_out(cents, off) -> i64` (`io.out: owned->owned`)\n",
             "- `io::finish_errno_stderr(po, pl, err, code) -> i64` (`io.out: owned->owned`, `io.path: owned->owned`)\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap STDIO|DIVERGE\n",
             "import region io.buf 0\n",
@@ -444,7 +444,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "Exported functions (8): `sqlite::init() -> i64`, `sqlite::open(path_len: i64) -> i64`, `sqlite::ledger_init() -> i64`, ",
             "`sqlite::ledger_put(klen, vlen) -> i64`, `sqlite::ledger_get(klen) -> i64`, `sqlite::ledger_del(klen) -> i64`, ",
             "`sqlite::ledger_stats() -> i64`, `sqlite::close() -> i64`.\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap FFI|DIVERGE\n",
             "import region sqlite.handles 0\n",
@@ -519,7 +519,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "`sqlitx::column_blob(slot, col) -> i64`, `sqlitx::column_int64(slot, col) -> i64`, `sqlitx::column_double(slot, col) -> f64`, `sqlitx::column_bytes(slot, col) -> i64`, ",
             "`sqlitx::column_type(slot, col) -> i64`, `sqlitx::changes() -> i64`, `sqlitx::busy_timeout(ms) -> i64`.\n",
             "`sqlite3_create_function_v2` is intentionally not wrapped: it requires C callback function pointers, which the import-only Section 5c FFI surface cannot express; do case-folding/search in Rul over `column_*` values instead.\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap FFI|DIVERGE\n",
             "import region sqlitx.handles 0\n",
@@ -634,7 +634,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "Exported `lo=0` `Plain` regions:\n",
             "- `export region slab.meta 0` (`lo=0 hi=4194304 witness=i64:plain`)\n",
             "- `export region slab.data 1` (`lo=0 hi=268435456 witness=u8:plain`)\n",
-            "Exported functions (all `owned->owned` on touched slots; compose directly with `.rls` `record` byte offsets such as `Lead.SIZE` and `Lead.amount_cents`):\n",
+            "Exported functions (all `owned->owned` on touched slots; compose directly with `.rul` `record` byte offsets such as `Lead.SIZE` and `Lead.amount_cents`):\n",
             "- `slab::init(stride_bytes: i64, init_slots: i64) -> i64` (`0` = ok, `-1` = invalid; touches `slab.meta`, `slab.data`)\n",
             "- `slab::alloc() -> i64` (`GenHandle` or `0` = `NULL_HANDLE`; touches `slab.meta`, `slab.data`)\n",
             "- `slab::free(handle: i64) -> i64` (`0` = ok, `-1` = null/stale/double-free; touches `slab.meta`)\n",
@@ -643,7 +643,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `slab::get_u8(handle: i64, field_off: i64) -> u8`, `slab::set_u8(handle: i64, field_off: i64, val: u8) -> i64`, ",
             "`slab::get_i64(handle: i64, field_off: i64) -> i64`, `slab::set_i64(handle: i64, field_off: i64, val: i64) -> i64` ",
             "(validate live `GenHandle` + stride bounds, trap `71` on stale/OOB; touch `slab.meta`, `slab.data`)\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "import region slab.meta 0\n",
@@ -712,7 +712,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `json::arr_get(arr_idx, nth) -> i64` (O(1) `node_next` jumps; touches `json.tape`)\n",
             "- `json::read_i64(idx) -> i64` (checked full `i64::MIN..=i64::MAX`, status in `json::last_status()`; touches `json.src`, `json.tape`)\n",
             "- `json::unescape_str(idx, dst_off) -> i64` (decodes escapes + UTF-16 surrogate pairs to UTF-8 in `json.out`, rejects lone surrogates `< 0`; touches `json.src`, `json.tape`, `json.out`)\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "import region json.src 0\n",
@@ -782,7 +782,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `httpc::req_begin(method_code, path_span, host_span) -> i64` (`1=GET, 2=POST, 3=PUT, 4=DELETE, 5=HEAD`), `httpc::req_add_header(no, nl, vo, vl) -> i64`, `httpc::req_finish(bo, bl, keep_alive) -> i64`, `httpc::req_ws_upgrade(path_span, host_span, key_span) -> i64`\n",
             "- `httpc::resp_reset() -> i64`, `httpc::resp_parse(rx_len, is_head_req) -> i64` (`0=NEED_MORE`, `>0=consumed`, `<0=smuggling/syntax err`)\n",
             "- `httpc::resp_status()`, `httpc::resp_body_len()`, `httpc::resp_keep_alive()`, `httpc::resp_find_header(no, nl, dst_off) -> i64`\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "import region httpc.tx 0\n",
@@ -860,7 +860,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `ws::encode_frame(hdr_flags, payload_off, payload_len, mask_key_u32) -> i64` (wire bytes in `ws.tx`)\n",
             "- `ws::decode_frame(rx_off, rx_len, require_unmasked) -> i64` (`0=NEED_MORE`, `>0=consumed`, `<0=RFC 6455 violation`; unmasked payload in `ws.payload`)\n",
             "- `ws::frame_fin()`, `ws::frame_opcode()`, `ws::frame_payload_len()`, `ws::frame_close_code()`\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "import region ws.rx 0\n",
@@ -924,7 +924,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "Exported functions:\n",
             "- `tls::init()`, `tls::ctx_client_new(verify_peer)`, `tls::ctx_load_ca_file(ctx_id, path_off, path_len)`, `tls::ctx_server_new_der(co, cl, ko, kl)`, `tls::ctx_server_new_pem(co, cl, ko, kl)`, `tls::ctx_free(ctx_id)`\n",
             "- `tls::session_new(ctx_id, is_server, host_off, host_len)` (configures SNI + `SSL_set1_host`), `tls::feed_ciphertext(sid, off, len)`, `tls::drain_ciphertext(sid, dst_off, max_len)`, `tls::handshake_step(sid)`, `tls::write_plain(sid, off, len)`, `tls::read_plain(sid, dst_off, max_len)`, `tls::shutdown(sid)`, `tls::session_free(sid)`\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap FFI|DIVERGE\n",
             "import region tls.slots 0\n",
@@ -995,7 +995,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `hex::encode(in_off, in_len, out_off) -> i64` (`2*in_len` or `<0`)\n",
             "- `hex::encode_upper(in_off, in_len, out_off) -> i64` (`2*in_len` or `<0`)\n",
             "- `hex::decode(in_off, in_len, out_off) -> i64` (`in_len/2` or `<0` on odd length, non-hex byte, or OOB)\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "import region hex.in 0\n",
@@ -1042,7 +1042,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `base64::encode_url(in_off, in_len, out_off, pad) -> i64` (`pad != 0` emits `=`)\n",
             "- `base64::decode(in_off, in_len, out_off) -> i64` (standard `+`/`/`, strict padded)\n",
             "- `base64::decode_url(in_off, in_len, out_off) -> i64` (URL-safe `-`/`_`, padded or unpadded)\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "import region base64.in 0\n",
@@ -1095,7 +1095,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `sha256::digest_hex(msg_off, msg_len, out_off) -> 64` (touches slots 0, 2, 3)\n",
             "- `sha256::hmac(key_off, key_len, msg_off, msg_len) -> 32` (writes `sha256.out[0..32]`; touches slots 0, 1, 2, 3)\n",
             "- `sha256::hmac_hex(key_off, key_len, msg_off, msg_len) -> 64` (writes `sha256.out[0..64]`; touches slots 0, 1, 2, 3)\n\n",
-            "## Caller Import Header Template (`.rls`)\n",
+            "## Caller Import Header Template (`.rul`)\n",
             "```rul\n",
             "cap NONE\n",
             "import region sha256.msg 0\n",
@@ -1152,7 +1152,7 @@ pub fn lookup_stdlib_module(name: &str) -> Option<&'static StdlibModuleInfo> {
     STDLIB_MODULES.iter().find(|m| m.name == name)
 }
 
-/// Returns the verbatim embedded `.rls` source for a built-in stdlib module name.
+/// Returns the verbatim embedded `.rul` source for a built-in stdlib module name.
 #[must_use]
 pub fn stdlib_module_source(name: &str) -> Option<&'static str> {
     lookup_stdlib_module(name).map(|m| m.source)
@@ -1164,7 +1164,7 @@ pub fn resources_list_json() -> String {
     let mut out = String::with_capacity(2048);
     out.push_str(r#"{"resources":["#);
     out.push_str(
-        r#"{"uri":"rul://spec/isa-card","name":"Rul v1.0/v1.1 ISA Reference Card","description":"Complete 105-opcode frozen v1.0 .rls grammar, all 14 ProofRuleKinds (including v1.1 FuncProofBase), const/record lowering, CapabilityMask flags, modular linking, x86_64/aarch64 targets, and worked examples.","mimeType":"text/markdown"},"#,
+        r#"{"uri":"rul://spec/isa-card","name":"Rul v1.0/v1.1 ISA Reference Card","description":"Complete 105-opcode frozen v1.0 .rul grammar, all 14 ProofRuleKinds (including v1.1 FuncProofBase), const/record lowering, CapabilityMask flags, modular linking, x86_64/aarch64 targets, and worked examples.","mimeType":"text/markdown"},"#,
     );
     out.push_str(
         r#"{"uri":"rul://spec/diagnostics","name":"Rul RUL-E001..RUL-E093 Diagnostics Guide","description":"Structured JSON diagnostic code table and single-turn AI repair loop across format, assemble, verify, and link stages.","mimeType":"text/markdown"},"#,
@@ -1191,7 +1191,7 @@ pub fn resources_list_json() -> String {
 pub const fn resource_templates_list_json() -> &'static str {
     concat!(
         r#"{"resourceTemplates":["#,
-        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rls source for a built-in stdlib module: vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls, hex, base64, or sha256.","mimeType":"text/plain"}"#,
+        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rul source for a built-in stdlib module: vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls, hex, base64, or sha256.","mimeType":"text/plain"}"#,
         r#"]}"#
     )
 }
@@ -1215,7 +1215,7 @@ pub fn read_resource(uri: &str) -> Option<(&'static str, &'static str)> {
 pub const fn prompts_list_json() -> &'static str {
     concat!(
         r#"{"prompts":["#,
-        r#"{"name":"write_verified_rul_program","description":"Cold-start onboarding prompt bundling the complete Rul v1.0 105-opcode ISA Reference Card, Stdlib Catalog summary, and step-by-step verification/linking/differential-test workflow.","arguments":[{"name":"goal","description":"Optional program specification or task to implement in Rul (.rls)","required":false}]}"#,
+        r#"{"name":"write_verified_rul_program","description":"Cold-start onboarding prompt bundling the complete Rul v1.0 105-opcode ISA Reference Card, Stdlib Catalog summary, and step-by-step verification/linking/differential-test workflow.","arguments":[{"name":"goal","description":"Optional program specification or task to implement in Rul (.rul)","required":false}]}"#,
         r#"]}"#
     )
 }
@@ -1234,14 +1234,14 @@ pub fn get_prompt_json(name: &str, goal: Option<&str>) -> Result<String, String>
     let mut prompt_text =
         String::with_capacity(RUL_ISA_CARD_V1.len() + STDLIB_CATALOG_MD.len() + 1024);
     prompt_text
-        .push_str("# Task: Write, Verify, and Differentially Test a Rul (`.rls` v1.0) Program\n\n");
+        .push_str("# Task: Write, Verify, and Differentially Test a Rul (`.rul` v1.0) Program\n\n");
     if let Some(g) = goal.filter(|s| !s.trim().is_empty()) {
         let _ = writeln!(prompt_text, "## User Goal\n\n{}\n", g.trim());
     }
     prompt_text.push_str(
         "## Required Agent Workflow\n\
-1. Follow the frozen Rul `v1.0` `.rls` ISA Reference Card below strictly (forward SSA order, explicit `cap`, correct `proof` numbering).\n\
-2. Verify your `.rls` with `rul_diagnose_and_repair_hint` or `rul_assemble_and_verify` (`rls_path` or `rls_source`, `mode: \"executable\"`, `\"module\"`, or `\"shared\"`, optional `output_rl_path` and `perf_hints: true`). If an error occurs, apply the returned `RUL-E*` `repair_hint`, `line_snippet`, and `example_fix`.\n\
+1. Follow the frozen Rul `v1.0` `.rul` ISA Reference Card below strictly (forward SSA order, explicit `cap`, correct `proof` numbering).\n\
+2. Verify your `.rul` with `rul_diagnose_and_repair_hint` or `rul_assemble_and_verify` (`rls_path` or `rls_source`, `mode: \"executable\"`, `\"module\"`, or `\"shared\"`, optional `output_rl_path` and `perf_hints: true`). If an error occurs, apply the returned `RUL-E*` `repair_hint`, `line_snippet`, and `example_fix`.\n\
 3. If using built-in `stdlib` (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) or multiple modules (up to 256), copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link with `rul_link_modules` using `module_paths` and zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rls: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
 4. Audit and optimize verified programs in < 2 ms via `rul_lint_and_optimize` (`dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, `compact_rls_format`; optional `output_rl_path` / `output_rls_path` with `emit_compact_rls: true`).\n\
 5. Prove semantic equivalence (`Tier 0 == native ELF64 AOT`) by passing `rl_path: \"/tmp/app.rl\"` (or `rls_path` / `rl_hex` / `rls_source`) to `rul_test_differential` with realistic `stdin_utf8`/`stdin_hex`/`args` (or `sample_size` for columnar pipelines).\n\
@@ -1474,7 +1474,7 @@ pub fn query_isa_reference(
             buf.push_str("```\n");
         } else {
             buf.push_str(
-                "Tip: pass `include_source: true` or read the MCP resource URI above for the full verbatim `.rls` source.\n",
+                "Tip: pass `include_source: true` or read the MCP resource URI above for the full verbatim `.rul` source.\n",
             );
         }
         sections.push(buf);

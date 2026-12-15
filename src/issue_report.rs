@@ -147,7 +147,7 @@ pub enum IssueCategory {
     AotCodegenError,
     /// Internal verified module linker defect (e.g. `RUL-E088` `LinkedVerifyFailed`).
     LinkerInternalError,
-    /// Binary `.rl` <-> `.rls` lossless roundtrip discrepancy.
+    /// Binary `.rl` <-> `.rul` lossless roundtrip discrepancy.
     RoundtripMismatch,
     /// Defect inside an embedded `stdlib/*.rul` module.
     StdlibBug,
@@ -209,7 +209,7 @@ impl IssueCategory {
     }
 
     /// Returns `true` when upstream `rul-lang/rul` submissions under this category must reject
-    /// unverified `.rls`/`.rl` authoring errors (`RUL-E001..RUL-E087`, `RUL-E089..RUL-E093`).
+    /// unverified `.rul`/`.rl` authoring errors (`RUL-E001..RUL-E087`, `RUL-E089..RUL-E093`).
     #[must_use]
     pub const fn requires_verified_program_for_upstream(self) -> bool {
         matches!(
@@ -240,7 +240,7 @@ pub struct IssueReportRequest {
     pub actual: Option<String>,
     /// Optional error diagnostic, stdout/stderr, or log excerpt (`<= 8192` bytes).
     pub diagnostic_or_log: Option<String>,
-    /// Optional inline `.rls` reproducer (`<= 32768` bytes; mutually exclusive with `rl_path`/`rl_hex`).
+    /// Optional inline `.rul` reproducer (`<= 32768` bytes; mutually exclusive with `rl_path`/`rl_hex`).
     pub rls_source: Option<String>,
     /// Optional filesystem path to `.rl` binary reproducer (mutually exclusive with `rls_source`/`rl_hex`).
     pub rl_path: Option<String>,
@@ -912,7 +912,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
     redact_home_directories(&pass4)
 }
 
-/// Redacts secrets, PEM private keys, and host home directories from a `.rls` reproducer or
+/// Redacts secrets, PEM private keys, and host home directories from a `.rul` reproducer or
 /// error snippet without corrupting Rul SSA/local bindings (e.g. `node $token = ConstI64 ...`,
 /// `local %password = 0`).
 ///
@@ -1271,7 +1271,7 @@ fn decompile_rl_bounded(
             target_repo,
             category,
             format!(
-                "Decompiled .rls reproducer from '{source_field}' is {} bytes, exceeding the {MAX_ISSUE_RLS_SOURCE_BYTES}-byte limit. Pass a smaller unlinked caller `rls_source` module or omit the binary reproducer.",
+                "Decompiled .rul reproducer from '{source_field}' is {} bytes, exceeding the {MAX_ISSUE_RLS_SOURCE_BYTES}-byte limit. Pass a smaller unlinked caller `rls_source` module or omit the binary reproducer.",
                 decompiled.len()
             ),
         )));
@@ -1326,7 +1326,7 @@ fn unverified_program_error(
     IssueReportError {
         status: "REJECTED_UNVERIFIED_PROGRAM",
         message: format!(
-            "Refused to file upstream '{}' issue to '{target_repo}': detected unverified user .rls/.rl authoring diagnostic '{code}'. Repair the program first using `rul_diagnose_and_repair_hint` (or `rul check --json`) before filing an upstream toolchain bug; only verified programs, `RUL-E088` (LinkedVerifyFailed), or `stdlib_bug` reports belong on '{RUL_UPSTREAM_REPO}'.",
+            "Refused to file upstream '{}' issue to '{target_repo}': detected unverified user .rul/.rl authoring diagnostic '{code}'. Repair the program first using `rul_diagnose_and_repair_hint` (or `rul check --json`) before filing an upstream toolchain bug; only verified programs, `RUL-E088` (LinkedVerifyFailed), or `stdlib_bug` reports belong on '{RUL_UPSTREAM_REPO}'.",
             category.as_str()
         ),
         target_repo: Some(target_repo.to_owned()),

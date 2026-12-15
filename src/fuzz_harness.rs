@@ -3,7 +3,7 @@
 //! Zero external crates: uses a self-contained [`SplitMix64`] PRNG in `std`, strictly preserving
 //! `#![forbid(unsafe_code)]` and zero-panic library invariants across:
 //! 1. **Adversarial Crash/DoS Fuzzing** ([`run_adversarial_fuzz`]): mutates `.rl` binaries,
-//!    `.rls` symbolic text, Section 5b (`RLMK`) linker metadata, and Section 5c (`RLFF`) FFI tables
+//!    `.rul` symbolic text, Section 5b (`RLMK`) linker metadata, and Section 5c (`RLFF`) FFI tables
 //!    and drives `RulProgram::from_rl_bytes`, `assemble_rls`, `verify_module`, `verify_program`,
 //!    `link_modules`, structured diagnostics (`diagnose_*` + `.to_json()`), and cross-target
 //!    `compile_to_elf64_bytes_for_target` (`X86_64Linux`, `AArch64Linux`, `AArch64Macos`, & `X86_64Windows`).
@@ -139,7 +139,7 @@ pub struct AdversarialFuzzReport {
     pub seed: u64,
     /// Number of `.rl` binary mutation cases executed.
     pub rl_mutations: usize,
-    /// Number of `.rls` text mutation cases executed.
+    /// Number of `.rul` text mutation cases executed.
     pub rls_mutations: usize,
     /// Number of Section 5b (`RLMK`) mutation cases executed.
     pub rlmk_mutations: usize,
@@ -223,7 +223,7 @@ pub fn diagnose_rl_bytes(bytes: &[u8]) -> Result<VerifiedSummary, Box<Structured
     verify_program(&prog).map_err(|diag| Box::new(diagnose_verify_error(&prog, &diag)))
 }
 
-/// Assembles and verifies `.rls` symbolic source text, returning either [`VerifiedSummary`] or a structured diagnostic.
+/// Assembles and verifies `.rul` symbolic source text, returning either [`VerifiedSummary`] or a structured diagnostic.
 ///
 /// # Errors
 /// Returns a boxed [`StructuredDiagnostic`] for assembly or verification failures.
@@ -1129,7 +1129,7 @@ pub fn run_adversarial_fuzz(config: AdversarialFuzzConfig) -> AdversarialFuzzRep
                 }
             }
             1 => {
-                // 2. Adversarial .rls symbolic text mutation
+                // 2. Adversarial .rul symbolic text mutation
                 report.rls_mutations += 1;
                 let raw = mutate_rls_text(&mut rng, &corpus);
                 match std::str::from_utf8(&raw) {
@@ -2106,7 +2106,7 @@ pub fn run_differential_fuzz(
         verify_program(&prog)
             .map_err(|d| format!("columnar case {case_idx} failed verify_program: {d}"))?;
 
-        // Binary + .rls lossless roundtrip check
+        // Binary + .rul lossless roundtrip check
         let rl_bytes = prog.to_rl_bytes();
         let decoded = RulProgram::from_rl_bytes(&rl_bytes)
             .map_err(|e| format!("columnar case {case_idx} .rl roundtrip decode failed: {e}"))?;
@@ -2116,9 +2116,9 @@ pub fn run_differential_fuzz(
         if case_idx % 8 == 0 {
             let rls = program_to_rls(&prog);
             let re = assemble_rls(&rls)
-                .map_err(|e| format!("columnar case {case_idx} .rls roundtrip failed: {e}"))?;
+                .map_err(|e| format!("columnar case {case_idx} .rul roundtrip failed: {e}"))?;
             if re != prog {
-                return Err(format!("columnar case {case_idx} .rls roundtrip mismatch"));
+                return Err(format!("columnar case {case_idx} .rul roundtrip mismatch"));
             }
         }
 

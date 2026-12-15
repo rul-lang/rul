@@ -1870,7 +1870,7 @@ pub struct DupConstPoolReport {
     pub total_dead_pure_nodes: usize,
     /// Total removable nodes (`total_duplicate_constants + total_dead_pure_nodes`).
     pub total_removable_nodes: usize,
-    /// Estimated `.rls` BPE tokens saved by eliminating these redundant nodes.
+    /// Estimated `.rul` BPE tokens saved by eliminating these redundant nodes.
     pub estimated_token_savings: usize,
     /// Per-function breakdown (only units with `removable_nodes > 0`).
     pub functions: Vec<DupConstPoolFuncFinding>,
@@ -2002,19 +2002,19 @@ pub struct ScalarByteLoopReport {
 /// Summary findings for Advisor 5: `compact_rls_format`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactRlsFormatReport {
-    /// Character count of the current `.rls` representation (input source or canonical decompilation).
+    /// Character count of the current `.rul` representation (input source or canonical decompilation).
     pub current_chars: usize,
-    /// Character count of lossless Compact `.rls` shorthand (`program_to_compact_rls`).
+    /// Character count of lossless Compact `.rul` shorthand (`program_to_compact_rls`).
     pub compact_chars: usize,
-    /// Characters saved by switching to Compact `.rls`.
+    /// Characters saved by switching to Compact `.rul`.
     pub char_savings: usize,
     /// Rounded percentage of characters saved (`0..=100`).
     pub char_savings_pct: u32,
-    /// Estimated BPE token count of current `.rls`.
+    /// Estimated BPE token count of current `.rul`.
     pub current_est_tokens: usize,
-    /// Estimated BPE token count of Compact `.rls`.
+    /// Estimated BPE token count of Compact `.rul`.
     pub compact_est_tokens: usize,
-    /// Estimated BPE tokens saved by switching to Compact `.rls`.
+    /// Estimated BPE tokens saved by switching to Compact `.rul`.
     pub token_savings: usize,
     /// Rounded percentage of BPE tokens saved (`0..=100`).
     pub token_savings_pct: u32,
@@ -2035,7 +2035,7 @@ pub struct LintReport {
     pub total_findings: usize,
     /// Estimated total SSA nodes removable by [`optimize_program`].
     pub estimated_node_savings: usize,
-    /// Estimated total BPE tokens saved by combining Compact `.rls` and peephole optimization.
+    /// Estimated total BPE tokens saved by combining Compact `.rul` and peephole optimization.
     pub estimated_token_savings: usize,
     /// Advisor 1: duplicate constants and dead pure SSA nodes.
     pub dup_const_pool: DupConstPoolReport,
@@ -2045,7 +2045,7 @@ pub struct LintReport {
     pub register_spill_pressure: RegisterSpillPressureReport,
     /// Advisor 4: `u8x1` scalar byte-at-a-time loops.
     pub scalar_byte_loop: ScalarByteLoopReport,
-    /// Advisor 5: current vs Compact `.rls` character and BPE token savings.
+    /// Advisor 5: current vs Compact `.rul` character and BPE token savings.
     pub compact_rls_format: CompactRlsFormatReport,
     /// High-level ordered list of actionable recommendations.
     pub recommendations: Vec<String>,
@@ -3259,10 +3259,10 @@ pub fn lint_program(program: &RulProgram, original_rls: Option<&str>) -> LintRep
     let token_savings_pct = rounded_pct(token_savings, current_est_tokens);
     let compact_rec = if token_savings > 0 || char_savings > 0 {
         format!(
-            "Emit lossless Compact .rls (`output_rls_path` with `emit_compact_rls: true` or `rul decompile --compact`) to save ~{token_savings} BPE tokens ({token_savings_pct}%) and {char_savings} chars ({char_savings_pct}%)."
+            "Emit lossless Compact .rul (`output_rls_path` with `emit_compact_rls: true` or `rul decompile --compact`) to save ~{token_savings} BPE tokens ({token_savings_pct}%) and {char_savings} chars ({char_savings_pct}%)."
         )
     } else {
-        "Source is already at or below Compact .rls token density.".to_owned()
+        "Source is already at or below Compact .rul token density.".to_owned()
     };
     let compact_rls_format = CompactRlsFormatReport {
         current_chars,

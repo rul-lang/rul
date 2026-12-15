@@ -163,7 +163,7 @@ pub struct ProgramGraph {
     pub edges: Vec<GraphEdge>,
 }
 
-/// Returns the stable `.rls`-style spelling of a [`TypeLane`] (e.g. `f64x8`),
+/// Returns the stable `.rul`-style spelling of a [`TypeLane`] (e.g. `f64x8`),
 /// matching `transpiler::format_type_lane`.
 fn type_lane_label(lane: TypeLane) -> String {
     let elem = match lane.elem {

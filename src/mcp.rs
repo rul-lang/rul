@@ -67,13 +67,13 @@ pub const MAX_MCP_STDIN_BYTES: usize = 262_144;
 /// Maximum decoded byte length accepted for `rl_hex` (`512 KiB`).
 pub const MAX_MCP_RL_HEX_BYTES: usize = 524_288;
 
-/// Maximum byte size accepted for a single `.rls` file loaded via `rls_path` or `module_paths` (`16 MiB`).
+/// Maximum byte size accepted for a single `.rul` file loaded via `rls_path` or `module_paths` (`16 MiB`).
 pub const MAX_MCP_RLS_FILE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum aggregate `.rls` byte size accepted across all inputs in one `rul_link_modules` call (`64 MiB`).
+/// Maximum aggregate `.rul` byte size accepted across all inputs in one `rul_link_modules` call (`64 MiB`).
 pub const MAX_MCP_LINK_TOTAL_RLS_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum number of user `.rls` modules (`module_paths.len() + modules.len()`) accepted by `rul_link_modules`.
+/// Maximum number of user `.rul` modules (`module_paths.len() + modules.len()`) accepted by `rul_link_modules`.
 pub const MAX_MCP_LINK_MODULES: usize = 256;
 
 /// Maximum number of built-in `stdlib` names accepted by `rul_link_modules`.
@@ -98,7 +98,7 @@ pub struct RulMcpServer {
 }
 
 impl RulMcpServer {
-    /// Creates a new in-memory `RulMcpServer` confining `.rls` file operations to
+    /// Creates a new in-memory `RulMcpServer` confining `.rul` file operations to
     /// `RUL_MCP_WORKSPACE_ROOT` (when set and non-empty) or `std::env::current_dir()`.
     #[must_use]
     pub const fn new() -> Self {
@@ -107,7 +107,7 @@ impl RulMcpServer {
         }
     }
 
-    /// Creates a new in-memory `RulMcpServer` confining `.rls` file operations to `root`.
+    /// Creates a new in-memory `RulMcpServer` confining `.rul` file operations to `root`.
     #[must_use]
     pub fn with_workspace_root(root: impl AsRef<Path>) -> Self {
         Self {
@@ -565,13 +565,13 @@ fn validate_raw_rls_path_syntax(raw_path: &str, err_prefix: &str) -> Result<(), 
     let display_path = redact_sensitive_text(raw_path);
     if raw_path.ends_with('/') || raw_path.ends_with('\\') {
         return Err(format!(
-            "{err_prefix} ({display_path}): directory paths are not allowed; expected a .rls file"
+            "{err_prefix} ({display_path}): directory paths are not allowed; expected a .rul file"
         ));
     }
     let path = Path::new(raw_path);
     if !has_rls_extension(path) {
         return Err(format!(
-            "{err_prefix} ({display_path}): only files with a .rls extension are allowed"
+            "{err_prefix} ({display_path}): only files with a .rul extension are allowed"
         ));
     }
     Ok(())
@@ -671,12 +671,12 @@ fn resolve_confined_rls_read_path(
     }
     if canon_target.is_dir() {
         return Err(format!(
-            "{PREFIX} ({display_path}): path is a directory, expected a .rls file"
+            "{PREFIX} ({display_path}): path is a directory, expected a .rul file"
         ));
     }
     if !has_rls_extension(&canon_target) {
         return Err(format!(
-            "{PREFIX} ({display_path}): resolved path must have a .rls extension"
+            "{PREFIX} ({display_path}): resolved path must have a .rul extension"
         ));
     }
     Ok(canon_target)
@@ -703,7 +703,7 @@ fn resolve_confined_rls_write_path(
     };
 
     let Some(file_name) = candidate.file_name().map(OsStr::to_os_string) else {
-        return Err(format!("{PREFIX} ({display_path}): invalid .rls file name"));
+        return Err(format!("{PREFIX} ({display_path}): invalid .rul file name"));
     };
     let parent = candidate.parent().unwrap_or(canon_root.as_path());
     let effective_parent = if parent.as_os_str().is_empty() {
@@ -808,22 +808,22 @@ fn resolve_confined_rls_write_path(
                 }
                 if canon_dest.is_dir() {
                     return Err(format!(
-                        "{PREFIX} ({display_path}): path is a directory, expected a .rls file"
+                        "{PREFIX} ({display_path}): path is a directory, expected a .rul file"
                     ));
                 }
                 if !has_rls_extension(&canon_dest) {
                     return Err(format!(
-                        "{PREFIX} ({display_path}): symlink target must have a .rls extension"
+                        "{PREFIX} ({display_path}): symlink target must have a .rul extension"
                     ));
                 }
                 Ok(canon_dest)
             } else if meta.is_dir() {
                 Err(format!(
-                    "{PREFIX} ({display_path}): path is a directory, expected a .rls file"
+                    "{PREFIX} ({display_path}): path is a directory, expected a .rul file"
                 ))
             } else if !meta.is_file() {
                 Err(format!(
-                    "{PREFIX} ({display_path}): target must be a regular .rls file"
+                    "{PREFIX} ({display_path}): target must be a regular .rul file"
                 ))
             } else {
                 Ok(target_path)
@@ -836,8 +836,8 @@ fn resolve_confined_rls_write_path(
     }
 }
 
-/// Reads a UTF-8 `.rls` file confined to the active workspace root with a strict byte ceiling
-/// (`max_bytes`) using `Read::take(max + 1)` so oversized, escaping, non-`.rls`, or non-UTF-8
+/// Reads a UTF-8 `.rul` file confined to the active workspace root with a strict byte ceiling
+/// (`max_bytes`) using `Read::take(max + 1)` so oversized, escaping, non-`.rul`, or non-UTF-8
 /// files fail closed cleanly without unbounded memory allocation.
 fn read_rls_file_bounded(
     path: &str,
@@ -853,12 +853,12 @@ fn read_rls_file_bounded(
         .map_err(|e| format!("RLS_LOAD_ERROR ({display_path}): failed to inspect metadata: {e}"))?;
     if meta.is_dir() {
         return Err(format!(
-            "RLS_LOAD_ERROR ({display_path}): path is a directory, expected a .rls file"
+            "RLS_LOAD_ERROR ({display_path}): path is a directory, expected a .rul file"
         ));
     }
     if !meta.is_file() {
         return Err(format!(
-            "RLS_LOAD_ERROR ({display_path}): path must be a regular .rls file"
+            "RLS_LOAD_ERROR ({display_path}): path must be a regular .rul file"
         ));
     }
     let mut buf = Vec::new();
@@ -908,7 +908,7 @@ fn is_pem_private_key_end_line(line: &str) -> bool {
 /// Extracts a compact, secret-redacted `[line - 2 ..= line + 2]` source snippet around a 1-based
 /// `error_line`. Individual lines are sanitized against credential/token/home-path/PEM leakage
 /// before clipping to 160 chars so error payloads stay well under 500 tokens even on 10,000-line
-/// `.rls` files.
+/// `.rul` files.
 fn extract_line_snippet(source: &str, error_line: usize) -> Option<String> {
     const MAX_LINE_CHARS: usize = 160;
     const MAX_SCAN_CHARS: usize = 1024;
@@ -1460,7 +1460,7 @@ fn tool_link_modules(
     let total_user_modules = module_paths.len().saturating_add(user_modules.len());
     if total_user_modules == 0 {
         let msg = format!(
-            "Provide at least 1 .rls module via 'module_paths' and/or 'modules' (1..={MAX_MCP_LINK_MODULES})"
+            "Provide at least 1 .rul module via 'module_paths' and/or 'modules' (1..={MAX_MCP_LINK_MODULES})"
         );
         return match format {
             McpOutputFormat::Json => Err(format_mcp_link_err_json(None, &msg, None, None)),
@@ -1527,7 +1527,7 @@ fn tool_link_modules(
         programs.push(prog);
     }
 
-    // 2. Bounded filesystem `.rls` modules (`module_paths`, ordered after `stdlib`).
+    // 2. Bounded filesystem `.rul` modules (`module_paths`, ordered after `stdlib`).
     let path_offset = programs.len();
     for (p_idx, path_str) in module_paths.iter().enumerate() {
         let mod_idx = path_offset + p_idx;
@@ -1540,7 +1540,7 @@ fn tool_link_modules(
                 let msg = if remaining_budget < MAX_MCP_RLS_FILE_BYTES && io_err.contains("exceeds")
                 {
                     format!(
-                        "Aggregate .rls input across module_paths/modules exceeds {MAX_MCP_LINK_TOTAL_RLS_BYTES}-byte (64 MiB) limit at '{display_path}'"
+                        "Aggregate .rul input across module_paths/modules exceeds {MAX_MCP_LINK_TOTAL_RLS_BYTES}-byte (64 MiB) limit at '{display_path}'"
                     )
                 } else {
                     io_err
@@ -1581,7 +1581,7 @@ fn tool_link_modules(
         programs.push(prog);
     }
 
-    // 3. Inline `.rls` modules (`modules`, ordered after `module_paths`).
+    // 3. Inline `.rul` modules (`modules`, ordered after `module_paths`).
     let inline_offset = programs.len();
     for (u_idx, rls_src) in user_modules.iter().enumerate() {
         let mod_idx = inline_offset + u_idx;
@@ -1599,7 +1599,7 @@ fn tool_link_modules(
         aggregate_rls_bytes = aggregate_rls_bytes.saturating_add(rls_src.len());
         if aggregate_rls_bytes > MAX_MCP_LINK_TOTAL_RLS_BYTES {
             let msg = format!(
-                "Aggregate .rls input across module_paths/modules exceeds {MAX_MCP_LINK_TOTAL_RLS_BYTES}-byte (64 MiB) limit at module_index={mod_idx}"
+                "Aggregate .rul input across module_paths/modules exceeds {MAX_MCP_LINK_TOTAL_RLS_BYTES}-byte (64 MiB) limit at module_index={mod_idx}"
             );
             return match format {
                 McpOutputFormat::Json => {
@@ -2163,7 +2163,7 @@ fn tool_lint_and_optimize(
             };
             out_rls_bytes = Some(rendered.len());
             if let Err(msg) =
-                write_file_with_parent_dirs(resolved_out, rendered.as_bytes(), ".rls file")
+                write_file_with_parent_dirs(resolved_out, rendered.as_bytes(), ".rul file")
             {
                 let display_path = output_rls_path.map_or_else(String::new, redact_sensitive_text);
                 let write_err = format!("RLS_WRITE_ERROR ({display_path}): {msg}");
@@ -2868,7 +2868,7 @@ fn tool_report_issue(args_slice: &str, workspace_root: Option<&Path>) -> Result<
 fn tools_list_json() -> &'static str {
     concat!(
         r#"{"tools":["#,
-        r#"{"name":"rul_isa_reference","description":"Read the embedded Rul v1.0 105-opcode ISA Reference Card, filter by topic (including aliases overview/quickstart/intro/summary/all -> isa_card) or case-insensitive opcode name, or inspect any built-in stdlib module (vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls, hex, base64, sha256) with ready-to-paste caller import templates and optional verbatim .rls source.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["isa_card","headers","columnar","structured","ownership_dispatch","syscalls_net","tasks_ffi","linking","diagnostics","stdlib_catalog","examples","overview","quickstart","intro","summary","all"],"description":"Optional reference section (defaults to 'isa_card'; aliases 'overview', 'quickstart', 'intro', 'summary', 'all' resolve to 'isa_card')"},"opcode":{"type":"string","description":"Optional case-insensitive Rul opcode filter (e.g. 'ArenaMutate', 'FfiCall', 'ChanBindEventfd')"},"stdlib_module":{"type":"string","enum":["vec","string","str_buf","hashmap","io","http","sqlite","sqlite_stmt","slab","json_tape","http_client","ws_frame","tls","hex","base64","sha256"],"description":"Optional built-in stdlib module to inspect"},"include_source":{"type":"boolean","description":"When true with stdlib_module, includes the full verbatim embedded .rls source (default false)"}}}},"#,
+        r#"{"name":"rul_isa_reference","description":"Read the embedded Rul v1.0 105-opcode ISA Reference Card, filter by topic (including aliases overview/quickstart/intro/summary/all -> isa_card) or case-insensitive opcode name, or inspect any built-in stdlib module (vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls, hex, base64, sha256) with ready-to-paste caller import templates and optional verbatim .rul source.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["isa_card","headers","columnar","structured","ownership_dispatch","syscalls_net","tasks_ffi","linking","diagnostics","stdlib_catalog","examples","overview","quickstart","intro","summary","all"],"description":"Optional reference section (defaults to 'isa_card'; aliases 'overview', 'quickstart', 'intro', 'summary', 'all' resolve to 'isa_card')"},"opcode":{"type":"string","description":"Optional case-insensitive Rul opcode filter (e.g. 'ArenaMutate', 'FfiCall', 'ChanBindEventfd')"},"stdlib_module":{"type":"string","enum":["vec","string","str_buf","hashmap","io","http","sqlite","sqlite_stmt","slab","json_tape","http_client","ws_frame","tls","hex","base64","sha256"],"description":"Optional built-in stdlib module to inspect"},"include_source":{"type":"boolean","description":"When true with stdlib_module, includes the full verbatim embedded .rul source (default false)"}}}},"#,
         r#"{"name":"rul_assemble_and_verify","description":"Assemble flat symbolic .rul source (from rul_path <= 16 MiB or inline rul_source, mutually exclusive) into a 128-bit .rl binary program and run the O(N) linear verifier (< 0.1 ms). Supports optional 'mode' ('executable' | 'module' | 'shared'), 'format' ('text' | 'json'), direct 'output_rl_path' writing (omitting rl_hex unless include_rl_hex=true), optional 'perf_hints' static advisor summary, and compact line_snippet context on parse/verify errors.","inputSchema":{"type":"object","properties":{"rul_source":{"type":"string","description":"Flat symbolic .rul program text (mutually exclusive with rul_path)"},"rul_path":{"type":"string","description":"Filesystem path to a .rul source file (bounded <= 16 MiB; mutually exclusive with rul_source)"},"rls_source":{"type":"string","description":"Alias for rul_source"},"rls_path":{"type":"string","description":"Alias for rul_path"},"mode":{"type":"string","enum":["executable","module","shared"],"description":"Optional verification mode: 'executable' (default), 'module' for linkable libraries, or 'shared' for RLFX shared libraries"},"format":{"type":"string","enum":["text","json"],"description":"Optional output format: 'text' (default) or 'json' for structured diagnostics"},"output_rl_path":{"type":"string","description":"Optional filesystem path to write the verified .rl binary directly (omits rl_hex echo unless include_rl_hex=true)"},"include_rl_hex":{"type":"boolean","description":"Optional flag to include the hex-encoded .rl payload in the response (default false)"},"perf_hints":{"type":"boolean","description":"When true, runs the O(N) static lint advisor (dup_const_pool, broken_branch_fusion, register_spill_pressure, scalar_byte_loop, compact_rls_format) and attaches 'perf_hints' to the response (default false)"}}}},"#,
         r#"{"name":"rul_diagnose_and_repair_hint","description":"Assemble and statically verify a .rul program or library module (from rul_path <= 16 MiB or inline rul_source, mutually exclusive) and return a deterministic JSON diagnostic with stable RUL-E* code, expected/actual context, compact line_snippet, actionable repair_hint, and concrete .rul example_fix.","inputSchema":{"type":"object","properties":{"rul_source":{"type":"string","description":"Flat symbolic .rul program text (mutually exclusive with rul_path)"},"rul_path":{"type":"string","description":"Filesystem path to a .rul source file (bounded <= 16 MiB; mutually exclusive with rul_source)"},"rls_source":{"type":"string","description":"Alias for rul_source"},"rls_path":{"type":"string","description":"Alias for rul_path"},"mode":{"type":"string","enum":["executable","module","shared"],"description":"Optional verification mode: 'executable' (default), 'module', or 'shared'"}}}},"#,
         r#"{"name":"rul_link_modules","description":"Verify and deterministically link 1..=256 .rul modules (via filesystem module_paths and/or inline modules, with optional embedded stdlib modules prepended in deterministic order stdlib -> module_paths -> modules; 16 MiB per-file and 64 MiB aggregate caps) under zero-escalation capability enforcement, supporting both standalone executables and Section 5d RLFX shared libraries (shared: true), returning verified JSON/text summaries, optional lossless linked_rls, and optional .rl output file.","inputSchema":{"type":"object","properties":{"module_paths":{"type":"array","items":{"type":"string"},"description":"Optional array of filesystem paths to .rul module files (ordered library-first, entry-last; module_paths.len() + modules.len() in 1..=256; bounded <= 16 MiB/file, <= 64 MiB aggregate)"},"modules":{"type":"array","items":{"type":"string"},"description":"Optional array of inline .rul module source strings (ordered after module_paths; module_paths.len() + modules.len() in 1..=256)"},"stdlib":{"type":"array","items":{"type":"string","enum":["vec","string","str_buf","hashmap","io","http","sqlite","sqlite_stmt","slab","json_tape","http_client","ws_frame","tls","hex","base64","sha256"]},"description":"Optional built-in stdlib module names assembled from embedded sources and prepended before module_paths and modules"},"entry":{"type":"string","description":"Optional exported 0-arity entry function symbol name (mutually exclusive with shared: true)"},"shared":{"type":"boolean","description":"When true, links a Section 5d RLFX v1 C-ABI shared library via link_shared_modules without requiring a 0-arity entry function"},"cap":{"type":"string","description":"Optional symbolic or hex capability ceiling (e.g. '0x0', 'STDIO|DIVERGE')"},"format":{"type":"string","enum":["json","text"],"description":"Optional output format: 'json' (default) or 'text'"},"include_linked_rls":{"type":"boolean","description":"Include lossless decompiled linked_rls (defaults to true when node_count <= 4096, false above 4096)"},"output_rl_path":{"type":"string","description":"Optional filesystem path to write the verified .rl binary"}}}},"#,

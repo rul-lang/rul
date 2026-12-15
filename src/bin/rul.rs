@@ -91,8 +91,11 @@ const DEFAULT_GITATTRIBUTES: &str = "\
 *.rul text eol=lf linguist-language=Rul
 *.rl binary diff=rul
 
-# Exclude auxiliary test harnesses from GitHub repository language statistics
+# Exclude auxiliary test harnesses & build scripts from GitHub repository language statistics
+tests/*.ts -linguist-detectable
 tests/**/*.ts -linguist-detectable
+scripts/*.sh -linguist-detectable
+scripts/**/*.sh -linguist-detectable
 ";
 
 fn print_help() {
@@ -1705,8 +1708,8 @@ USAGE:
     rul graph [--format dot|mermaid|json] [--output <path>] [file]
 
 ARGS:
-    [file]              Input .rl binary or .rls symbolic source
-                        (defaults to src/main.rls, like `rul inspect`)
+    [file]              Input .rl binary or .rul symbolic source
+                        (defaults to src/main.rul, like `rul inspect`)
 
 OPTIONS:
     --format <fmt>      Output format: json (default, for agent/tool consumers),
@@ -1817,7 +1820,7 @@ OPTIONS:
     --expected <text>            Optional expected behavior (<= 8192 bytes)
     --actual <text>              Optional observed behavior (<= 8192 bytes)
     --log <text>                 Optional diagnostic or log excerpt (<= 8192 bytes)
-    --file <path.rls|path.rl>    Optional .rls or .rl reproducer file
+    --file <path.rul|path.rl>    Optional .rul or .rl reproducer file
     --submit                     Submit to GitHub (defaults to safe preview when omitted)
     --confirm-token <token>      Exact confirm_token from preview (required with --submit)
     --yes                        Confirm explicit user approval (required with --submit)
@@ -2182,7 +2185,7 @@ fn cmd_optimize(args: &[String]) -> Result<ExitCode, String> {
             }
             other if other.starts_with('-') => {
                 return parse_err(format!(
-                    "unknown flag `{other}` for `rul optimize` (usage: rul optimize <in.rls|in.rl> [-o <out.rl|out.rls>] [--compact] [--json])"
+                    "unknown flag `{other}` for `rul optimize` (usage: rul optimize <in.rul|in.rl> [-o <out.rl|out.rul>] [--compact] [--json])"
                 ));
             }
             path_str => {
