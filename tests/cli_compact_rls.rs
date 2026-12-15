@@ -39,7 +39,7 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
     ));
     save_rl_file(&rl_path, &prog).map_err(|e| format!("save_rl_file: {e}"))?;
 
-    // 1. CLI default `rul decompile <file.rl>` emits canonical `.rls` unchanged.
+    // 1. CLI default `rul decompile <file.rl>` emits canonical `.rul` unchanged.
     let out_canon = Command::new(rul_bin)
         .args(["decompile", &rl_path.to_string_lossy()])
         .output()
@@ -53,7 +53,7 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
         String::from_utf8(out_canon.stdout).map_err(|e| format!("utf8 cli canon: {e}"))?;
     assert_eq!(cli_canon_str, expected_canon);
 
-    // 2. CLI `rul decompile --compact <file.rl>` emits lossless Compact `.rls`.
+    // 2. CLI `rul decompile --compact <file.rl>` emits lossless Compact `.rul`.
     let out_compact = Command::new(rul_bin)
         .args(["decompile", "--compact", &rl_path.to_string_lossy()])
         .output()
@@ -72,7 +72,7 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
     assert_eq!(re_cli.compute_graph_hash(), expected_hash);
 
     // 3. CLI trailing flag `rul decompile <file.rl> --compact` also works, and `rul check --module`
-    //    verifies the Compact `.rls` file cleanly.
+    //    verifies the Compact `.rul` file cleanly.
     let out_compact_trail = Command::new(rul_bin)
         .args(["decompile", &rl_path.to_string_lossy(), "--compact"])
         .output()
@@ -84,7 +84,7 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
     );
 
     let compact_rls_path =
-        std::env::temp_dir().join(format!("rul_cli_compact_check_{}.rls", std::process::id()));
+        std::env::temp_dir().join(format!("rul_cli_compact_check_{}.rul", std::process::id()));
     fs::write(&compact_rls_path, &cli_compact_str)
         .map_err(|e| format!("write compact rls: {e}"))?;
     let check_out = Command::new(rul_bin)
@@ -94,7 +94,7 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
     let _ = fs::remove_file(&compact_rls_path);
     assert!(
         check_out.status.success(),
-        "rul check --module on compact .rls failed: {}",
+        "rul check --module on compact .rul failed: {}",
         String::from_utf8_lossy(&check_out.stderr)
     );
 
@@ -107,8 +107,8 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
     );
     let resp_default = server.handle_line(&req_default);
     assert!(
-        resp_default.contains("# Rul Flat Symbolic IR (.rls)"),
-        "default MCP decompile must remain canonical .rls"
+        resp_default.contains("# Rul Flat Symbolic IR (.rul)"),
+        "default MCP decompile must remain canonical .rul"
     );
 
     let req_compact_fmt = format!(
@@ -119,9 +119,9 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
         resp_compact_fmt.contains("STATUS: DECOMPILED_OK")
             && resp_compact_fmt.contains("VERIFY_STATUS: VERIFIED_OK (mode=module)")
             && resp_compact_fmt.contains("--- DECOMPILED_RLS ---")
-            && !resp_compact_fmt.contains("# Rul Flat Symbolic IR (.rls)")
+            && !resp_compact_fmt.contains("# Rul Flat Symbolic IR (.rul)")
             && resp_compact_fmt.contains("func_region_effect"),
-        "MCP format='compact_rls' did not emit Compact .rls: {resp_compact_fmt}"
+        "MCP format='compact_rls' did not emit Compact .rul: {resp_compact_fmt}"
     );
     assert!(
         resp_compact_fmt.len() * 2 < resp_default.len(),
@@ -138,11 +138,11 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
         resp_compact_json.contains(r#"\"status\":\"DECOMPILED_OK\""#)
             && resp_compact_json.contains(r#"\"verified\":true"#)
             && resp_compact_json.contains("func_region_effect")
-            && !resp_compact_json.contains("# Rul Flat Symbolic IR (.rls)"),
+            && !resp_compact_json.contains("# Rul Flat Symbolic IR (.rul)"),
         "MCP compact:true JSON response mismatch: {resp_compact_json}"
     );
 
-    // 5. MCP `rul_isa_reference`, `tools/list`, and `resources/read` (`rul://spec/isa-card`) document Compact `.rls`.
+    // 5. MCP `rul_isa_reference`, `tools/list`, and `resources/read` (`rul://spec/isa-card`) document Compact `.rul`.
     let tools_resp = server.handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#);
     assert!(
         tools_resp.contains("compact_rls") && tools_resp.contains(r#""compact""#),
@@ -157,7 +157,7 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
             && ref_resp.contains("Example H")
             && ref_resp.contains("func_region_effect")
             && ref_resp.contains("rul decompile --compact"),
-        "rul_isa_reference must document Compact .rls shorthand and Example H"
+        "rul_isa_reference must document Compact .rul shorthand and Example H"
     );
 
     let res_resp = server.handle_line(
@@ -167,7 +167,7 @@ fn compact_rls_cli_and_mcp_decompile() -> Result<(), String> {
         res_resp.contains("1.5 Compact")
             && res_resp.contains("Example H")
             && res_resp.contains("K_TAG.len"),
-        "resources/read rul://spec/isa-card must document Compact .rls shorthand"
+        "resources/read rul://spec/isa-card must document Compact .rul shorthand"
     );
 
     Ok(())

@@ -3,7 +3,7 @@
 > **Note (`v1.0.0` Format Freeze)**: This historical `v0.9.0` specification is preserved verbatim for pre-`v1.0` regression tests. The canonical frozen `v1.0.0` specification (including dual `x86_64` + `AArch64` `ELF64` ABIs, Kani formal proofs, differential fuzzing, and the `v1.x` compatibility contract) is published in [`docs/rul_spec_v1.md`](./rul_spec_v1.md).
 
 - **Status**: APPROVED (`v0.9.0` Release — Columnar Dataflow, AVX2 Vector Math, Complete `v0.5` Turing-Complete Core, Complete `v0.6` Milestone 2, Complete `v0.7` Milestone 3, Complete `v0.8.0` 103-Opcode Milestone 4, and Complete `v0.9.0` 105-Opcode Milestone 5 across `v0-9-ffi-format-verifier-1`, `v0-9-ffi-aot-tier0-2`, `v0-9-json-repair-diagnostics-3`, and `v0-9-sqlite-rul50-exit-4`: `Section 5c` (`RLFF` v1) foreign-function import table, `CAP_FFI = 0x400`, `FfiBuf = 0x91` & `FfiCall = 0x92` (`CallArg proof=1` for 4–6 args), zero-LLVM dynamic `ELF64` emission (`PT_INTERP`, `PT_DYNAMIC`, `DT_NEEDED`, `.dynsym`, `.dynstr`, `.rela.dyn` `R_X86_64_GLOB_DAT`) alongside zero-unsafe out-of-process `Tier 0` FFI worker bridge, exhaustive `RUL-E001..RUL-E088` structured JSON diagnostics (`rul check --json`, `rul link --json`, `rul_diagnose_and_repair_hint`) with actionable `repair_hint` & `example_fix`, `stdlib/sqlite.rul` (`cap 0x408`), standalone persistent HTTP/1.1 + `SQLite` + OpenSSL `SHA-256` service `perf/v0_9_exit/sqlite_service.rul` under least-privilege `CapabilityMask = 0x548`, and the **Rul-50** LLM synthesis benchmark (`pass@1 = 96.0%`, `pass@2 = 98.0%`)). Milestone 6 (`v1.0` `AArch64` & format freeze) listed in [`ROADMAP.md`](../ROADMAP.md) is not part of this specification until implemented.
-- **File Extensions**: `.rl` (128-bit binary graph), `.rls` (lossless flat symbolic IR)
+- **File Extensions**: `.rl` (128-bit binary graph), `.rul` (lossless flat symbolic IR)
 - **Core Equation**:
   $$\text{Artifact (}\mathtt{.rl}\text{)} = \text{Algorithm} + \text{Schedule} + \text{Proof}$$
   $$\text{Engine} = \text{Linear Verifier } O(N) + \text{Tiered Stencil/Fuser/ELF64 AOT Engine } O(N)$$
@@ -14,7 +14,7 @@
 
 1. **Binary-First Single Source of Truth**:
    - Every executable Rul program and linkable library module is a flat binary `.rl` image aligned on 16-byte and 64-byte boundaries for direct zero-copy memory mapping (`mmap`).
-   - The core execution engine contains zero textual lexers or AST parsers. Any conversion between an AI Agent's symbolic representation (`.rls`) and `.rl` is performed at the boundary by the $O(N)$ symbolic assembler/decompiler ([`src/transpiler.rs`](../src/transpiler.rs)).
+   - The core execution engine contains zero textual lexers or AST parsers. Any conversion between an AI Agent's symbolic representation (`.rul`) and `.rl` is performed at the boundary by the $O(N)$ symbolic assembler/decompiler ([`src/transpiler.rs`](../src/transpiler.rs)).
 2. **Forward-Ordered SSA Graph with Termination as a Capability Policy**:
    - Every instruction node at index $i$ (`0 <= i < node_count`, or function-relative index inside a `Func`..`End` scope) may only reference input nodes with indices strictly `< i`, so the entire program is verified in **a single forward linear scan $O(N)$**.
    - A columnar program (no structured opcodes) is a **Topological Single-Static-Assignment Directed Acyclic Graph (SSA-DAG)** and always terminates.
@@ -268,7 +268,7 @@ When non-empty, Section 5b encodes module exports and imports for separate verif
 | `6..8` | `entry_count` | `u16` | Number of `LinkSymbol` records (`<= 4096`) |
 | `8..` | `entries` | `[LinkSymbol]` | Packed `(direction: u8 [0=Export, 1=Import], kind: u8 [0=Func, 1=Region, 2=Chan], local_id: u16, name_len: u16 [1..=128], name_ascii: [u8; name_len])` with charset `[A-Za-z0-9_.:/-]+` |
 
-In `.rls`, these correspond losslessly to `export func <name> <fid>`, `import func <name> <fid>`, `export region <name> <slot>`, `import region <name> <slot>`, `export chan <name> <slot>`, and `import chan <name> <slot>`.
+In `.rul`, these correspond losslessly to `export func <name> <fid>`, `import func <name> <fid>`, `export region <name> <slot>`, `import region <name> <slot>`, `export chan <name> <slot>`, and `import chan <name> <slot>`.
 
 ### 2.7. Section 5c (`ffi_meta`) Foreign-Function Import Table (`RLFF` v1)
 
@@ -282,7 +282,7 @@ When non-empty (`RulHeader[48..52]`, up to `MAX_FFI_META_BYTES = 2 MiB`), Sectio
 | `8..10` | `import_count` | `u16` | Number of `FfiImport` declarations (`1..=1024`) |
 | `10..` | `libs` + `imports` | Packed | SONAME table `(len: u16, ascii: [u8; len])` (forbidding path separators `/` and NULs) followed by `import_count` records `(lib_idx: u16, sym_len: u16, sym_ascii, arity: u8 [0..=6], ret_kind: u8 [0=Void, 1=I64, 2=F64], param_kinds: [u8; arity] [1=I64, 2=F64, 3=PtrRo, 4=PtrNul, 5=PtrMut])` |
 
-In `.rls`, Section 5c corresponds losslessly to `ffi <id> lib="<soname>" sym="<c_name>" params=<p0,...|none> ret=<void|i64|f64>`.
+In `.rul`, Section 5c corresponds losslessly to `ffi <id> lib="<soname>" sym="<c_name>" params=<p0,...|none> ret=<void|i64|f64>`.
 - **`FfiBuf` (`0x91`) & `FfiCall` (`0x92`) Static & Runtime Safety**:
   - `FfiBuf` descriptors are non-escaping (`FfiBufEscape` rejected by the $O(N)$ verifier), bound to the region's current mutation/lease epoch (`FfiBufStaleEpoch` rejected if the region is resized, dropped, moved, or unleased before `FfiCall`), and validated in $O(1)$ at runtime (`off >= 0`, `len >= 0`, `off + len <= region.len`, and for `PtrNul` `len >= 1`, trailing `0x00`, and zero interior NULs — trapping fail-closed with exit `71` / `RegionBoundsOutOfRange` BEFORE entering C).
   - `PtrRo` and `PtrNul` require an active `RegionLease` on a `U8` region; `PtrMut` requires an `Owned`, unleased `Plain`/`Output` `U8` or `I64` region; `off = -1, len = 0` encodes an explicit C `NULL` pointer for `PtrRo`/`PtrMut` (forbidden for `PtrNul`).
@@ -383,7 +383,7 @@ The verifier ([`verify_program`](../src/verifier.rs) / [`verify_module`](../src/
      - `75`: Call-depth (`MAX_CALL_DEPTH = 4096`) or stack-budget (`MAX_STACK_UNITS = 1 << 20`) overflow (host-independent private `mmap` stack with bottom `PROT_NONE` guard page)
      - `76`: `CallIndirect` table index out of bounds (`< 0` or `>= entry_count`, `AOT_EXIT_INDIRECT_CALL_OOB`)
 4. **Rul Standard Library (`stdlib/`, `cap 0x0`) & `v0.6` Linked Exit Programs (`perf/v0_6_exit/`)**:
-   - Implemented strictly in Rul `.rls` with **zero new opcodes** (Principle 5: "Library Over ISA Bloat") over declared region bounds (`std.io.in <= 128 MiB`, `std.io.out <= 256 MiB` = `MAX_REGION_BYTES`):
+   - Implemented strictly in Rul `.rul` with **zero new opcodes** (Principle 5: "Library Over ISA Bloat") over declared region bounds (`std.io.in <= 128 MiB`, `std.io.out <= 256 MiB` = `MAX_REGION_BYTES`):
      - [`stdlib/vec.rul`](../stdlib/vec.rul): region-backed multi-instance growable `I64` & `U8` vector module (descriptor table in `vec.meta` up to 1,023 instances, `vec.i64_data` up to `4,194,304` `i64`s / `32 MiB`, `vec.u8_data` up to `16,777,216` bytes / `16 MiB`, tagged-enum `BrTable` dispatch in `vec::clear`, bulk `vec::append_i64` / `vec::append_u8`).
      - [`stdlib/string.rul`](../stdlib/string.rul): bulk/span RFC 3629 `str::utf8_validate` (`const_data` byte-class table + `BrTable`), `str::eq_span`, 4x-unrolled `str::find_substr`, `str::parse_i64`, `str::fmt_i64`, and `str::append_input_span`, with `std.io.in` declared `Leased -> Leased` and chunked `256 x 999,999` static `LoopBound` loops covering the full `128 MiB` input region (including long digit runs and `> 1,000,000`-byte patterns).
      - [`stdlib/hashmap.rul`](../stdlib/hashmap.rul): power-of-two open-addressing byte-keyed `I64` hash map using 64-bit FNV-1a (`map::init`, `map::set_span`, `map::get_span`, `map::del_span`, `map::count`, `map::last_found`) over SoA columns (`map.kmeta` packing `[state:2 | koff:30 | klen:30]`, `map.hash`, `map.val`, `map.keys` + zero-copy `RegionDrop`/`RegionMove` scratch regions), `BrTable` state dispatch, key-arena compaction during rehash/churn, chunked hash/copy/compare/rehash/probe loops, up to `33,554,432` slots (`23.48M` live keys at `0.7` load, exceeding the theoretical `~14.92M` distinct-key ceiling of a `128 MiB` KV stream) and `128 MiB` compacted live key bytes, with `std.io.in` declared `Leased -> Leased`.

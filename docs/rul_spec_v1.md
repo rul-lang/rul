@@ -2,7 +2,7 @@
 
 - **Status**: FROZEN (`v1.0.0` Official Specification — Milestone 6 Completed). This document is the canonical normative specification for the frozen `.rl` `v1.0` binary format (`RL_MAGIC = b"RUL\x00\x01\x00\x00\x00"`, major = `1`, minor = `0`), the 105-opcode 128-bit ISA (`0x01..=0x92`), the 13 `ProofRuleKind` refinement and metadata records (`1..=13`), Sections 1–5c (`const_data`, `RLMK` v1 `link_meta`, `RLFF` v1 `ffi_meta`), the single-pass $O(N)$ linear verifier and verified module linker, canonical deterministic IEEE-754 `ReduceSum` semantics, dual zero-LLVM Linux `x86_64` and `AArch64` (`ARM64`) static & dynamic `ELF64` execution ABIs, Kani bounded model-checking proofs & differential fuzzing guarantees, and the `v1.x` binary compatibility contract.
 - **Historical Specification**: Pre-freeze `v0.1`–`v0.9` development history is retained verbatim in [`docs/rul_spec_v0.md`](./rul_spec_v0.md).
-- **File Extensions**: `.rl` (frozen 128-bit flat binary graph), `.rls` (lossless flat symbolic assembly IR)
+- **File Extensions**: `.rl` (frozen 128-bit flat binary graph), `.rul` (lossless flat symbolic assembly IR)
 - **Core Equation**:
   $$\text{Artifact (}\mathtt{.rl}\text{)} = \text{Algorithm} + \text{Schedule} + \text{Proof}$$
   $$\text{Compiler} = \text{Linear Verifier } O(N) + \text{Tiered Stencil/Fuser/Dual-Arch ELF64 AOT Engine } O(N)$$
@@ -13,7 +13,7 @@
 
 1. **Binary-First Single Source of Truth**:
    - Every executable Rul program and linkable library module is a flat binary `.rl` image aligned on 16-byte and 64-byte boundaries for direct zero-copy memory mapping (`mmap`).
-   - The core execution engine contains zero textual lexers or AST parsers. Lossless conversion between `.rls` symbolic text and `.rl` binary frames occurs strictly at the boundary in [`src/transpiler.rs`](../src/transpiler.rs).
+   - The core execution engine contains zero textual lexers or AST parsers. Lossless conversion between `.rul` symbolic text and `.rl` binary frames occurs strictly at the boundary in [`src/transpiler.rs`](../src/transpiler.rs).
 2. **Forward-Ordered SSA Graph with Termination as a Capability Policy**:
    - Every instruction node at index $i$ (`0 <= i < node_count`, or function-relative inside a `Func`..`End` scope) may only reference operand indices strictly `< i`, guaranteeing single-pass $O(N)$ verification with zero backtracking constraint solvers.
    - Columnar programs (no structured control-flow opcodes) form a pure Topological SSA-DAG and always terminate.
@@ -320,12 +320,12 @@ Five symbolic `#[kani::proof]` harnesses (`#[kani::solver(cadical)]`) verify the
 
 ### 5.2. Deterministic Adversarial & Differential Fuzzing (`src/fuzz_harness.rs`, `rul-bench --fuzz`)
 
-- **Adversarial Byte/Text/Metadata Fuzzer**: Mutates `.rl`, `.rls`, `RLMK` v1, and `RLFF` v1 inputs (`25,000` iterations in `cargo test`, `250,000` iterations in CI `rul-bench --fuzz`), asserting zero panics, structured `RUL-E*` JSON diagnostics on all rejected inputs, and deterministic seed reproducibility.
+- **Adversarial Byte/Text/Metadata Fuzzer**: Mutates `.rl`, `.rul`, `RLMK` v1, and `RLFF` v1 inputs (`25,000` iterations in `cargo test`, `250,000` iterations in CI `rul-bench --fuzz`), asserting zero panics, structured `RUL-E*` JSON diagnostics on all rejected inputs, and deterministic seed reproducibility.
 - **Multi-Tier Differential Fuzzer**: Generates random valid columnar and structured `.rl` graphs, asserting exact `Tier 0 == Tier 1 == Tier 2 == host ELF64 AOT` equivalence plus valid `AArch64` `ELF64` structural/disassembly output.
 
 ### 5.3. 64-Program Cross-Architecture Conformance & $O(N)$ Scaling Gate (`src/v10_conformance_tests.rs`)
 
-- **64-Program Cross-Arch Conformance Suite**: All 50 `Rul-50` benchmark tasks (`bench/rul50/ref/RUL50-01.rul`..`RUL50-50.rls`) plus all 14 Milestone 1–5 exit programs (`brainfuck`, `fib`, `quicksort`, `sieve`, `sha256`, `json_parser`, `kv_store`, `wc_grep`, `cat`, `wc`, `grep`, `csv_agg`, `http_kv_server`, `sqlite_service`) roundtrip through `.rl`, cross-compile to BOTH `X86_64Linux` and `AArch64Linux` passing full static/dynamic `ELF64` structural invariants, and execute natively matching `Tier 0` on both `x86_64` and `AArch64` Linux hosts.
+- **64-Program Cross-Arch Conformance Suite**: All 50 `Rul-50` benchmark tasks (`bench/rul50/ref/RUL50-01.rul`..`RUL50-50.rul`) plus all 14 Milestone 1–5 exit programs (`brainfuck`, `fib`, `quicksort`, `sieve`, `sha256`, `json_parser`, `kv_store`, `wc_grep`, `cat`, `wc`, `grep`, `csv_agg`, `http_kv_server`, `sqlite_service`) roundtrip through `.rl`, cross-compile to BOTH `X86_64Linux` and `AArch64Linux` passing full static/dynamic `ELF64` structural invariants, and execute natively matching `Tier 0` on both `x86_64` and `AArch64` Linux hosts.
 - **Both-Arch $O(N)$ Scaling Gate**: `verify_module`, `link_modules`, `X86_64Linux` codegen, and `AArch64Linux` codegen scale linearly (`stress_60k / stress_6k <= 15.0x` and `<= 50.0 ns/node` on `stress_60k`), while both `http_kv_server` and `sqlite_service` emit standalone `ELF64` binaries `<= 64 KiB` on BOTH `x86_64` and `AArch64`.
 
 ---

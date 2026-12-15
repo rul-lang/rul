@@ -10,7 +10,7 @@ Rul is an AI-native 128-bit binary programming language, single-pass $O(N)$ stat
 
 - **Questions & Usage Help**: Open a thread in [GitHub Discussions (Q&A)](https://github.com/rul-lang/rul/discussions/categories/q-a).
 - **New Opcodes, Schedule Hints, or Architectural RFCs**: Propose and discuss design changes first in [GitHub Discussions (Ideas)](https://github.com/rul-lang/rul/discussions/categories/ideas) before submitting a large Pull Request.
-- **Bug Reports & Compiler Crashes**: Use the structured [Bug Report](https://github.com/rul-lang/rul/issues/new?template=bug_report.yml) or [Crash / Verifier Escape](https://github.com/rul-lang/rul/issues/new?template=crash_ice.yml) issue forms and include a minimal `.rls` reproduction.
+- **Bug Reports & Compiler Crashes**: Use the structured [Bug Report](https://github.com/rul-lang/rul/issues/new?template=bug_report.yml) or [Crash / Verifier Escape](https://github.com/rul-lang/rul/issues/new?template=crash_ice.yml) issue forms and include a minimal `.rul` reproduction.
 - **Security Vulnerabilities**: Do **not** open a public issue for verifier bypasses or out-of-bounds memory escapes. Please follow [`SECURITY.md`](./SECURITY.md) to report privately via [GitHub Security Advisories](https://github.com/rul-lang/rul/security/advisories/new).
 
 ---
@@ -47,7 +47,7 @@ Every Pull Request to `rul-lang/rul` must preserve the following invariants acro
 | [`src/verifier.rs`](./src/verifier.rs) | Single-pass $O(N)$ static verifier enforcing SSA dominance, `AffineConsume`/`ReadLease`, `ProofEntry` bounds, and `CapabilityMask`. |
 | [`src/engine.rs`](./src/engine.rs) | Tier 0 Oracle, Tier 1 Vector Stencil, Tier 2 L1-Tile Fuser + MultiCore + `ArenaZoneMap`, `autotune_schedule`, and `trace_program`. |
 | [`src/aot.rs`](./src/aot.rs) | Zero-dependency Copy-and-Patch `x86_64` AVX2 (`YMM`) + SSE2 (`XMM`) standalone Linux `ELF64` AOT compiler. |
-| [`src/transpiler.rs`](./src/transpiler.rs) | Lossless `.rls` $\leftrightarrow$ `.rl` symbolic assembler and decompiler (`assemble_rls`, `program_to_rls`). |
+| [`src/transpiler.rs`](./src/transpiler.rs) | Lossless `.rul` $\leftrightarrow$ `.rl` symbolic assembler and decompiler (`assemble_rls`, `program_to_rls`). |
 | [`src/mcp.rs`](./src/mcp.rs) & [`src/bin/rul_mcp.rs`](./src/bin/rul_mcp.rs) | In-memory `stdio` JSON-RPC 2.0 Model Context Protocol (`MCP`) server for AI Agents. |
 | [`src/cas.rs`](./src/cas.rs) & [`src/ffi.rs`](./src/ffi.rs) | Content-Addressed Store (`RulCasStore`), `I64`/`U8` verified intrinsics, and zero-panic `#[repr(C)]` embedding API. |
 | [`src/bin/rul.rs`](./src/bin/rul.rs) & [`src/bin/rul_bench.rs`](./src/bin/rul_bench.rs) | Standalone `rul` CLI toolchain (`new`, `check`, `build`, `run`, `autotune`, `trace`, `inspect`, `decompile`) and `rul-bench` suite. |

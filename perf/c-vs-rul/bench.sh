@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Benchmark: identical f64 columnar kernel in C (AVX2/NEON/scalar, -O3 -march=native)
-# vs Rul (.rls -> Tier-2 fused SIMD engine via `rul autotune` + standalone native AOT).
+# vs Rul (.rul -> Tier-2 fused SIMD engine via `rul autotune` + standalone native AOT).
 #
 # Kernel: sum += (x > 100.0) ? x*x : 0.0   over data/arena_0.bin
 #

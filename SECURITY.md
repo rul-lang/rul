@@ -16,7 +16,7 @@ Security updates and verifier soundness fixes are applied to the latest minor re
 Because **Rul (`.rl`)** is designed as a zero-trust, proof-carrying execution engine and native AOT compiler for Autonomous AI Agents, we treat the following classes of bugs as **security vulnerabilities**:
 
 1. **$O(N)$ Static Verifier Soundness Bypass (`src/verifier.rs`)**:
-   - Any malformed `.rl` binary or `.rls` program that passes `verify_program` while violating SSA topological dominance, `AffineConsume`/`ReadLease` linear ownership, `ProofEntry` slice/gather bounds, or `CapabilityMask` hardware sandboxing.
+   - Any malformed `.rl` binary or `.rul` program that passes `verify_program` while violating SSA topological dominance, `AffineConsume`/`ReadLease` linear ownership, `ProofEntry` slice/gather bounds, or `CapabilityMask` hardware sandboxing.
 2. **AOT Native Machine Code Safety & Equivalence Escape (`src/aot.rs`)**:
    - Any verified `.rl` program that compiles via `compile_to_elf64_bytes` into an `x86_64` `ELF64` binary that performs out-of-bounds memory access, executes uninitialized stack slots, bypasses `AssertContract` / `Gather` bounds checks, or silently diverges from the Tier 0 Golden Oracle.
 3. **Denial of Service (`DoS`) or Panic in Zero-Panic Entrypoints (`src/lib.rs`, `src/ffi.rs`, `src/mcp.rs`)**:
@@ -37,7 +37,7 @@ Instead, please report them privately using one of the following channels:
 
 ### What to Include in Your Report
 
-- The exact `.rls` symbolic listing or hex-encoded `.rl` binary payload that reproduces the issue.
+- The exact `.rul` symbolic listing or hex-encoded `.rl` binary payload that reproduces the issue.
 - The command or API entrypoint invoked (`rul check`, `rul run`, `verify_program`, `compile_to_elf64_bytes`, etc.).
 - Expected behavior vs. actual behavior (e.g., expected `VerifyErrorKind` vs. actual verifier pass or native crash).
 

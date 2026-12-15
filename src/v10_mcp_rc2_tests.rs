@@ -717,7 +717,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     // 9. `rul_isa_reference` topics, case-insensitive opcodes (including all 6 previously omitted), and stdlib_module.
     let (err_def, text_def) = mcp_call_text(&server, 12, "rul_isa_reference", "{}")?;
     assert!(!err_def);
-    assert!(text_def.contains("Rul (`.rls`) v1.0 Complete ISA Reference Card"));
+    assert!(text_def.contains("Rul (`.rul`) v1.0 Complete ISA Reference Card"));
 
     for (topic, expected_snippet) in [
         ("headers", "ProofRuleKind"),
@@ -1144,7 +1144,7 @@ output $f0
     );
     let decompiled_rls = dec_json.field("rls_source")?.as_str()?;
     let roundtrip_prog =
-        assemble_rls(decompiled_rls).map_err(|e| format!("re-assemble decompiled .rls: {e}"))?;
+        assemble_rls(decompiled_rls).map_err(|e| format!("re-assemble decompiled .rul: {e}"))?;
     assert_eq!(
         roundtrip_prog.compute_graph_hash(),
         expected_hash,

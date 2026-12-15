@@ -57,7 +57,7 @@ AI outputs ~1,500 text tokens (.rs / .c)
   --> Linker emits multi-megabyte binary (Seconds to minutes)
 
 [AI-Native Binary Language: Rul (.rl)]
-AI outputs 16-byte instruction frames (.rl / .rls: Operation + Schedule + Witness)
+AI outputs 16-byte instruction frames (.rl / .rul: Operation + Schedule + Witness)
   --> Direct binary load (192 bytes for a 7-node pipeline)
   --> Single-pass O(N) Verifier checks ordering + memory versions + bounds + permissions (~5.8 ns/node)
   --> Tier 2 L1-Tile Fuser or Direct x86_64 AVX2 ELF64 Compiler emits native code (~6.4 us)

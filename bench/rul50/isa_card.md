@@ -1,6 +1,6 @@
-# Rul (`.rls`) v0.9 Compact ISA Reference Card
+# Rul (`.rul`) v0.9 Compact ISA Reference Card
 
-Output ONLY valid `.rls` text (no prose). Every `.rls` program is a flat, single-pass forward SSA graph: every node operand must reference a strictly earlier node (`$label`), or a function-relative node inside `Func`..`End`.
+Output ONLY valid `.rul` text (no prose). Every `.rul` program is a flat, single-pass forward SSA graph: every node operand must reference a strictly earlier node (`$label`), or a function-relative node inside `Func`..`End`.
 
 ## 1. Header Directives (in order before `node`s)
 

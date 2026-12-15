@@ -1340,6 +1340,9 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
 
     let lint_props = find_props("rul_lint_and_optimize")?;
     for prop in [
+        "rul_path",
+        "rul_source",
+        "output_rul_path",
         "rls_path",
         "rls_source",
         "rl_path",
@@ -1358,6 +1361,8 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
 
     let asm_props = find_props("rul_assemble_and_verify")?;
     for prop in [
+        "rul_source",
+        "rul_path",
         "rls_source",
         "rls_path",
         "mode",
@@ -1373,7 +1378,12 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
     }
 
     let diag_props = find_props("rul_diagnose_and_repair_hint")?;
-    assert!(diag_props.contains_key("rls_source") && diag_props.contains_key("rls_path"));
+    assert!(
+        diag_props.contains_key("rul_source")
+            && diag_props.contains_key("rul_path")
+            && diag_props.contains_key("rls_source")
+            && diag_props.contains_key("rls_path")
+    );
 
     let link_props = find_props("rul_link_modules")?;
     for prop in ["module_paths", "modules", "stdlib", "output_rl_path"] {
@@ -1393,18 +1403,18 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
     ] {
         let props = find_props(tool_name)?;
         assert!(
-            props.contains_key("rls_path"),
-            "{tool_name} schema missing 'rls_path'"
+            props.contains_key("rul_path") && props.contains_key("rls_path"),
+            "{tool_name} schema missing 'rul_path' or legacy 'rls_path'"
         );
     }
 
-    // 2. `rul_isa_reference` and `initialize` advertise `rul_lint_and_optimize` and file-path workflow.
+    // 2. `rul_isa_reference` and `initialize` advertise `rul_lint_and_optimize` and `.rul` file-path workflow.
     let (isa_err, isa_txt) =
         mcp_call_text(&server, 2, "rul_isa_reference", r#"{"topic":"linking"}"#)?;
     assert!(!isa_err);
     for needle in [
         "rul_lint_and_optimize",
-        "rls_path",
+        "rul_path",
         "module_paths",
         "output_rl_path",
         "perf_hints",
@@ -1421,7 +1431,7 @@ fn mcp_tools_list_includes_lint_and_file_paths() -> Result<(), String> {
     let instructions = init_val.field("result")?.field("instructions")?.as_str()?;
     for needle in [
         "rul_lint_and_optimize",
-        "rls_path",
+        "rul_path",
         "module_paths",
         "output_rl_path",
         "perf_hints",

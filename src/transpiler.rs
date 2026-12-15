@@ -666,7 +666,7 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
     out
 }
 
-/// Error returned when parsing or assembling a flat `.rls` symbolic text program.
+/// Error returned when parsing or assembling a flat `.rul` symbolic text program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RlsError {
     /// Syntax or token error on a specific 1-based line number.
@@ -686,23 +686,23 @@ impl fmt::Display for RlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LineParse { line, message } => {
-                write!(f, ".rls parse error at line {line}: {message}")
+                write!(f, ".rul parse error at line {line}: {message}")
             }
-            Self::Symbol(e) => write!(f, ".rls symbol error: {e}"),
-            Self::EmptyProgram => write!(f, ".rls program contains no instruction nodes"),
+            Self::Symbol(e) => write!(f, ".rul symbol error: {e}"),
+            Self::EmptyProgram => write!(f, ".rul program contains no instruction nodes"),
         }
     }
 }
 
 impl std::error::Error for RlsError {}
 
-/// Decompiles a binary [`RulProgram`] into the canonical flat `.rls` text representation.
+/// Decompiles a binary [`RulProgram`] into the canonical flat `.rul` text representation.
 ///
-/// The emitted `.rls` text is 100% lossless and round-trips through [`assemble_rls`].
+/// The emitted `.rul` text is 100% lossless and round-trips through [`assemble_rls`].
 #[must_use]
 pub fn program_to_rls(program: &RulProgram) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "# Rul Flat Symbolic IR (.rls)");
+    let _ = writeln!(out, "# Rul Flat Symbolic IR (.rul)");
     let _ = writeln!(out, "cap {:#x}", program.capability_mask);
 
     for arena in &program.arenas {
@@ -3308,7 +3308,7 @@ fn write_compact_canonical_fallback(
     }
 }
 
-/// Decompiles a binary [`RulProgram`] into lossless Compact `.rls` shorthand text.
+/// Decompiles a binary [`RulProgram`] into lossless Compact `.rul` shorthand text.
 ///
 /// Re-assembling the returned text via [`assemble_rls`] reproduces the exact same `NodeFrame`,
 /// `ProofEntry`, and binary `.rl` image byte-for-byte (`to_rl_bytes()` and `compute_graph_hash()`),
@@ -4127,7 +4127,7 @@ impl AssembleState {
     }
 }
 
-/// Assembles a flat `.rls` symbolic text source (canonical or Compact `.rls` shorthand)
+/// Assembles a flat `.rul` symbolic text source (canonical or Compact `.rul` shorthand)
 /// directly into a binary [`RulProgram`] in a single $O(N)$ pass without invoking `rustc`.
 ///
 /// # Errors
@@ -4136,7 +4136,7 @@ pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
     assemble_rls_inner(source, false).map(|(prog, _)| prog)
 }
 
-/// Assembles a flat `.rls` symbolic text source and additionally records the 1-based source line
+/// Assembles a flat `.rul` symbolic text source and additionally records the 1-based source line
 /// number corresponding to each emitted 128-bit [`NodeFrame`].
 ///
 /// Intended for cold-path diagnostic snippet extraction without adding allocation overhead to

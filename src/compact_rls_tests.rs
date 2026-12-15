@@ -1,4 +1,4 @@
-//! Regression & performance-gate tests for Issue #82: Compact `.rls` Shorthand Syntax
+//! Regression & performance-gate tests for Issue #82: Compact `.rul` Shorthand Syntax
 //! and Lossless `program_to_compact_rls` Decompiler.
 
 use std::fs;
@@ -241,7 +241,7 @@ output $entry
     assert_eq!(
         prog_compact.to_rl_bytes(),
         prog_canon.to_rl_bytes(),
-        "Compact .rls must assemble to bit-identical .rl binary"
+        "Compact .rul must assemble to bit-identical .rl binary"
     );
     assert_eq!(
         prog_compact.compute_graph_hash(),
@@ -362,7 +362,7 @@ output $x
     ] {
         assert!(
             assemble_rls(bad).is_err(),
-            "expected parse error for invalid compact .rls:\n{bad}"
+            "expected parse error for invalid compact .rul:\n{bad}"
         );
     }
 
@@ -426,7 +426,7 @@ fn compact_rls_lossless_roundtrip_and_token_reduction_gate() -> Result<(), Strin
 
         let canon = program_to_rls(&prog);
         assert!(
-            canon.starts_with("# Rul Flat Symbolic IR (.rls)\n"),
+            canon.starts_with("# Rul Flat Symbolic IR (.rul)\n"),
             "canonical program_to_rls header must remain unchanged"
         );
         let t_canon = Instant::now();
@@ -674,8 +674,8 @@ output $sum
         fs::read_to_string("stdlib/io.rul").map_err(|e| format!("read stdlib/io.rul: {e}"))?;
     let cat_src = fs::read_to_string("perf/v0_7_exit/cat.rul")
         .map_err(|e| format!("read perf/v0_7_exit/cat.rul: {e}"))?;
-    let io_mod = assemble_rls(&io_src).map_err(|e| format!("assemble io.rls: {e}"))?;
-    let cat_mod = assemble_rls(&cat_src).map_err(|e| format!("assemble cat.rls: {e}"))?;
+    let io_mod = assemble_rls(&io_src).map_err(|e| format!("assemble io.rul: {e}"))?;
+    let cat_mod = assemble_rls(&cat_src).map_err(|e| format!("assemble cat.rul: {e}"))?;
     let linked = crate::linker::link_modules(
         &[io_mod, cat_mod],
         &crate::linker::LinkOptions {
