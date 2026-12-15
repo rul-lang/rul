@@ -18,10 +18,10 @@ N="${1:-8388608}"
 C_ITERS="${2:-7}"
 RUL_ROUNDS="${3:-5}"
 
-ORIG_ARENA_LINE="$(grep '^arena 0 len=' main.rls || true)"
+ORIG_ARENA_LINE="$(grep '^arena 0 len=' main.rul || true)"
 restore_main_rls() {
   if [ -n "$ORIG_ARENA_LINE" ]; then
-    sed -i.bak "s/^arena 0 len=.*$/$ORIG_ARENA_LINE/" main.rls && rm -f main.rls.bak
+    sed -i.bak "s/^arena 0 len=.*$/$ORIG_ARENA_LINE/" main.rul && rm -f main.rul.bak
   fi
 }
 trap restore_main_rls EXIT
@@ -43,7 +43,7 @@ echo "rul: $RUL ($("$RUL" version 2>/dev/null | head -1 || echo '?'))"
 # --- data ------------------------------------------------------------------
 python3 gen_data.py "$N"
 if [ "$ORIG_ARENA_LINE" != "arena 0 len=$N lane=f64x8" ]; then
-  sed -i.bak "s/^arena 0 len=[0-9]*/arena 0 len=$N/" main.rls && rm -f main.rls.bak
+  sed -i.bak "s/^arena 0 len=[0-9]*/arena 0 len=$N/" main.rul && rm -f main.rul.bak
 fi
 DATA=data/arena_0.bin
 BYTES=$(stat -f%z "$DATA" 2>/dev/null || stat -c%s "$DATA")
@@ -68,10 +68,10 @@ run_c autovec -DRUL_BENCH_NO_INTRINSICS -ffast-math
 C_AUTO_MS="$BEST_C_MS"
 
 # --- Rul: verify + autotune (Tier-2 engine, pure in-memory ExecNs) ---------
-"$RUL" check main.rls >/dev/null
+"$RUL" check main.rul >/dev/null
 ALL_POLICY_LINES=""
 for _ in $(seq 1 "$RUL_ROUNDS"); do
-  OUT=$("$RUL" autotune main.rls)
+  OUT=$("$RUL" autotune main.rul)
   echo "$OUT" | sed 's/^/rul   : /' | tail -n +2
   ALL_POLICY_LINES="${ALL_POLICY_LINES}
 $(echo "$OUT" | grep 'Policy=' || true)"
@@ -126,7 +126,7 @@ RUL_AOT_AVG_MS=""
 HOST_OS="$(uname -s)"
 case "$HOST_OS" in
   Linux|Darwin)
-    "$RUL" build main.rls >/dev/null
+    "$RUL" build main.rul >/dev/null
     AOT_BIN=build/main
     if "$AOT_BIN" "$DATA" >/dev/null 2>&1; then
       AOT_STATS=$(python3 - "$AOT_BIN" "$DATA" "$C_ITERS" <<'PY'

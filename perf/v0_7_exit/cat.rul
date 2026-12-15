@@ -1,5 +1,5 @@
 # Rul v0.7 Exit Program 1: Standalone Native `cat` CLI
-# Linked with stdlib/io.rls under CapabilityMask = 0x118 (CAP_STDIO | CAP_FS_READ | CAP_DIVERGE).
+# Linked with stdlib/io.rul under CapabilityMask = 0x118 (CAP_STDIO | CAP_FS_READ | CAP_DIVERGE).
 # Streams stdin or operand files through a fixed 64 KiB U8 buffer with partial-write retry.
 cap STDIO|FS_READ|DIVERGE
 import region io.buf 0

@@ -1097,7 +1097,7 @@ fn test_v09_rul50_corpus_and_oracle_integrity() -> Result<(), String> {
         }
 
         // 1. Verify ground-truth reference .rls passes assemble + verify + Tier 0 == ELF64 AOT on all vectors
-        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rls", task.id));
+        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rul", task.id));
         let ref_src = fs::read_to_string(&ref_path)
             .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
         match evaluate_rls_on_task(&ref_src, task) {

@@ -1,15 +1,15 @@
 ---
 name: rul
-description: Author, verify, compile, and run Rul (.rl/.rls) programs — the 128-bit binary/columnar systems language with the `rul` CLI toolchain. Use when writing or debugging .rls source, assembling .rl binaries, linking stdlib/shared libraries, or benchmarking Rul kernels.
+description: Author, verify, compile, and run Rul (.rul/.rl) programs — the 128-bit binary/columnar systems language with the `rul` CLI toolchain. Use when writing or debugging .rul source, assembling .rl binaries, linking stdlib/shared libraries, or benchmarking Rul kernels.
 ---
 
 # Rul Language Skill
 
 Rul (`.rl`) is a 128-bit binary programming language for AI agents: programs
 are flat forward SSA graphs of fixed 16-byte `NodeFrame` instructions.
-Humans/agents write symbolic `.rls` text; the toolchain assembles it to
-binary `.rl`, verifies it in a single O(N) pass, and compiles directly to
-zero-dependency native machine code.
+Humans and agents write symbolic `.rul` source files; the toolchain assembles
+them to binary `.rl`, verifies them in a single O(N) pass, and compiles directly
+to zero-dependency native machine code.
 
 ## Toolchain
 
@@ -18,14 +18,14 @@ release tarballs also exist). Companions: `rul-mcp` (`--bin rul-mcp`),
 `rul-bench` (`--bin rul-bench`).
 
 ```bash
-rul new <dir> # scaffold project: rul.toml, src/main.rls, data/arena_0.bin
-rul check [--module|--shared] [--json] [file.rls] # single-pass O(N) verifier
+rul new <dir> # scaffold project: rul.toml, .gitattributes, src/main.rul, data/arena_0.bin
+rul check [--module|--shared] [--json] [file.rul] # single-pass O(N) verifier
 rul run [--tier0|--diff-ro] [file] [-- <args...>] # verify + execute
 rul trace [file] # white-box per-node min/max/sum/NaN trace
-rul inspect <file> # disassemble .rl/.rls into NodeFrame table
-rul decompile <file.rl> # binary .rl -> lossless .rls text
+rul inspect <file> # disassemble .rl/.rul into NodeFrame table
+rul decompile <file.rl> # binary .rl -> lossless .rul text
 rul graph [--format dot|mermaid|json] [--output <path>] [file] # export DAG
-rul link [--shared] <mods...> -o out.rl [--entry <name>] # link modular .rl/.rls
+rul link [--shared] <mods...> -o out.rl [--entry <name>] # link modular .rul/.rl
 rul build [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [--shared --header <out.h>] [-o <out>] [file]
 rul autotune [file] # sweep ExecPolicy (AutoL1Tile/SimdStream/MultiCore), prints exec_ns
 rul report-issue [OPTS] # confirmation-gated sanitized GitHub issue reporter
@@ -33,7 +33,7 @@ rul-bench # built-in perf suite (verifier + 10M-record pipelines)
 rul-bench --fuzz # adversarial/differential fuzz campaign
 ```
 
-## Authoring `.rls`
+## Authoring `.rul`
 
 Structure rules (violations fail `rul check` with structured `RUL-E*` hints):
 
@@ -59,9 +59,9 @@ Canonical references (read before non-trivial programs):
 
 - `docs/rul_isa_card_v1.md` — full opcode/proof/directive reference (v1.0, 105 opcodes)
 - `docs/rul_spec_v1.md` — frozen spec
-- `bench/rul50/ref/RUL50-*.rls` — 50 example programs
-- `perf/v0_*_exit/*.rls`, `examples/desktop_host/` — real multi-module programs & hosts
-- `stdlib/*.rls` — built-in stdlib modules (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`)
+- `bench/rul50/ref/RUL50-*.rul` — 50 example programs
+- `perf/v0_*_exit/*.rul`, `examples/desktop_host/` — real multi-module programs & hosts
+- `stdlib/*.rul` — built-in stdlib modules (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`)
 
 ## Data files
 
@@ -83,8 +83,8 @@ back to synthetic demo data with a `[RUL WARN]`.
 ## Verify loop for new programs
 
 ```bash
-rul check prog.rls # static verify first (fast, ~µs)
-rul trace prog.rls # inspect per-node values
-rul run prog.rls # cross-checks Tier 0 == Tier 2 == native AOT on Linux, macOS, and Windows
-rul autotune prog.rls # pure in-memory engine timing per policy
+rul check prog.rul # static verify first (fast, ~µs)
+rul trace prog.rul # inspect per-node values
+rul run prog.rul # cross-checks Tier 0 == Tier 2 == native AOT on Linux, macOS, and Windows
+rul autotune prog.rul # pure in-memory engine timing per policy
 ```

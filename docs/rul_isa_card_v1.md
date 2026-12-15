@@ -252,7 +252,7 @@ Multi-module programs split reusable functions, regions, and channels into separ
 - **Imported stubs**: Imported functions still declare `proof <k> rule=func_sig` (and `func_region_effect` matching the exporter) in the importing module, but have NO `Func`..`End` body in the importer.
 - **Ordering & Entry**: Order modules **library-first, entry-last**. When `entry` is omitted, the last module's final local `Func` is the 0-arity entry function; pass `entry: "<export_name>"` to select any exported 0-arity function.
 - **Capability Ceiling (Zero Escalation)**: Every input module must satisfy `(module.cap & !final_cap) == 0`. Default `final_cap` is the entry module's `cap`; pass `cap: "STDIO|DIVERGE"` (or hex) to set an explicit ceiling.
-- **Built-in Stdlib (16 Embedded Modules)**: Pass `stdlib: ["vec"]`, `["string"]`, `["str_buf"]`, `["hashmap"]`, `["io"]`, `["http"]`, `["sqlite"]`, `["sqlite_stmt"]`, `["slab"]`, `["json_tape"]`, `["http_client"]`, `["ws_frame"]`, `["tls"]`, `["hex"]`, `["base64"]`, or `["sha256"]` to `rul_link_modules` to prepend embedded zero-new-opcode standard library modules automatically in memory (no repository checkout required). `stdlib/slab.rls` (`CAP_NONE`, zero loops, `Plain` `lo=0` regions) provides generational 64-bit `GenHandle` record management (`slab::{init,alloc,free,offset,live_count,get_u8,set_u8,get_i64,set_i64}`) composing directly with `.rls` `record` byte offsets; `stdlib/json_tape.rls` (`CAP_NONE`, bounded `LoopBound`) indexes RFC 8259 JSON into a flat 64-bit structural tape with $O(1)$ subtree-skip key/element lookup and UTF-16 surrogate-pair unescaping; `stdlib/http_client.rls` (`CAP_NONE`, 2-level bounded `LoopBound`, up to 64 MiB bodies with `httpc::set_max_body`) provides injection-safe HTTP/1.1 request/WebSocket-upgrade serialization and streaming `Transfer-Encoding: chunked` response parsing; `stdlib/ws_frame.rls` (`CAP_NONE`, 2-level bounded `LoopBound`, up to 64 MiB payloads with `ws::set_max_payload`) implements RFC 6455 WebSocket framing & 32-bit XOR masking; `stdlib/hex.rls`, `stdlib/base64.rls`, and `stdlib/sha256.rls` (`CAP_NONE`, 2-level bounded `LoopBound`, `Plain` `lo=0` regions) provide zero-syscall RFC 4648 Hex, Base64/Base64URL, and FIPS 180-4 SHA-256 / RFC 2104 HMAC-SHA256 codecs; `stdlib/sqlite_stmt.rls` (`CAP_FFI|DIVERGE`, `RLFF` v2 `worker_safe=true`, 1 MiB SQL / 64 MiB auto-growing result buffer) wraps parameterized SQLite3 statements; and `stdlib/tls.rls` (`CAP_FFI|DIVERGE`, `RLFF` v2 `worker_safe=true`) wraps OpenSSL 3 Memory BIOs (`libssl.so.3` + `libcrypto.so.3`, cross-mapped across Linux, macOS, and Windows). Query `rul_isa_reference(stdlib_module="<name>", include_source=false)` for ready-to-paste `.rls` caller import header templates.
+- **Built-in Stdlib (16 Embedded Modules)**: Pass `stdlib: ["vec"]`, `["string"]`, `["str_buf"]`, `["hashmap"]`, `["io"]`, `["http"]`, `["sqlite"]`, `["sqlite_stmt"]`, `["slab"]`, `["json_tape"]`, `["http_client"]`, `["ws_frame"]`, `["tls"]`, `["hex"]`, `["base64"]`, or `["sha256"]` to `rul_link_modules` to prepend embedded zero-new-opcode standard library modules automatically in memory (no repository checkout required). `stdlib/slab.rul` (`CAP_NONE`, zero loops, `Plain` `lo=0` regions) provides generational 64-bit `GenHandle` record management (`slab::{init,alloc,free,offset,live_count,get_u8,set_u8,get_i64,set_i64}`) composing directly with `.rls` `record` byte offsets; `stdlib/json_tape.rul` (`CAP_NONE`, bounded `LoopBound`) indexes RFC 8259 JSON into a flat 64-bit structural tape with $O(1)$ subtree-skip key/element lookup and UTF-16 surrogate-pair unescaping; `stdlib/http_client.rul` (`CAP_NONE`, 2-level bounded `LoopBound`, up to 64 MiB bodies with `httpc::set_max_body`) provides injection-safe HTTP/1.1 request/WebSocket-upgrade serialization and streaming `Transfer-Encoding: chunked` response parsing; `stdlib/ws_frame.rul` (`CAP_NONE`, 2-level bounded `LoopBound`, up to 64 MiB payloads with `ws::set_max_payload`) implements RFC 6455 WebSocket framing & 32-bit XOR masking; `stdlib/hex.rul`, `stdlib/base64.rul`, and `stdlib/sha256.rul` (`CAP_NONE`, 2-level bounded `LoopBound`, `Plain` `lo=0` regions) provide zero-syscall RFC 4648 Hex, Base64/Base64URL, and FIPS 180-4 SHA-256 / RFC 2104 HMAC-SHA256 codecs; `stdlib/sqlite_stmt.rul` (`CAP_FFI|DIVERGE`, `RLFF` v2 `worker_safe=true`, 1 MiB SQL / 64 MiB auto-growing result buffer) wraps parameterized SQLite3 statements; and `stdlib/tls.rul` (`CAP_FFI|DIVERGE`, `RLFF` v2 `worker_safe=true`) wraps OpenSSL 3 Memory BIOs (`libssl.so.3` + `libcrypto.so.3`, cross-mapped across Linux, macOS, and Windows). Query `rul_isa_reference(stdlib_module="<name>", include_source=false)` for ready-to-paste `.rls` caller import header templates.
 - **Zero-Token-Copy File-Path & `.rl` Binary Handoff (MCP)**: Large `.rls` projects and stdlib links (e.g., `vec` + `string` = `> 2,000` nodes / `> 160 KB` `.rls`) can waste thousands of JSON-RPC tokens if passed inline. Prefer file-path inputs (`rls_path` <= 16 MiB, `module_paths` up to `256` modules with 64 MiB aggregate cap, deterministic order `stdlib -> module_paths -> modules`) and `.rl` binary handoff:
   1. `rul_assemble_and_verify(rls_path: "app.rls", output_rl_path: "/tmp/app.rl", perf_hints: true, format: "json")` (or `rul_diagnose_and_repair_hint(rls_path: "app.rls")` — returns compact `line_snippet` context on parse/verify errors)
   2. `rul_link_modules(stdlib: [...], module_paths: ["lib.rls", "main.rls"], include_linked_rls: false, output_rl_path: "/tmp/app.rl")`
@@ -262,10 +262,10 @@ Multi-module programs split reusable functions, regions, and channels into separ
 
 ---
 
-## 8. Worked `.rls` Examples (Tiers A–E & Modular Linking)
+## 8. Worked `.rul` Examples (Tiers A–E & Modular Linking)
 
 ### Example A (Tier A — Columnar SIMD): Sum `x > 5.0`
-```rls
+```rul
 cap 0x0
 arena 0 len=8 lane=f64x8
 node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
@@ -278,7 +278,7 @@ output $o
 ```
 
 ### Example B (Tier B — Structured Core): Sum Bytes in `u8:input`
-```rls
+```rul
 cap 0x0
 proof 1 rule=loop_bound target=0 lo=0 hi=1024 witness=0
 proof 2 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input
@@ -308,7 +308,7 @@ output $res
 ```
 
 ### Example C (Tier C — `BrTable` Dense Switch)
-```rls
+```rul
 cap 0x0
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
 br_table 0 default=2 targets=0,1
@@ -338,7 +338,7 @@ output $res
 ```
 
 ### Example D (Tier D — `CAP_STDIO` CLI Arguments & `SysExit`)
-```rls
+```rul
 cap STDIO
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
 node $n64 = ConstI64 i64x1 const_i64=64
@@ -352,7 +352,7 @@ output $z
 ```
 
 ### Example E (Tier E — `CAP_FFI` `libcrypto.so.3` `SHA256`)
-```rls
+```rul
 cap FFI
 ffi 0 lib="libcrypto.so.3" sym="SHA256" params=ptr_ro,i64,ptr_mut ret=void
 proof 1 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input
@@ -370,7 +370,7 @@ output $rc
 
 ### Example F (Modular Linking — Entry Module Importing `math::add1`)
 Library module (`modules[0]`):
-```rls
+```rul
 cap NONE
 export func math::add1 0
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -383,7 +383,7 @@ node $e0 = End i64x1 a=$y b=1
 output $f0
 ```
 Entry module (`modules[1]`):
-```rls
+```rul
 cap NONE
 import func math::add1 0
 export func app::main 1
@@ -400,7 +400,7 @@ output $f1
 Link with `rul_link_modules` (`modules: [lib, entry], entry: "app::main"`) to produce a verified executable returning `42`.
 
 ### Example G (`v1.1` Section 5d `RLFX` v1 — C-ABI Shared Library `.so` + `.h`)
-```rls
+```rul
 cap NONE
 c_export 0 func=0 sym="rul_scale_sum" params=buf_ro(0),buf_mut(1),i64 ret=i64
 proof 1 rule=region_decl target=0 lo=0 hi=4096 witness=i64:plain
@@ -409,10 +409,10 @@ proof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64
 proof 4 rule=func_region_effect func=0 slot=0 pre=leased post=leased
 proof 5 rule=func_region_effect func=0 slot=1 pre=owned post=owned
 ```
-Build with `rul check --shared lib.rls`, `rul link --shared stdlib/vec.rls lib.rls -o build/lib.rl`, and `rul build --shared --header build/lib.h -o build/libdemo.so build/lib.rl` (or MCP `rul_link_modules(shared: true)` + `rul_compile_standalone(shared: true, header_path: "...")`). Every exported function returns `rul_abi_result_t { int32_t status; uint32_t reserved; uint64_t bits; }` where `0` = OK, `-1..-4` = fail-closed C-ABI slice validation error, and `70..76` = fail-closed Rul ISA trap isolated at the landing pad (zero host-process termination).
+Build with `rul check --shared lib.rls`, `rul link --shared stdlib/vec.rul lib.rls -o build/lib.rl`, and `rul build --shared --header build/lib.h -o build/libdemo.so build/lib.rl` (or MCP `rul_link_modules(shared: true)` + `rul_compile_standalone(shared: true, header_path: "...")`). Every exported function returns `rul_abi_result_t { int32_t status; uint32_t reserved; uint64_t bits; }` where `0` = OK, `-1..-4` = fail-closed C-ABI slice validation error, and `70..76` = fail-closed Rul ISA trap isolated at the landing pad (zero host-process termination).
 
 ### Example H (Compact `.rls` Shorthand — Multi-Func with Auto-Layout `data seg` & Batched Effects)
-```rls
+```rul
 cap NONE
 default fg=1 pol=simd
 export func app::sum3 0

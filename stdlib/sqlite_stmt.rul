@@ -4,7 +4,7 @@
 # serialized mode by default, so the same module can be called from TaskSpawn
 # workers in multi-worker WAL pools (each worker owns its private regions & connection).
 #
-# Companion to stdlib/sqlite.rls: that module wraps one hardcoded key/value
+# Companion to stdlib/sqlite.rul: that module wraps one hardcoded key/value
 # `ledger` table; this module exposes the reusable, parameterized statement
 # lifecycle for arbitrary schemas (multi-table WAL apps, CRMs, ...):
 #

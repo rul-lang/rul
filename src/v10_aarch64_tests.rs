@@ -1682,7 +1682,7 @@ output $f2
     // 2. All 5 `v0.5` exit programs (`brainfuck`, `fib`, `quicksort`, `sieve`, `sha256`).
     let v05_programs = ["brainfuck", "fib", "quicksort", "sieve", "sha256"];
     for name in v05_programs {
-        let rel = format!("perf/v0_5_exit/{name}.rls");
+        let rel = format!("perf/v0_5_exit/{name}.rul");
         let prog = load_repo_rls(&rel)?;
         verify_program(&prog).map_err(|e| format!("v0.5 {name} verify: {e}"))?;
         let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
@@ -1709,26 +1709,26 @@ output $f2
     }
 
     // 3. All 3 linked `v0.6` exit programs (`json_parser`, `kv_store`, `wc_grep`).
-    let m_str = load_repo_rls("stdlib/string.rls")?;
-    let m_vec = load_repo_rls("stdlib/vec.rls")?;
-    let m_map = load_repo_rls("stdlib/hashmap.rls")?;
+    let m_str = load_repo_rls("stdlib/string.rul")?;
+    let m_vec = load_repo_rls("stdlib/vec.rul")?;
+    let m_map = load_repo_rls("stdlib/hashmap.rul")?;
 
     let json_prog = {
-        let m_app = load_repo_rls("perf/v0_6_exit/json_parser.rls")?;
+        let m_app = load_repo_rls("perf/v0_6_exit/json_parser.rul")?;
         let rep = link_modules(&[m_str.clone(), m_vec, m_app], &LinkOptions::default())
             .map_err(|e| format!("link json_parser: {e}"))?;
         assert_eq!(rep.capability_mask, CAP_DIVERGE);
         rep.program
     };
     let kv_prog = {
-        let m_app = load_repo_rls("perf/v0_6_exit/kv_store.rls")?;
+        let m_app = load_repo_rls("perf/v0_6_exit/kv_store.rul")?;
         let rep = link_modules(&[m_map, m_str.clone(), m_app], &LinkOptions::default())
             .map_err(|e| format!("link kv_store: {e}"))?;
         assert_eq!(rep.capability_mask, CAP_DIVERGE);
         rep.program
     };
     let wc_prog = {
-        let m_app = load_repo_rls("perf/v0_6_exit/wc_grep.rls")?;
+        let m_app = load_repo_rls("perf/v0_6_exit/wc_grep.rul")?;
         let rep = link_modules(&[m_str, m_app], &LinkOptions::default())
             .map_err(|e| format!("link wc_grep: {e}"))?;
         assert_eq!(rep.capability_mask, CAP_DIVERGE);
@@ -2400,20 +2400,20 @@ output $f0
     }
 
     // 4. All 6 linked `v0.7` / `v0.8` / `v0.9` exit programs on `AotTarget::AArch64Linux`.
-    let m_io = load_and_verify_repo_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_repo_module("stdlib/http.rls")?;
-    let m_sqlite = load_and_verify_repo_module("stdlib/sqlite.rls")?;
+    let m_io = load_and_verify_repo_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_repo_module("stdlib/http.rul")?;
+    let m_sqlite = load_and_verify_repo_module("stdlib/sqlite.rul")?;
 
     // 4a. `v0.7` exit programs: `cat`, `wc`, `grep`, `csv_agg` (all static ELF64).
     let v07_specs: [(&str, &[&str], &str, bool); 4] = [
-        ("cat", &["perf/v0_7_exit/cat.rls"], "cat::main", false),
-        ("wc", &["perf/v0_7_exit/wc.rls"], "wc::main", false),
-        ("grep", &["perf/v0_7_exit/grep.rls"], "grep::main", false),
+        ("cat", &["perf/v0_7_exit/cat.rul"], "cat::main", false),
+        ("wc", &["perf/v0_7_exit/wc.rul"], "wc::main", false),
+        ("grep", &["perf/v0_7_exit/grep.rul"], "grep::main", false),
         (
             "csv_agg",
             &[
-                "perf/v0_7_exit/csv_kernel.rls",
-                "perf/v0_7_exit/csv_agg.rls",
+                "perf/v0_7_exit/csv_kernel.rul",
+                "perf/v0_7_exit/csv_agg.rul",
             ],
             "csv_agg::main",
             true,
@@ -2459,7 +2459,7 @@ output $f0
 
     // 4b. `v0.8` exit program: `http_kv_server` (static ELF64 <= 64 KiB).
     {
-        let m_srv = load_and_verify_repo_module("perf/v0_8_exit/http_kv_server.rls")?;
+        let m_srv = load_and_verify_repo_module("perf/v0_8_exit/http_kv_server.rul")?;
         let cap = CAP_TASK | CAP_STDIO | CAP_NET | CAP_DIVERGE;
         let linked = link_modules(
             &[m_io.clone(), m_http.clone(), m_srv],
@@ -2496,7 +2496,7 @@ output $f0
 
     // 4c. `v0.9` exit program: `sqlite_service` (dynamic ELF64 <= 64 KiB).
     {
-        let m_svc = load_and_verify_repo_module("perf/v0_9_exit/sqlite_service.rls")?;
+        let m_svc = load_and_verify_repo_module("perf/v0_9_exit/sqlite_service.rul")?;
         let cap = CAP_FFI | CAP_STDIO | CAP_NET | CAP_DIVERGE;
         let linked = link_modules(
             &[m_io, m_http, m_sqlite, m_svc],

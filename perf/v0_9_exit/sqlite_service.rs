@@ -2,7 +2,7 @@
 //!
 //! Maintains `#![forbid(unsafe_code)]` with zero external crates by driving a persistent `python3`
 //! child helper using Python's standard-library `sqlite3` + `hashlib` over length-prefixed binary
-//! pipes. Implements the exact wire protocol shared with `perf/v0_9_exit/sqlite_service.rls`.
+//! pipes. Implements the exact wire protocol shared with `perf/v0_9_exit/sqlite_service.rul`.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]

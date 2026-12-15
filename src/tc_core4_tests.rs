@@ -1976,7 +1976,7 @@ fn test_tc_core4_performance_gate() -> Result<(), String> {
     println!("{}", "-".repeat(66));
 
     for (name, input_bytes) in benchmarks {
-        let rls_path = perf_dir.join(format!("{name}.rls"));
+        let rls_path = perf_dir.join(format!("{name}.rul"));
         let rs_path = perf_dir.join(format!("{name}.rs"));
         let rls_src = fs::read_to_string(&rls_path)
             .map_err(|e| format!("read {}: {e}", rls_path.display()))?;
@@ -2145,7 +2145,7 @@ fn test_tc_core4_codegen_time_is_linear() -> Result<(), String> {
         ("stress_60k".to_owned(), prog_60k),
     ];
     for name in ["fib", "quicksort", "sieve", "sha256", "brainfuck"] {
-        let rls_path = perf_dir.join(format!("{name}.rls"));
+        let rls_path = perf_dir.join(format!("{name}.rul"));
         let rls_src = fs::read_to_string(&rls_path)
             .map_err(|e| format!("read {}: {e}", rls_path.display()))?;
         let prog = assemble_rls(&rls_src).map_err(|e| format!("{name} assemble: {e:?}"))?;

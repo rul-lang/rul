@@ -1,5 +1,5 @@
 # Rul v0.8 Exit Program: Standalone Thread-Per-Core HTTP/1.1 Key-Value Server
-# Linked with stdlib/io.rls and stdlib/http.rls under CapabilityMask = 0x348
+# Linked with stdlib/io.rul and stdlib/http.rul under CapabilityMask = 0x348
 # (CAP_TASK | CAP_STDIO | CAP_NET | CAP_DIVERGE).
 # Globally consistent, key-sharded, share-nothing SO_REUSEPORT + epoll + linear Region(U8) channels.
 cap TASK|STDIO|NET|DIVERGE

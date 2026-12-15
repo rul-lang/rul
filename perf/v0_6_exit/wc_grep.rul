@@ -1,5 +1,5 @@
 # Rul v0.6 Exit Program 3: Buffer-Level wc + grep
-# Linked with stdlib/string.rls via `rul link`.
+# Linked with stdlib/string.rul via `rul link`.
 # Reads pattern on line 1 followed by text buffer; computes exact lines/words/bytes (wc)
 # plus matched line count and 63-bit FNV-1a matched-line digest using str::find_substr
 # under a live RegionLease(std.io.in).

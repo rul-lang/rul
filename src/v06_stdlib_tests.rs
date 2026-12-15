@@ -1,6 +1,6 @@
 //! Milestone 2d (`v0.6`) test suite:
-//! - AC-1: Independent `verify_module` and unit/differential tests for `stdlib/vec.rls`,
-//!   `stdlib/string.rls` (exhaustive RFC 3629 UTF-8), and `stdlib/hashmap.rls` (collisions,
+//! - AC-1: Independent `verify_module` and unit/differential tests for `stdlib/vec.rul`,
+//!   `stdlib/string.rul` (exhaustive RFC 3629 UTF-8), and `stdlib/hashmap.rul` (collisions,
 //!   tombstones, rehash via `RegionDrop`/`RegionMove`), plus `CAP_NONE` sandbox `StaticCostSummary`
 //!   and live `RegionLease` calls across `Tier 0 == ELF64 AOT`.
 //! - AC-2: End-to-end linked exit programs (`json_parser`, `kv_store`, `wc_grep`) verified via
@@ -212,14 +212,14 @@ fn run_tier0_eq_aot_scalar_only(prog: &RulProgram, tag: &str) -> Result<i64, Str
 #[test]
 fn test_v06_stdlib_modules_verify_and_unit_suite() -> Result<(), String> {
     // 1. Independently assemble, verify_module, and round-trip all 3 stdlib modules.
-    let mod_vec = load_rls("stdlib/vec.rls")?;
-    let mod_str = load_rls("stdlib/string.rls")?;
-    let mod_map = load_rls("stdlib/hashmap.rls")?;
+    let mod_vec = load_rls("stdlib/vec.rul")?;
+    let mod_str = load_rls("stdlib/string.rul")?;
+    let mod_map = load_rls("stdlib/hashmap.rul")?;
 
     for (name, prog) in [
-        ("stdlib/vec.rls", &mod_vec),
-        ("stdlib/string.rls", &mod_str),
-        ("stdlib/hashmap.rls", &mod_map),
+        ("stdlib/vec.rul", &mod_vec),
+        ("stdlib/string.rul", &mod_str),
+        ("stdlib/hashmap.rul", &mod_map),
     ] {
         assert_eq!(
             prog.capability_mask, CAP_NONE,
@@ -728,9 +728,9 @@ output $f10
 // Helper: Link the 3 v0.6 Exit Programs
 // =========================================================================
 fn link_exit_json_parser() -> Result<RulProgram, String> {
-    let m_str = load_rls("stdlib/string.rls")?;
-    let m_vec = load_rls("stdlib/vec.rls")?;
-    let m_app = load_rls("perf/v0_6_exit/json_parser.rls")?;
+    let m_str = load_rls("stdlib/string.rul")?;
+    let m_vec = load_rls("stdlib/vec.rul")?;
+    let m_app = load_rls("perf/v0_6_exit/json_parser.rul")?;
     let rep = link_modules(&[m_str, m_vec, m_app], &LinkOptions::default())
         .map_err(|e| format!("link json_parser: {e}"))?;
     assert_eq!(rep.capability_mask, CAP_DIVERGE);
@@ -738,9 +738,9 @@ fn link_exit_json_parser() -> Result<RulProgram, String> {
 }
 
 fn link_exit_kv_store() -> Result<RulProgram, String> {
-    let m_map = load_rls("stdlib/hashmap.rls")?;
-    let m_str = load_rls("stdlib/string.rls")?;
-    let m_app = load_rls("perf/v0_6_exit/kv_store.rls")?;
+    let m_map = load_rls("stdlib/hashmap.rul")?;
+    let m_str = load_rls("stdlib/string.rul")?;
+    let m_app = load_rls("perf/v0_6_exit/kv_store.rul")?;
     let rep = link_modules(&[m_map, m_str, m_app], &LinkOptions::default())
         .map_err(|e| format!("link kv_store: {e}"))?;
     assert_eq!(rep.capability_mask, CAP_DIVERGE);
@@ -748,8 +748,8 @@ fn link_exit_kv_store() -> Result<RulProgram, String> {
 }
 
 fn link_exit_wc_grep() -> Result<RulProgram, String> {
-    let m_str = load_rls("stdlib/string.rls")?;
-    let m_app = load_rls("perf/v0_6_exit/wc_grep.rls")?;
+    let m_str = load_rls("stdlib/string.rul")?;
+    let m_app = load_rls("perf/v0_6_exit/wc_grep.rul")?;
     let rep = link_modules(&[m_str, m_app], &LinkOptions::default())
         .map_err(|e| format!("link wc_grep: {e}"))?;
     assert_eq!(rep.capability_mask, CAP_DIVERGE);
@@ -757,7 +757,7 @@ fn link_exit_wc_grep() -> Result<RulProgram, String> {
 }
 
 // =========================================================================
-// Issue #71: stdlib/str_buf.rls plain-region variant of stdlib/string.rls.
+// Issue #71: stdlib/str_buf.rul plain-region variant of stdlib/string.rul.
 // The harness stores "-12345" into the module-owned Plain region str.in,
 // leases it, and checks parse/validate/fmt against str.out:
 //   total = parse_i64("-12345") + utf8_validate * 1_000_000
@@ -766,7 +766,7 @@ fn link_exit_wc_grep() -> Result<RulProgram, String> {
 // =========================================================================
 #[test]
 fn test_v06_stdlib_str_buf_plain_region_variant() -> Result<(), String> {
-    let mod_buf = load_rls("stdlib/str_buf.rls")?;
+    let mod_buf = load_rls("stdlib/str_buf.rul")?;
     assert_eq!(mod_buf.capability_mask, CAP_NONE);
     verify_module(&mod_buf).map_err(|e| format!("verify_module(str_buf): {e}"))?;
 
@@ -1415,12 +1415,12 @@ fn build_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram>, S
 #[test]
 #[ignore = "AC-4 release linearity gate; run with cargo test --release test_v06_linear_verify_link_codegen -- --ignored --nocapture --test-threads=1"]
 fn test_v06_linear_verify_link_codegen() -> Result<(), String> {
-    let m_str = load_rls("stdlib/string.rls")?;
-    let m_vec = load_rls("stdlib/vec.rls")?;
-    let m_map = load_rls("stdlib/hashmap.rls")?;
-    let m_json = load_rls("perf/v0_6_exit/json_parser.rls")?;
-    let m_kv = load_rls("perf/v0_6_exit/kv_store.rls")?;
-    let m_wc = load_rls("perf/v0_6_exit/wc_grep.rls")?;
+    let m_str = load_rls("stdlib/string.rul")?;
+    let m_vec = load_rls("stdlib/vec.rul")?;
+    let m_map = load_rls("stdlib/hashmap.rul")?;
+    let m_json = load_rls("perf/v0_6_exit/json_parser.rul")?;
+    let m_kv = load_rls("perf/v0_6_exit/kv_store.rul")?;
+    let m_wc = load_rls("perf/v0_6_exit/wc_grep.rul")?;
 
     let syn_6k = build_synthetic_multi_module(6_000)?;
     let syn_60k = build_synthetic_multi_module(60_000)?;

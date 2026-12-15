@@ -1,6 +1,6 @@
 # Verified Rul Desktop Core (RFC §4.1: Thin Native Shell + Verified Rul Core)
 #
-# Links with stdlib/{slab, json_tape, http_client, ws_frame}.rls under CAP_NONE (0x0)
+# Links with stdlib/{slab, json_tape, http_client, ws_frame}.rul under CAP_NONE (0x0)
 # and exports zero-copy CallerBuf Section 5d (RLFX v1) C-ABI entrypoints.
 cap NONE
 

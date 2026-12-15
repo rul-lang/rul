@@ -787,7 +787,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         r#"{"stdlib_module":"io","include_source":true}"#,
     )?;
     assert!(!err_sm_src);
-    assert!(txt_sm_src.contains("Embedded Source (`stdlib/io.rls`)"));
+    assert!(txt_sm_src.contains("Embedded Source (`stdlib/io.rul`)"));
     assert!(txt_sm_src.contains("export func io::write_all_buf"));
 
     // 10. Regression checks for documented ISA/proof syntax accuracy (`RegionGrow i64x1`,
@@ -1535,7 +1535,7 @@ output $r
 // ============================================================================
 
 fn extract_rls_fenced_template(doc: &str) -> Option<String> {
-    let start_marker = "```rls\n";
+    let start_marker = "```rul\n";
     let start = doc.find(start_marker)? + start_marker.len();
     let tail = doc.get(start..)?;
     let end = tail.find("\n```")?;
@@ -1599,7 +1599,7 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
         )?;
         assert!(!is_err, "stdlib_module '{mod_name}' failed: {txt}");
         let header = extract_rls_fenced_template(&txt).ok_or_else(|| {
-            format!("stdlib_module '{mod_name}' default summary missing ```rls caller template")
+            format!("stdlib_module '{mod_name}' default summary missing ```rul caller template")
         })?;
         assert!(
             header.contains("export func app::entry")

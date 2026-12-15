@@ -73,7 +73,7 @@ fn read_cstr(buf: &[u8], off: usize) -> Result<String, String> {
     String::from_utf8(slice.to_vec()).map_err(|e| format!("invalid utf8 cstr at {off}: {e}"))
 }
 
-/// Builds a rich multi-export Rul `v1.1` shared library linked with `stdlib/vec.rls`,
+/// Builds a rich multi-export Rul `v1.1` shared library linked with `stdlib/vec.rul`,
 /// `CAP_FFI` `libm.so.6` (`sin`), bridged AVX2/NEON `RegionColumn` SIMD kernel, scalar/buffer
 /// functions, and fail-closed runtime trap probes (`70`, `71`, `72`, `73`, `74`, `75`).
 fn build_comprehensive_shared_lib() -> Result<RulProgram, String> {
@@ -690,9 +690,9 @@ output $f0
     Ok(())
 }
 
-/// Issue #71 regression: `stdlib/string.rls` imports the caller-provided
+/// Issue #71 regression: `stdlib/string.rul` imports the caller-provided
 /// `std.io.in` / `std.io.out` role regions, so a `CAP_NONE` RLFX shared library
-/// cannot link it (`RUL-E074`). `stdlib/str_buf.rls` is the plain-region variant
+/// cannot link it (`RUL-E074`). `stdlib/str_buf.rul` is the plain-region variant
 /// (exports its own `str.in` / `str.out` `Plain` regions, same `str::*` surface),
 /// so it must link cleanly next to a `CAP_NONE` C-ABI plugin.
 #[test]
@@ -702,7 +702,7 @@ fn test_v11_rlfx_str_buf_links_into_cap_none_shared_library() -> Result<(), Stri
     let str_buf_src =
         stdlib_module_source("str_buf").ok_or_else(|| "missing stdlib/str_buf".to_owned())?;
     let plugin_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/desktop_host/rul_core/ai_rule_plugin.rls");
+        .join("examples/desktop_host/rul_core/ai_rule_plugin.rul");
     let plugin_src = fs::read_to_string(&plugin_path)
         .map_err(|e| format!("read {}: {e}", plugin_path.display()))?;
     let str_mod = assemble_rls(str_src).map_err(|e| format!("assemble string: {e}"))?;

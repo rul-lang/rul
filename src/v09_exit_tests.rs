@@ -1,7 +1,7 @@
 //! Milestone 5d (`v0.9`) Exit Program, Linearity Scaling & Specification Verification Suite.
 //!
-//! - AC-1 (`test_v09_sqlite_http_service_tier0_vs_aot_vs_rust`): Links `stdlib/{io,http,sqlite}.rls`
-//!   with `perf/v0_9_exit/sqlite_service.rls` under least-privilege `CapabilityMask = 0x548`
+//! - AC-1 (`test_v09_sqlite_http_service_tier0_vs_aot_vs_rust`): Links `stdlib/{io,http,sqlite}.rul`
+//!   with `perf/v0_9_exit/sqlite_service.rul` under least-privilege `CapabilityMask = 0x548`
 //!   (`CAP_FFI | CAP_STDIO | CAP_NET | CAP_DIVERGE`, zero `CAP_FS_READ`/`CAP_FS_WRITE`/`CAP_CLOCK`)
 //!   and verifies byte-for-byte wire equivalence across `Tier 0 == ELF64 AOT == safe-Rust reference`
 //!   including CRUD, overwrites, 0B/binary/64KiB values, SQL-injection-shaped payloads, pipelining,
@@ -11,7 +11,7 @@
 //!   `sqlite_service` (`<= 64 KiB` dynamic `ELF64`, `< 1.0 ms` AOT codegen).
 //! - AC-4 (`test_v09_spec_opcode_catalog_consistency`): Verifies `docs/rul_spec_v0.md` covers all
 //!   105 opcodes (`0x01..=0x92`), 13 `ProofRuleKind`s, `Section 5c` (`RLFF` v1), `CAP_FFI = 0x400`,
-//!   structured `RUL-E*` JSON repair diagnostics, `stdlib/sqlite.rls`, `sqlite_service`, and `Rul-50`
+//!   structured `RUL-E*` JSON repair diagnostics, `stdlib/sqlite.rul`, `sqlite_service`, and `Rul-50`
 //!   without removing any `v0.4`–`v0.8` normative sections.
 
 use std::fmt::Write as _;
@@ -73,15 +73,15 @@ fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
 }
 
 fn link_sqlite_service() -> Result<RulProgram, String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_sqlite = load_and_verify_module("stdlib/sqlite.rls")?;
-    let m_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_sqlite = load_and_verify_module("stdlib/sqlite.rul")?;
+    let m_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rul")?;
 
     assert_eq!(
         m_sqlite.capability_mask,
         CAP_FFI | CAP_DIVERGE,
-        "stdlib/sqlite.rls must declare cap FFI|DIVERGE (0x408)"
+        "stdlib/sqlite.rul must declare cap FFI|DIVERGE (0x408)"
     );
     assert_eq!(
         m_svc.capability_mask, V09_SQLITE_SVC_CAP,
@@ -2233,10 +2233,10 @@ fn build_v09_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram
 #[test]
 #[ignore = "AC-3 release linearity gate; run with cargo test --release test_v09_linear_verify_link_codegen -- --ignored --nocapture --test-threads=1"]
 fn test_v09_linear_verify_link_codegen() -> Result<(), String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_sqlite = load_and_verify_module("stdlib/sqlite.rls")?;
-    let m_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_sqlite = load_and_verify_module("stdlib/sqlite.rul")?;
+    let m_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rul")?;
 
     let syn_6k = build_v09_synthetic_multi_module(6_000)?;
     let syn_60k = build_v09_synthetic_multi_module(60_000)?;
@@ -2459,7 +2459,7 @@ fn test_v09_spec_opcode_catalog_consistency() -> Result<(), String> {
         "FfiCall",
         "RUL-E",
         "repair_hint",
-        "stdlib/sqlite.rls",
+        "stdlib/sqlite.rul",
         "sqlite_service",
         "0x548",
         "Rul-50",

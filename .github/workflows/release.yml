@@ -60,7 +60,7 @@ jobs:
           rul check
           rul build
           rul run
-          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rls"
+          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rul"
           cap NONE
           c_export 0 func=0 sym="rul_smoke_add" params=i64,i64 ret=i64
           proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
@@ -72,11 +72,11 @@ jobs:
           node $e0 = End i64x1 a=$s b=1
           output $f0
           EOF
-          rul check --shared "$SMOKE_DIR/smoke_shared.rls"
-          rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.so" "$SMOKE_DIR/smoke_shared.rls"
+          rul check --shared "$SMOKE_DIR/smoke_shared.rul"
+          rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.so" "$SMOKE_DIR/smoke_shared.rul"
           test -f "$SMOKE_DIR/libsmoke_shared.so" && test -f "$SMOKE_DIR/smoke_shared.h"
           grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
-          rul optimize "$SMOKE_DIR/smoke_shared.rls" -o "$SMOKE_DIR/smoke_shared_opt.rl"
+          rul optimize "$SMOKE_DIR/smoke_shared.rul" -o "$SMOKE_DIR/smoke_shared_opt.rl"
           rul decompile --compact "$SMOKE_DIR/smoke_shared_opt.rl" >/dev/null
 
       - name: Smoke-test static release rul-mcp cold-start & .rl handoff (x86_64)
@@ -196,7 +196,7 @@ jobs:
           rul check
           rul build
           rul run
-          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rls"
+          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rul"
           cap NONE
           c_export 0 func=0 sym="rul_smoke_add" params=i64,i64 ret=i64
           proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
@@ -208,11 +208,11 @@ jobs:
           node $e0 = End i64x1 a=$s b=1
           output $f0
           EOF
-          rul check --shared "$SMOKE_DIR/smoke_shared.rls"
-          rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.so" "$SMOKE_DIR/smoke_shared.rls"
+          rul check --shared "$SMOKE_DIR/smoke_shared.rul"
+          rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.so" "$SMOKE_DIR/smoke_shared.rul"
           test -f "$SMOKE_DIR/libsmoke_shared.so" && test -f "$SMOKE_DIR/smoke_shared.h"
           grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
-          rul optimize "$SMOKE_DIR/smoke_shared.rls" -o "$SMOKE_DIR/smoke_shared_opt.rl"
+          rul optimize "$SMOKE_DIR/smoke_shared.rul" -o "$SMOKE_DIR/smoke_shared_opt.rl"
           rul decompile --compact "$SMOKE_DIR/smoke_shared_opt.rl" >/dev/null
 
       - name: Smoke-test static release rul-mcp cold-start & .rl handoff (AArch64)
@@ -322,7 +322,7 @@ jobs:
           rul check
           rul build
           rul run
-          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rls"
+          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rul"
           cap NONE
           c_export 0 func=0 sym="rul_smoke_add" params=i64,i64 ret=i64
           proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
@@ -334,12 +334,12 @@ jobs:
           node $e0 = End i64x1 a=$s b=1
           output $f0
           EOF
-          rul check --shared "$SMOKE_DIR/smoke_shared.rls"
-          rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.dylib" "$SMOKE_DIR/smoke_shared.rls"
+          rul check --shared "$SMOKE_DIR/smoke_shared.rul"
+          rul build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/libsmoke_shared.dylib" "$SMOKE_DIR/smoke_shared.rul"
           test -f "$SMOKE_DIR/libsmoke_shared.dylib" && test -f "$SMOKE_DIR/smoke_shared.h"
           grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
           codesign --verify --strict "$SMOKE_DIR/libsmoke_shared.dylib"
-          rul optimize "$SMOKE_DIR/smoke_shared.rls" -o "$SMOKE_DIR/smoke_shared_opt.rl"
+          rul optimize "$SMOKE_DIR/smoke_shared.rul" -o "$SMOKE_DIR/smoke_shared_opt.rl"
           rul decompile --compact "$SMOKE_DIR/smoke_shared_opt.rl" >/dev/null
 
       - name: Smoke-test release rul-mcp cold-start & .rl handoff (macOS AArch64)
@@ -447,7 +447,7 @@ jobs:
           rul.exe check
           rul.exe build
           rul.exe run
-          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rls"
+          cat <<'EOF' > "$SMOKE_DIR/smoke_shared.rul"
           cap NONE
           c_export 0 func=0 sym="rul_smoke_add" params=i64,i64 ret=i64
           proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
@@ -459,11 +459,11 @@ jobs:
           node $e0 = End i64x1 a=$s b=1
           output $f0
           EOF
-          rul.exe check --shared "$SMOKE_DIR/smoke_shared.rls"
-          rul.exe build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/smoke_shared.dll" "$SMOKE_DIR/smoke_shared.rls"
+          rul.exe check --shared "$SMOKE_DIR/smoke_shared.rul"
+          rul.exe build --shared --header "$SMOKE_DIR/smoke_shared.h" -o "$SMOKE_DIR/smoke_shared.dll" "$SMOKE_DIR/smoke_shared.rul"
           test -f "$SMOKE_DIR/smoke_shared.dll" && test -f "$SMOKE_DIR/smoke_shared.h"
           grep -Fq "rul_smoke_add" "$SMOKE_DIR/smoke_shared.h"
-          rul.exe optimize "$SMOKE_DIR/smoke_shared.rls" -o "$SMOKE_DIR/smoke_shared_opt.rl"
+          rul.exe optimize "$SMOKE_DIR/smoke_shared.rul" -o "$SMOKE_DIR/smoke_shared_opt.rl"
           rul.exe decompile --compact "$SMOKE_DIR/smoke_shared_opt.rl" >/dev/null
 
       - name: Smoke-test release rul-mcp cold-start & .rl handoff (Windows x86_64)

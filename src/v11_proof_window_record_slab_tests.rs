@@ -3,7 +3,7 @@
 //!   lossless `.rls` roundtrip, auto-relocating linker scaling beyond `> 1,000` distinct
 //!   node-referenced proofs (`Tier 0 == Standalone x86_64 ELF64 == dlopen(ET_DYN .so)` + `AArch64` emission).
 //! - Deterministic single-pass `.rls` `const` & `record` byte-offset schema lowerer.
-//! - Generational slab allocator (`stdlib/slab.rls`) + `record` CRM workload, 10,000+ alloc/free
+//! - Generational slab allocator (`stdlib/slab.rul`) + `record` CRM workload, 10,000+ alloc/free
 //!   reuse cycles, ABA/UAF rejection & immediate trap `71`, generation saturation retirement,
 //!   `ET_DYN .so` compatibility, and `rul-mcp` integration.
 
@@ -938,7 +938,7 @@ output $s9
 #[test]
 fn v11_stdlib_slab_generational_aba_and_record_crm() -> Result<(), String> {
     // =========================================================================
-    // 1. Direct stdlib/slab.rls static invariants: CAP_NONE, zero loops, lo=0 Plain regions
+    // 1. Direct stdlib/slab.rul static invariants: CAP_NONE, zero loops, lo=0 Plain regions
     // =========================================================================
     let slab_src =
         stdlib_module_source("slab").ok_or_else(|| "missing embedded stdlib/slab".to_owned())?;
@@ -947,12 +947,12 @@ fn v11_stdlib_slab_generational_aba_and_record_crm() -> Result<(), String> {
     assert_eq!(slab_mod.capability_mask, CAP_NONE);
     assert!(
         !slab_mod.nodes.iter().any(|n| n.opcode == Opcode::Loop),
-        "stdlib/slab.rls must contain zero Loop opcodes for total termination"
+        "stdlib/slab.rul must contain zero Loop opcodes for total termination"
     );
     let _ = verify_module(&slab_mod).map_err(|d| format!("verify_module slab: {d}"))?;
 
     // =========================================================================
-    // 2. CRM `record Lead` + `stdlib/slab.rls` workload:
+    // 2. CRM `record Lead` + `stdlib/slab.rul` workload:
     //    - 10,240 alloc/free reuse cycles
     //    - GenHandle generation monotonicity, null/double-free/stale rejection (-1)
     //    - Generation saturation retirement at 0x7FFF_FFFF (Decision D-2)
@@ -1311,7 +1311,7 @@ output $fn
     }
 
     // =========================================================================
-    // 4. ET_DYN `.so` shared-library compatibility with `stdlib/slab.rls`
+    // 4. ET_DYN `.so` shared-library compatibility with `stdlib/slab.rul`
     // =========================================================================
     let shared_slab_caller = "\
 cap NONE

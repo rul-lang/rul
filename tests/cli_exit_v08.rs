@@ -1,6 +1,6 @@
 //! End-to-end CLI integration test for Milestone 4d (`v0.8`):
 //! Verifies `rul link ... --cap 0x348`, `rul build`, and `rul run` end-to-end
-//! on the standalone thread-per-core HTTP/1.1 Key-Value Server (`perf/v0_8_exit/http_kv_server.rls`).
+//! on the standalone thread-per-core HTTP/1.1 Key-Value Server (`perf/v0_8_exit/http_kv_server.rul`).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
@@ -93,12 +93,12 @@ fn test_v08_cli_link_build_and_run_http_kv_server() -> Result<(), String> {
     let dir = unique_dir("http_kv")?;
     let rul_bin = Path::new(env!("CARGO_BIN_EXE_rul"));
 
-    let io_rls = repo.join("stdlib/io.rls");
-    let http_rls = repo.join("stdlib/http.rls");
-    let srv_rls = repo.join("perf/v0_8_exit/http_kv_server.rls");
+    let io_rls = repo.join("stdlib/io.rul");
+    let http_rls = repo.join("stdlib/http.rul");
+    let srv_rls = repo.join("perf/v0_8_exit/http_kv_server.rul");
     let linked_rl = dir.join("http_kv.rl");
 
-    // 1. `rul link stdlib/io.rls stdlib/http.rls perf/v0_8_exit/http_kv_server.rls -o http_kv.rl --entry http_kv::main --cap 0x348`
+    // 1. `rul link stdlib/io.rul stdlib/http.rul perf/v0_8_exit/http_kv_server.rul -o http_kv.rl --entry http_kv::main --cap 0x348`
     let link_out = Command::new(rul_bin)
         .current_dir(&dir)
         .args([

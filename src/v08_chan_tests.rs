@@ -565,10 +565,10 @@ output $f
         Some(VerifyErrorKind::InvalidControlFlow(_))
     ));
 
-    // 7. Module linker Stage 8 relocation after `stdlib/vec.rls` + a channel-exporting module
+    // 7. Module linker Stage 8 relocation after `stdlib/vec.rul` + a channel-exporting module
     //    so BOTH `cmap` and `rmap` shift by `> 0`, while scalar `in_b` stays function-relative.
-    let vec_src = std::fs::read_to_string("stdlib/vec.rls")
-        .map_err(|e| format!("failed reading stdlib/vec.rls: {e}"))?;
+    let vec_src = std::fs::read_to_string("stdlib/vec.rul")
+        .map_err(|e| format!("failed reading stdlib/vec.rul: {e}"))?;
     let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble vec.rls: {e}"))?;
 
     // Exporter module has a private channel at slot 0, exported scalar chan at slot 1,

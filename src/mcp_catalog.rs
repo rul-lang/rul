@@ -1,7 +1,7 @@
 //! Embedded Cold-Start Onboarding Catalog, Resources, Prompts, and ISA Lookup for `rul-mcp`.
 //!
 //! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all sixteen zero-new-opcode
-//! Rul standard library modules (`stdlib/*.rls`) at compile time via `include_str!` so a standalone
+//! Rul standard library modules (`stdlib/*.rul`) at compile time via `include_str!` so a standalone
 //! `rul-mcp` binary installed via `install.sh` in an empty directory can onboard any AI model or
 //! agent with zero repository checkout on disk.
 
@@ -9,42 +9,42 @@ use std::fmt::Write as _;
 
 use crate::diagnostics::escape_json_string;
 
-/// Complete 105-opcode frozen `v1.0` Rul (`.rls`) ISA Reference Card embedded at compile time.
+/// Complete 105-opcode frozen `v1.0` Rul (`.rul` / `.rl`) ISA Reference Card embedded at compile time.
 pub const RUL_ISA_CARD_V1: &str = include_str!("../docs/rul_isa_card_v1.md");
 
-/// Verbatim embedded `stdlib/vec.rls` module source.
-pub const STDLIB_VEC_RLS: &str = include_str!("../stdlib/vec.rls");
-/// Verbatim embedded `stdlib/string.rls` module source.
-pub const STDLIB_STRING_RLS: &str = include_str!("../stdlib/string.rls");
-/// Verbatim embedded `stdlib/str_buf.rls` module source.
-pub const STDLIB_STR_BUF_RLS: &str = include_str!("../stdlib/str_buf.rls");
-/// Verbatim embedded `stdlib/hashmap.rls` module source.
-pub const STDLIB_HASHMAP_RLS: &str = include_str!("../stdlib/hashmap.rls");
-/// Verbatim embedded `stdlib/io.rls` module source.
-pub const STDLIB_IO_RLS: &str = include_str!("../stdlib/io.rls");
-/// Verbatim embedded `stdlib/http.rls` module source.
-pub const STDLIB_HTTP_RLS: &str = include_str!("../stdlib/http.rls");
-/// Verbatim embedded `stdlib/sqlite.rls` module source.
-pub const STDLIB_SQLITE_RLS: &str = include_str!("../stdlib/sqlite.rls");
+/// Verbatim embedded `stdlib/vec.rul` module source.
+pub const STDLIB_VEC_RLS: &str = include_str!("../stdlib/vec.rul");
+/// Verbatim embedded `stdlib/string.rul` module source.
+pub const STDLIB_STRING_RLS: &str = include_str!("../stdlib/string.rul");
+/// Verbatim embedded `stdlib/str_buf.rul` module source.
+pub const STDLIB_STR_BUF_RLS: &str = include_str!("../stdlib/str_buf.rul");
+/// Verbatim embedded `stdlib/hashmap.rul` module source.
+pub const STDLIB_HASHMAP_RLS: &str = include_str!("../stdlib/hashmap.rul");
+/// Verbatim embedded `stdlib/io.rul` module source.
+pub const STDLIB_IO_RLS: &str = include_str!("../stdlib/io.rul");
+/// Verbatim embedded `stdlib/http.rul` module source.
+pub const STDLIB_HTTP_RLS: &str = include_str!("../stdlib/http.rul");
+/// Verbatim embedded `stdlib/sqlite.rul` module source.
+pub const STDLIB_SQLITE_RLS: &str = include_str!("../stdlib/sqlite.rul");
 
-/// Verbatim embedded `stdlib/sqlite_stmt.rls` module source.
-pub const STDLIB_SQLITE_STMT_RLS: &str = include_str!("../stdlib/sqlite_stmt.rls");
-/// Verbatim embedded `stdlib/slab.rls` module source.
-pub const STDLIB_SLAB_RLS: &str = include_str!("../stdlib/slab.rls");
-/// Verbatim embedded `stdlib/json_tape.rls` module source.
-pub const STDLIB_JSON_TAPE_RLS: &str = include_str!("../stdlib/json_tape.rls");
-/// Verbatim embedded `stdlib/http_client.rls` module source.
-pub const STDLIB_HTTP_CLIENT_RLS: &str = include_str!("../stdlib/http_client.rls");
-/// Verbatim embedded `stdlib/ws_frame.rls` module source.
-pub const STDLIB_WS_FRAME_RLS: &str = include_str!("../stdlib/ws_frame.rls");
-/// Verbatim embedded `stdlib/tls.rls` module source.
-pub const STDLIB_TLS_RLS: &str = include_str!("../stdlib/tls.rls");
-/// Verbatim embedded `stdlib/hex.rls` module source.
-pub const STDLIB_HEX_RLS: &str = include_str!("../stdlib/hex.rls");
-/// Verbatim embedded `stdlib/base64.rls` module source.
-pub const STDLIB_BASE64_RLS: &str = include_str!("../stdlib/base64.rls");
-/// Verbatim embedded `stdlib/sha256.rls` module source.
-pub const STDLIB_SHA256_RLS: &str = include_str!("../stdlib/sha256.rls");
+/// Verbatim embedded `stdlib/sqlite_stmt.rul` module source.
+pub const STDLIB_SQLITE_STMT_RLS: &str = include_str!("../stdlib/sqlite_stmt.rul");
+/// Verbatim embedded `stdlib/slab.rul` module source.
+pub const STDLIB_SLAB_RLS: &str = include_str!("../stdlib/slab.rul");
+/// Verbatim embedded `stdlib/json_tape.rul` module source.
+pub const STDLIB_JSON_TAPE_RLS: &str = include_str!("../stdlib/json_tape.rul");
+/// Verbatim embedded `stdlib/http_client.rul` module source.
+pub const STDLIB_HTTP_CLIENT_RLS: &str = include_str!("../stdlib/http_client.rul");
+/// Verbatim embedded `stdlib/ws_frame.rul` module source.
+pub const STDLIB_WS_FRAME_RLS: &str = include_str!("../stdlib/ws_frame.rul");
+/// Verbatim embedded `stdlib/tls.rul` module source.
+pub const STDLIB_TLS_RLS: &str = include_str!("../stdlib/tls.rul");
+/// Verbatim embedded `stdlib/hex.rul` module source.
+pub const STDLIB_HEX_RLS: &str = include_str!("../stdlib/hex.rul");
+/// Verbatim embedded `stdlib/base64.rul` module source.
+pub const STDLIB_BASE64_RLS: &str = include_str!("../stdlib/base64.rul");
+/// Verbatim embedded `stdlib/sha256.rul` module source.
+pub const STDLIB_SHA256_RLS: &str = include_str!("../stdlib/sha256.rul");
 
 /// Concise MCP `2024-11-05` `initialize` instructions teaching cold-start AI agents
 /// how to discover the Rul `.rls` ISA, repair diagnostics, link stdlib modules,
@@ -173,7 +173,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `vec::push_u8(id, b: u8) -> i64`, `vec::pop_u8(id) -> u8`, `vec::get_u8(id, idx) -> u8`, ",
             "`vec::set_u8(id, idx, b: u8) -> i64`, `vec::append_u8(dst, src) -> i64` (touches `vec.meta`, `vec.u8_data`)\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "import region vec.meta 0\n",
             "import region vec.i64_data 1\n",
@@ -221,7 +221,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `str::append_input_span(off: i64, len: i64) -> i64` (`std.io.in: leased->leased`, `std.io.out: owned->owned`)\n",
             "Note: Wrap calls touching `std.io.in` inside `RegionLease` .. `RegionEndLease`.\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "export region std.io.in 0\n",
             "export region std.io.out 1\n",
@@ -250,7 +250,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
         cap: "NONE (0x0)",
         summary: concat!(
             "# stdlib/str_buf (`cap NONE` / `0x0`)\n",
-            "Plain-region variant of `stdlib/string.rls` for `CAP_NONE` Section 5d RLFX shared libraries: ",
+            "Plain-region variant of `stdlib/string.rul` for `CAP_NONE` Section 5d RLFX shared libraries: ",
             "identical `str::*` functions and effects, but the module exports its own `Plain` regions ",
             "instead of importing the caller-provided `std.io.in` / `std.io.out` role regions, so it links ",
             "with no `CAP_STDIO` provider module. Link either `string` or `str_buf`, never both ",
@@ -267,7 +267,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `str::append_input_span(off: i64, len: i64) -> i64` (`str.in: leased->leased`, `str.out: owned->owned`)\n",
             "Note: Wrap calls touching `str.in` inside `RegionLease` .. `RegionEndLease`; in-process callers must `RegionGrow` `str.in` to the span length before storing bytes (Plain regions start at length 0).\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "import region str.in 0\n",
             "import region str.out 1\n",
@@ -307,7 +307,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `map::del_span(koff: i64, klen: i64) -> i64` (`std.io.in: leased->leased` + `map.{meta,kmeta,hash,val,keys}`)\n",
             "- `map::count() -> i64`, `map::last_found() -> i64` (`map.meta: owned->owned`)\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "export region std.io.in 0\n",
             "import region map.meta 1\n",
@@ -392,7 +392,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `io::fmt_cents_out(cents, off) -> i64` (`io.out: owned->owned`)\n",
             "- `io::finish_errno_stderr(po, pl, err, code) -> i64` (`io.out: owned->owned`, `io.path: owned->owned`)\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap STDIO|DIVERGE\n",
             "import region io.buf 0\n",
             "import region io.out 1\n",
@@ -445,7 +445,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "`sqlite::ledger_put(klen, vlen) -> i64`, `sqlite::ledger_get(klen) -> i64`, `sqlite::ledger_del(klen) -> i64`, ",
             "`sqlite::ledger_stats() -> i64`, `sqlite::close() -> i64`.\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap FFI|DIVERGE\n",
             "import region sqlite.handles 0\n",
             "import region sqlite.sql 1\n",
@@ -520,7 +520,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "`sqlitx::column_type(slot, col) -> i64`, `sqlitx::changes() -> i64`, `sqlitx::busy_timeout(ms) -> i64`.\n",
             "`sqlite3_create_function_v2` is intentionally not wrapped: it requires C callback function pointers, which the import-only Section 5c FFI surface cannot express; do case-folding/search in Rul over `column_*` values instead.\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap FFI|DIVERGE\n",
             "import region sqlitx.handles 0\n",
             "import region sqlitx.sql 1\n",
@@ -644,7 +644,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "`slab::get_i64(handle: i64, field_off: i64) -> i64`, `slab::set_i64(handle: i64, field_off: i64, val: i64) -> i64` ",
             "(validate live `GenHandle` + stride bounds, trap `71` on stale/OOB; touch `slab.meta`, `slab.data`)\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "import region slab.meta 0\n",
             "import region slab.data 1\n",
@@ -713,7 +713,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `json::read_i64(idx) -> i64` (checked full `i64::MIN..=i64::MAX`, status in `json::last_status()`; touches `json.src`, `json.tape`)\n",
             "- `json::unescape_str(idx, dst_off) -> i64` (decodes escapes + UTF-16 surrogate pairs to UTF-8 in `json.out`, rejects lone surrogates `< 0`; touches `json.src`, `json.tape`, `json.out`)\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "import region json.src 0\n",
             "import region json.tape 1\n",
@@ -783,7 +783,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `httpc::resp_reset() -> i64`, `httpc::resp_parse(rx_len, is_head_req) -> i64` (`0=NEED_MORE`, `>0=consumed`, `<0=smuggling/syntax err`)\n",
             "- `httpc::resp_status()`, `httpc::resp_body_len()`, `httpc::resp_keep_alive()`, `httpc::resp_find_header(no, nl, dst_off) -> i64`\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "import region httpc.tx 0\n",
             "import region httpc.rx 1\n",
@@ -861,7 +861,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `ws::decode_frame(rx_off, rx_len, require_unmasked) -> i64` (`0=NEED_MORE`, `>0=consumed`, `<0=RFC 6455 violation`; unmasked payload in `ws.payload`)\n",
             "- `ws::frame_fin()`, `ws::frame_opcode()`, `ws::frame_payload_len()`, `ws::frame_close_code()`\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "import region ws.rx 0\n",
             "import region ws.tx 1\n",
@@ -925,7 +925,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `tls::init()`, `tls::ctx_client_new(verify_peer)`, `tls::ctx_load_ca_file(ctx_id, path_off, path_len)`, `tls::ctx_server_new_der(co, cl, ko, kl)`, `tls::ctx_server_new_pem(co, cl, ko, kl)`, `tls::ctx_free(ctx_id)`\n",
             "- `tls::session_new(ctx_id, is_server, host_off, host_len)` (configures SNI + `SSL_set1_host`), `tls::feed_ciphertext(sid, off, len)`, `tls::drain_ciphertext(sid, dst_off, max_len)`, `tls::handshake_step(sid)`, `tls::write_plain(sid, off, len)`, `tls::read_plain(sid, dst_off, max_len)`, `tls::shutdown(sid)`, `tls::session_free(sid)`\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap FFI|DIVERGE\n",
             "import region tls.slots 0\n",
             "import region tls.cipher 1\n",
@@ -996,7 +996,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `hex::encode_upper(in_off, in_len, out_off) -> i64` (`2*in_len` or `<0`)\n",
             "- `hex::decode(in_off, in_len, out_off) -> i64` (`in_len/2` or `<0` on odd length, non-hex byte, or OOB)\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "import region hex.in 0\n",
             "import region hex.out 1\n",
@@ -1043,7 +1043,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `base64::decode(in_off, in_len, out_off) -> i64` (standard `+`/`/`, strict padded)\n",
             "- `base64::decode_url(in_off, in_len, out_off) -> i64` (URL-safe `-`/`_`, padded or unpadded)\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "import region base64.in 0\n",
             "import region base64.out 1\n",
@@ -1096,7 +1096,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "- `sha256::hmac(key_off, key_len, msg_off, msg_len) -> 32` (writes `sha256.out[0..32]`; touches slots 0, 1, 2, 3)\n",
             "- `sha256::hmac_hex(key_off, key_len, msg_off, msg_len) -> 64` (writes `sha256.out[0..64]`; touches slots 0, 1, 2, 3)\n\n",
             "## Caller Import Header Template (`.rls`)\n",
-            "```rls\n",
+            "```rul\n",
             "cap NONE\n",
             "import region sha256.msg 0\n",
             "import region sha256.key 1\n",
@@ -1175,7 +1175,7 @@ pub fn resources_list_json() -> String {
     for m in STDLIB_MODULES {
         let _ = write!(
             out,
-            r#",{{"uri":"{}","name":"stdlib/{}.rls","description":"Embedded zero-new-opcode Rul stdlib module '{}' ({}).","mimeType":"text/plain"}}"#,
+            r#",{{"uri":"{}","name":"stdlib/{}.rul","description":"Embedded zero-new-opcode Rul stdlib module '{}' ({}).","mimeType":"text/plain"}}"#,
             m.uri,
             m.name,
             m.name,
@@ -1464,7 +1464,7 @@ pub fn query_isa_reference(
         if include_source {
             let _ = writeln!(
                 buf,
-                "\n## Embedded Source (`stdlib/{}.rls`)\n```rls",
+                "\n## Embedded Source (`stdlib/{}.rul`)\n```rul",
                 info.name
             );
             buf.push_str(info.source);
@@ -1492,7 +1492,7 @@ pub fn query_isa_reference(
             "syscalls_net" => slice_card_section("## 5. OS Syscalls"),
             "tasks_ffi" => slice_card_section("## 6. Concurrency"),
             "linking" => slice_card_section("## 7. Modular Linking"),
-            "examples" => slice_card_section("## 8. Worked `.rls` Examples"),
+            "examples" => slice_card_section("## 8. Worked `.rul` Examples"),
             "diagnostics" => DIAGNOSTICS_GUIDE_MD,
             "stdlib_catalog" => STDLIB_CATALOG_MD,
             _ => {

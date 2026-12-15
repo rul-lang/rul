@@ -525,12 +525,12 @@ output $f0
         Some(VerifyErrorKind::InvalidControlFlow(_))
     ));
 
-    // 5. Stage 8 Linker relocation: link a Columnar Kernel module AFTER `stdlib/vec.rls`
+    // 5. Stage 8 Linker relocation: link a Columnar Kernel module AFTER `stdlib/vec.rul`
     //    so its region slots 0, 1 shift by `+3` to global slots 3, 4!
-    let vec_src = std::fs::read_to_string("stdlib/vec.rls")
-        .map_err(|e| format!("read stdlib/vec.rls: {e}"))?;
-    let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble stdlib/vec.rls: {e}"))?;
-    verify_module(&vec_mod).map_err(|e| format!("verify stdlib/vec.rls: {e}"))?;
+    let vec_src = std::fs::read_to_string("stdlib/vec.rul")
+        .map_err(|e| format!("read stdlib/vec.rul: {e}"))?;
+    let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble stdlib/vec.rul: {e}"))?;
+    verify_module(&vec_mod).map_err(|e| format!("verify stdlib/vec.rul: {e}"))?;
 
     let col_mod_src = "\
 cap NONE

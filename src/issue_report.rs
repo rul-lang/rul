@@ -149,7 +149,7 @@ pub enum IssueCategory {
     LinkerInternalError,
     /// Binary `.rl` <-> `.rls` lossless roundtrip discrepancy.
     RoundtripMismatch,
-    /// Defect inside an embedded `stdlib/*.rls` module.
+    /// Defect inside an embedded `stdlib/*.rul` module.
     StdlibBug,
     /// Runtime error in a downstream user application.
     ProjectRuntimeError,
@@ -1465,7 +1465,7 @@ fn build_markdown_body(
         let fence = safe_markdown_fence(trimmed_rls);
         let _ = writeln!(
             body,
-            "\n## Minimal Reproducer (`.rls`)\n{fence}rls\n{trimmed_rls}\n{fence}"
+            "\n## Minimal Reproducer (`.rul`)\n{fence}rul\n{trimmed_rls}\n{fence}"
         );
     }
 
@@ -3392,7 +3392,7 @@ mod tests {
         req_rl_hex.rl_hex = Some(to_hex(&rl_bytes));
         let out_hex = execute_issue_report(&req_rl_hex, &env).map_err(|e| e.to_string())?;
         if let IssueReportOutcome::PreviewReady { markdown_body, .. } = out_hex {
-            assert!(markdown_body.contains("```rls\n"));
+            assert!(markdown_body.contains("```rul\n"));
             assert!(markdown_body.contains("ConstI64"));
         } else {
             return Err("expected PreviewReady for valid rl_hex".to_owned());

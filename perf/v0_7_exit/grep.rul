@@ -1,5 +1,5 @@
 # Rul v0.7 Exit Program 3: Standalone Native `grep` (-F Fixed-Substring) CLI
-# Linked with stdlib/io.rls under CapabilityMask = 0x118 (CAP_STDIO | CAP_FS_READ | CAP_DIVERGE).
+# Linked with stdlib/io.rul under CapabilityMask = 0x118 (CAP_STDIO | CAP_FS_READ | CAP_DIVERGE).
 # Single-pass 4x-unrolled chunk scanner with 64 KiB buffered stdout and growable >64 KiB line carry.
 cap STDIO|FS_READ|DIVERGE
 import region io.buf 0

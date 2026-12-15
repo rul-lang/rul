@@ -1,5 +1,5 @@
 # Rul v0.9 Exit Program: Standalone HTTP/1.1 + SQLite3 + OpenSSL SHA-256 Persistent Ledger Service
-# Linked with stdlib/{io,http,sqlite}.rls under least-privilege CapabilityMask = 0x548
+# Linked with stdlib/{io,http,sqlite}.rul under least-privilege CapabilityMask = 0x548
 # (CAP_FFI | CAP_STDIO | CAP_NET | CAP_DIVERGE — zero CAP_FS_READ, zero CAP_FS_WRITE, zero CAP_CLOCK).
 cap FFI|STDIO|NET|DIVERGE
 import region io.out 0

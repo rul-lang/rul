@@ -1,4 +1,4 @@
-// C benchmark kernel — identical math to main.rls:
+// C benchmark kernel — identical math to main.rul:
 //   sum += (x > 100.0) ? x * x : 0.0   over the whole f64 column.
 //
 // Build: cc -O3 -march=native -o bench_c main.c

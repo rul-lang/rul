@@ -1,7 +1,7 @@
 //! End-to-end Milestone 8 Slice 8c (`v1-2-client-protocols-tls-3`) integration test for the
 //! reference "Thin Native Rust Shell + Verified Rul Core" desktop host (`examples/desktop_host/`).
 //!
-//! Compiles `desktop_core.rls` (linked with `stdlib/{slab, json_tape, http_client, ws_frame}.rls`)
+//! Compiles `desktop_core.rul` (linked with `stdlib/{slab, json_tape, http_client, ws_frame}.rul`)
 //! and the valid + faulty `CAP_NONE` AI rule plugins into native host shared libraries
 //! (`.so` / `.dylib` / `.dll`), verifies cross-compilation to all 4 OS/arch targets
 //! (`x86_64`, `aarch64`, `aarch64-macos`, `x86_64-windows`), and executes the
@@ -76,16 +76,16 @@ fn test_desktop_host_v12_end_to_end_core_and_ai_plugin_isolation() -> Result<(),
     let tmp = TempDirGuard::new("e2e")?;
     let ext = host_shared_lib_ext();
 
-    let stdlib_slab = repo_root.join("stdlib/slab.rls");
-    let stdlib_json = repo_root.join("stdlib/json_tape.rls");
-    let stdlib_httpc = repo_root.join("stdlib/http_client.rls");
-    let stdlib_ws = repo_root.join("stdlib/ws_frame.rls");
-    let core_rls = repo_root.join("examples/desktop_host/rul_core/desktop_core.rls");
-    let ai_good_rls = repo_root.join("examples/desktop_host/rul_core/ai_rule_plugin.rls");
-    let ai_bad_rls = repo_root.join("examples/desktop_host/rul_core/ai_faulty_plugin.rls");
+    let stdlib_slab = repo_root.join("stdlib/slab.rul");
+    let stdlib_json = repo_root.join("stdlib/json_tape.rul");
+    let stdlib_httpc = repo_root.join("stdlib/http_client.rul");
+    let stdlib_ws = repo_root.join("stdlib/ws_frame.rul");
+    let core_rls = repo_root.join("examples/desktop_host/rul_core/desktop_core.rul");
+    let ai_good_rls = repo_root.join("examples/desktop_host/rul_core/ai_rule_plugin.rul");
+    let ai_bad_rls = repo_root.join("examples/desktop_host/rul_core/ai_faulty_plugin.rul");
     let host_manifest = repo_root.join("examples/desktop_host/Cargo.toml");
 
-    // 1. Link `desktop_core.rls` + 4 CAP_NONE stdlib modules into a verified RLFX `.rl`.
+    // 1. Link `desktop_core.rul` + 4 CAP_NONE stdlib modules into a verified RLFX `.rl`.
     let linked_core_rl = tmp.path().join("desktop_core.rl");
     let link_stdout = run_checked(
         Command::new(rul_bin)
@@ -108,8 +108,8 @@ fn test_desktop_host_v12_end_to_end_core_and_ai_plugin_isolation() -> Result<(),
     // 2. Verify finite StaticCostSummary on linked core & both AI plugins via `rul check --shared`.
     for (label, path) in [
         ("desktop_core.rl", linked_core_rl.as_path()),
-        ("ai_rule_plugin.rls", ai_good_rls.as_path()),
-        ("ai_faulty_plugin.rls", ai_bad_rls.as_path()),
+        ("ai_rule_plugin.rul", ai_good_rls.as_path()),
+        ("ai_faulty_plugin.rul", ai_bad_rls.as_path()),
     ] {
         let check_out = run_checked(
             Command::new(rul_bin).arg("check").arg("--shared").arg(path),

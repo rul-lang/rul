@@ -906,7 +906,7 @@ output $call
     let tasks = build_rul50_tasks();
     assert_eq!(tasks.len(), 50);
     for task in &tasks {
-        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rls", task.id));
+        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rul", task.id));
         let rls_src = fs::read_to_string(&ref_path)
             .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
         let prog = assemble_rls(&rls_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
@@ -922,46 +922,46 @@ output $call
     let exit_programs: Vec<(&str, RulProgram)> = vec![
         (
             "v05_brainfuck",
-            load_and_verify_program("perf/v0_5_exit/brainfuck.rls")?,
+            load_and_verify_program("perf/v0_5_exit/brainfuck.rul")?,
         ),
         (
             "v05_fib",
-            load_and_verify_program("perf/v0_5_exit/fib.rls")?,
+            load_and_verify_program("perf/v0_5_exit/fib.rul")?,
         ),
         (
             "v05_quicksort",
-            load_and_verify_program("perf/v0_5_exit/quicksort.rls")?,
+            load_and_verify_program("perf/v0_5_exit/quicksort.rul")?,
         ),
         (
             "v05_sieve",
-            load_and_verify_program("perf/v0_5_exit/sieve.rls")?,
+            load_and_verify_program("perf/v0_5_exit/sieve.rul")?,
         ),
         (
             "v05_sha256",
-            load_and_verify_program("perf/v0_5_exit/sha256.rls")?,
+            load_and_verify_program("perf/v0_5_exit/sha256.rul")?,
         ),
         ("v06_json_parser", link_exit_json_parser()?),
         ("v06_kv_store", link_exit_kv_store()?),
         ("v06_wc_grep", link_exit_wc_grep()?),
         (
             "v07_cat",
-            link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/cat.rls"], "cat::main")?,
+            link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/cat.rul"], "cat::main")?,
         ),
         (
             "v07_wc",
-            link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/wc.rls"], "wc::main")?,
+            link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/wc.rul"], "wc::main")?,
         ),
         (
             "v07_grep",
-            link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/grep.rls"], "grep::main")?,
+            link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/grep.rul"], "grep::main")?,
         ),
         (
             "v07_csv_agg",
             link_v07_exit(
                 &[
-                    "stdlib/io.rls",
-                    "perf/v0_7_exit/csv_kernel.rls",
-                    "perf/v0_7_exit/csv_agg.rls",
+                    "stdlib/io.rul",
+                    "perf/v0_7_exit/csv_kernel.rul",
+                    "perf/v0_7_exit/csv_agg.rul",
                 ],
                 "csv_agg::main",
             )?,
@@ -1511,7 +1511,7 @@ output $s
         .map_err(|e| format!("run kqueue_tcp_udp_eventfd_chan: {e}"))?;
     assert_eq!(kq_out, 272_i64.to_le_bytes());
 
-    // 5. Native `http_kv_server` (`stdlib/http.rls` + multi-worker `kqueue` + `eventfd` + channels).
+    // 5. Native `http_kv_server` (`stdlib/http.rul` + multi-worker `kqueue` + `eventfd` + channels).
     let http_prog = link_http_kv_server()?;
     let http_exe = dir.path().join("http_kv_server_macos");
     compile_rl_to_executable_for_target(&http_prog, &http_exe, AotTarget::AArch64Macos)

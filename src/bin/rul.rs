@@ -1,15 +1,15 @@
 //! `rul` — Official Standalone Toolchain CLI for the Rul (`.rl`) Programming Language.
 //!
-//! Provides a complete Cargo-free / `rustc`-free project workflow for Rul (`.rl` / `.rls`):
-//! - `rul new <dir>`      : Create a pure Rul project (`rul.toml`, `src/main.rls`, `data/arena_0.bin`)
+//! Provides a complete Cargo-free / `rustc`-free project workflow for Rul (`.rul` / `.rl`):
+//! - `rul new <dir>`      : Create a pure Rul project (`rul.toml`, `.gitattributes`, `src/main.rul`, `data/arena_0.bin`)
 //! - `rul check [path]`   : Run the single-pass O(N) static verifier
-//! - `rul link <mods...> -o <out.rl>`: Verify and link modular `.rl`/`.rls` libraries into one verified `.rl`
-//! - `rul build [path]`   : Assemble `.rls` -> `.rl` and compile a standalone Linux `x86_64` AVX2 `ELF64` binary
-//! - `rul run [path]`     : Execute `.rl`/`.rls` via Tier 2 Fused SIMD + native `ELF64` AOT with telemetry
+//! - `rul link <mods...> -o <out.rl>`: Verify and link modular `.rul`/`.rl` libraries into one verified `.rl`
+//! - `rul build [path]`   : Assemble `.rul` -> `.rl` and compile a standalone native binary
+//! - `rul run [path]`     : Execute `.rul`/`.rl` via Tier 2 Fused SIMD + native AOT with telemetry
 //! - `rul autotune [path]`: Sweep hardware schedules (`AutoL1Tile`, `SimdStream`, `MultiCore`) for max reward
 //! - `rul trace [path]`   : Run white-box node-by-node execution trace (`min`, `max`, `sum`, `NaN/Inf`, samples)
-//! - `rul inspect <path>` : Disassemble a `.rl` or `.rls` program into a 128-bit `NodeFrame` table
-//! - `rul decompile [--compact] <rl>` : Decompile a `.rl` binary into lossless flat symbolic (or Compact) `.rls` text
+//! - `rul inspect <path>` : Disassemble a `.rl` or `.rul` program into a 128-bit `NodeFrame` table
+//! - `rul decompile [--compact] <rl>` : Decompile a `.rl` binary into lossless flat symbolic (or Compact) `.rul` text
 //! - `rul graph <path>`   : Export the program DAG (nodes/edges) as JSON, Graphviz DOT, or Mermaid
 //! - `rul report-issue`   : Draft, sanitize, deduplicate, and confirmation-gate GitHub issue reports
 
@@ -72,7 +72,7 @@ const RUL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// allowing 10M+ `f64` element benchmark arenas (`80 MB+`) while bounding memory usage.
 const MAX_ARENA_DATA_BYTES: u64 = 1024 * 1024 * 1024;
 
-const DEFAULT_MAIN_RLS: &str = r#"# Rul Flat Symbolic IR (.rls) — Zero Rust / Zero Cargo
+const DEFAULT_MAIN_RUL: &str = r#"# Rul Source (.rul) — Zero Rust / Zero Cargo
 # Computes: sum_{x > 100.0} (x * x) on a 4,096-element f64 Columnar Arena
 cap 0x0
 arena 0 len=4096 lane=f64x8 mut=false align=64 ver=1
@@ -86,31 +86,40 @@ node $n6 = AssertContract f64x1 fg=1 pol=simd proof=0 tok=pure a=$n5 b=0
 output $n6
 "#;
 
+const DEFAULT_GITATTRIBUTES: &str = "\
+# Rul Source (.rul) & 128-Bit Binary IR (.rl) — GitHub Linguist Configuration
+*.rul text eol=lf linguist-language=Rul
+*.rl binary diff=rul
+
+# Exclude auxiliary test harnesses from GitHub repository language statistics
+tests/**/*.ts -linguist-detectable
+";
+
 fn print_help() {
     println!(
         "\
-rul {RUL_VERSION} — The AI-Native 128-Bit Binary Programming Language Toolchain (.rl)
+rul {RUL_VERSION} — The AI-Native 128-Bit Binary Programming Language Toolchain (.rul / .rl)
 
 USAGE:
     rul <COMMAND> [ARGS]
 
 COMMANDS:
-    new <dir>             Create a new pure Rul project (rul.toml, src/main.rls, data/arena_0.bin)
+    new <dir>             Create a new pure Rul project (rul.toml, .gitattributes, src/main.rul, data/arena_0.bin)
     check [--module] [--json] [file]
-                          Run the single-pass O(N) static verifier (defaults to src/main.rls)
+                          Run the single-pass O(N) static verifier (defaults to src/main.rul)
     link [--json] [--optimize|-O] <mods...> -o <out.rl> [--entry <name>] [--cap <hex>]
-                          Verify and link modular .rl/.rls files into a single verified .rl executable
-    optimize <in.rls|in.rl> [-o <out.rl|out.rls>] [--compact] [--json]
+                          Verify and link modular .rul/.rl files into a single verified .rl executable
+    optimize <in.rul|in.rl> [-o <out.rl|out.rul>] [--compact] [--json]
                           Run the single-pass O(N) SSA peephole optimizer (const pooling, DCE, cmp sinking)
     build [--optimize|-O] [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [file]
-                        Pack .rls -> build/*.rl and compile standalone native binary (defaults to host OS/CPU)
+                        Pack .rul -> build/*.rl and compile standalone native binary (defaults to host OS/CPU)
     run [--tier0 | --diff-ro] [file] [-- <args...>]
-                        Verify and execute (.rl/.rls); defaults to dual Tier 0 == AOT for pure compute or single native AOT for OS I/O
+                        Verify and execute (.rul/.rl); defaults to dual Tier 0 == AOT for pure compute or single native AOT for OS I/O
     autotune [file]     Autotune hardware ScheduleHint (AutoL1Tile, SimdStream, MultiCore)
     trace [file]        Execute in white-box trace mode (inspect per-node min/max/sum/NaN/samples)
-    inspect <file>      Disassemble a .rl or .rls file into a 128-bit NodeFrame table
+    inspect <file>      Disassemble a .rl or .rul file into a 128-bit NodeFrame table
     decompile [--compact] <file.rl>
-                        Decompile a binary .rl graph into lossless canonical (or --compact) .rls symbolic text
+                        Decompile a binary .rl graph into lossless canonical (or --compact) .rul symbolic text
     graph [--format dot|mermaid|json] [--output <path>] [file]
                         Export the program DAG (nodes/edges) as JSON (default), Graphviz DOT, or Mermaid
     report-issue [OPTS] Draft, deduplicate, sanitize, and confirmation-gate GitHub issue reports (preview by default; requires --submit --confirm-token <tok> --yes to create)
@@ -168,7 +177,14 @@ fn resolve_entry_path(arg: Option<&str>) -> Result<PathBuf, String> {
     if let Some(p) = arg {
         return Ok(PathBuf::from(p));
     }
-    let candidates = ["src/main.rls", "src/main.rl", "main.rls", "main.rl"];
+    let candidates = [
+        "src/main.rul",
+        "src/main.rl",
+        "main.rul",
+        "main.rl",
+        "src/main.rls",
+        "main.rls",
+    ];
     for c in candidates {
         let path = PathBuf::from(c);
         if path.exists() {
@@ -176,19 +192,21 @@ fn resolve_entry_path(arg: Option<&str>) -> Result<PathBuf, String> {
         }
     }
     Err(
-        "no entry file found (expected `src/main.rls` or pass a `.rls`/`.rl` path explicitly)"
+        "no entry file found (expected `src/main.rul` or pass a `.rul`/`.rl` path explicitly)"
             .to_owned(),
     )
+}
+
+fn is_rul_source_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rul") || ext.eq_ignore_ascii_case("rls"))
 }
 
 fn load_program_with_diag(
     path: &Path,
 ) -> Result<RulProgram, (String, Option<Box<StructuredDiagnostic>>)> {
-    let is_rls = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rls"));
-    if is_rls {
+    if is_rul_source_extension(path) {
         let text = read_bounded_utf8(path).map_err(|e| (e, None))?;
         assemble_rls(&text).map_err(|e| (e.to_string(), Some(Box::new(diagnose_rls_error(&e)))))
     } else {
@@ -227,21 +245,23 @@ fn cmd_new(project_arg: &str) -> Result<(), String> {
         .unwrap_or("rul_app");
 
     let rul_toml = format!(
-        "# Rul (.rl) Project Manifest — Zero Rust / Zero Cargo\n\
+        "# Rul (.rul / .rl) Project Manifest — Zero Rust / Zero Cargo\n\
          [project]\n\
          name = \"{project_name}\"\n\
          version = \"0.1.0\"\n\
-         entry = \"src/main.rls\"\n\
+         entry = \"src/main.rul\"\n\
          binary_out = \"build/{project_name}.rl\"\n\
          native_out = \"build/{project_name}\"\n\
          arena_0 = \"data/arena_0.bin\"\n"
     );
     fs::write(root.join("rul.toml"), rul_toml)
         .map_err(|e| format!("failed to write rul.toml: {e}"))?;
-    fs::write(src_dir.join("main.rls"), DEFAULT_MAIN_RLS)
-        .map_err(|e| format!("failed to write src/main.rls: {e}"))?;
+    fs::write(src_dir.join("main.rul"), DEFAULT_MAIN_RUL)
+        .map_err(|e| format!("failed to write src/main.rul: {e}"))?;
     fs::write(root.join(".gitignore"), "build/\n")
         .map_err(|e| format!("failed to write .gitignore: {e}"))?;
+    fs::write(root.join(".gitattributes"), DEFAULT_GITATTRIBUTES)
+        .map_err(|e| format!("failed to write .gitattributes: {e}"))?;
 
     // Generate deterministic 4,096-element f64 sample column in `data/arena_0.bin`
     let sample_col: Vec<f64> = (0..4096_u32).map(|i| f64::from(i % 250) + 0.5).collect();
@@ -250,11 +270,12 @@ fn cmd_new(project_arg: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to write data/arena_0.bin: {e}"))?;
 
     println!(
-        "[RUL NEW] Created pure Rul (.rl) project `{project_name}` at `{}`",
+        "[RUL NEW] Created pure Rul (.rul) project `{project_name}` at `{}`",
         root.display()
     );
     println!("  ├── rul.toml          (Rul project manifest)");
-    println!("  ├── src/main.rls      (7-node 128-bit symbolic SSA-DAG program)");
+    println!("  ├── .gitattributes    (GitHub Linguist configuration for .rul & .rl)");
+    println!("  ├── src/main.rul      (7-node 128-bit symbolic SSA-DAG program)");
     println!("  └── data/arena_0.bin  ({arena_bytes} bytes = 4,096 x f64 columnar arena)");
     println!("\nNext steps:");
     println!("  cd {}", root.display());
@@ -2236,10 +2257,7 @@ fn cmd_optimize(args: &[String]) -> Result<ExitCode, String> {
                 }
             }
         }
-        let is_out_rls = out_file
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("rls"));
+        let is_out_rls = is_rul_source_extension(out_file);
         let out_bytes = if is_out_rls {
             let text = if compact {
                 program_to_compact_rls(&opt_prog)

@@ -709,12 +709,12 @@ output $f0
         Err(ExecError::UnsupportedInColumnarTier)
     ));
 
-    // 6. Stage 8 linker relocation: link stdlib/hashmap.rls + stdlib/vec.rls + chan/worker module + main module
+    // 6. Stage 8 linker relocation: link stdlib/hashmap.rul + stdlib/vec.rul + chan/worker module + main module
     //    so BOTH fmap (TaskSpawn.in_a) and cmap (ChanBindEventfd.in_a) shift by > 0, then verify Tier 0 == AOT!
-    let hashmap_src = std::fs::read_to_string("stdlib/hashmap.rls")
+    let hashmap_src = std::fs::read_to_string("stdlib/hashmap.rul")
         .map_err(|e| format!("read hashmap.rls: {e}"))?;
     let vec_src =
-        std::fs::read_to_string("stdlib/vec.rls").map_err(|e| format!("read vec.rls: {e}"))?;
+        std::fs::read_to_string("stdlib/vec.rul").map_err(|e| format!("read vec.rls: {e}"))?;
     let hashmap_mod = assemble_rls(&hashmap_src).map_err(|e| format!("assemble hashmap: {e}"))?;
     let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble vec: {e}"))?;
 
@@ -1166,15 +1166,15 @@ output $f2
     let iso_val = assert_tier0_eq_aot_scalar(&iso_prog, "ac2_region_avx2_isolation")?;
     assert_eq!(iso_val, 1_638_400);
 
-    // 2b. Concurrent linked stdlib/vec.rls + stdlib/hashmap.rls worker isolation:
-    //     4 concurrent TaskSpawn workers link unmodified stdlib/vec.rls & stdlib/hashmap.rls,
+    // 2b. Concurrent linked stdlib/vec.rul + stdlib/hashmap.rul worker isolation:
+    //     4 concurrent TaskSpawn workers link unmodified stdlib/vec.rul & stdlib/hashmap.rul,
     //     allocate Plain min_len > 0 regions (`vec.meta` lo=4096, `map.meta` lo=8) locally via
     //     RegionNew (Moved -> Owned), and concurrently invoke `vec::new_i64`/`vec::push_i64`/
     //     `vec::get_i64` and `map::init`/`map::count` on identical linked region slot numbers!
-    let hashmap_src = std::fs::read_to_string("stdlib/hashmap.rls")
+    let hashmap_src = std::fs::read_to_string("stdlib/hashmap.rul")
         .map_err(|e| format!("read hashmap.rls: {e}"))?;
     let vec_src =
-        std::fs::read_to_string("stdlib/vec.rls").map_err(|e| format!("read vec.rls: {e}"))?;
+        std::fs::read_to_string("stdlib/vec.rul").map_err(|e| format!("read vec.rls: {e}"))?;
     let hashmap_mod = assemble_rls(&hashmap_src).map_err(|e| format!("assemble hashmap: {e}"))?;
     let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble vec: {e}"))?;
     let io_provider_mod = assemble_rls(

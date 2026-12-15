@@ -375,15 +375,15 @@ output $x
         .get(ex_h_start..)
         .ok_or_else(|| "invalid Example H slice".to_owned())?;
     let fence_start = ex_h_tail
-        .find("```rls\n")
-        .ok_or_else(|| "missing ```rls fence in Example H".to_owned())?;
-    let code_start = fence_start + "```rls\n".len();
+        .find("```rul\n")
+        .ok_or_else(|| "missing ```rul fence in Example H".to_owned())?;
+    let code_start = fence_start + "```rul\n".len();
     let after_fence = ex_h_tail
         .get(code_start..)
         .ok_or_else(|| "missing code body in Example H".to_owned())?;
     let fence_end = after_fence
         .find("\n```")
-        .ok_or_else(|| "unclosed ```rls fence in Example H".to_owned())?;
+        .ok_or_else(|| "unclosed ```rul fence in Example H".to_owned())?;
     let ex_h_src = after_fence
         .get(..fence_end)
         .ok_or_else(|| "invalid Example H body".to_owned())?;
@@ -418,7 +418,7 @@ fn compact_rls_lossless_roundtrip_and_token_reduction_gate() -> Result<(), Strin
 
     for info in STDLIB_MODULES {
         let prog = assemble_rls(info.source)
-            .map_err(|e| format!("assemble stdlib/{}.rls: {e}", info.name))?;
+            .map_err(|e| format!("assemble stdlib/{}.rul: {e}", info.name))?;
         verify_module(&prog).map_err(|e| format!("verify_module stdlib/{}: {e}", info.name))?;
 
         let orig_bytes = prog.to_rl_bytes();
@@ -668,12 +668,12 @@ output $sum
         zero_op_prog.compute_graph_hash()
     );
 
-    // 2. Linked `perf/v0_7_exit/cat.rls` + `stdlib/io.rls` verified executable + all 5 repo exit
+    // 2. Linked `perf/v0_7_exit/cat.rul` + `stdlib/io.rul` verified executable + all 5 repo exit
     //    programs that exercise `SysArgc -> LocalSet` round-trip losslessly.
     let io_src =
-        fs::read_to_string("stdlib/io.rls").map_err(|e| format!("read stdlib/io.rls: {e}"))?;
-    let cat_src = fs::read_to_string("perf/v0_7_exit/cat.rls")
-        .map_err(|e| format!("read perf/v0_7_exit/cat.rls: {e}"))?;
+        fs::read_to_string("stdlib/io.rul").map_err(|e| format!("read stdlib/io.rul: {e}"))?;
+    let cat_src = fs::read_to_string("perf/v0_7_exit/cat.rul")
+        .map_err(|e| format!("read perf/v0_7_exit/cat.rul: {e}"))?;
     let io_mod = assemble_rls(&io_src).map_err(|e| format!("assemble io.rls: {e}"))?;
     let cat_mod = assemble_rls(&cat_src).map_err(|e| format!("assemble cat.rls: {e}"))?;
     let linked = crate::linker::link_modules(
@@ -695,11 +695,11 @@ output $sum
     );
 
     for rel_path in [
-        "perf/v0_7_exit/cat.rls",
-        "perf/v0_7_exit/csv_agg.rls",
-        "perf/v0_7_exit/grep.rls",
-        "perf/v0_7_exit/wc.rls",
-        "perf/v0_8_exit/http_kv_server.rls",
+        "perf/v0_7_exit/cat.rul",
+        "perf/v0_7_exit/csv_agg.rul",
+        "perf/v0_7_exit/grep.rul",
+        "perf/v0_7_exit/wc.rul",
+        "perf/v0_8_exit/http_kv_server.rul",
     ] {
         let src = fs::read_to_string(rel_path).map_err(|e| format!("read {rel_path}: {e}"))?;
         let prog = assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;

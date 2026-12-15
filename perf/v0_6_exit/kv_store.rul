@@ -1,5 +1,5 @@
 # Rul v0.6 Exit Program 2: In-Memory Key-Value Store (Batch Stream)
-# Linked with stdlib/hashmap.rls and stdlib/string.rls via `rul link`.
+# Linked with stdlib/hashmap.rul and stdlib/string.rul via `rul link`.
 # Holds a live RegionLease(std.io.in) across the entire command loop while invoking
 # map::set_span, map::get_span, map::del_span, str::parse_i64, and str::fmt_i64.
 cap 0x8

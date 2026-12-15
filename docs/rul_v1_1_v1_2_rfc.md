@@ -3,7 +3,7 @@
 - **Status**: `DRAFT` (Post-`v1.0.0` Engineering RFC — Scheduled strictly after official `v1.0.0` binary freeze release)
 - **Canonical Baseline Authority**: [`docs/rul_spec_v1.md`](./rul_spec_v1.md) (`v1.0.0` Frozen 105-Opcode Binary Specification & §6 `v1.x` Compatibility Contract) and [`ROADMAP.md`](../ROADMAP.md) (§4 Core Engineering Invariants)
 - **Target Releases**:
-  - **Milestone 7 (`v1.1.0`, `RL_MAGIC[5] = 0x01`)**: Section 5d (`RLFX` v1) C-ABI Shared Library Export (`ET_DYN` `.so`), `pthread`-Backed Worker FFI (`RLFF` v2), Per-Function Proof Windows (`ProofRuleKind = 14`), Generational Slab Stdlib (`stdlib/slab.rls`), and Deterministic `.rls` Record/Schema Lowering.
+  - **Milestone 7 (`v1.1.0`, `RL_MAGIC[5] = 0x01`)**: Section 5d (`RLFX` v1) C-ABI Shared Library Export (`ET_DYN` `.so`), `pthread`-Backed Worker FFI (`RLFF` v2), Per-Function Proof Windows (`ProofRuleKind = 14`), Generational Slab Stdlib (`stdlib/slab.rul`), and Deterministic `.rls` Record/Schema Lowering.
   - **Milestone 8 (`v1.2.0`)**: Cross-OS Native Containers (`AArch64Macos` `Mach-O` + `kqueue`, `X86_64Windows` / `AArch64Windows` `PE32+` + `WSAPoll`/Win64 ABI) and Zero-Copy Client Protocol Stdlib (`json_tape`, `http_client`, `ws_frame`, C-ABI TLS wrapper).
 
 ---
@@ -108,7 +108,7 @@ Every design in `v1.1` and `v1.2` MUST preserve all four Core Engineering Invari
     - When linking modules whose combined node-referenced proof entries fit within `<= 255`, the linker emits `minor = 0` with global `1..=255` indices.
     - When combined node-referenced proofs exceed `255`, the linker automatically assigns each function its own `FuncProofBase` window (`<= 255` unique proofs per function, up to `1,000,000` total proofs across the binary!) and sets `RL_MAGIC[5] = 1` without changing a single bit of the 16-byte `NodeFrame`.
 
-### 2.5. Generational Slab Handles (`stdlib/slab.rls`) & Multi-Field Argument Regions
+### 2.5. Generational Slab Handles (`stdlib/slab.rul`) & Multi-Field Argument Regions
 
 * **Implementation Suggestion & Standard Library Contract (`Zero New Opcodes`, `CAP_NONE`)**:
   - Instead of widening `MAX_REGION_SLOTS` beyond `64` (which would bloat verifier join states and break Kani bitmask tractability), large applications multiplex millions of fixed- or bucket-sized records inside a single `Plain` region pair (`slab.meta: i64:plain`, `slab.data: u8:plain` or `i64:plain`) addressed by a 64-bit **`GenHandle`** (`i64`):
@@ -159,9 +159,9 @@ Every design in `v1.1` and `v1.2` MUST preserve all four Core Engineering Invari
 
 * **Implementation Suggestion & Standard Library Architecture**:
   - **`CAP_NONE` Pure-Rul Protocol Modules (Total-Termination Safe)**:
-    - `stdlib/json_tape.rls`: Flat 64-bit structural tape indexer over `U8` regions (zero pointer trees, optional bounded `LoopBound` mode guaranteeing untrusted network payloads cannot stall CPU).
-    - `stdlib/http_client.rls` & `stdlib/ws_frame.rls`: Zero-copy HTTP/1.1 client request/chunked-response state machine and RFC 6455 WebSocket frame codec/masker over `Plain` regions.
-  - **`CAP_FFI` Industrial TLS Wrapper (`stdlib/tls.rls`)**:
+    - `stdlib/json_tape.rul`: Flat 64-bit structural tape indexer over `U8` regions (zero pointer trees, optional bounded `LoopBound` mode guaranteeing untrusted network payloads cannot stall CPU).
+    - `stdlib/http_client.rul` & `stdlib/ws_frame.rul`: Zero-copy HTTP/1.1 client request/chunked-response state machine and RFC 6455 WebSocket frame codec/masker over `Plain` regions.
+  - **`CAP_FFI` Industrial TLS Wrapper (`stdlib/tls.rul`)**:
     - Thin, `FfiBuf`-verified C-ABI binding over `libssl.so.3` / `libcrypto.so.3` (or `librustls_ffi`) marked `worker_safe=true` under `RLFF` v2, keeping complex X.509/TLS 1.3 cryptography in audited C/Rust libraries while keeping all payload parsing and business state inside memory-safe Rul regions.
 
 ---
@@ -192,7 +192,7 @@ Every design in `v1.1` and `v1.2` MUST preserve all four Core Engineering Invari
 
 1. **`v1-1-rlfx-shared-lib-1`**: `.rl` `minor = 1` header gate, Section 5d `RLFX` v1 codec/verifier/linker, trap-isolated `rul_abi_result_t` landing pad, and `rul build --shared [--header]` `ET_DYN .so` emission on Linux `x86_64` & `AArch64` + Kani proof extension.
 2. **`v1-1-worker-ffi-pthread-2`**: Section 5c `RLFF` v2 `worker_safe` flag, split `propagate_func_has_ffi` verifier check, and `pthread_create`/`pthread_join` worker TLS lifecycle on `x86_64` & `AArch64` (verified with concurrent multi-worker `SQLite3` + `SHA-256`).
-3. **`v1-1-proof-window-record-slab-3`**: `ProofRuleKind = 14` (`FuncProofBase`) verifier + auto-relocating `link_modules` (`> 1,000` proofs integration test), single-pass `.rls` `const`/`record` schema lowerer in `transpiler.rs` & `rul-mcp`, and `stdlib/slab.rls` (`GenHandle` `[gen:32 | slot:32]`).
+3. **`v1-1-proof-window-record-slab-3`**: `ProofRuleKind = 14` (`FuncProofBase`) verifier + auto-relocating `link_modules` (`> 1,000` proofs integration test), single-pass `.rls` `const`/`record` schema lowerer in `transpiler.rs` & `rul-mcp`, and `stdlib/slab.rul` (`GenHandle` `[gen:32 | slot:32]`).
 4. **`v1-2-macos-macho-kqueue-1`**: `AotTarget::AArch64Macos` (`MH_EXECUTE` + `MH_DYLIB` `.dylib` + ad-hoc `LC_CODE_SIGNATURE` + `kqueue` readiness shim) and `macos-14` ARM64 CI.
 5. **`v1-2-windows-pe64-wsapoll-2`**: `AotTarget::X86_64Windows` (`PE32+` `.exe` + `.dll` + Win64 ABI shim + `WaitOnAddress` futex + `WSAPoll` readiness shim) and `windows-latest` CI.
-6. **`v1-2-client-protocols-tls-3`**: `stdlib/{json_tape, http_client, ws_frame, tls}.rls` + reference Rust host embedding a compiled Rul `.so`/`.dylib`/`.dll` desktop core.
+6. **`v1-2-client-protocols-tls-3`**: `stdlib/{json_tape, http_client, ws_frame, tls}.rul` + reference Rust host embedding a compiled Rul `.so`/`.dylib`/`.dll` desktop core.
