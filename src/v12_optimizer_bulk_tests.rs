@@ -86,30 +86,30 @@ fn run_aot_scalar(prog: &RulProgram, tag: &str) -> Result<i64, AotError> {
 
 #[test]
 fn optimizer_const_pooling_dce_remap_and_stdlib_equivalence() -> Result<(), String> {
-    // 1. All 16 embedded stdlib/*.rls modules: verify O(N) speed, >= 55% ConstI64 reduction,
+    // 1. All 16 embedded stdlib/*.rul modules: verify O(N) speed, >= 55% ConstI64 reduction,
     //    and clean postcondition verification via `verify_module`.
     let stdlib_files = [
-        ("base64", include_str!("../stdlib/base64.rls")),
-        ("hashmap", include_str!("../stdlib/hashmap.rls")),
-        ("hex", include_str!("../stdlib/hex.rls")),
-        ("http", include_str!("../stdlib/http.rls")),
-        ("http_client", include_str!("../stdlib/http_client.rls")),
-        ("io", include_str!("../stdlib/io.rls")),
-        ("json_tape", include_str!("../stdlib/json_tape.rls")),
-        ("sha256", include_str!("../stdlib/sha256.rls")),
-        ("slab", include_str!("../stdlib/slab.rls")),
-        ("sqlite", include_str!("../stdlib/sqlite.rls")),
-        ("sqlite_stmt", include_str!("../stdlib/sqlite_stmt.rls")),
-        ("str_buf", include_str!("../stdlib/str_buf.rls")),
-        ("string", include_str!("../stdlib/string.rls")),
-        ("tls", include_str!("../stdlib/tls.rls")),
-        ("vec", include_str!("../stdlib/vec.rls")),
-        ("ws_frame", include_str!("../stdlib/ws_frame.rls")),
+        ("base64", include_str!("../stdlib/base64.rul")),
+        ("hashmap", include_str!("../stdlib/hashmap.rul")),
+        ("hex", include_str!("../stdlib/hex.rul")),
+        ("http", include_str!("../stdlib/http.rul")),
+        ("http_client", include_str!("../stdlib/http_client.rul")),
+        ("io", include_str!("../stdlib/io.rul")),
+        ("json_tape", include_str!("../stdlib/json_tape.rul")),
+        ("sha256", include_str!("../stdlib/sha256.rul")),
+        ("slab", include_str!("../stdlib/slab.rul")),
+        ("sqlite", include_str!("../stdlib/sqlite.rul")),
+        ("sqlite_stmt", include_str!("../stdlib/sqlite_stmt.rul")),
+        ("str_buf", include_str!("../stdlib/str_buf.rul")),
+        ("string", include_str!("../stdlib/string.rul")),
+        ("tls", include_str!("../stdlib/tls.rul")),
+        ("vec", include_str!("../stdlib/vec.rul")),
+        ("ws_frame", include_str!("../stdlib/ws_frame.rul")),
     ];
 
     let mut assembled_stdlib = Vec::with_capacity(stdlib_files.len());
     for (name, src) in stdlib_files {
-        let prog = assemble_rls(src).map_err(|e| format!("assemble stdlib/{name}.rls: {e}"))?;
+        let prog = assemble_rls(src).map_err(|e| format!("assemble stdlib/{name}.rul: {e}"))?;
         assembled_stdlib.push((name, prog));
     }
 
@@ -122,10 +122,10 @@ fn optimizer_const_pooling_dce_remap_and_stdlib_equivalence() -> Result<(), Stri
     for (name, prog) in &assembled_stdlib {
         let t0 = Instant::now();
         let (opt_prog, rep) = optimize_program(prog)
-            .map_err(|e| format!("optimize_program failed on stdlib/{name}.rls: {e}"))?;
+            .map_err(|e| format!("optimize_program failed on stdlib/{name}.rul: {e}"))?;
         total_opt_ns = total_opt_ns.saturating_add(t0.elapsed().as_nanos());
         verify_module(&opt_prog)
-            .map_err(|e| format!("verify_module failed on optimized stdlib/{name}.rls: {e}"))?;
+            .map_err(|e| format!("verify_module failed on optimized stdlib/{name}.rul: {e}"))?;
         assert!(opt_prog.nodes.len() <= prog.nodes.len());
         total_orig_ci64 += rep.original_const_i64;
         total_opt_ci64 += rep.optimized_const_i64;
@@ -145,7 +145,7 @@ fn optimizer_const_pooling_dce_remap_and_stdlib_equivalence() -> Result<(), Stri
     );
     assert!(
         reduction_pct >= 55.0,
-        "ConstI64 reduction across stdlib/*.rls was {reduction_pct:.2}% ({total_orig_ci64} -> {total_opt_ci64}), expected >= 55%"
+        "ConstI64 reduction across stdlib/*.rul was {reduction_pct:.2}% ({total_orig_ci64} -> {total_opt_ci64}), expected >= 55%"
     );
     assert!(total_opt_nodes < total_orig_nodes);
     let max_ms: u128 = if cfg!(debug_assertions) { 250 } else { 5 };
@@ -447,7 +447,7 @@ node $sum = Add i64x1 a=$ok b=$copied
 node $end = End i64x1 a=$sum b=1
 output $fn
 ";
-    let str_mod = assemble_rls(include_str!("../stdlib/string.rls")).map_err(|e| e.to_string())?;
+    let str_mod = assemble_rls(include_str!("../stdlib/string.rul")).map_err(|e| e.to_string())?;
     let main_mod = assemble_rls(main_rls).map_err(|e| e.to_string())?;
     let linked =
         link_modules(&[str_mod, main_mod], &LinkOptions::default()).map_err(|e| e.to_string())?;

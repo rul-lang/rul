@@ -2,7 +2,7 @@
 //! Head-to-Head Go/Axum Benchmark Gate, `O(N)` Compiler Linearity Gate & `v0.8` Spec Consistency.
 //!
 //! - **AC-1**: `test_v08_http_kv_server_multicore_tier0_vs_aot_vs_rust`
-//!   Links `perf/v0_8_exit/http_kv_server.rls` with `stdlib/{io,http}.rls` at least-privilege
+//!   Links `perf/v0_8_exit/http_kv_server.rul` with `stdlib/{io,http}.rul` at least-privilege
 //!   `CapabilityMask = 0x348` (`CAP_TASK | CAP_STDIO | CAP_NET | CAP_DIVERGE`) and asserts
 //!   byte-for-byte HTTP/1.1 equivalence across `Tier 0 == ELF64 AOT == rustc -O` on `W = 4`
 //!   workers (including ephemeral port `0` `READY <P>\n` discovery, global cross-worker KV
@@ -83,9 +83,9 @@ fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
 }
 
 fn link_http_kv_server() -> Result<RulProgram, String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rul")?;
     let rep = link_modules(
         &[m_io, m_http, m_srv],
         &LinkOptions {
@@ -1502,9 +1502,9 @@ fn build_v08_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram
 #[test]
 #[ignore = "AC-3 release linearity gate; run with cargo test --release test_v08_linear_verify_link_codegen -- --ignored --nocapture --test-threads=1"]
 fn test_v08_linear_verify_link_codegen() -> Result<(), String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rul")?;
 
     let syn_6k = build_v08_synthetic_multi_module(6_000)?;
     let syn_60k = build_v08_synthetic_multi_module(60_000)?;
@@ -1699,7 +1699,7 @@ fn test_v08_spec_opcode_catalog_consistency() -> Result<(), String> {
         "TaskJoin",
         "TaskSelf",
         "SysCpuCount",
-        "stdlib/http.rls",
+        "stdlib/http.rul",
         "http_kv_server",
         "SO_REUSEPORT",
         "0x348",

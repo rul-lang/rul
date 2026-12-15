@@ -123,7 +123,7 @@ Output ONLY valid `.rls` text (no prose). Every `.rls` program is a flat, single
 ## 4. Worked Examples (One Per Tier)
 
 ### Example A (Tier A — Columnar SIMD): Sum `x > 5.0`
-```rls
+```rul
 cap 0x0
 arena 0 len=8 lane=f64x8
 node $x = ArenaInput f64x8 fg=1 pol=simd tok=read(0,1) a=0 b=0
@@ -136,7 +136,7 @@ output $o
 ```
 
 ### Example B (Tier B — Structured Core): Sum bytes in `u8:input`
-```rls
+```rul
 cap 0x0
 proof 1 rule=loop_bound target=0 lo=0 hi=1024 witness=0
 proof 2 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input
@@ -166,7 +166,7 @@ output $res
 ```
 
 ### Example C (Tier C — ConstData + `BrTable`)
-```rls
+```rul
 cap 0x0
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:input
 br_table 0 default=2 targets=0,1
@@ -196,7 +196,7 @@ output $res
 ```
 
 ### Example D (Tier D — `CAP_STDIO` Syscalls)
-```rls
+```rul
 cap STDIO
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
 node $n64 = ConstI64 i64x1 const_i64=64
@@ -210,7 +210,7 @@ output $z
 ```
 
 ### Example E (Tier E — `CAP_FFI` `libcrypto.so.3` `SHA256` & 5-Arg `CallArg proof=1`)
-```rls
+```rul
 cap FFI
 ffi 0 lib="libcrypto.so.3" sym="SHA256" params=ptr_ro,i64,ptr_mut ret=void
 proof 1 rule=region_decl target=0 lo=0 hi=1024 witness=u8:input

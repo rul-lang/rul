@@ -52,12 +52,12 @@ fn test_v07_cli_link_and_diff_ro_all_four_exit_programs() -> Result<(), String> 
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dir = unique_dir("all4")?;
 
-    let io_rls = repo.join("stdlib/io.rls");
-    let cat_rls = repo.join("perf/v0_7_exit/cat.rls");
-    let wc_rls = repo.join("perf/v0_7_exit/wc.rls");
-    let grep_rls = repo.join("perf/v0_7_exit/grep.rls");
-    let csvk_rls = repo.join("perf/v0_7_exit/csv_kernel.rls");
-    let csva_rls = repo.join("perf/v0_7_exit/csv_agg.rls");
+    let io_rls = repo.join("stdlib/io.rul");
+    let cat_rls = repo.join("perf/v0_7_exit/cat.rul");
+    let wc_rls = repo.join("perf/v0_7_exit/wc.rul");
+    let grep_rls = repo.join("perf/v0_7_exit/grep.rul");
+    let csvk_rls = repo.join("perf/v0_7_exit/csv_kernel.rul");
+    let csva_rls = repo.join("perf/v0_7_exit/csv_agg.rul");
 
     let cat_rl = dir.join("cat.rl");
     let wc_rl = dir.join("wc.rl");

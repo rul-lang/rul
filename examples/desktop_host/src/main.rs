@@ -2,7 +2,7 @@
 //!
 //! Enforces `#![forbid(unsafe_code)]` and zero-panic Clippy lints while dynamically loading:
 //! 1. A compiled Verified Rul Desktop Core shared library (`.so`/`.dylib`/`.dll`) linking
-//!    `desktop_core.rls` with `stdlib/{slab, json_tape, http_client, ws_frame}.rls`,
+//!    `desktop_core.rul` with `stdlib/{slab, json_tape, http_client, ws_frame}.rul`,
 //! 2. A hot-compiled `CAP_NONE` Customer AI Rule Plugin shared library (`rul_ai_eval_rule`), and
 //! 3. An optional faulty AI Rule Plugin demonstrating fail-closed `status = 72` trap isolation
 //!    across the C-ABI boundary without crashing or corrupting host or core state.

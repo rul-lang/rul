@@ -1,7 +1,7 @@
 //! Rul v0.8 Exit Reference: Zero-Dependency Safe-Rust HTTP/1.1 Key-Value Server
 //!
 //! Implements the exact canonical HTTP/1.1 wire specification shared with
-//! `perf/v0_8_exit/http_kv_server.rls` and `stdlib/http.rls` for offline
+//! `perf/v0_8_exit/http_kv_server.rul` and `stdlib/http.rul` for offline
 //! triple-equivalence (`Tier 0 == ELF64 AOT == rustc -O`).
 
 #![forbid(unsafe_code)]

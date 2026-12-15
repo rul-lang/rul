@@ -1,13 +1,13 @@
 //! Issue #86 (`gh-86-stdlib-codecs-and-buffer-caps`):
-//! - AC-1: `stdlib/hex.rls`, `stdlib/base64.rls`, and `stdlib/sha256.rls` (`CAP_NONE`, zero new
+//! - AC-1: `stdlib/hex.rul`, `stdlib/base64.rul`, and `stdlib/sha256.rul` (`CAP_NONE`, zero new
 //!   opcodes, `Plain` `lo=0` regions, 2-level bounded `LoopBound`), RFC 4648 / FIPS 180-4 /
 //!   RFC 4231 test vectors + adversarial fail-closed cases across `Tier 0 == AOT`.
 //! - AC-2: `rul-mcp` embedding of all 16 stdlib modules, `MAX_MCP_STDLIB_MODULES == 32`,
 //!   `rul_link_modules` (`"stdlib": ["hex", "base64", "sha256"]`) for both standalone executables
 //!   and Section 5d `RLFX` shared libraries.
-//! - AC-3: Lifted buffer ceilings in `stdlib/sqlite_stmt.rls` (`1 MiB` SQL / `64 MiB` auto-growing
-//!   buf), `stdlib/http_client.rls` (`64 MiB` body + `httpc::set_max_body`), and
-//!   `stdlib/ws_frame.rls` (`64 MiB` payload + `ws::set_max_payload`) with zero upfront RAM bloat
+//! - AC-3: Lifted buffer ceilings in `stdlib/sqlite_stmt.rul` (`1 MiB` SQL / `64 MiB` auto-growing
+//!   buf), `stdlib/http_client.rul` (`64 MiB` body + `httpc::set_max_body`), and
+//!   `stdlib/ws_frame.rul` (`64 MiB` payload + `ws::set_max_payload`) with zero upfront RAM bloat
 //!   and `Tier 0 == AOT` equivalence on `> 64 KiB` SQLite and `> 1 MiB` HTTP/WS payloads.
 
 use std::fmt::Write as _;
@@ -193,7 +193,7 @@ impl BlobPack {
 }
 
 // ============================================================================
-// AC-1: stdlib/hex.rls, stdlib/base64.rls, stdlib/sha256.rls (RFC vectors +
+// AC-1: stdlib/hex.rul, stdlib/base64.rul, stdlib/sha256.rul (RFC vectors +
 //       adversarial fail-closed checks + auto-grow, Tier 0 == AOT)
 // ============================================================================
 
@@ -1171,7 +1171,7 @@ fn stdlib_codecs_mcp_and_rlfx_shared_lib() -> Result<(), String> {
         );
         let resp = server.handle_line(&req);
         assert!(
-            resp.contains(&format!("stdlib/{name}.rls")) && !resp.contains(r#""isError":true"#),
+            resp.contains(&format!("stdlib/{name}.rul")) && !resp.contains(r#""isError":true"#),
             "rul_isa_reference failed for {name}: {resp}"
         );
     }

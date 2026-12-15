@@ -1,2 +1,3 @@
-# Rul (.rl) Binary Language & GitHub Linguist Configuration
-*.rl binary diff=rul linguist-language=Rul
+# Rul Source (.rul) & 128-Bit Binary IR (.rl) — GitHub Linguist Configuration
+*.rul text eol=lf linguist-language=Rul
+*.rl binary diff=rul

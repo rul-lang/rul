@@ -329,7 +329,7 @@ fn cli_report_issue_preview_and_submit() -> Result<(), String> {
     let captured_stdin = fs::read_to_string(&stdin_file)
         .map_err(|e| format!("read stdin: {e}"))?
         .replace("\r\n", "\n");
-    assert!(captured_stdin.contains("```rls\n"));
+    assert!(captured_stdin.contains("```rul\n"));
     assert!(captured_stdin.contains("ConstI64"));
     assert!(captured_stdin.contains("rul-fp:"));
     assert!(!captured_stdin.contains("SuperSecretKey99"));

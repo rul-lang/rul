@@ -293,9 +293,9 @@ fn test_v09_cli_check_module_and_json_diagnostics() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&work_dir);
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
 
-    // 1. `rul check --module stdlib/string.rls` succeeds in text and `--json` modes,
-    //    whereas plain `rul check --json stdlib/string.rls` fails with RUL-E056 (UnresolvedImport).
-    let stdlib_string = manifest_dir.join("stdlib/string.rls");
+    // 1. `rul check --module stdlib/string.rul` succeeds in text and `--json` modes,
+    //    whereas plain `rul check --json stdlib/string.rul` fails with RUL-E056 (UnresolvedImport).
+    let stdlib_string = manifest_dir.join("stdlib/string.rul");
     let mod_text = Command::new(rul_bin)
         .args(["check", "--module"])
         .arg(&stdlib_string)
@@ -303,7 +303,7 @@ fn test_v09_cli_check_module_and_json_diagnostics() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     assert!(
         mod_text.status.success(),
-        "rul check --module stdlib/string.rls failed: stderr={}",
+        "rul check --module stdlib/string.rul failed: stderr={}",
         String::from_utf8_lossy(&mod_text.stderr)
     );
     let mod_text_out = String::from_utf8_lossy(&mod_text.stdout);
@@ -334,7 +334,7 @@ fn test_v09_cli_check_module_and_json_diagnostics() -> Result<(), String> {
     }
     assert_eq!(mod_val.field("ffi_import_count")?.as_i64()?, 0);
 
-    // Without `--module`, stdlib/string.rls triggers RUL-E056 with `--module` repair hint.
+    // Without `--module`, stdlib/string.rul triggers RUL-E056 with `--module` repair hint.
     let unlinked_json = Command::new(rul_bin)
         .args(["check", "--json"])
         .arg(&stdlib_string)

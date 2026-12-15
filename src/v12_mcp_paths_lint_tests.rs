@@ -1707,9 +1707,9 @@ output $f0
         "Loop D (CmpLt byte-counting loop) must NOT be AOT bulk-eligible"
     );
 
-    // Also validate against real `stdlib/http.rls`: its `http::parse_req` lookup-table validator
+    // Also validate against real `stdlib/http.rul`: its `http::parse_req` lookup-table validator
     // loops must NOT be falsely marked `aot_bulk_fast_path_eligible: true`.
-    let http_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib/http.rls");
+    let http_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib/http.rul");
     let server = RulMcpServer::new();
     let (http_err, http_json) = mcp_call_json(
         &server,
@@ -1720,7 +1720,7 @@ output $f0
             escape_json_string(&http_path.display().to_string())
         ),
     )?;
-    assert!(!http_err, "lint stdlib/http.rls failed: {http_json:?}");
+    assert!(!http_err, "lint stdlib/http.rul failed: {http_json:?}");
     let http_loops = http_json
         .field("advisors")?
         .field("scalar_byte_loop")?
@@ -1728,7 +1728,7 @@ output $f0
         .as_arr()?;
     assert!(
         !http_loops.is_empty(),
-        "expected scalar_byte_loop findings in stdlib/http.rls"
+        "expected scalar_byte_loop findings in stdlib/http.rul"
     );
     for lp in http_loops {
         if lp.field("func_name").and_then(JsonVal::as_str).ok() == Some("http::parse_req") {
@@ -1773,9 +1773,13 @@ node $s = Add i64x1 a=$a b=$b
 output $s
 ";
     let in_ws_rls = sub.join("ok.rls");
+    let in_ws_rul = sub.join("ok.rul");
+    let in_ws_upper_rul = sub.join("UPPER.RUL");
     let in_ws_upper_rls = sub.join("UPPER.RLS");
     let outside_rls = outside.join("secret_outside.rls");
     fs::write(&in_ws_rls, valid_rls).map_err(|e| format!("write ok.rls: {e}"))?;
+    fs::write(&in_ws_rul, valid_rls).map_err(|e| format!("write ok.rul: {e}"))?;
+    fs::write(&in_ws_upper_rul, valid_rls).map_err(|e| format!("write UPPER.RUL: {e}"))?;
     fs::write(&in_ws_upper_rls, valid_rls).map_err(|e| format!("write UPPER.RLS: {e}"))?;
     fs::write(&outside_rls, valid_rls).map_err(|e| format!("write outside.rls: {e}"))?;
 
@@ -1826,8 +1830,12 @@ output $s
         canon_cwd
     );
 
-    // 1. Legitimate in-workspace `.rls` (absolute, relative, and case-insensitive `.RLS`) succeed.
+    // 1. Legitimate in-workspace `.rul` and `.rls` (absolute, relative, and case-insensitive) succeed.
     for valid_arg in [
+        in_ws_rul.display().to_string(),
+        "sub/ok.rul".to_owned(),
+        in_ws_upper_rul.display().to_string(),
+        "sub/UPPER.RUL".to_owned(),
         in_ws_rls.display().to_string(),
         "sub/ok.rls".to_owned(),
         in_ws_upper_rls.display().to_string(),
@@ -1838,7 +1846,7 @@ output $s
             &server,
             1,
             "rul_assemble_and_verify",
-            &format!(r#"{{"rls_path":"{esc}","format":"json"}}"#),
+            &format!(r#"{{"rul_path":"{esc}","format":"json"}}"#),
         )?;
         assert!(
             !is_err && json.field("status")?.as_str()? == "VERIFIED_OK",
@@ -1971,7 +1979,20 @@ output $s
     // 4. `output_rls_path` confinement & extension enforcement in `rul_lint_and_optimize`.
     let in_ws_rls_esc = escape_json_string(&in_ws_rls.display().to_string());
 
-    // 4a. Valid nested in-workspace `output_rls_path` succeeds.
+    // 4a. Valid nested in-workspace `output_rul_path` (`.rul`) and `output_rls_path` succeed.
+    let nested_out_rul = ws.join("nested_out").join("rewritten.rul");
+    let (ok_rul_err, ok_rul_json) = mcp_call_json(
+        &server,
+        39,
+        "rul_lint_and_optimize",
+        &format!(
+            r#"{{"rul_path":"{in_ws_rls_esc}","output_rul_path":"{}"}}"#,
+            escape_json_string(&nested_out_rul.display().to_string())
+        ),
+    )?;
+    assert!(!ok_rul_err && ok_rul_json.field("status")?.as_str()? == "LINT_OK");
+    assert!(nested_out_rul.exists());
+
     let nested_out_rls = ws.join("nested_out").join("rewritten.rls");
     let (ok_w_err, ok_w_json) = mcp_call_json(
         &server,

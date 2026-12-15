@@ -593,12 +593,12 @@ output $f0
         Some(16384)
     );
 
-    // 4. Linker Stage 8 relocation test: link a CAP_NET module AFTER `stdlib/vec.rls`
+    // 4. Linker Stage 8 relocation test: link a CAP_NET module AFTER `stdlib/vec.rul`
     // (which declares 3 region slots 0, 1, 2 -> shifting net_mod slots 0, 1, 2 to 3, 4, 5!)
     // exercising SysBind, SysGetsockname, SysConnect, SysAccept (with slot and with none),
     // SysSendTo (with slot and with none), SysRecvFrom (with slot and with none), and SysEpollWait.
-    let vec_src = std::fs::read_to_string("stdlib/vec.rls")
-        .map_err(|e| format!("read stdlib/vec.rls: {e}"))?;
+    let vec_src = std::fs::read_to_string("stdlib/vec.rul")
+        .map_err(|e| format!("read stdlib/vec.rul: {e}"))?;
     let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble vec.rls: {e}"))?;
     verify_module(&vec_mod).map_err(|e| format!("verify vec.rls: {e}"))?;
 

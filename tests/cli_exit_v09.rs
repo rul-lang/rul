@@ -1,7 +1,7 @@
 //! End-to-end CLI integration test for Milestone 5d (`v0.9`):
 //! Verifies `rul check --module`, `rul link ... --cap 0x548`, `rul build`, and `rul run`
 //! on the standalone `CAP_FFI` HTTP/1.1 + SQLite3 + OpenSSL SHA-256 ledger service
-//! (`perf/v0_9_exit/sqlite_service.rls`), including database persistence across process restart.
+//! (`perf/v0_9_exit/sqlite_service.rul`), including database persistence across process restart.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
@@ -170,14 +170,14 @@ fn test_v09_cli_check_link_build_run_and_persist_sqlite_service() -> Result<(), 
     let dir = unique_dir("sqlite_svc")?;
     let rul_bin = Path::new(env!("CARGO_BIN_EXE_rul"));
 
-    let io_rls = repo.join("stdlib/io.rls");
-    let http_rls = repo.join("stdlib/http.rls");
-    let sqlite_rls = repo.join("stdlib/sqlite.rls");
-    let svc_rls = repo.join("perf/v0_9_exit/sqlite_service.rls");
+    let io_rls = repo.join("stdlib/io.rul");
+    let http_rls = repo.join("stdlib/http.rul");
+    let sqlite_rls = repo.join("stdlib/sqlite.rul");
+    let svc_rls = repo.join("perf/v0_9_exit/sqlite_service.rul");
     let linked_rl = dir.join("sqlite_service.rl");
     let db_path = dir.join("cli_ledger.db");
 
-    // 1. `rul check --module` on stdlib/sqlite.rls and perf/v0_9_exit/sqlite_service.rls
+    // 1. `rul check --module` on stdlib/sqlite.rul and perf/v0_9_exit/sqlite_service.rul
     for mod_path in [&sqlite_rls, &svc_rls] {
         let chk = Command::new(rul_bin)
             .args(["check", "--module", &mod_path.to_string_lossy()])

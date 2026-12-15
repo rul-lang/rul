@@ -224,6 +224,86 @@ output $v
 }
 
 #[test]
+fn test_cli_new_rul_source_and_gitattributes_scaffold() -> Result<(), String> {
+    let rul_bin = env!("CARGO_BIN_EXE_rul");
+    let work_dir =
+        std::env::temp_dir().join(format!("rul_cli_new_rul_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+
+    let proj_dir = work_dir.join("demo_rul_proj");
+    let new_out = Command::new(rul_bin)
+        .arg("new")
+        .arg(&proj_dir)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        new_out.status.success(),
+        "rul new failed: stderr={}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+
+    let main_rul = proj_dir.join("src/main.rul");
+    let gitattr = proj_dir.join(".gitattributes");
+    let rul_toml = proj_dir.join("rul.toml");
+    assert!(main_rul.exists(), "expected src/main.rul to exist");
+    assert!(gitattr.exists(), "expected .gitattributes to exist");
+
+    let gitattr_txt = std::fs::read_to_string(&gitattr).map_err(|e| e.to_string())?;
+    assert!(
+        gitattr_txt.contains("*.rul text eol=lf linguist-language=Rul")
+            && gitattr_txt.contains("*.rl binary diff=rul")
+            && gitattr_txt.contains("tests/**/*.ts -linguist-detectable"),
+        "unexpected .gitattributes:\n{gitattr_txt}"
+    );
+    let toml_txt = std::fs::read_to_string(&rul_toml).map_err(|e| e.to_string())?;
+    assert!(
+        toml_txt.contains("entry = \"src/main.rul\"")
+            && toml_txt.contains("binary_out = \"build/demo_rul_proj.rl\""),
+        "unexpected rul.toml:\n{toml_txt}"
+    );
+
+    // Default `rul check`, `rul optimize -o build/opt.rul`, and `rul build` resolve `src/main.rul`.
+    let chk_out = Command::new(rul_bin)
+        .current_dir(&proj_dir)
+        .arg("check")
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        chk_out.status.success(),
+        "rul check in new project failed: stderr={}",
+        String::from_utf8_lossy(&chk_out.stderr)
+    );
+
+    let opt_rul = proj_dir.join("build/opt.rul");
+    let opt_out = Command::new(rul_bin)
+        .current_dir(&proj_dir)
+        .args(["optimize", "src/main.rul", "-o"])
+        .arg(&opt_rul)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        opt_out.status.success() && opt_rul.exists(),
+        "rul optimize -o build/opt.rul failed: stderr={}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+
+    let bld_out = Command::new(rul_bin)
+        .current_dir(&proj_dir)
+        .arg("build")
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        bld_out.status.success() && proj_dir.join("build/main.rl").exists(),
+        "rul build in new project failed: stderr={}",
+        String::from_utf8_lossy(&bld_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    Ok(())
+}
+
+#[test]
 fn test_cli_rul_check_module_cost_deferred_for_cap_none_library() -> Result<(), String> {
     // Regression test for #72: a `cap NONE` library module whose functions
     // are parameterized exports (no 0-arity entry matching `output_node`)
@@ -233,7 +313,7 @@ fn test_cli_rul_check_module_cost_deferred_for_cap_none_library() -> Result<(), 
     // flipped to `cap DIVERGE` must keep the `unbounded` label.
     let rul_bin = env!("CARGO_BIN_EXE_rul");
     let plugin_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/desktop_host/rul_core/ai_rule_plugin.rls");
+        .join("examples/desktop_host/rul_core/ai_rule_plugin.rul");
     let work_dir =
         std::env::temp_dir().join(format!("rul_cli_check_v06_mod_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work_dir);

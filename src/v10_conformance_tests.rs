@@ -964,11 +964,11 @@ output $f0
 
     // 6. Pinned golden hashes on 5 representative Rul-50 corpus programs (1 per tier A..E)
     let rul50_golden: [(&str, usize, u64); 5] = [
-        ("bench/rul50/ref/RUL50-01.rls", 128, 0xa692_45ae_1453_98c9),
-        ("bench/rul50/ref/RUL50-11.rls", 448, 0x37c2_60a7_f2b4_ce6f),
-        ("bench/rul50/ref/RUL50-21.rls", 608, 0xbcce_6718_2c08_7622),
-        ("bench/rul50/ref/RUL50-31.rls", 304, 0x30ae_dfb9_c216_8d79),
-        ("bench/rul50/ref/RUL50-41.rls", 624, 0x887d_6544_1aac_30f7),
+        ("bench/rul50/ref/RUL50-01.rul", 128, 0xa692_45ae_1453_98c9),
+        ("bench/rul50/ref/RUL50-11.rul", 448, 0x37c2_60a7_f2b4_ce6f),
+        ("bench/rul50/ref/RUL50-21.rul", 608, 0xbcce_6718_2c08_7622),
+        ("bench/rul50/ref/RUL50-31.rul", 304, 0x30ae_dfb9_c216_8d79),
+        ("bench/rul50/ref/RUL50-41.rul", 624, 0x887d_6544_1aac_30f7),
     ];
     for (rel, exp_len, exp_hash) in rul50_golden {
         let prog = load_and_verify_program(rel)?;
@@ -990,9 +990,9 @@ output $f0
 // =========================================================================
 
 pub(crate) fn link_exit_json_parser() -> Result<RulProgram, String> {
-    let m_str = load_and_verify_module("stdlib/string.rls")?;
-    let m_vec = load_and_verify_module("stdlib/vec.rls")?;
-    let m_app = load_and_verify_module("perf/v0_6_exit/json_parser.rls")?;
+    let m_str = load_and_verify_module("stdlib/string.rul")?;
+    let m_vec = load_and_verify_module("stdlib/vec.rul")?;
+    let m_app = load_and_verify_module("perf/v0_6_exit/json_parser.rul")?;
     let rep = link_modules(&[m_str, m_vec, m_app], &LinkOptions::default())
         .map_err(|e| format!("link json_parser: {e}"))?;
     verify_program(&rep.program).map_err(|e| format!("verify json_parser: {e}"))?;
@@ -1000,9 +1000,9 @@ pub(crate) fn link_exit_json_parser() -> Result<RulProgram, String> {
 }
 
 pub(crate) fn link_exit_kv_store() -> Result<RulProgram, String> {
-    let m_map = load_and_verify_module("stdlib/hashmap.rls")?;
-    let m_str = load_and_verify_module("stdlib/string.rls")?;
-    let m_app = load_and_verify_module("perf/v0_6_exit/kv_store.rls")?;
+    let m_map = load_and_verify_module("stdlib/hashmap.rul")?;
+    let m_str = load_and_verify_module("stdlib/string.rul")?;
+    let m_app = load_and_verify_module("perf/v0_6_exit/kv_store.rul")?;
     let rep = link_modules(&[m_map, m_str, m_app], &LinkOptions::default())
         .map_err(|e| format!("link kv_store: {e}"))?;
     verify_program(&rep.program).map_err(|e| format!("verify kv_store: {e}"))?;
@@ -1010,8 +1010,8 @@ pub(crate) fn link_exit_kv_store() -> Result<RulProgram, String> {
 }
 
 pub(crate) fn link_exit_wc_grep() -> Result<RulProgram, String> {
-    let m_str = load_and_verify_module("stdlib/string.rls")?;
-    let m_app = load_and_verify_module("perf/v0_6_exit/wc_grep.rls")?;
+    let m_str = load_and_verify_module("stdlib/string.rul")?;
+    let m_app = load_and_verify_module("perf/v0_6_exit/wc_grep.rul")?;
     let rep = link_modules(&[m_str, m_app], &LinkOptions::default())
         .map_err(|e| format!("link wc_grep: {e}"))?;
     verify_program(&rep.program).map_err(|e| format!("verify wc_grep: {e}"))?;
@@ -1036,9 +1036,9 @@ pub(crate) fn link_v07_exit(mod_paths: &[&str], entry: &str) -> Result<RulProgra
 }
 
 pub(crate) fn link_http_kv_server() -> Result<RulProgram, String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rul")?;
     let rep = link_modules(
         &[m_io, m_http, m_srv],
         &LinkOptions {
@@ -1052,10 +1052,10 @@ pub(crate) fn link_http_kv_server() -> Result<RulProgram, String> {
 }
 
 pub(crate) fn link_sqlite_service() -> Result<RulProgram, String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_sqlite = load_and_verify_module("stdlib/sqlite.rls")?;
-    let m_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_sqlite = load_and_verify_module("stdlib/sqlite.rul")?;
+    let m_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rul")?;
     let rep = link_modules(
         &[m_io, m_http, m_sqlite, m_svc],
         &LinkOptions {
@@ -1342,7 +1342,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(tasks.len(), 50, "expected 50 Rul-50 tasks");
 
     for task in &tasks {
-        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rls", task.id));
+        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rul", task.id));
         let ref_src = fs::read_to_string(&ref_path)
             .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
         let prog = assemble_rls(&ref_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
@@ -1369,7 +1369,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     // Part 2: Milestone 1 (`v0.5`) — 5 Exit Programs
     //         (`brainfuck`, `fib`, `quicksort`, `sieve`, `sha256`)
     // ---------------------------------------------------------------------
-    let bf_prog = load_and_verify_program("perf/v0_5_exit/brainfuck.rls")?;
+    let bf_prog = load_and_verify_program("perf/v0_5_exit/brainfuck.rul")?;
     let _ = cross_compile_and_check_both_targets(&bf_prog, "v05_brainfuck")?;
     let bf_out = check_structured_bytes_parity(
         &bf_prog,
@@ -1380,14 +1380,14 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(bf_out, b"Hello World!\n");
     conformance_passed += 1;
 
-    let fib_prog = load_and_verify_program("perf/v0_5_exit/fib.rls")?;
+    let fib_prog = load_and_verify_program("perf/v0_5_exit/fib.rul")?;
     let _ = cross_compile_and_check_both_targets(&fib_prog, "v05_fib")?;
     let fib_out =
         check_structured_bytes_parity(&fib_prog, "v05_fib", tmp.path(), &12_i64.to_le_bytes())?;
     assert_eq!(fib_out, 144_i64.to_le_bytes());
     conformance_passed += 1;
 
-    let qsort_prog = load_and_verify_program("perf/v0_5_exit/quicksort.rls")?;
+    let qsort_prog = load_and_verify_program("perf/v0_5_exit/quicksort.rul")?;
     let _ = cross_compile_and_check_both_targets(&qsort_prog, "v05_quicksort")?;
     let mut qsort_in = Vec::with_capacity(16);
     qsort_in.extend_from_slice(&64_i64.to_le_bytes());
@@ -1397,7 +1397,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(qsort_out.len(), 8);
     conformance_passed += 1;
 
-    let sieve_prog = load_and_verify_program("perf/v0_5_exit/sieve.rls")?;
+    let sieve_prog = load_and_verify_program("perf/v0_5_exit/sieve.rul")?;
     let _ = cross_compile_and_check_both_targets(&sieve_prog, "v05_sieve")?;
     let sieve_out = check_structured_bytes_parity(
         &sieve_prog,
@@ -1408,7 +1408,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(sieve_out, 168_i64.to_le_bytes());
     conformance_passed += 1;
 
-    let sha_prog = load_and_verify_program("perf/v0_5_exit/sha256.rls")?;
+    let sha_prog = load_and_verify_program("perf/v0_5_exit/sha256.rul")?;
     let _ = cross_compile_and_check_both_targets(&sha_prog, "v05_sha256")?;
     let sha_out = check_structured_bytes_parity(&sha_prog, "v05_sha256", tmp.path(), b"abc")?;
     assert_eq!(
@@ -1467,7 +1467,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
         .map_err(|e| format!("write sample.txt: {e}"))?;
     let sample_txt_arg = sample_txt.to_string_lossy().into_owned().into_bytes();
 
-    let cat_prog = link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/cat.rls"], "cat::main")?;
+    let cat_prog = link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/cat.rul"], "cat::main")?;
     let _ = cross_compile_and_check_both_targets(&cat_prog, "v07_cat")?;
     let (cat_rc, cat_out, _) = check_os_io_parity(
         &cat_prog,
@@ -1480,7 +1480,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert_eq!(cat_out, b"alpha rul\nbeta line\ngamma rul v1.0\n");
     conformance_passed += 1;
 
-    let wc_prog = link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/wc.rls"], "wc::main")?;
+    let wc_prog = link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/wc.rul"], "wc::main")?;
     let _ = cross_compile_and_check_both_targets(&wc_prog, "v07_wc")?;
     let (wc_rc, wc_out, _) = check_os_io_parity(
         &wc_prog,
@@ -1493,7 +1493,7 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     assert!(!wc_out.is_empty());
     conformance_passed += 1;
 
-    let grep_prog = link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/grep.rls"], "grep::main")?;
+    let grep_prog = link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/grep.rul"], "grep::main")?;
     let _ = cross_compile_and_check_both_targets(&grep_prog, "v07_grep")?;
     let (grep_rc, grep_out, _) = check_os_io_parity(
         &grep_prog,
@@ -1508,9 +1508,9 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
 
     let csv_prog = link_v07_exit(
         &[
-            "stdlib/io.rls",
-            "perf/v0_7_exit/csv_kernel.rls",
-            "perf/v0_7_exit/csv_agg.rls",
+            "stdlib/io.rul",
+            "perf/v0_7_exit/csv_kernel.rul",
+            "perf/v0_7_exit/csv_agg.rul",
         ],
         "csv_agg::main",
     )?;
@@ -1863,11 +1863,11 @@ fn build_v10_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram
     reason = "benchmarks verify, link, x86_64 codegen, and AArch64 codegen across servers and 6k/60k stress graphs"
 )]
 fn test_v10_linear_verify_link_codegen_both_archs() -> Result<(), String> {
-    let m_io = load_and_verify_module("stdlib/io.rls")?;
-    let m_http = load_and_verify_module("stdlib/http.rls")?;
-    let m_sqlite = load_and_verify_module("stdlib/sqlite.rls")?;
-    let m_http_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rls")?;
-    let m_sql_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rls")?;
+    let m_io = load_and_verify_module("stdlib/io.rul")?;
+    let m_http = load_and_verify_module("stdlib/http.rul")?;
+    let m_sqlite = load_and_verify_module("stdlib/sqlite.rul")?;
+    let m_http_srv = load_and_verify_module("perf/v0_8_exit/http_kv_server.rul")?;
+    let m_sql_svc = load_and_verify_module("perf/v0_9_exit/sqlite_service.rul")?;
 
     let syn_6k = build_v10_synthetic_multi_module(6_000)?;
     let syn_60k = build_v10_synthetic_multi_module(60_000)?;

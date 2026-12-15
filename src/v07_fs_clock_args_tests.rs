@@ -530,11 +530,11 @@ output $st
     );
     assert!(!s_8k.zero_runtime_bounds_checks);
 
-    // 7. Linker Stage 8 region-slot relocation: link a Sys* module AFTER `stdlib/vec.rls`
+    // 7. Linker Stage 8 region-slot relocation: link a Sys* module AFTER `stdlib/vec.rul`
     //    (which owns slots 0, 1, 2 -> shifts our module's slots 0, 1 by +3 to slots 3, 4)
     //    while preserving `0xFFFF` sentinel in fd-mode SysStat, then run Tier 0 == ELF64 AOT.
-    let vec_rls = std::fs::read_to_string("stdlib/vec.rls")
-        .map_err(|e| format!("failed to read stdlib/vec.rls: {e}"))?;
+    let vec_rls = std::fs::read_to_string("stdlib/vec.rul")
+        .map_err(|e| format!("failed to read stdlib/vec.rul: {e}"))?;
     let vec_mod = assemble_rls(&vec_rls).map_err(|e| format!("assemble vec.rls: {e}"))?;
     let sys_mod_rls = "\
 cap STDIO|FS_READ|FS_WRITE

@@ -1,7 +1,7 @@
 # Rul v0.6 Exit Program 1: Zero-GC RFC 8259 JSON Parser (MAX_JSON_DEPTH = 128)
-# Linked with stdlib/string.rls and stdlib/vec.rls via `rul link`.
+# Linked with stdlib/string.rul and stdlib/vec.rul via `rul link`.
 # Uses BrTable token dispatch, recursive Func parsing under live RegionLease(std.io.in),
-# str::utf8_validate on every JSON string, and stdlib/vec.rls for structural summary.
+# str::utf8_validate on every JSON string, and stdlib/vec.rul for structural summary.
 cap 0x8
 export region std.io.in 0
 export region std.io.out 1

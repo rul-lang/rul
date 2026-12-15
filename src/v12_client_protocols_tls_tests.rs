@@ -1,12 +1,12 @@
 //! Milestone 8 Slice 8c (`v1-2-client-protocols-tls-3`) Tests:
-//! - AC-1: `stdlib/json_tape.rls` (`CAP_NONE`, bounded `LoopBound`, flat 64-bit RFC 8259 tape,
+//! - AC-1: `stdlib/json_tape.rul` (`CAP_NONE`, bounded `LoopBound`, flat 64-bit RFC 8259 tape,
 //!   O(1) subtree skip, full-range `i64`, UTF-16 surrogate-pair unescaping, adversarial rejections,
 //!   `Tier 0 == Native AOT` + `RLFX` shared-library exports).
-//! - AC-2: `stdlib/http_client.rls` & `stdlib/ws_frame.rls` (`CAP_NONE`, bounded `LoopBound`,
+//! - AC-2: `stdlib/http_client.rul` & `stdlib/ws_frame.rul` (`CAP_NONE`, bounded `LoopBound`,
 //!   CRLF-injection-safe HTTP/1.1 requests + WebSocket upgrade, 1-byte streaming chunked response
 //!   parsing, RFC 9112 smuggling rejection, RFC 6455 7/16/64-bit framing & 32-bit XOR masking,
 //!   adversarial RFC 6455 rejections, `Tier 0 == Native AOT`).
-//! - AC-3: `stdlib/tls.rls` (`CAP_FFI|DIVERGE`, `RLFF` v2 `worker_safe=true`, OpenSSL 3 Memory BIOs,
+//! - AC-3: `stdlib/tls.rul` (`CAP_FFI|DIVERGE`, `RLFF` v2 `worker_safe=true`, OpenSSL 3 Memory BIOs,
 //!   strict `libcrypto.so.3` / `libssl.so.3` two-level namespace separation across Linux/macOS/Windows,
 //!   live TLS 1.3 HTTPS chunked JSON + WSS loopback, X.509 untrusted-CA & wrong-hostname fail-closed
 //!   rejection, and `TaskSpawn` worker-thread TLS across `Tier 0 == Native AOT`).
@@ -263,7 +263,7 @@ const TEST_UNTRUSTED_KEY_DER: &[u8] = &[
 ];
 
 // =========================================================================
-// AC-1: `stdlib/json_tape.rls` (`CAP_NONE`, RFC 8259, Adversarial, RLFX)
+// AC-1: `stdlib/json_tape.rul` (`CAP_NONE`, RFC 8259, Adversarial, RLFX)
 // =========================================================================
 
 #[test]
@@ -811,7 +811,7 @@ output $fn_2
 }
 
 // =========================================================================
-// AC-2: `stdlib/http_client.rls` & `stdlib/ws_frame.rls` (`CAP_NONE`)
+// AC-2: `stdlib/http_client.rul` & `stdlib/ws_frame.rul` (`CAP_NONE`)
 // =========================================================================
 
 #[test]
@@ -2009,7 +2009,7 @@ output $fn_9
 }
 
 // =========================================================================
-// AC-3: `stdlib/tls.rls` (OpenSSL 3 Memory BIOs, HTTPS+WSS, Cert Verify, Worker TLS)
+// AC-3: `stdlib/tls.rul` (OpenSSL 3 Memory BIOs, HTTPS+WSS, Cert Verify, Worker TLS)
 // =========================================================================
 
 #[test]
@@ -2028,7 +2028,7 @@ fn v12_stdlib_tls_https_wss_loopback_and_cert_verify() -> Result<(), String> {
     let ws_mod = assemble_rls(ws_src).map_err(|e| format!("assemble ws_frame: {e}"))?;
     let json_mod = assemble_rls(json_src).map_err(|e| format!("assemble json_tape: {e}"))?;
 
-    // 1. Static invariants on `stdlib/tls.rls`:
+    // 1. Static invariants on `stdlib/tls.rul`:
     assert_eq!(tls_mod.capability_mask, CAP_FFI | CAP_DIVERGE);
     assert_all_plain_lo0_regions(&tls_mod, "tls")?;
     let _ = verify_module(&tls_mod).map_err(|d| format!("verify_module tls: {d:?}"))?;

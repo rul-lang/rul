@@ -371,7 +371,7 @@ fn read_bounded_utf8(path: &str) -> Result<String, String> {
 }
 
 fn load_rl_or_rls(path: &str) -> Result<RulProgram, String> {
-    if path.ends_with(".rls") {
+    if path.ends_with(".rul") || path.ends_with(".rls") {
         let text = read_bounded_utf8(path)?;
         assemble_rls(&text).map_err(|e| e.to_string())
     } else {

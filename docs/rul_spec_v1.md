@@ -325,7 +325,7 @@ Five symbolic `#[kani::proof]` harnesses (`#[kani::solver(cadical)]`) verify the
 
 ### 5.3. 64-Program Cross-Architecture Conformance & $O(N)$ Scaling Gate (`src/v10_conformance_tests.rs`)
 
-- **64-Program Cross-Arch Conformance Suite**: All 50 `Rul-50` benchmark tasks (`bench/rul50/ref/RUL50-01.rls`..`RUL50-50.rls`) plus all 14 Milestone 1–5 exit programs (`brainfuck`, `fib`, `quicksort`, `sieve`, `sha256`, `json_parser`, `kv_store`, `wc_grep`, `cat`, `wc`, `grep`, `csv_agg`, `http_kv_server`, `sqlite_service`) roundtrip through `.rl`, cross-compile to BOTH `X86_64Linux` and `AArch64Linux` passing full static/dynamic `ELF64` structural invariants, and execute natively matching `Tier 0` on both `x86_64` and `AArch64` Linux hosts.
+- **64-Program Cross-Arch Conformance Suite**: All 50 `Rul-50` benchmark tasks (`bench/rul50/ref/RUL50-01.rul`..`RUL50-50.rls`) plus all 14 Milestone 1–5 exit programs (`brainfuck`, `fib`, `quicksort`, `sieve`, `sha256`, `json_parser`, `kv_store`, `wc_grep`, `cat`, `wc`, `grep`, `csv_agg`, `http_kv_server`, `sqlite_service`) roundtrip through `.rl`, cross-compile to BOTH `X86_64Linux` and `AArch64Linux` passing full static/dynamic `ELF64` structural invariants, and execute natively matching `Tier 0` on both `x86_64` and `AArch64` Linux hosts.
 - **Both-Arch $O(N)$ Scaling Gate**: `verify_module`, `link_modules`, `X86_64Linux` codegen, and `AArch64Linux` codegen scale linearly (`stress_60k / stress_6k <= 15.0x` and `<= 50.0 ns/node` on `stress_60k`), while both `http_kv_server` and `sqlite_service` emit standalone `ELF64` binaries `<= 64 KiB` on BOTH `x86_64` and `AArch64`.
 
 ---

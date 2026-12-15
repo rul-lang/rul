@@ -716,7 +716,7 @@ output $f0
     let tasks = build_rul50_tasks();
     assert_eq!(tasks.len(), 50);
     for task in &tasks {
-        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rls", task.id));
+        let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rul", task.id));
         let rls_src = fs::read_to_string(&ref_path)
             .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
         let prog = assemble_rls(&rls_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
@@ -730,46 +730,46 @@ output $f0
     let exit_programs: Vec<(&str, RulProgram)> = vec![
         (
             "v05_brainfuck",
-            load_and_verify_program("perf/v0_5_exit/brainfuck.rls")?,
+            load_and_verify_program("perf/v0_5_exit/brainfuck.rul")?,
         ),
         (
             "v05_fib",
-            load_and_verify_program("perf/v0_5_exit/fib.rls")?,
+            load_and_verify_program("perf/v0_5_exit/fib.rul")?,
         ),
         (
             "v05_quicksort",
-            load_and_verify_program("perf/v0_5_exit/quicksort.rls")?,
+            load_and_verify_program("perf/v0_5_exit/quicksort.rul")?,
         ),
         (
             "v05_sieve",
-            load_and_verify_program("perf/v0_5_exit/sieve.rls")?,
+            load_and_verify_program("perf/v0_5_exit/sieve.rul")?,
         ),
         (
             "v05_sha256",
-            load_and_verify_program("perf/v0_5_exit/sha256.rls")?,
+            load_and_verify_program("perf/v0_5_exit/sha256.rul")?,
         ),
         ("v06_json_parser", link_exit_json_parser()?),
         ("v06_kv_store", link_exit_kv_store()?),
         ("v06_wc_grep", link_exit_wc_grep()?),
         (
             "v07_cat",
-            link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/cat.rls"], "cat::main")?,
+            link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/cat.rul"], "cat::main")?,
         ),
         (
             "v07_wc",
-            link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/wc.rls"], "wc::main")?,
+            link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/wc.rul"], "wc::main")?,
         ),
         (
             "v07_grep",
-            link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/grep.rls"], "grep::main")?,
+            link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/grep.rul"], "grep::main")?,
         ),
         (
             "v07_csv_agg",
             link_v07_exit(
                 &[
-                    "stdlib/io.rls",
-                    "perf/v0_7_exit/csv_kernel.rls",
-                    "perf/v0_7_exit/csv_agg.rls",
+                    "stdlib/io.rul",
+                    "perf/v0_7_exit/csv_kernel.rul",
+                    "perf/v0_7_exit/csv_agg.rul",
                 ],
                 "csv_agg::main",
             )?,
@@ -1803,7 +1803,7 @@ fn v12_windows_win64_abi_no_linux_syscall_and_wsapoll() -> Result<(), String> {
                 .any(|w| w == [0x65, 0x48, 0x8B, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00]),
         "dll_pe must save/restore host TEB StackBase and StackLimit"
     );
-    let cat_prog = link_v07_exit(&["stdlib/io.rls", "perf/v0_7_exit/cat.rls"], "cat::main")?;
+    let cat_prog = link_v07_exit(&["stdlib/io.rul", "perf/v0_7_exit/cat.rul"], "cat::main")?;
     let (cat_pe, _) = compile_to_elf64_bytes_for_target(&cat_prog, AotTarget::X86_64Windows)
         .map_err(|e| format!("compile cat PE: {e}"))?;
     validate_pe64_image(&cat_pe, false, "cat_pe")?;
@@ -2434,7 +2434,7 @@ fn v12_windows_pr64_ci_and_security_regression_checks() -> Result<(), String> {
     //    (`compile_shared_lib_elf64_for_target`) for `AotTarget::X86_64Windows`:
     //    - Import `sqlite3_initialize` when `ffi_meta` references `libsqlite3.so.0` (including RUL50-49).
     //    - Do NOT import `sqlite3.dll` when `ffi_meta` has no SQLite imports.
-    let rul50_49_path = repo_root().join("bench/rul50/ref/RUL50-49.rls");
+    let rul50_49_path = repo_root().join("bench/rul50/ref/RUL50-49.rul");
     let rul50_49_src = fs::read_to_string(&rul50_49_path)
         .map_err(|e| format!("read {}: {e}", rul50_49_path.display()))?;
     let rul50_49_prog =

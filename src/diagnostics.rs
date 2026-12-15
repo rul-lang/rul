@@ -1955,10 +1955,10 @@ pub fn diagnose_link_error_with_modules(
     ) = match err {
         LinkError::EmptyInput => (
             "RUL-E065",
-            Some("at least one input .rl or .rls module".to_owned()),
+            Some("at least one input .rul or .rl module".to_owned()),
             Some("0 input modules".to_owned()),
-            "Pass one or more `.rls`/`.rl` modules followed by `-o <out.rl>` to `rul link`.".to_owned(),
-            "rul link stdlib/string.rls src/main.rls -o build/app.rl".to_owned(),
+            "Pass one or more `.rul`/`.rl` modules followed by `-o <out.rl>` to `rul link`.".to_owned(),
+            "rul link stdlib/string.rul src/main.rul -o build/app.rl".to_owned(),
         ),
         LinkError::ModuleVerifyFailed {
             module_index,

@@ -1,5 +1,5 @@
-//! Issue #73: `stdlib/sqlite_stmt.rls` — generic parameterized SQLite3 statement
-//! wrapper (companion to the ledger-specific `stdlib/sqlite.rls`).
+//! Issue #73: `stdlib/sqlite_stmt.rul` — generic parameterized SQLite3 statement
+//! wrapper (companion to the ledger-specific `stdlib/sqlite.rul`).
 //!
 //! Coverage:
 //! - The module is embedded in the MCP stdlib catalog as `sqlite_stmt`,
@@ -82,7 +82,7 @@ const DDL2: &str = "CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER,
 const INSERT_SQL: &str = "INSERT INTO users(id, name, score, note) VALUES(?, ?, ?, ?)";
 const SELECT_SQL: &str = "SELECT name, id, score, note FROM users WHERE id = ?";
 
-/// Builds the caller module source driving `stdlib/sqlite_stmt.rls` against
+/// Builds the caller module source driving `stdlib/sqlite_stmt.rul` against
 /// the DB at `db_path` and returning the packed checksum (see test docs).
 fn build_caller_rls(db_path: &str) -> String {
     let path = db_path.as_bytes();
