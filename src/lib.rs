@@ -107,6 +107,8 @@ mod v12_sqlite_stmt_stdlib_tests;
 mod v12_stdlib_codecs_and_caps_tests;
 #[cfg(test)]
 mod v12_windows_pe64_wsapoll_tests;
+#[cfg(test)]
+mod v13_verified_program_tests;
 
 #[cfg(test)]
 mod tests {
