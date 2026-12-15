@@ -395,7 +395,7 @@ node $f6_if_30 = If i64x1 a=$f6_lt_29 b=0
 node $f6_c_31 = ConstI64 i64x1 const_i64=-2
 node $f6_ret_32 = Return i64x1 a=$f6_c_31 b=0
 node $f6_end_33 = End i64x1 a=0 b=0
-node $f6_rls_34 = RegionLease u8x1 a=3 b=0
+node $f6_lease_34 = RegionLease u8x1 a=3 b=0
 node $f6_c_35 = ConstI64 i64x1 const_i64=TLS_STR_SCRATCH
 node $f6_fbuf_36 = FfiBuf i64x1 a=3 b=ptr_nul c=$f6_c_35 d=$f6_call_27
 node $f6_c_37 = ConstI64 i64x1 const_i64=0
@@ -466,7 +466,7 @@ node $f7_if_46 = If i64x1 a=$f7_eq_45 b=0
 node $f7_c_47 = ConstI64 i64x1 const_i64=-2
 node $f7_ret_48 = Return i64x1 a=$f7_c_47 b=0
 node $f7_end_49 = End i64x1 a=0 b=0
-node $f7_rls_50 = RegionLease u8x1 a=2 b=0
+node $f7_lease_50 = RegionLease u8x1 a=2 b=0
 node $f7_fbuf_51 = FfiBuf i64x1 a=2 b=ptr_ro c=$f7_coff_1 d=$f7_clen_2
 node $f7_fcall_52 = FfiCall i64x1 a=14 b=$f7_fcall_43 c=$f7_clen_2 d=$f7_fbuf_51
 node $f7_rels_53 = RegionEndLease u8x1 a=2 b=0
@@ -482,7 +482,7 @@ node $f7_fcall_62 = FfiCall i64x1 a=10 b=$f7_fcall_43 c=none d=none
 node $f7_c_63 = ConstI64 i64x1 const_i64=-3
 node $f7_ret_64 = Return i64x1 a=$f7_c_63 b=0
 node $f7_end_65 = End i64x1 a=0 b=0
-node $f7_rls_66 = RegionLease u8x1 a=2 b=0
+node $f7_lease_66 = RegionLease u8x1 a=2 b=0
 node $f7_fbuf_67 = FfiBuf i64x1 a=2 b=ptr_ro c=$f7_koff_3 d=$f7_klen_4
 node $f7_c_68 = ConstI64 i64x1 const_i64=EVP_PKEY_EC
 node $f7_fcarg_69 = CallArg i64x1 proof=1 a=$f7_klen_4 b=none c=none
@@ -504,7 +504,7 @@ node $f7_drain_brif = BrIf i64x1 a=$f7_drain_eq b=1
 node $f7_drain_br = Br i64x1 a=0 b=0
 node $f7_drain_end1 = End i64x1 a=0 b=0
 node $f7_drain_end2 = End i64x1 a=0 b=0
-node $f7_rls_80 = RegionLease u8x1 a=2 b=0
+node $f7_lease_80 = RegionLease u8x1 a=2 b=0
 node $f7_fbuf_81 = FfiBuf i64x1 a=2 b=ptr_ro c=$f7_koff_3 d=$f7_klen_4
 node $f7_c_82 = ConstI64 i64x1 const_i64=EVP_PKEY_RSA
 node $f7_fcarg_83 = CallArg i64x1 proof=1 a=$f7_klen_4 b=none c=none
@@ -565,7 +565,7 @@ node $f8_fcall_30 = FfiCall i64x1 a=10 b=$f8_fcall_19 c=none d=none
 node $f8_c_31 = ConstI64 i64x1 const_i64=-3
 node $f8_ret_32 = Return i64x1 a=$f8_c_31 b=0
 node $f8_end_33 = End i64x1 a=0 b=0
-node $f8_rls_34 = RegionLease u8x1 a=3 b=0
+node $f8_lease_34 = RegionLease u8x1 a=3 b=0
 node $f8_c_35 = ConstI64 i64x1 const_i64=TLS_STR_SCRATCH
 node $f8_fbuf_36 = FfiBuf i64x1 a=3 b=ptr_nul c=$f8_c_35 d=$f8_call_26
 node $f8_fcall_37 = FfiCall i64x1 a=16 b=$f8_fcall_19 c=$f8_fbuf_36 d=none
@@ -590,7 +590,7 @@ node $f8_fcall_55 = FfiCall i64x1 a=10 b=$f8_fcall_19 c=none d=none
 node $f8_c_56 = ConstI64 i64x1 const_i64=-4
 node $f8_ret_57 = Return i64x1 a=$f8_c_56 b=0
 node $f8_end_58 = End i64x1 a=0 b=0
-node $f8_rls_59 = RegionLease u8x1 a=3 b=0
+node $f8_lease_59 = RegionLease u8x1 a=3 b=0
 node $f8_c_60 = ConstI64 i64x1 const_i64=TLS_STR_SCRATCH
 node $f8_fbuf_61 = FfiBuf i64x1 a=3 b=ptr_nul c=$f8_c_60 d=$f8_call_51
 node $f8_c_62 = ConstI64 i64x1 const_i64=SSL_FILETYPE_PEM
@@ -731,7 +731,7 @@ node $f10_fcall_82 = FfiCall i64x1 a=19 b=$f10_fcall_35 c=none d=none
 node $f10_c_83 = ConstI64 i64x1 const_i64=-5
 node $f10_ret_84 = Return i64x1 a=$f10_c_83 b=0
 node $f10_end_85 = End i64x1 a=0 b=0
-node $f10_rls_86 = RegionLease u8x1 a=3 b=0
+node $f10_lease_86 = RegionLease u8x1 a=3 b=0
 node $f10_c_87 = ConstI64 i64x1 const_i64=TLS_STR_SCRATCH
 node $f10_fbuf_88 = FfiBuf i64x1 a=3 b=ptr_nul c=$f10_c_87 d=$f10_call_78
 node $f10_c_89 = ConstI64 i64x1 const_i64=SSL_CTRL_SET_TLSEXT_HOSTNAME
@@ -825,7 +825,7 @@ node $f11_end_49 = End i64x1 a=0 b=0
 node $f11_c_50 = ConstI64 i64x1 const_i64=SLOT_SIZE_OUT
 node $f11_c_51 = ConstI64 i64x1 const_i64=0
 node $f11_st64_52 = RegionStore i64x1 a=0 b=$f11_c_50 c=$f11_c_51
-node $f11_rls_53 = RegionLease u8x1 a=1 b=0
+node $f11_lease_53 = RegionLease u8x1 a=1 b=0
 node $f11_fbuf_54 = FfiBuf i64x1 a=1 b=ptr_ro c=$f11_off_2 d=$f11_ln_3
 node $f11_c_55 = ConstI64 i64x1 const_i64=SLOT_SIZE_OUT
 node $f11_c_56 = ConstI64 i64x1 const_i64=1
@@ -1075,7 +1075,7 @@ node $f14_end_47 = End i64x1 a=0 b=0
 node $f14_c_48 = ConstI64 i64x1 const_i64=SLOT_SIZE_OUT
 node $f14_c_49 = ConstI64 i64x1 const_i64=0
 node $f14_st64_50 = RegionStore i64x1 a=0 b=$f14_c_48 c=$f14_c_49
-node $f14_rls_51 = RegionLease u8x1 a=2 b=0
+node $f14_lease_51 = RegionLease u8x1 a=2 b=0
 node $f14_fbuf_52 = FfiBuf i64x1 a=2 b=ptr_ro c=$f14_off_2 d=$f14_ln_3
 node $f14_c_53 = ConstI64 i64x1 const_i64=SLOT_SIZE_OUT
 node $f14_c_54 = ConstI64 i64x1 const_i64=1

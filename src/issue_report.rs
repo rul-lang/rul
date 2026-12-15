@@ -15,11 +15,11 @@ use std::process::{Command, Stdio};
 
 use crate::bytecode::RulProgram;
 use crate::diagnostics::{
-    diagnose_format_error, diagnose_rls_error, diagnose_verify_error, escape_json_string,
+    diagnose_format_error, diagnose_rul_error, diagnose_verify_error, escape_json_string,
     StructuredDiagnostic,
 };
 use crate::suite10::{load_rl_file, SuiteError};
-use crate::transpiler::{assemble_rls, program_to_rls};
+use crate::transpiler::{assemble_rul, program_to_rul};
 use crate::verifier::{verify_module, verify_program, verify_shared_library};
 
 /// Official upstream Rul toolchain GitHub repository (`owner/name`).
@@ -34,8 +34,8 @@ pub const MAX_GITHUB_ISSUE_TITLE_CHARS: usize = 256;
 /// Maximum accepted byte length for `summary`, `expected`, `actual`, and `diagnostic_or_log`.
 pub const MAX_ISSUE_TEXT_BYTES: usize = 8_192;
 
-/// Maximum accepted byte length for inline `rls_source` and decompiled `rl_path`/`rl_hex` reproducer text.
-pub const MAX_ISSUE_RLS_SOURCE_BYTES: usize = 32_768;
+/// Maximum accepted byte length for inline `rul_source` and decompiled `rl_path`/`rl_hex` reproducer text.
+pub const MAX_ISSUE_RUL_SOURCE_BYTES: usize = 32_768;
 
 /// Maximum accepted character length for the final rendered GitHub issue Markdown body.
 pub const MAX_GITHUB_ISSUE_BODY_CHARS: usize = 65_536;
@@ -241,8 +241,8 @@ pub struct IssueReportRequest {
     /// Optional error diagnostic, stdout/stderr, or log excerpt (`<= 8192` bytes).
     pub diagnostic_or_log: Option<String>,
     /// Optional inline `.rul` reproducer (`<= 32768` bytes; mutually exclusive with `rl_path`/`rl_hex`).
-    pub rls_source: Option<String>,
-    /// Optional filesystem path to `.rl` binary reproducer (mutually exclusive with `rls_source`/`rl_hex`).
+    pub rul_source: Option<String>,
+    /// Optional filesystem path to `.rl` binary reproducer (mutually exclusive with `rul_source`/`rl_hex`).
     pub rl_path: Option<String>,
     /// Optional even-length hex `.rl` binary reproducer (`<= 512 KiB` decoded; mutually exclusive).
     pub rl_hex: Option<String>,
@@ -528,13 +528,13 @@ pub fn execute_issue_report(
     let raw_diag =
         validate_optional_text("diagnostic_or_log", request.diagnostic_or_log.as_deref())?;
 
-    let repro_count = usize::from(request.rls_source.is_some())
+    let repro_count = usize::from(request.rul_source.is_some())
         + usize::from(request.rl_path.is_some())
         + usize::from(request.rl_hex.is_some());
     if repro_count > 1 {
         return Err(Box::new(IssueReportError::simple(
             "INVALID_REQUEST",
-            "Provide at most one reproducer source: 'rls_source', 'rl_path', or 'rl_hex'",
+            "Provide at most one reproducer source: 'rul_source', 'rl_path', or 'rl_hex'",
         )));
     }
 
@@ -572,7 +572,7 @@ pub fn execute_issue_report(
     let sanitized_expected = raw_expected.map(redact_sensitive_text);
     let sanitized_actual = raw_actual.map(redact_sensitive_text);
     let sanitized_diag = raw_diag.map(redact_sensitive_text);
-    let sanitized_rls = reproducer.rls_text.as_deref().map(redact_rls_reproducer);
+    let sanitized_rul = reproducer.rul_text.as_deref().map(redact_rul_reproducer);
 
     // 5. Compute deterministic 64-bit FNV-1a fingerprint (`rul-fp:<16-hex>`).
     let fingerprint = compute_issue_fingerprint(
@@ -584,7 +584,7 @@ pub fn execute_issue_report(
         sanitized_actual.as_deref(),
         sanitized_diag.as_deref(),
         reproducer.graph_hash,
-        sanitized_rls.as_deref(),
+        sanitized_rul.as_deref(),
     );
 
     // 6. Build sanitized Markdown issue body with environment & triage metadata and enforce
@@ -597,7 +597,7 @@ pub fn execute_issue_report(
         sanitized_expected.as_deref(),
         sanitized_actual.as_deref(),
         sanitized_diag.as_deref(),
-        sanitized_rls.as_deref(),
+        sanitized_rul.as_deref(),
     );
     let body_chars = markdown_body.chars().count();
     if body_chars > MAX_GITHUB_ISSUE_BODY_CHARS {
@@ -605,7 +605,7 @@ pub fn execute_issue_report(
             &target_repo,
             request.category,
             format!(
-                "Rendered GitHub issue Markdown body is {body_chars} characters, exceeding GitHub's {MAX_GITHUB_ISSUE_BODY_CHARS}-character limit. Shorten the text fields, pass a smaller unlinked caller `rls_source` module, or omit the binary reproducer."
+                "Rendered GitHub issue Markdown body is {body_chars} characters, exceeding GitHub's {MAX_GITHUB_ISSUE_BODY_CHARS}-character limit. Shorten the text fields, pass a smaller unlinked caller `rul_source` module, or omit the binary reproducer."
             ),
         )));
     }
@@ -920,11 +920,11 @@ pub fn redact_sensitive_text(input: &str) -> String {
 /// strings, and raw non-comment lines while preserving `$ident =` / `%ident =` bindings),
 /// prefixed token (`ghp_*`, `github_pat_*`, `sk-*`, `AKIA*`), and `<HOME>` path redaction.
 #[must_use]
-pub fn redact_rls_reproducer(input: &str) -> String {
+pub fn redact_rul_reproducer(input: &str) -> String {
     let pass0 = redact_pem_private_keys(input);
     let pass1 = redact_url_credentials(&pass0);
     let pass2 = redact_auth_and_bearer(&pass1);
-    let pass3 = redact_rls_kv_in_comments_and_strings(&pass2);
+    let pass3 = redact_rul_kv_in_comments_and_strings(&pass2);
     let pass4 = redact_kv_secrets_impl(&pass3, true);
     let pass5 = redact_prefixed_tokens(&pass4);
     redact_home_directories(&pass5)
@@ -1094,7 +1094,7 @@ fn resolve_git_origin_repo(env: &IssueReportEnv) -> Result<String, String> {
 }
 
 struct LoadedReproducer {
-    rls_text: Option<String>,
+    rul_text: Option<String>,
     graph_hash: Option<u64>,
 }
 
@@ -1109,35 +1109,35 @@ fn load_and_triage_reproducer(
         && request.category.requires_verified_program_for_upstream();
 
     let mut repro = LoadedReproducer {
-        rls_text: None,
+        rul_text: None,
         graph_hash: None,
     };
 
-    if let Some(ref src) = request.rls_source {
-        if src.len() > MAX_ISSUE_RLS_SOURCE_BYTES {
+    if let Some(ref src) = request.rul_source {
+        if src.len() > MAX_ISSUE_RUL_SOURCE_BYTES {
             return Err(Box::new(IssueReportError::simple(
                 "INVALID_REQUEST",
                 format!(
-                    "Argument 'rls_source' exceeds {MAX_ISSUE_RLS_SOURCE_BYTES}-byte limit (got {} bytes)",
+                    "Argument 'rul_source' exceeds {MAX_ISSUE_RUL_SOURCE_BYTES}-byte limit (got {} bytes)",
                     src.len()
                 ),
             )));
         }
-        match assemble_rls(src) {
+        match assemble_rul(src) {
             Ok(prog) => {
                 if enforce_upstream_triage {
                     verify_program_for_upstream(&prog, target_repo, request.category)?;
                 }
                 repro.graph_hash = Some(prog.compute_graph_hash());
-                repro.rls_text = Some(src.clone());
+                repro.rul_text = Some(src.clone());
             }
-            Err(rls_err) => {
+            Err(rul_err) => {
                 if enforce_upstream_triage {
-                    let mut sdiag = diagnose_rls_error(&rls_err);
-                    sdiag.message = redact_rls_reproducer(&sdiag.message);
-                    sdiag.repair_hint = redact_rls_reproducer(&sdiag.repair_hint);
-                    sdiag.expected = sdiag.expected.map(|v| redact_rls_reproducer(&v));
-                    sdiag.actual = sdiag.actual.map(|v| redact_rls_reproducer(&v));
+                    let mut sdiag = diagnose_rul_error(&rul_err);
+                    sdiag.message = redact_rul_reproducer(&sdiag.message);
+                    sdiag.repair_hint = redact_rul_reproducer(&sdiag.repair_hint);
+                    sdiag.expected = sdiag.expected.map(|v| redact_rul_reproducer(&v));
+                    sdiag.actual = sdiag.actual.map(|v| redact_rul_reproducer(&v));
                     return Err(Box::new(unverified_program_error(
                         target_repo,
                         request.category,
@@ -1145,7 +1145,7 @@ fn load_and_triage_reproducer(
                         Some(sdiag),
                     )));
                 }
-                repro.rls_text = Some(src.clone());
+                repro.rul_text = Some(src.clone());
             }
         }
     } else if let Some(ref path_str) = request.rl_path {
@@ -1157,7 +1157,7 @@ fn load_and_triage_reproducer(
                 let decompiled =
                     decompile_rl_bounded(&prog, "rl_path", target_repo, request.category)?;
                 repro.graph_hash = Some(prog.compute_graph_hash());
-                repro.rls_text = Some(decompiled);
+                repro.rul_text = Some(decompiled);
             }
             Err(SuiteError::Format(fmt_err)) => {
                 let sdiag = diagnose_format_error(&fmt_err);
@@ -1200,7 +1200,7 @@ fn load_and_triage_reproducer(
                 let decompiled =
                     decompile_rl_bounded(&prog, "rl_hex", target_repo, request.category)?;
                 repro.graph_hash = Some(prog.compute_graph_hash());
-                repro.rls_text = Some(decompiled);
+                repro.rul_text = Some(decompiled);
             }
             Err(fmt_err) => {
                 let sdiag = diagnose_format_error(&fmt_err);
@@ -1265,13 +1265,13 @@ fn decompile_rl_bounded(
     target_repo: &str,
     category: IssueCategory,
 ) -> Result<String, Box<IssueReportError>> {
-    let decompiled = program_to_rls(prog);
-    if decompiled.len() > MAX_ISSUE_RLS_SOURCE_BYTES {
+    let decompiled = program_to_rul(prog);
+    if decompiled.len() > MAX_ISSUE_RUL_SOURCE_BYTES {
         return Err(Box::new(body_too_large_error(
             target_repo,
             category,
             format!(
-                "Decompiled .rul reproducer from '{source_field}' is {} bytes, exceeding the {MAX_ISSUE_RLS_SOURCE_BYTES}-byte limit. Pass a smaller unlinked caller `rls_source` module or omit the binary reproducer.",
+                "Decompiled .rul reproducer from '{source_field}' is {} bytes, exceeding the {MAX_ISSUE_RUL_SOURCE_BYTES}-byte limit. Pass a smaller unlinked caller `rul_source` module or omit the binary reproducer.",
                 decompiled.len()
             ),
         )));
@@ -1384,7 +1384,7 @@ fn compute_issue_fingerprint(
     sanitized_actual: Option<&str>,
     sanitized_diag: Option<&str>,
     graph_hash: Option<u64>,
-    sanitized_rls: Option<&str>,
+    sanitized_rul: Option<&str>,
 ) -> String {
     let mut h = FNV_OFFSET_BASIS_64;
     fnv1a_feed_field(&mut h, b"rul-fp-v1");
@@ -1399,7 +1399,7 @@ fn compute_issue_fingerprint(
     if let Some(gh) = graph_hash {
         fnv1a_feed_field(&mut h, &gh.to_le_bytes());
     } else {
-        fnv1a_feed_field(&mut h, sanitized_rls.unwrap_or("").as_bytes());
+        fnv1a_feed_field(&mut h, sanitized_rul.unwrap_or("").as_bytes());
     }
     format!("rul-fp:{h:016x}")
 }
@@ -1442,7 +1442,7 @@ fn build_markdown_body(
     expected: Option<&str>,
     actual: Option<&str>,
     diagnostic_or_log: Option<&str>,
-    rls_reproducer: Option<&str>,
+    rul_reproducer: Option<&str>,
 ) -> String {
     let mut body = String::with_capacity(512 + summary.len());
     let _ = writeln!(body, "## Summary\n{summary}");
@@ -1460,12 +1460,12 @@ fn build_markdown_body(
             "\n## Diagnostics / Logs\n{fence}text\n{diag}\n{fence}"
         );
     }
-    if let Some(rls) = rls_reproducer {
-        let trimmed_rls = rls.trim_end_matches('\n');
-        let fence = safe_markdown_fence(trimmed_rls);
+    if let Some(rul) = rul_reproducer {
+        let trimmed_rul = rul.trim_end_matches('\n');
+        let fence = safe_markdown_fence(trimmed_rul);
         let _ = writeln!(
             body,
-            "\n## Minimal Reproducer (`.rul`)\n{fence}rul\n{trimmed_rls}\n{fence}"
+            "\n## Minimal Reproducer (`.rul`)\n{fence}rul\n{trimmed_rul}\n{fence}"
         );
     }
 
@@ -2478,7 +2478,7 @@ fn redact_kv_secrets(input: &str) -> String {
     redact_kv_secrets_impl(input, false)
 }
 
-fn redact_kv_secrets_impl(input: &str, preserve_rls_sigil_bindings: bool) -> String {
+fn redact_kv_secrets_impl(input: &str, preserve_rul_sigil_bindings: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -2491,7 +2491,7 @@ fn redact_kv_secrets_impl(input: &str, preserve_rls_sigil_bindings: bool) -> Str
         };
         let boundary_ok = prev_byte.is_none_or(|prev| {
             let not_ident = !prev.is_ascii_alphanumeric() && prev != b'_';
-            if preserve_rls_sigil_bindings {
+            if preserve_rul_sigil_bindings {
                 not_ident && prev != b'$' && prev != b'%'
             } else {
                 not_ident
@@ -2604,7 +2604,7 @@ fn redact_kv_secrets_impl(input: &str, preserve_rls_sigil_bindings: bool) -> Str
     out
 }
 
-fn redact_rls_kv_in_comments_and_strings(input: &str) -> String {
+fn redact_rul_kv_in_comments_and_strings(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
@@ -3076,7 +3076,7 @@ mod tests {
             expected: Some("Expected result 42".to_owned()),
             actual: Some("Observed result 41".to_owned()),
             diagnostic_or_log: None,
-            rls_source: None,
+            rul_source: None,
             rl_path: None,
             rl_hex: None,
             confirm_token: None,
@@ -3085,7 +3085,7 @@ mod tests {
         }
     }
 
-    fn valid_simple_rls() -> &'static str {
+    fn valid_simple_rul() -> &'static str {
         "cap 0x0\nnode $a = ConstI64 i64x1 const_i64=40\nnode $b = ConstI64 i64x1 const_i64=2\nnode $s = Add i64x1 a=$a b=$b\noutput $s\n"
     }
 
@@ -3122,7 +3122,7 @@ mod tests {
             IssueCategory::StdlibBug,
         ] {
             let mut req = base_request(cat);
-            req.rls_source = Some(valid_simple_rls().to_owned());
+            req.rul_source = Some(valid_simple_rul().to_owned());
             let out = execute_issue_report(&req, &env).map_err(|e| e.to_string())?;
             match out {
                 IssueReportOutcome::PreviewReady { target_repo, .. } => {
@@ -3196,11 +3196,11 @@ mod tests {
         }
 
         for mixed_slug in ["Rul-Lang/Rul", "RUL-LANG/RUL", "rul-lang/RUL"] {
-            let mut bypass_rls = base_request(IssueCategory::AotCodegenError);
-            bypass_rls.target = IssueTarget::CurrentProject;
-            bypass_rls.repo = Some(mixed_slug.to_owned());
-            bypass_rls.rls_source = Some("not valid rls syntax\n".to_owned());
-            let err = execute_issue_report(&bypass_rls, &env)
+            let mut bypass_rul = base_request(IssueCategory::AotCodegenError);
+            bypass_rul.target = IssueTarget::CurrentProject;
+            bypass_rul.repo = Some(mixed_slug.to_owned());
+            bypass_rul.rul_source = Some("not valid rul syntax\n".to_owned());
+            let err = execute_issue_report(&bypass_rul, &env)
                 .err()
                 .ok_or_else(|| {
                     format!("expected REJECTED_UNVERIFIED_PROGRAM for mixed-case {mixed_slug}")
@@ -3237,7 +3237,7 @@ mod tests {
         };
         let mut git_bypass = base_request(IssueCategory::AotCodegenError);
         git_bypass.target = IssueTarget::CurrentProject;
-        git_bypass.rls_source = Some("broken rls\n".to_owned());
+        git_bypass.rul_source = Some("broken rul\n".to_owned());
         let err = execute_issue_report(&git_bypass, &env_mixed_git)
             .err()
             .ok_or_else(|| {
@@ -3319,15 +3319,15 @@ mod tests {
             );
         }
 
-        // 6. Upstream triage rejects unverified user .rls/.rl authoring errors (`RUL-E001..RUL-E087`, `RUL-E089..RUL-E093`).
+        // 6. Upstream triage rejects unverified user .rul/.rl authoring errors (`RUL-E001..RUL-E087`, `RUL-E089..RUL-E093`).
         for cat in [
             IssueCategory::DifferentialMismatch,
             IssueCategory::AotCodegenError,
             IssueCategory::RoundtripMismatch,
         ] {
-            // 6a. Broken `.rls` syntax (`RUL-E014`)
+            // 6a. Broken `.rul` syntax (`RUL-E014`)
             let mut req_syntax = base_request(cat);
-            req_syntax.rls_source = Some("not valid rls syntax\n".to_owned());
+            req_syntax.rul_source = Some("not valid rul syntax\n".to_owned());
             let err = execute_issue_report(&req_syntax, &env)
                 .err()
                 .ok_or_else(|| "expected REJECTED_UNVERIFIED_PROGRAM on syntax error".to_owned())?;
@@ -3338,7 +3338,7 @@ mod tests {
 
             // 6b. Verifier failure (e.g. `CAP_STDIO` opcode without `cap STDIO` -> `RUL-E033`)
             let mut req_cap = base_request(cat);
-            req_cap.rls_source =
+            req_cap.rul_source =
                 Some("cap 0x0\nnode $c = SysArgc i64x1 a=0 b=0\noutput $c\n".to_owned());
             let err = execute_issue_report(&req_cap, &env)
                 .err()
@@ -3382,11 +3382,11 @@ mod tests {
 
         let mut req_proj = base_request(IssueCategory::ProjectRuntimeError);
         req_proj.diagnostic_or_log = Some("app diagnostic RUL-E019".to_owned());
-        req_proj.rls_source = Some("broken draft rls\n".to_owned());
+        req_proj.rul_source = Some("broken draft rul\n".to_owned());
         assert!(execute_issue_report(&req_proj, &env).is_ok());
 
-        // 8. Verified `.rl` via `rl_hex` is losslessly decompiled into fenced ```rls block.
-        let prog = assemble_rls(valid_simple_rls()).map_err(|e| e.to_string())?;
+        // 8. Verified `.rl` via `rl_hex` is losslessly decompiled into fenced ```rul block.
+        let prog = assemble_rul(valid_simple_rul()).map_err(|e| e.to_string())?;
         let rl_bytes = prog.to_rl_bytes();
         let mut req_rl_hex = base_request(IssueCategory::DifferentialMismatch);
         req_rl_hex.rl_hex = Some(to_hex(&rl_bytes));
@@ -3434,7 +3434,7 @@ mod tests {
         )
         .to_owned();
         req.expected = Some("Read config from /Users/bob/workspace/cfg.toml".to_owned());
-        req.actual = Some(r"Failed at C:\Users\charlie\repo\main.rls".to_owned());
+        req.actual = Some(r"Failed at C:\Users\charlie\repo\main.rul".to_owned());
         req.diagnostic_or_log = Some(
             "Authorization: Basic dXNlcjpwYXNz\nTOKEN=tok_raw_1\nSECRET=sec_raw_2\nPASSWORD=pw_raw_3\nAPI_KEY=ak_raw_4\nPRIVATE_KEY=\"pk_raw_5\""
                 .to_owned(),
@@ -3600,21 +3600,21 @@ mod tests {
         win_profile_req.target = IssueTarget::CurrentProject;
         win_profile_req.repo = Some("acme/app".to_owned());
         win_profile_req.title =
-            r#"failed to open "C:\Users\John Smith\source\app\main.rls" or /home/josé/app/main.rls"#
+            r#"failed to open "C:\Users\John Smith\source\app\main.rul" or /home/josé/app/main.rul"#
                 .to_owned();
         win_profile_req.summary = concat!(
-            r#"Backslash space: failed to open "C:\Users\John Smith\source\app\main.rls""#,
+            r#"Backslash space: failed to open "C:\Users\John Smith\source\app\main.rul""#,
             "\n",
-            "Forward slash space: C:/Users/John Smith/source/app/main.rls\n",
-            r"Non-ASCII Windows: C:\Users\Trần\repo\main.rls",
+            "Forward slash space: C:/Users/John Smith/source/app/main.rul\n",
+            r"Non-ASCII Windows: C:\Users\Trần\repo\main.rul",
             "\n",
-            "Non-ASCII Unix: /home/josé/app/main.rls\n",
+            "Non-ASCII Unix: /home/josé/app/main.rul\n",
             r"Escaped Windows: C:\\Users\\charlie\\repo\\main.rl",
         )
         .to_owned();
         win_profile_req.expected = Some(r"HOME=C:\Users\Trần".to_owned());
         win_profile_req.actual = Some(
-            r"C:\Users\alice: see C:\Users\charlie\file.rls and C:\Users\alice /tmp/out".to_owned(),
+            r"C:\Users\alice: see C:\Users\charlie\file.rul and C:\Users\alice /tmp/out".to_owned(),
         );
 
         let win_preview =
@@ -3632,16 +3632,16 @@ mod tests {
                         "profile segment '{leaked}' leaked into preview output:\n{combined}"
                     );
                 }
-                assert!(title.contains(r#"failed to open "<HOME>/source\app\main.rls""#));
-                assert!(title.contains("<HOME>/app/main.rls"));
+                assert!(title.contains(r#"failed to open "<HOME>/source\app\main.rul""#));
+                assert!(title.contains("<HOME>/app/main.rul"));
                 assert!(markdown_body
-                    .contains(r#"Backslash space: failed to open "<HOME>/source\app\main.rls""#));
-                assert!(markdown_body.contains("Forward slash space: <HOME>/source/app/main.rls"));
-                assert!(markdown_body.contains(r"Non-ASCII Windows: <HOME>/repo\main.rls"));
-                assert!(markdown_body.contains("Non-ASCII Unix: <HOME>/app/main.rls"));
+                    .contains(r#"Backslash space: failed to open "<HOME>/source\app\main.rul""#));
+                assert!(markdown_body.contains("Forward slash space: <HOME>/source/app/main.rul"));
+                assert!(markdown_body.contains(r"Non-ASCII Windows: <HOME>/repo\main.rul"));
+                assert!(markdown_body.contains("Non-ASCII Unix: <HOME>/app/main.rul"));
                 assert!(markdown_body.contains(r"Escaped Windows: <HOME>/repo\\main.rl"));
                 assert!(markdown_body.contains("HOME=<HOME>"));
-                assert!(markdown_body.contains(r"<HOME>: see <HOME>/file.rls and <HOME> /tmp/out"));
+                assert!(markdown_body.contains(r"<HOME>: see <HOME>/file.rul and <HOME> /tmp/out"));
 
                 // Redaction must remain idempotent across both title and body.
                 assert_eq!(redact_sensitive_text(&title), title);
@@ -3658,11 +3658,11 @@ mod tests {
         extended_req.target = IssueTarget::CurrentProject;
         extended_req.repo = Some("acme/app".to_owned());
         extended_req.title =
-            "Leak check in /home/alice@corp.example.com/project/main.rls and /Users/John Smith/x"
+            "Leak check in /home/alice@corp.example.com/project/main.rul and /Users/John Smith/x"
                 .to_owned();
         extended_req.summary = concat!(
-            "SSSD: /home/alice@corp.example.com/project/main.rls\n",
-            "Plus: /home/alice+dev/src/app.rls\n",
+            "SSSD: /home/alice@corp.example.com/project/main.rul\n",
+            "Plus: /home/alice+dev/src/app.rul\n",
             "Pipe: cwd=/home/alice|tee\n",
             "Fedora: /var/home/alice/project\n",
             "WSL: /mnt/c/Users/alice/project\n",
@@ -3728,10 +3728,10 @@ mod tests {
                         "sensitive value '{leaked}' leaked into preview output:\n{combined}"
                     );
                 }
-                assert!(title.contains("<HOME>/project/main.rls"));
+                assert!(title.contains("<HOME>/project/main.rul"));
                 assert!(title.contains("<HOME>/x"));
-                assert!(markdown_body.contains("SSSD: <HOME>/project/main.rls"));
-                assert!(markdown_body.contains("Plus: <HOME>/src/app.rls"));
+                assert!(markdown_body.contains("SSSD: <HOME>/project/main.rul"));
+                assert!(markdown_body.contains("Plus: <HOME>/src/app.rul"));
                 assert!(markdown_body.contains("Pipe: cwd=<HOME>|tee"));
                 assert!(markdown_body.contains("Fedora: /var<HOME>/project"));
                 assert!(markdown_body.contains("WSL: /mnt/c<HOME>/project"));
@@ -3770,7 +3770,7 @@ mod tests {
 
         // Regression coverage for arbitrary URI schemes (postgres://, redis://, mongodb://,
         // mongodb+srv://) with RFC 3986 userinfo punctuation `,`, `'`, `)` before `@`,
-        // `.rls` opcode preservation during redaction, case-insensitive repo fingerprinting,
+        // `.rul` opcode preservation during redaction, case-insensitive repo fingerprinting,
         // and control-character / formatted-title-length rejection.
         let uri_sample = concat!(
             "PG: postgres://admin:p,a's)s@db.example.com:5432/prod\n",
@@ -3812,26 +3812,26 @@ mod tests {
         );
         assert_eq!(redact_sensitive_text(&redacted_uris), redacted_uris);
 
-        // `.rls` reproducer sanitization must preserve opcode lines like `node $token = ConstI64`
+        // `.rul` reproducer sanitization must preserve opcode lines like `node $token = ConstI64`
         // while redacting `KEY=VALUE` inside `#` comments and quoted strings, plus prefixed tokens,
         // `Bearer `, URL userinfo, and `<HOME>` paths everywhere.
-        let rls_repro = concat!(
+        let rul_repro = concat!(
             "# repro from /home/alice/app with API_KEY=comment_secret_1\n",
             "cap 0x0\n",
             "# string note: \"TOKEN=str_secret_2\" and API_KEY=\\\"escaped_secret_3\\\"\n",
-            "const_data \"PASSWORD=inline_str_secret ghp_RlsTok999 Bearer rls_jwt_tok postgres://u:p@db.local/x /Users/bob/src\"\n",
+            "const_data \"PASSWORD=inline_str_secret ghp_RulTok999 Bearer rul_jwt_tok postgres://u:p@db.local/x /Users/bob/src\"\n",
             "node $token = ConstI64 i64x1 const_i64=40\n",
             "node $password = ConstI64 i64x1 const_i64=2\n",
             "node $api_key = Add i64x1 a=$token b=$password\n",
             "output $api_key\n",
         );
-        let mut rls_req = base_request(IssueCategory::ProjectRuntimeError);
-        rls_req.target = IssueTarget::CurrentProject;
-        rls_req.repo = Some("Acme/MyApp".to_owned());
-        rls_req.rls_source = Some(rls_repro.to_owned());
-        let rls_preview =
-            execute_issue_report(&rls_req, &missing_env).map_err(|e| e.to_string())?;
-        let fp_upper = match rls_preview {
+        let mut rul_req = base_request(IssueCategory::ProjectRuntimeError);
+        rul_req.target = IssueTarget::CurrentProject;
+        rul_req.repo = Some("Acme/MyApp".to_owned());
+        rul_req.rul_source = Some(rul_repro.to_owned());
+        let rul_preview =
+            execute_issue_report(&rul_req, &missing_env).map_err(|e| e.to_string())?;
+        let fp_upper = match rul_preview {
             IssueReportOutcome::PreviewReady {
                 fingerprint,
                 markdown_body,
@@ -3850,20 +3850,20 @@ mod tests {
                     "str_secret_2",
                     "escaped_secret_3",
                     "inline_str_secret",
-                    "ghp_RlsTok999",
-                    "rls_jwt_tok",
+                    "ghp_RulTok999",
+                    "rul_jwt_tok",
                     "u:p@",
                     "/home/alice/",
                     "/Users/bob/",
                 ] {
                     assert!(
                         !markdown_body.contains(leaked),
-                        "sensitive value '{leaked}' leaked in .rls reproducer:\n{markdown_body}"
+                        "sensitive value '{leaked}' leaked in .rul reproducer:\n{markdown_body}"
                     );
                 }
                 assert_eq!(
-                    redact_rls_reproducer(&redact_rls_reproducer(rls_repro)),
-                    redact_rls_reproducer(rls_repro)
+                    redact_rul_reproducer(&redact_rul_reproducer(rul_repro)),
+                    redact_rul_reproducer(rul_repro)
                 );
                 fingerprint
             }
@@ -3873,11 +3873,11 @@ mod tests {
         };
 
         // Case differences in `owner/repo` must not split duplicate fingerprints.
-        let mut rls_req_lower = rls_req;
-        rls_req_lower.repo = Some("acme/myapp".to_owned());
-        let rls_preview_lower =
-            execute_issue_report(&rls_req_lower, &missing_env).map_err(|e| e.to_string())?;
-        match rls_preview_lower {
+        let mut rul_req_lower = rul_req;
+        rul_req_lower.repo = Some("acme/myapp".to_owned());
+        let rul_preview_lower =
+            execute_issue_report(&rul_req_lower, &missing_env).map_err(|e| e.to_string())?;
+        match rul_preview_lower {
             IssueReportOutcome::PreviewReady { fingerprint, .. } => {
                 assert_eq!(
                     fp_upper, fingerprint,
@@ -3941,10 +3941,10 @@ mod tests {
             Some("INVALID_REQUEST")
         );
 
-        let mut oversized_rls = req;
-        oversized_rls.rls_source = Some("x".repeat(MAX_ISSUE_RLS_SOURCE_BYTES + 1));
+        let mut oversized_rul = req;
+        oversized_rul.rul_source = Some("x".repeat(MAX_ISSUE_RUL_SOURCE_BYTES + 1));
         assert_eq!(
-            execute_issue_report(&oversized_rls, &missing_env)
+            execute_issue_report(&oversized_rul, &missing_env)
                 .err()
                 .map(|e| e.status),
             Some("INVALID_REQUEST")
@@ -3974,12 +3974,12 @@ mod tests {
             git_bin: PathBuf::from("git"),
         };
 
-        // (a) A real verified `.rl` binary linked with stdlib `vec` (`> 32 KiB` decompiled `.rls`)
+        // (a) A real verified `.rl` binary linked with stdlib `vec` (`> 32 KiB` decompiled `.rul`)
         //     must fail closed at `preview` (and `submit`) with `BODY_TOO_LARGE` and zero `gh` calls.
         let vec_src =
             stdlib_module_source("vec").ok_or_else(|| "missing embedded stdlib/vec".to_owned())?;
-        let vec_mod = assemble_rls(vec_src).map_err(|e| format!("assemble vec: {e}"))?;
-        let caller_rls = concat!(
+        let vec_mod = assemble_rul(vec_src).map_err(|e| format!("assemble vec: {e}"))?;
+        let caller_rul = concat!(
             "cap 0x0\n",
             "import region vec.meta 0\n",
             "import region vec.i64_data 1\n",
@@ -3998,14 +3998,14 @@ mod tests {
             "node $e1 = End i64x1 a=$v b=1\n",
             "output $f1\n",
         );
-        let caller_mod = assemble_rls(caller_rls).map_err(|e| format!("assemble caller: {e}"))?;
+        let caller_mod = assemble_rul(caller_rul).map_err(|e| format!("assemble caller: {e}"))?;
         let linked_prog = link_modules(&[vec_mod, caller_mod], &LinkOptions::default())
             .map_err(|e| format!("link vec caller: {e:?}"))?
             .program;
-        let decompiled_len = program_to_rls(&linked_prog).len();
+        let decompiled_len = program_to_rul(&linked_prog).len();
         assert!(
-            decompiled_len > MAX_ISSUE_RLS_SOURCE_BYTES,
-            "expected vec-linked .rl decompilation ({decompiled_len} B) to exceed {MAX_ISSUE_RLS_SOURCE_BYTES} B"
+            decompiled_len > MAX_ISSUE_RUL_SOURCE_BYTES,
+            "expected vec-linked .rl decompilation ({decompiled_len} B) to exceed {MAX_ISSUE_RUL_SOURCE_BYTES} B"
         );
 
         let rl_path = tmp.join("vec_linked.rl");
@@ -4033,13 +4033,13 @@ mod tests {
                 );
                 assert!(
                     err.message
-                        .contains(&MAX_ISSUE_RLS_SOURCE_BYTES.to_string()),
+                        .contains(&MAX_ISSUE_RUL_SOURCE_BYTES.to_string()),
                     "error should report max decompiled size: {}",
                     err.message
                 );
                 assert!(
-                    err.message.contains("rls_source"),
-                    "error should advise smaller unlinked caller rls_source: {}",
+                    err.message.contains("rul_source"),
+                    "error should advise smaller unlinked caller rul_source: {}",
                     err.message
                 );
             }
@@ -4049,12 +4049,12 @@ mod tests {
             "BODY_TOO_LARGE on oversized decompiled .rl must never invoke gh"
         );
 
-        // (b) Maximum-sized text fields (`4 x 8,192` B + `32,768` B `.rls`) exceed GitHub's
+        // (b) Maximum-sized text fields (`4 x 8,192` B + `32,768` B `.rul`) exceed GitHub's
         //     65,536-character hard limit once Markdown headers/metadata are added and must fail
         //     closed at both `preview` and `submit` with `BODY_TOO_LARGE` and zero `gh` calls.
         let max_text = "a".repeat(MAX_ISSUE_TEXT_BYTES);
-        let rls_header = format!("# {}\n", "b".repeat(MAX_ISSUE_RLS_SOURCE_BYTES - 3));
-        assert_eq!(rls_header.len(), MAX_ISSUE_RLS_SOURCE_BYTES);
+        let rul_header = format!("# {}\n", "b".repeat(MAX_ISSUE_RUL_SOURCE_BYTES - 3));
+        assert_eq!(rul_header.len(), MAX_ISSUE_RUL_SOURCE_BYTES);
 
         for action in [IssueAction::Preview, IssueAction::Submit] {
             let mut req = base_request(IssueCategory::ProjectRuntimeError);
@@ -4065,7 +4065,7 @@ mod tests {
             req.expected = Some(max_text.clone());
             req.actual = Some(max_text.clone());
             req.diagnostic_or_log = Some(max_text.clone());
-            req.rls_source = Some(rls_header.clone());
+            req.rul_source = Some(rul_header.clone());
             let err = execute_issue_report(&req, &env)
                 .err()
                 .ok_or_else(|| format!("expected BODY_TOO_LARGE for max fields ({action:?})"))?;
@@ -4077,8 +4077,8 @@ mod tests {
                 err.message
             );
             assert!(
-                err.message.contains("rls_source"),
-                "error should advise passing smaller rls_source or omitting reproducer: {}",
+                err.message.contains("rul_source"),
+                "error should advise passing smaller rul_source or omitting reproducer: {}",
                 err.message
             );
         }

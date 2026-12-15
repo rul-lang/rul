@@ -49,7 +49,7 @@ fn test_cli_rul_run_args_tier0_and_diff_ro() -> Result<(), String> {
     // 1. Read-only CLI tool (`cap STDIO|FS_READ|DIVERGE` = `0x118`):
     //    Reads arg0 as filename, opens & writes its bytes to stdout, reads stdin & appends to stdout,
     //    writes arg1 to stderr, and exits via `SysExit(17)`.
-    let ro_cli_rls = "\
+    let ro_cli_rul = "\
 cap STDIO|FS_READ|DIVERGE
 proof 1 rule=region_decl target=0 lo=256 hi=256 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -72,15 +72,15 @@ node $code = ConstI64 i64x1 const_i64=17
 node $ex = SysExit i64x1 a=$code b=0
 output $wf
 ";
-    let ro_cli_path = work_dir.join("ro_cli.rls");
-    std::fs::write(&ro_cli_path, ro_cli_rls).map_err(|e| e.to_string())?;
+    let ro_cli_path = work_dir.join("ro_cli.rul");
+    std::fs::write(&ro_cli_path, ro_cli_rul).map_err(|e| e.to_string())?;
     let sample_file = work_dir.join("sample.txt");
     std::fs::write(&sample_file, b"FILE_DATA:").map_err(|e| e.to_string())?;
 
     // 1a. `rul check --json` includes `"capability_mask":"0x118"` alongside all v0.6 JSON keys.
     let chk_out = Command::new(rul_bin)
         .current_dir(&work_dir)
-        .args(["check", "--json", "ro_cli.rls"])
+        .args(["check", "--json", "ro_cli.rul"])
         .output()
         .map_err(|e| e.to_string())?;
     assert!(
@@ -91,7 +91,7 @@ output $wf
     let chk_json = String::from_utf8_lossy(&chk_out.stdout);
     for key in [
         "\"status\":\"ok\"",
-        "\"file\":\"ro_cli.rls\"",
+        "\"file\":\"ro_cli.rul\"",
         "\"capability_mask\":\"0x118\"",
         "\"node_count\":",
         "\"fusion_groups\":",
@@ -107,11 +107,11 @@ output $wf
         );
     }
 
-    // 1b. Native default `rul run ro_cli.rls -- sample.txt ERR_TAG`: streams stdout/stderr & propagates exit 17.
+    // 1b. Native default `rul run ro_cli.rul -- sample.txt ERR_TAG`: streams stdout/stderr & propagates exit 17.
     let out_native = run_cmd_with_stdin(
         rul_bin,
         &work_dir,
-        &["run", "ro_cli.rls", "--", "sample.txt", "ERR_TAG"],
+        &["run", "ro_cli.rul", "--", "sample.txt", "ERR_TAG"],
         b"STDIN_DATA",
     )?;
     assert_eq!(out_native.status.code(), Some(17));
@@ -122,14 +122,14 @@ output $wf
         "expected stderr ending with ERR_TAG, got: {native_err}"
     );
 
-    // 1c. `rul run --tier0 ro_cli.rls -- sample.txt ERR_TAG`: exact stdout, stderr, exit 17.
+    // 1c. `rul run --tier0 ro_cli.rul -- sample.txt ERR_TAG`: exact stdout, stderr, exit 17.
     let out_t0 = run_cmd_with_stdin(
         rul_bin,
         &work_dir,
         &[
             "run",
             "--tier0",
-            "ro_cli.rls",
+            "ro_cli.rul",
             "--",
             "sample.txt",
             "ERR_TAG",
@@ -140,7 +140,7 @@ output $wf
     assert_eq!(out_t0.stdout, b"FILE_DATA:STDIN_DATA");
     assert_eq!(out_t0.stderr, b"ERR_TAG");
 
-    // 1d. `rul run --diff-ro ro_cli.rls -- sample.txt ERR_TAG`: runs BOTH Tier 0 and ELF64 AOT,
+    // 1d. `rul run --diff-ro ro_cli.rul -- sample.txt ERR_TAG`: runs BOTH Tier 0 and ELF64 AOT,
     //     asserts byte-identical stdout/stderr/exit_code and propagates exit 17.
     let out_diff = run_cmd_with_stdin(
         rul_bin,
@@ -148,7 +148,7 @@ output $wf
         &[
             "run",
             "--diff-ro",
-            "ro_cli.rls",
+            "ro_cli.rul",
             "--",
             "sample.txt",
             "ERR_TAG",
@@ -165,7 +165,7 @@ output $wf
 
     // 2. Normal-returning (no SysExit) CAP_STDIO program under `--diff-ro`:
     //    verifies byte-identical stdout, stderr, exit 0, AND trailing scalar return value!
-    let scalar_stdio_rls = "\
+    let scalar_stdio_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -177,12 +177,12 @@ node $k = ConstI64 i64x1 const_i64=100
 node $res = Add i64x1 a=$w b=$k
 output $res
 ";
-    std::fs::write(work_dir.join("scalar_stdio.rls"), scalar_stdio_rls)
+    std::fs::write(work_dir.join("scalar_stdio.rul"), scalar_stdio_rul)
         .map_err(|e| e.to_string())?;
     let out_diff_scalar = run_cmd_with_stdin(
         rul_bin,
         &work_dir,
-        &["run", "--diff-ro", "scalar_stdio.rls", "--", "hello"],
+        &["run", "--diff-ro", "scalar_stdio.rul", "--", "hello"],
         &[],
     )?;
     assert_eq!(out_diff_scalar.status.code(), Some(0));
@@ -192,7 +192,7 @@ output $res
     //    - `rul run` executes ONCE (no duplicate side-effects -> file has 1 entry, NOT 2!)
     //    - `rul run --tier0` executes ONCE (file now has 2 entries!)
     //    - `rul run --diff-ro` MUST REJECT `CAP_FS_WRITE`, `CAP_NET`, and `CAP_CLOCK`!
-    let append_rls = "\
+    let append_rul = "\
 cap STDIO|FS_WRITE
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -211,12 +211,12 @@ node $cl = SysClose i64x1 a=$fd b=0
 node $ex = SysExit i64x1 a=$z b=0
 output $nw
 ";
-    std::fs::write(work_dir.join("append.rls"), append_rls).map_err(|e| e.to_string())?;
+    std::fs::write(work_dir.join("append.rul"), append_rul).map_err(|e| e.to_string())?;
 
     let out_app1 = run_cmd_with_stdin(
         rul_bin,
         &work_dir,
-        &["run", "append.rls", "--", "counter.log", "A"],
+        &["run", "append.rul", "--", "counter.log", "A"],
         &[],
     )?;
     assert_eq!(out_app1.status.code(), Some(0));
@@ -229,7 +229,7 @@ output $nw
     let out_app2 = run_cmd_with_stdin(
         rul_bin,
         &work_dir,
-        &["run", "--tier0", "append.rls", "--", "counter.log", "B"],
+        &["run", "--tier0", "append.rul", "--", "counter.log", "B"],
         &[],
     )?;
     assert_eq!(out_app2.status.code(), Some(0));
@@ -241,7 +241,7 @@ output $nw
     let rej_fsw = run_cmd_with_stdin(
         rul_bin,
         &work_dir,
-        &["run", "--diff-ro", "append.rls", "--", "counter.log", "C"],
+        &["run", "--diff-ro", "append.rul", "--", "counter.log", "C"],
         &[],
     )?;
     assert!(!rej_fsw.status.success());
@@ -256,7 +256,7 @@ output $nw
         "--diff-ro must reject CAP_FS_WRITE before executing anything"
     );
 
-    for (name, cap) in [("net_only.rls", "NET"), ("clock_only.rls", "CLOCK")] {
+    for (name, cap) in [("net_only.rul", "NET"), ("clock_only.rul", "CLOCK")] {
         let src = format!("cap {cap}\nnode $c = ConstI64 i64x1 const_i64=1\noutput $c\n");
         std::fs::write(work_dir.join(name), src).map_err(|e| e.to_string())?;
         let rej = run_cmd_with_stdin(rul_bin, &work_dir, &["run", "--diff-ro", name], &[])?;
@@ -264,15 +264,15 @@ output $nw
     }
 
     // 4. Pure compute program (`CAP_NONE`, no `-- <args...>`): preserves v0.6 automatic dual Tier 0 == ELF64 AOT.
-    let pure_rls = "\
+    let pure_rul = "\
 cap NONE
 node $a = ConstI64 i64x1 const_i64=20
 node $b = ConstI64 i64x1 const_i64=22
 node $s = Add i64x1 a=$a b=$b
 output $s
 ";
-    std::fs::write(work_dir.join("pure.rls"), pure_rls).map_err(|e| e.to_string())?;
-    let out_pure = run_cmd_with_stdin(rul_bin, &work_dir, &["run", "pure.rls"], &[])?;
+    std::fs::write(work_dir.join("pure.rul"), pure_rul).map_err(|e| e.to_string())?;
+    let out_pure = run_cmd_with_stdin(rul_bin, &work_dir, &["run", "pure.rul"], &[])?;
     assert!(
         out_pure.status.success(),
         "pure `rul run` failed: {}",

@@ -55,8 +55,8 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_with_io, RuntimeValue, Tier0IoEnv};
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, program_to_rls};
-use crate::v09_rul50_tests::{build_rul50_tasks, evaluate_rls_on_task, EvalOutcome};
+use crate::transpiler::{assemble_rul, program_to_rul};
+use crate::v09_rul50_tests::{build_rul50_tasks, evaluate_rul_on_task, EvalOutcome};
 use crate::verifier::{verify_module, verify_program};
 
 const V07_EXIT_CAP: u64 = CAP_STDIO | CAP_FS_READ | CAP_DIVERGE; // 0x118
@@ -142,7 +142,7 @@ fn fnv1a_bytes(data: &[u8]) -> u64 {
 fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    let prog = assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
+    let prog = assemble_rul(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
     verify_module(&prog).map_err(|e| format!("verify_module {rel_path}: {e}"))?;
     Ok(prog)
 }
@@ -150,7 +150,7 @@ fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
 pub(crate) fn load_and_verify_program(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    let prog = assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
+    let prog = assemble_rul(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
     verify_program(&prog).map_err(|e| format!("verify_program {rel_path}: {e}"))?;
     Ok(prog)
 }
@@ -681,7 +681,7 @@ fn test_v10_binary_freeze_golden_vectors_and_portability() -> Result<(), String>
     verify_program(&tier1_v04).map_err(|e| format!("tier1_v04 verify: {e}"))?;
 
     // Tier 2 (v0.5 Structured Core + Func + RegionDecl, empty Sections 5a/5b/5c)
-    let tier2_v05 = assemble_rls(
+    let tier2_v05 = assemble_rul(
         "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
@@ -702,7 +702,7 @@ output $f0
     verify_program(&tier2_v05).map_err(|e| format!("tier2_v05 verify: {e}"))?;
 
     // Tier 3 (v0.6 Ownership + Section 5a const_data + Section 5b RLMK v1 module)
-    let tier3_v06 = assemble_rls(
+    let tier3_v06 = assemble_rul(
         "\
 cap NONE
 export func golden::lookup 0
@@ -730,7 +730,7 @@ output $f0
     assert_eq!(parsed_link.entries.len(), 1);
 
     // Tier 4 (v0.7 OS Syscall + Bridged Columnar Kernel Func, empty 5a/5b/5c)
-    let tier4_v07 = assemble_rls(
+    let tier4_v07 = assemble_rul(
         "\
 cap STDIO|FS_READ|DIVERGE
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=f64:plain
@@ -760,7 +760,7 @@ output $fm
     verify_program(&tier4_v07).map_err(|e| format!("tier4_v07 verify: {e}"))?;
 
     // Tier 5 (v0.8 + v0.9: ChanDecl + Section 5a const_data + Section 5b RLMK v1 + Section 5c RLFF v1)
-    let tier5_v08_v09 = assemble_rls(
+    let tier5_v08_v09 = assemble_rul(
         "\
 cap TASK|FFI|DIVERGE
 export chan golden.ch 0
@@ -892,7 +892,7 @@ output $f0
             bytes.len()
         );
 
-        // Lossless `.rl` binary roundtrip + `.rls` decompile/reassemble roundtrip
+        // Lossless `.rl` binary roundtrip + `.rul` decompile/reassemble roundtrip
         let decoded = RulProgram::from_rl_bytes(&bytes)
             .map_err(|e| format!("{name}: from_rl_bytes failed: {e}"))?;
         assert_eq!(&decoded, prog, "{name}: .rl roundtrip mismatch");
@@ -902,13 +902,13 @@ output $f0
             "{name}: re-encode bytes differ"
         );
 
-        let rls_text = program_to_rls(&decoded);
+        let rul_text = program_to_rul(&decoded);
         let reassembled =
-            assemble_rls(&rls_text).map_err(|e| format!("{name}: reassemble_rls: {e}"))?;
+            assemble_rul(&rul_text).map_err(|e| format!("{name}: reassemble_rul: {e}"))?;
         assert_eq!(
             reassembled.to_rl_bytes(),
             bytes,
-            "{name}: .rl -> .rls -> .rl bytes differ"
+            "{name}: .rl -> .rul -> .rl bytes differ"
         );
 
         // Hash integrity fail-closed check (flip 1 bit in header graph_hash)
@@ -1345,14 +1345,14 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
         let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rul", task.id));
         let ref_src = fs::read_to_string(&ref_path)
             .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
-        let prog = assemble_rls(&ref_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
+        let prog = assemble_rul(&ref_src).map_err(|e| format!("assemble {}: {e}", task.id))?;
         verify_program(&prog).map_err(|e| format!("verify {}: {e}", task.id))?;
 
         // Cross-compile to BOTH x86_64 and AArch64 + validate ELF64 structure
         let (_x64_sz, _a64_sz) = cross_compile_and_check_both_targets(&prog, task.id)?;
 
         // Native host execution matching Tier 0 across all task test vectors
-        match evaluate_rls_on_task(&ref_src, task) {
+        match evaluate_rul_on_task(&ref_src, task) {
             EvalOutcome::Pass => {}
             other => {
                 return Err(format!(
@@ -1851,8 +1851,8 @@ fn build_v10_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram
     s1.push_str("node $fe3 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\n");
     s1.push_str("output $f3\n");
 
-    let m0 = assemble_rls(&s0).map_err(|e| format!("assemble v10 syn m0 ({total_nodes}): {e}"))?;
-    let m1 = assemble_rls(&s1).map_err(|e| format!("assemble v10 syn m1 ({total_nodes}): {e}"))?;
+    let m0 = assemble_rul(&s0).map_err(|e| format!("assemble v10 syn m0 ({total_nodes}): {e}"))?;
+    let m1 = assemble_rul(&s1).map_err(|e| format!("assemble v10 syn m1 ({total_nodes}): {e}"))?;
     Ok(vec![m0, m1])
 }
 

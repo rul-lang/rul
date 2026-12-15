@@ -1,7 +1,7 @@
 //! Milestone 3a (`v0.7`): Fine-grained OS capability bits (`CAP_STDIO`/`FS`/`NET`/`CLOCK`),
 //! process arguments (`SysArgc`/`SysArgv`), `SysExit` clamping (`0..=63`), and region-safe
 //! file/clock syscalls (`SysOpenAt`, `SysRead`, `SysWrite`, `SysClose`, `SysStat`, `SysClockGettime`)
-//! across verifier, `.rls` roundtrip, module linker Stage 8, `Tier 0`, and standalone `ELF64` AOT.
+//! across verifier, `.rul` roundtrip, module linker Stage 8, `Tier 0`, and standalone `ELF64` AOT.
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -23,7 +23,7 @@ use crate::engine::{
     Tier0IoEnv,
 };
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{verify_program, VerifyErrorKind};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -203,9 +203,9 @@ fn assert_tier0_and_aot_trap_oob(
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "comprehensive AC-1 verification of capabilities, typestate, CallArg, static cost, .rls roundtrip, and linker Stage 8 relocation"
+    reason = "comprehensive AC-1 verification of capabilities, typestate, CallArg, static cost, .rul roundtrip, and linker Stage 8 relocation"
 )]
-fn test_v07_fs_clock_args_verifier_linker_and_rls_roundtrip() -> Result<(), String> {
+fn test_v07_fs_clock_args_verifier_linker_and_rul_roundtrip() -> Result<(), String> {
     // 1. Container binary layout invariance (64-byte header, 16-byte NodeFrame wire format).
     assert_eq!(RL_HEADER_SIZE, 64);
     assert_eq!(RL_FRAME_SIZE, 16);
@@ -215,8 +215,8 @@ fn test_v07_fs_clock_args_verifier_linker_and_rls_roundtrip() -> Result<(), Stri
     assert_eq!(CAP_CLOCK, 0x80);
     assert_eq!(CAP_STDIO, 0x100);
 
-    // 2. Lossless `.rls` <-> `.rl` <-> `.rls` roundtrip covering all 9 Sys* opcodes and symbolic caps.
-    let roundtrip_rls = "\
+    // 2. Lossless `.rul` <-> `.rl` <-> `.rul` roundtrip covering all 9 Sys* opcodes and symbolic caps.
+    let roundtrip_rul = "\
 cap STDIO|FS_READ|FS_WRITE|NET|CLOCK|DIVERGE
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=16 hi=16 witness=i64:plain
@@ -247,7 +247,7 @@ node $tot = Add i64x1 a=$tot1 b=$tot2
 node $ex = SysExit i64x1 a=$zero b=0
 output $tot
 ";
-    let p1 = assemble_rls(roundtrip_rls).map_err(|e| format!("assemble roundtrip failed: {e}"))?;
+    let p1 = assemble_rul(roundtrip_rul).map_err(|e| format!("assemble roundtrip failed: {e}"))?;
     assert_eq!(
         p1.capability_mask,
         CAP_STDIO | CAP_FS_READ | CAP_FS_WRITE | CAP_NET | CAP_CLOCK | CAP_DIVERGE
@@ -258,8 +258,8 @@ output $tot
     let p2 =
         RulProgram::from_rl_bytes(&bytes1).map_err(|e| format!("from_rl_bytes failed: {e}"))?;
     assert_eq!(p1, p2);
-    let rls_out = program_to_rls(&p2);
-    let p3 = assemble_rls(&rls_out).map_err(|e| format!("re-assemble failed: {e}"))?;
+    let rul_out = program_to_rul(&p2);
+    let p3 = assemble_rul(&rul_out).map_err(|e| format!("re-assemble failed: {e}"))?;
     assert_eq!(p1, p3);
     let disasm = disassemble_rl(&p1);
     assert!(disasm.contains("SysArgc") && disasm.contains("SysExit") && disasm.contains("SysStat"));
@@ -328,7 +328,7 @@ output $tot
     ];
     for (i, (body, wrong_cap, req_cap)) in cap_cases.iter().enumerate() {
         let none_src = format!("cap 0x0\n{body}");
-        let p_none = assemble_rls(&none_src).map_err(|e| format!("case {i} none asm: {e}"))?;
+        let p_none = assemble_rul(&none_src).map_err(|e| format!("case {i} none asm: {e}"))?;
         let err_none = verify_program(&p_none);
         assert!(
             matches!(
@@ -339,7 +339,7 @@ output $tot
         );
 
         let wrong_src = format!("cap {wrong_cap:#x}\n{body}");
-        let p_wrong = assemble_rls(&wrong_src).map_err(|e| format!("case {i} wrong asm: {e}"))?;
+        let p_wrong = assemble_rul(&wrong_src).map_err(|e| format!("case {i} wrong asm: {e}"))?;
         let err_wrong = verify_program(&p_wrong);
         assert!(
             matches!(
@@ -352,7 +352,7 @@ output $tot
 
     // 4. Region typestate (Owned vs Leased vs Moved) & dom(f) footprint enforcement.
     // 4a. SysArgv / SysRead / SysStat(out) reject Leased (MutationUnderLiveLease) and Moved (UseOfMovedRegion).
-    let leased_read_rls = "\
+    let leased_read_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 node $l = RegionLease u8x1 a=0 b=0
@@ -361,13 +361,13 @@ node $r = SysRead i64x1 a=$z b=0 c=$z d=$z
 node $u = RegionEndLease u8x1 a=0 b=0
 output $r
 ";
-    let p_leased_read = assemble_rls(leased_read_rls).map_err(|e| e.to_string())?;
+    let p_leased_read = assemble_rul(leased_read_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         verify_program(&p_leased_read),
         Err(ref d) if matches!(d.kind, VerifyErrorKind::MutationUnderLiveLease { slot: 0 })
     ));
 
-    let leased_argv_rls = "\
+    let leased_argv_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 node $l = RegionLease u8x1 a=0 b=0
@@ -377,11 +377,11 @@ node $u = RegionEndLease u8x1 a=0 b=0
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(leased_argv_rls).map_err(|e| e.to_string())?),
+        verify_program(&assemble_rul(leased_argv_rul).map_err(|e| e.to_string())?),
         Err(ref d) if matches!(d.kind, VerifyErrorKind::MutationUnderLiveLease { slot: 0 })
     ));
 
-    let leased_stat_out_rls = "\
+    let leased_stat_out_rul = "\
 cap FS_READ
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=i64:plain
 node $l = RegionLease i64x1 a=0 b=0
@@ -391,12 +391,12 @@ node $u = RegionEndLease i64x1 a=0 b=0
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(leased_stat_out_rls).map_err(|e| e.to_string())?),
+        verify_program(&assemble_rul(leased_stat_out_rul).map_err(|e| e.to_string())?),
         Err(ref d) if matches!(d.kind, VerifyErrorKind::MutationUnderLiveLease { slot: 0 })
     ));
 
     // 4b. SysOpenAt, SysWrite, and path-mode SysStat(path) ACCEPT Leased regions (`pre=leased` compatible).
-    let leased_readers_rls = "\
+    let leased_readers_rul = "\
 cap STDIO|FS_READ
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=16 hi=16 witness=i64:plain
@@ -414,11 +414,11 @@ node $sum = Add i64x1 a=$w b=$o
 node $res = Add i64x1 a=$sum b=$s
 output $res
 ";
-    verify_program(&assemble_rls(leased_readers_rls).map_err(|e| e.to_string())?)
+    verify_program(&assemble_rul(leased_readers_rul).map_err(|e| e.to_string())?)
         .map_err(|e| format!("leased readers must verify: {e}"))?;
 
     // 4c. Moved region rejected with UseOfMovedRegion.
-    let moved_write_rls = "\
+    let moved_write_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:plain
 node $d = RegionDrop u8x1 a=0 b=0
@@ -427,12 +427,12 @@ node $w = SysWrite i64x1 a=$z b=0 c=$z d=$z
 output $w
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(moved_write_rls).map_err(|e| e.to_string())?),
+        verify_program(&assemble_rul(moved_write_rul).map_err(|e| e.to_string())?),
         Err(ref d) if matches!(d.kind, VerifyErrorKind::UseOfMovedRegion { slot: 0 })
     ));
 
     // 4d. Region outside function footprint rejected with RegionOutsideFootprint.
-    let oob_footprint_rls = "\
+    let oob_footprint_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -444,12 +444,12 @@ node $e0 = End i64x1 a=$w b=1
 output $f0
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(oob_footprint_rls).map_err(|e| e.to_string())?),
+        verify_program(&assemble_rul(oob_footprint_rul).map_err(|e| e.to_string())?),
         Err(ref d) if matches!(d.kind, VerifyErrorKind::RegionOutsideFootprint { slot: 0 })
     ));
 
     // 5. SysExit bottom typestate (⊥) inside Func without trailing Return, and CallArg rejection cases.
-    let exit_bottom_rls = "\
+    let exit_bottom_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -461,11 +461,11 @@ node $ex = SysExit i64x1 a=$c b=0
 node $e0 = End i64x1 a=0 b=0
 output $f0
 ";
-    verify_program(&assemble_rls(exit_bottom_rls).map_err(|e| e.to_string())?)
+    verify_program(&assemble_rul(exit_bottom_rul).map_err(|e| e.to_string())?)
         .map_err(|e| format!("SysExit bottom typestate must verify: {e}"))?;
 
     // Orphan CallArg rejected.
-    let orphan_ca_rls = "\
+    let orphan_ca_rul = "\
 cap STDIO
 node $z = ConstI64 i64x1 const_i64=0
 node $ca = CallArg i64x1 a=$z b=$z c=$z d=$z
@@ -473,12 +473,12 @@ node $r = Add i64x1 a=$z b=$z
 output $r
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(orphan_ca_rls).map_err(|e| e.to_string())?),
+        verify_program(&assemble_rul(orphan_ca_rul).map_err(|e| e.to_string())?),
         Err(ref d) if matches!(d.kind, VerifyErrorKind::InvalidControlFlow(_))
     ));
 
     // Duplicate CallArg before SysOpenAt rejected.
-    let dup_ca_rls = "\
+    let dup_ca_rul = "\
 cap FS_READ
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -488,17 +488,17 @@ node $o = SysOpenAt i64x1 a=$z b=0
 output $o
 ";
     assert!(matches!(
-        verify_program(&assemble_rls(dup_ca_rls).map_err(|e| e.to_string())?),
+        verify_program(&assemble_rul(dup_ca_rul).map_err(|e| e.to_string())?),
         Err(ref d) if matches!(d.kind, VerifyErrorKind::InvalidControlFlow(_))
     ));
 
     // 6. StaticCostSummary.max_region_bytes exact match (0, 4096, 8192) & Tier 1/2 fail closed.
-    let pure_scalar = assemble_rls("cap NONE\nnode $c = ConstI64 i64x1 const_i64=1\noutput $c\n")
+    let pure_scalar = assemble_rul("cap NONE\nnode $c = ConstI64 i64x1 const_i64=1\noutput $c\n")
         .map_err(|e| e.to_string())?;
     let s_pure = verify_program(&pure_scalar).map_err(|e| e.to_string())?;
     assert_eq!(s_pure.static_cost.map(|c| c.max_region_bytes), Some(0));
 
-    let sys_4k = assemble_rls("cap CLOCK\nnode $c = ConstI64 i64x1 const_i64=1\nnode $t = SysClockGettime i64x1 a=$c b=0\noutput $t\n")
+    let sys_4k = assemble_rul("cap CLOCK\nnode $c = ConstI64 i64x1 const_i64=1\nnode $t = SysClockGettime i64x1 a=$c b=0\noutput $t\n")
         .map_err(|e| e.to_string())?;
     let s_4k = verify_program(&sys_4k).map_err(|e| e.to_string())?;
     assert_eq!(s_4k.static_cost.map(|c| c.max_region_bytes), Some(4096));
@@ -511,7 +511,7 @@ output $o
         Err(ExecError::UnsupportedInColumnarTier)
     ));
 
-    let sys_8k = assemble_rls(
+    let sys_8k = assemble_rul(
         "\
 cap FS_READ
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=i64:plain
@@ -533,10 +533,10 @@ output $st
     // 7. Linker Stage 8 region-slot relocation: link a Sys* module AFTER `stdlib/vec.rul`
     //    (which owns slots 0, 1, 2 -> shifts our module's slots 0, 1 by +3 to slots 3, 4)
     //    while preserving `0xFFFF` sentinel in fd-mode SysStat, then run Tier 0 == ELF64 AOT.
-    let vec_rls = std::fs::read_to_string("stdlib/vec.rul")
+    let vec_rul = std::fs::read_to_string("stdlib/vec.rul")
         .map_err(|e| format!("failed to read stdlib/vec.rul: {e}"))?;
-    let vec_mod = assemble_rls(&vec_rls).map_err(|e| format!("assemble vec.rls: {e}"))?;
-    let sys_mod_rls = "\
+    let vec_mod = assemble_rul(&vec_rul).map_err(|e| format!("assemble vec.rul: {e}"))?;
+    let sys_mod_rul = "\
 cap STDIO|FS_READ|FS_WRITE
 export func main 0
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
@@ -574,7 +574,7 @@ node $acc4 = Add i64x1 a=$acc3 b=$out_w
 node $e0 = End i64x1 a=$acc4 b=1
 output $f0
 ";
-    let sys_mod = assemble_rls(sys_mod_rls).map_err(|e| format!("assemble sys_mod: {e}"))?;
+    let sys_mod = assemble_rul(sys_mod_rul).map_err(|e| format!("assemble sys_mod: {e}"))?;
     let linked = link_modules(
         &[vec_mod, sys_mod],
         &LinkOptions {
@@ -630,7 +630,7 @@ output $f0
 )]
 fn test_v07_argc_argv_and_sys_exit_tier0_vs_aot() -> Result<(), String> {
     // 1. SysArgc & SysArgv: valid args, empty arg, negative/OOB idx (-22), too-small max_len (-34, zero bytes written).
-    let argv_rls = "\
+    let argv_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 node $argc = SysArgc i64x1 a=0 b=0
@@ -670,7 +670,7 @@ node $a9 = Add i64x1 a=$a8 b=$w0
 node $res = Add i64x1 a=$a9 b=$w2
 output $res
 ";
-    let argv_prog = assemble_rls(argv_rls).map_err(|e| e.to_string())?;
+    let argv_prog = assemble_rul(argv_rul).map_err(|e| e.to_string())?;
     let args = vec![b"alpha".to_vec(), b"".to_vec(), b"gamma-123".to_vec()];
     let (code, stdout, stderr, ret) =
         assert_tier0_eq_aot_io(&argv_prog, "argv_main", &args, &[], None, None)?;
@@ -681,8 +681,8 @@ output $res
     assert_eq!(ret, Some(3000 + 5 - 34 - 22 - 22 + 9000 + 5 + 9));
 
     // Also test with zero user args (argc == 0).
-    let argc_zero_rls = "cap STDIO\nnode $c = SysArgc i64x1 a=0 b=0\noutput $c\n";
-    let argc_zero = assemble_rls(argc_zero_rls).map_err(|e| e.to_string())?;
+    let argc_zero_rul = "cap STDIO\nnode $c = SysArgc i64x1 a=0 b=0\noutput $c\n";
+    let argc_zero = assemble_rul(argc_zero_rul).map_err(|e| e.to_string())?;
     let (c0, so0, se0, r0) = assert_tier0_eq_aot_io(&argc_zero, "argc_zero", &[], &[], None, None)?;
     assert_eq!(
         (c0, so0.as_slice(), se0.as_slice(), r0),
@@ -695,7 +695,7 @@ output $res
         ("argv_oob_neg_len", 0i64, -1i64),
         ("argv_oob_past_end", 12i64, 8i64),
     ] {
-        let oob_rls = format!(
+        let oob_rul = format!(
             "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
@@ -706,7 +706,7 @@ node $r = SysArgv i64x1 a=$idx b=0 c=$off d=$mlen
 output $r
 "
         );
-        let p = assemble_rls(&oob_rls).map_err(|e| e.to_string())?;
+        let p = assemble_rul(&oob_rul).map_err(|e| e.to_string())?;
         assert_tier0_and_aot_trap_oob(&p, tag, &[b"hi".to_vec()], &[])?;
     }
 
@@ -721,7 +721,7 @@ output $r
         (71, 63),
         (999, 63),
     ] {
-        let top_rls = format!(
+        let top_rul = format!(
             "\
 cap STDIO
 node $ac = SysArgc i64x1 a=0 b=0
@@ -730,7 +730,7 @@ node $ex = SysExit i64x1 a=$code b=0
 output $ac
 "
         );
-        let p_top = assemble_rls(&top_rls).map_err(|e| e.to_string())?;
+        let p_top = assemble_rul(&top_rul).map_err(|e| e.to_string())?;
         let (ec, so, se, ret_opt) = assert_tier0_eq_aot_io(
             &p_top,
             &format!("sysexit_top_{expected_exit}_{raw_code}"),
@@ -744,7 +744,7 @@ output $ac
         assert!(se.is_empty());
         assert_eq!(ret_opt, None);
 
-        let fn_rls = format!(
+        let fn_rul = format!(
             "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
@@ -762,7 +762,7 @@ node $e0 = End i64x1 a=0 b=0
 output $f0
 "
         );
-        let p_fn = assemble_rls(&fn_rls).map_err(|e| e.to_string())?;
+        let p_fn = assemble_rul(&fn_rul).map_err(|e| e.to_string())?;
         let (ec2, so2, se2, ret2) = assert_tier0_eq_aot_io(
             &p_fn,
             &format!("sysexit_fn_{expected_exit}_{raw_code}"),
@@ -807,7 +807,7 @@ fn test_v07_fs_and_clock_syscalls_tier0_vs_aot() -> Result<(), String> {
     // Program exercises:
     // - arg0 = "created.txt", arg1 = "sub", arg2 = "target.txt", arg3 = "link.txt", arg4 = "missing.txt"
     // - Keeps 8 live I64 values + 4 live F64 values across SysOpenAt, SysWrite, SysStat, SysRead, SysClose!
-    let full_fs_rls = "\
+    let full_fs_rul = "\
 cap STDIO|FS_READ|FS_WRITE
 proof 1 rule=region_decl target=0 lo=256 hi=256 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=32 hi=32 witness=i64:plain
@@ -937,7 +937,7 @@ node $v2 = Add i64x1 a=$u3 b=$gsum
 node $final = Add i64x1 a=$v1 b=$v2
 output $final
 ";
-    let full_prog = assemble_rls(full_fs_rls).map_err(|e| format!("asm full_fs: {e}"))?;
+    let full_prog = assemble_rul(full_fs_rul).map_err(|e| format!("asm full_fs: {e}"))?;
     let fs_args = vec![
         b"created.txt".to_vec(),
         b"sub".to_vec(),
@@ -980,7 +980,7 @@ output $final
     );
 
     // 2. Verify all 8 canonical SysStat fields against std::fs::metadata bit-for-bit across Tier 0 == ELF64 AOT.
-    let stat8_rls = "\
+    let stat8_rul = "\
 cap STDIO|FS_READ
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=16 hi=16 witness=i64:plain
@@ -1017,7 +1017,7 @@ node $y = BitXor i64x1 a=$y0 b=$y1
 node $res = Add i64x1 a=$y b=$rc
 output $res
 ";
-    let stat8_prog = assemble_rls(stat8_rls).map_err(|e| e.to_string())?;
+    let stat8_prog = assemble_rul(stat8_rul).map_err(|e| e.to_string())?;
     let target_file = dir_t0.join("sub/target.txt");
     let meta = std::fs::metadata(&target_file).map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -1075,7 +1075,7 @@ output $res
     // 3. Runtime capability sub-boundaries (identical in Tier 0 == ELF64 AOT):
     // 3a. CAP_FS_READ only: SysOpenAt(O_WRONLY/O_RDWR/O_CREAT/O_TRUNC/O_APPEND) -> -1; disallowed flag -> -22;
     //     SysRead(fd=0) -> -1; SysRead(fd=1/2/-1) -> -9; path validation (empty -> -2, interior NUL -> -22, >=4096 -> -36) on LEASED region!
-    let ro_bounds_rls = "\
+    let ro_bounds_rul = "\
 cap FS_READ
 proof 1 rule=region_decl target=0 lo=4100 hi=4100 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -1135,14 +1135,14 @@ node $u2 = Add i64x1 a=$t3 b=$e_rn
 node $res = Add i64x1 a=$u1 b=$u2
 output $res
 ";
-    let ro_prog = assemble_rls(ro_bounds_rls).map_err(|e| e.to_string())?;
+    let ro_prog = assemble_rul(ro_bounds_rul).map_err(|e| e.to_string())?;
     let (_c, _so, _se, ro_val) =
         assert_tier0_eq_aot_io(&ro_prog, "ro_sub_bounds", &[], &[], None, None)?;
     // -22 + (-1)*5 + (-2) + (-22) + (-36) + (-1) + (-9)*3 = -115
     assert_eq!(ro_val, Some(-22 - 5 - 2 - 22 - 36 - 1 - 27));
 
     // 3b. CAP_FS_WRITE only: SysOpenAt(O_RDONLY / O_RDWR) -> -1; SysWrite(fd=1/2) -> -1; SysWrite(fd=0/-1) -> -9.
-    let wo_bounds_rls = "\
+    let wo_bounds_rul = "\
 cap FS_WRITE
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -1165,14 +1165,14 @@ node $t1 = Add i64x1 a=$s1 b=$s2
 node $res = Add i64x1 a=$t1 b=$s3
 output $res
 ";
-    let wo_prog = assemble_rls(wo_bounds_rls).map_err(|e| e.to_string())?;
+    let wo_prog = assemble_rul(wo_bounds_rul).map_err(|e| e.to_string())?;
     let (_c, _so, _se, wo_val) =
         assert_tier0_eq_aot_io(&wo_prog, "wo_sub_bounds", &[], &[], None, None)?;
     // -1 - 1 - 9 - 9 - 1 - 1 = -22
     assert_eq!(wo_val, Some(-22));
 
     // 3c. CAP_STDIO only: SysRead(fd=3) -> -1; SysWrite(fd=3) -> -1; SysRead(fd=0) reads stdin, SysWrite(fd=2) writes stderr!
-    let stdio_only_rls = "\
+    let stdio_only_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -1188,7 +1188,7 @@ node $s2 = Add i64x1 a=$e_r3 b=$e_w3
 node $res = Add i64x1 a=$s1 b=$s2
 output $res
 ";
-    let stdio_prog = assemble_rls(stdio_only_rls).map_err(|e| e.to_string())?;
+    let stdio_prog = assemble_rul(stdio_only_rul).map_err(|e| e.to_string())?;
     let (_c, so_s, se_s, sv) = assert_tier0_eq_aot_io(
         &stdio_prog,
         "stdio_only_bounds",
@@ -1202,7 +1202,7 @@ output $res
     assert_eq!(sv, Some(10 + 10 - 1 - 1));
 
     // 4. Region slice OOB traps on SysOpenAt, SysRead, SysWrite, SysStat (out_off + 8 > len).
-    let oob_stat_rls = "\
+    let oob_stat_rul = "\
 cap FS_READ
 proof 1 rule=region_decl target=0 lo=8 hi=8 witness=i64:plain
 node $fd = ConstI64 i64x1 const_i64=3
@@ -1211,13 +1211,13 @@ node $r = SysStat i64x1 a=$fd b=none c=0 d=$off
 output $r
 ";
     assert_tier0_and_aot_trap_oob(
-        &assemble_rls(oob_stat_rls).map_err(|e| e.to_string())?,
+        &assemble_rul(oob_stat_rul).map_err(|e| e.to_string())?,
         "stat_out_oob",
         &[],
         &[],
     )?;
 
-    let oob_read_rls = "\
+    let oob_read_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=8 hi=8 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -1226,13 +1226,13 @@ node $r = SysRead i64x1 a=$z b=0 c=$z d=$len
 output $r
 ";
     assert_tier0_and_aot_trap_oob(
-        &assemble_rls(oob_read_rls).map_err(|e| e.to_string())?,
+        &assemble_rul(oob_read_rul).map_err(|e| e.to_string())?,
         "read_oob",
         &[],
         &[],
     )?;
 
-    let oob_write_rls = "\
+    let oob_write_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=8 hi=8 witness=u8:plain
 node $one = ConstI64 i64x1 const_i64=1
@@ -1242,13 +1242,13 @@ node $r = SysWrite i64x1 a=$one b=0 c=$off d=$len
 output $r
 ";
     assert_tier0_and_aot_trap_oob(
-        &assemble_rls(oob_write_rls).map_err(|e| e.to_string())?,
+        &assemble_rul(oob_write_rul).map_err(|e| e.to_string())?,
         "write_oob",
         &[],
         &[],
     )?;
 
-    let oob_open_rls = "\
+    let oob_open_rul = "\
 cap FS_READ
 proof 1 rule=region_decl target=0 lo=8 hi=8 witness=u8:plain
 node $atcwd = ConstI64 i64x1 const_i64=-100
@@ -1260,7 +1260,7 @@ node $r = SysOpenAt i64x1 a=$atcwd b=0
 output $r
 ";
     assert_tier0_and_aot_trap_oob(
-        &assemble_rls(oob_open_rls).map_err(|e| e.to_string())?,
+        &assemble_rul(oob_open_rul).map_err(|e| e.to_string())?,
         "open_oob",
         &[],
         &[],
@@ -1270,7 +1270,7 @@ output $r
     //    CLOCK_MONOTONIC (1): t1 >= 0 && t2 >= t1;
     //    CLOCK_REALTIME (0): > 1_577_836_800_000_000_000;
     //    Unknown clock IDs (-1, 2, 7) -> -22 (-EINVAL).
-    let clock_rls = "\
+    let clock_rul = "\
 cap CLOCK
 node $c_real = ConstI64 i64x1 const_i64=0
 node $c_mono = ConstI64 i64x1 const_i64=1
@@ -1300,7 +1300,7 @@ node $ok_scaled = Mul i64x1 a=$ok_i b=$k100
 node $res = Add i64x1 a=$ok_scaled b=$es2
 output $res
 ";
-    let clock_prog = assemble_rls(clock_rls).map_err(|e| e.to_string())?;
+    let clock_prog = assemble_rul(clock_rul).map_err(|e| e.to_string())?;
     let (_ec, _so, _se, clk_val) =
         assert_tier0_eq_aot_io(&clock_prog, "clock_within_tier", &[], &[], None, None)?;
     // ok_i(1)*100 + (-22)*3 = 34
@@ -1311,7 +1311,7 @@ output $res
     // Keep `AotError` used cleanly for trap assertion via `run_compiled_executable_with_io` as well.
     let oob_exe = test_exe_path("read_oob_api");
     compile_rl_to_executable(
-        &assemble_rls(oob_read_rls).map_err(|e| e.to_string())?,
+        &assemble_rul(oob_read_rul).map_err(|e| e.to_string())?,
         &oob_exe,
     )
     .map_err(|e| e.to_string())?;
@@ -1391,7 +1391,7 @@ fn test_v07_inherited_host_fd_isolation_and_vfd_table() -> Result<(), String> {
         let no_vfd_secret = no_vfd_dir.join("secret_host.txt");
         std::fs::write(&no_vfd_secret, secret_bytes).map_err(|e| e.to_string())?;
 
-        let no_vfd_rls = "\
+        let no_vfd_rul = "\
 cap STDIO|FS_READ|FS_WRITE
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=16 hi=16 witness=i64:plain
@@ -1420,7 +1420,7 @@ node $s4 = Add i64x1 a=$s3 b=$sp3
 node $res = Add i64x1 a=$s4 b=$rd_byte
 output $res
 ";
-        let no_vfd_prog = assemble_rls(no_vfd_rls).map_err(|e| e.to_string())?;
+        let no_vfd_prog = assemble_rul(no_vfd_rul).map_err(|e| e.to_string())?;
         assert!(!no_vfd_prog.needs_vfd_table());
         assert!(no_vfd_prog.needs_path_scratch());
 
@@ -1472,7 +1472,7 @@ output $res
         let vfd_secret = vfd_dir_aot.join("secret_host.txt");
         std::fs::write(&vfd_secret, secret_bytes).map_err(|e| e.to_string())?;
 
-        let vfd_rls = "\
+        let vfd_rul = "\
 cap STDIO|FS_READ|FS_WRITE
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=16 hi=16 witness=i64:plain
@@ -1546,7 +1546,7 @@ node $t1 = Add i64x1 a=$vfd_scaled b=$io_scaled
 node $res = Add i64x1 a=$t1 b=$err_tot
 output $res
 ";
-        let vfd_prog = assemble_rls(vfd_rls).map_err(|e| e.to_string())?;
+        let vfd_prog = assemble_rul(vfd_rul).map_err(|e| e.to_string())?;
         assert!(vfd_prog.needs_vfd_table());
 
         let own_arg = b"own.txt".to_vec();
@@ -1625,7 +1625,7 @@ output $res
     for d in [&cap_dir_t0, &cap_dir_aot] {
         std::fs::write(d.join("ro.txt"), b"readonly").map_err(|e| e.to_string())?;
     }
-    let cap_net_no_fsw_rls = "\
+    let cap_net_no_fsw_rul = "\
 cap STDIO|FS_READ|NET
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -1642,7 +1642,7 @@ node $s1 = Add i64x1 a=$fds b=$wr
 node $res = Add i64x1 a=$s1 b=$cl
 output $res
 ";
-    let cap_net_no_fsw = assemble_rls(cap_net_no_fsw_rls).map_err(|e| e.to_string())?;
+    let cap_net_no_fsw = assemble_rul(cap_net_no_fsw_rul).map_err(|e| e.to_string())?;
     let ro_arg = vec![b"ro.txt".to_vec()];
     let (_ec, _so, _se, ret_c1) = assert_tier0_eq_aot_io(
         &cap_net_no_fsw,
@@ -1656,7 +1656,7 @@ output $res
     assert_eq!(ret_c1, Some(300 - 1));
 
     // 3b. `CAP_STDIO | CAP_FS_WRITE | CAP_NET` (no `CAP_FS_READ`): open O_WRONLY file fd 3 -> SysRead(3) MUST return -1 (-EPERM).
-    let cap_net_no_fsr_rls = "\
+    let cap_net_no_fsr_rul = "\
 cap STDIO|FS_WRITE|NET
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -1675,7 +1675,7 @@ node $s1 = Add i64x1 a=$fds b=$rd
 node $res = Add i64x1 a=$s1 b=$cl
 output $res
 ";
-    let cap_net_no_fsr = assemble_rls(cap_net_no_fsr_rls).map_err(|e| e.to_string())?;
+    let cap_net_no_fsr = assemble_rul(cap_net_no_fsr_rul).map_err(|e| e.to_string())?;
     let wo_arg = vec![b"wo.txt".to_vec()];
     let (_ec, _so, _se, ret_c2) = assert_tier0_eq_aot_io(
         &cap_net_no_fsr,
@@ -1689,7 +1689,7 @@ output $res
     assert_eq!(ret_c2, Some(300 - 1));
 
     // 3c. With `CAP_FS_WRITE` held, writing to an O_RDONLY file fd 3 fails on FD_CAN_WRITE -> -9 (-EBADF).
-    let cap_rw_ro_fd_rls = "\
+    let cap_rw_ro_fd_rul = "\
 cap STDIO|FS_READ|FS_WRITE
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 node $z = ConstI64 i64x1 const_i64=0
@@ -1706,7 +1706,7 @@ node $s1 = Add i64x1 a=$fds b=$wr
 node $res = Add i64x1 a=$s1 b=$cl
 output $res
 ";
-    let cap_rw_ro_fd = assemble_rls(cap_rw_ro_fd_rls).map_err(|e| e.to_string())?;
+    let cap_rw_ro_fd = assemble_rul(cap_rw_ro_fd_rul).map_err(|e| e.to_string())?;
     let (_ec, _so, _se, ret_c3) = assert_tier0_eq_aot_io(
         &cap_rw_ro_fd,
         "cap_kind_rw_on_ro_fd",
@@ -1721,7 +1721,7 @@ output $res
     let _ = std::fs::remove_dir_all(&cap_dir_aot);
 
     // 4. Verify `StaticCostSummary.max_region_bytes` across all 4 `r15` tiers: 0, 4096, 8192, 16384.
-    let tier0_prog = assemble_rls("cap NONE\nnode $c = ConstI64 i64x1 const_i64=1\noutput $c\n")
+    let tier0_prog = assemble_rul("cap NONE\nnode $c = ConstI64 i64x1 const_i64=1\noutput $c\n")
         .map_err(|e| e.to_string())?;
     assert_eq!(
         verify_program(&tier0_prog)
@@ -1731,7 +1731,7 @@ output $res
         Some(0)
     );
 
-    let tier4k_prog = assemble_rls(
+    let tier4k_prog = assemble_rul(
         "cap CLOCK\nnode $c = ConstI64 i64x1 const_i64=1\nnode $t = SysClockGettime i64x1 a=$c b=0\noutput $t\n",
     )
     .map_err(|e| e.to_string())?;
@@ -1743,7 +1743,7 @@ output $res
         Some(4096)
     );
 
-    let tier8k_prog = assemble_rls(
+    let tier8k_prog = assemble_rul(
         "\
 cap FS_READ
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=i64:plain
@@ -1764,7 +1764,7 @@ output $st
         Some(4096 + 8192)
     );
 
-    let tier16k_prog = assemble_rls(
+    let tier16k_prog = assemble_rul(
         "\
 cap FS_READ
 proof 1 rule=region_decl target=0 lo=16 hi=16 witness=u8:plain
@@ -1801,7 +1801,7 @@ fn test_v07_func_mode_syscall_register_pressure() -> Result<(), String> {
     // 12 live I64 values + 4 live F64 values span across `Call` + `SysOpenAt` + `SysWrite`
     // + `SysClose` + `SysOpenAt` + `SysRead` + `SysClose` + `Call` inside `Func` mode,
     // forcing both callee-saved GPR allocation (6 regs) and stack spilling (6+ spilled slots).
-    let func_pressure_rls = "\
+    let func_pressure_rul = "\
 cap STDIO|FS_READ|FS_WRITE|DIVERGE
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=func_sig target=0 lo=4 hi=i64,i64,i64,i64 witness=i64
@@ -1911,7 +1911,7 @@ node $e1 = End i64x1 a=$out b=1
 output $f1
 ";
     let prog =
-        assemble_rls(func_pressure_rls).map_err(|e| format!("assemble func pressure: {e}"))?;
+        assemble_rul(func_pressure_rul).map_err(|e| format!("assemble func pressure: {e}"))?;
     let arg = vec![b"pressure.txt".to_vec()];
     let (code, stdout, stderr, ret) = assert_tier0_eq_aot_io(
         &prog,

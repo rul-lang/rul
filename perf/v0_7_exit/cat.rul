@@ -99,7 +99,7 @@ node $call_2_72 = Call i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_2_68 c=$ci_2
 node $ci_2_73 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
 node $exit_2_74 = SysExit i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_2_73 b=0
 node $end_2_75 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
-node $rls_2_76 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lease_2_76 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $ci_2_77 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
 node $ci_2_78 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
 node $ca_2_79 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$read_2_13 b=none
@@ -298,7 +298,7 @@ node $ci_2_271 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
 node $ls_2_272 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$ci_2_271
 node $br_2_273 = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
 node $end_2_274 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
-node $rls_2_275 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lease_2_275 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $ci_2_276 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1
 node $ci_2_277 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
 node $ca_2_278 = CallArg i64x1 fg=0 pol=l1 proof=0 tok=pure a=$read_2_215 b=none

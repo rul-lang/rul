@@ -24,7 +24,7 @@ use crate::engine::{
 };
 use crate::linker::{link_modules, LinkOptions};
 use crate::optimizer::{optimize_program, OptimizeError};
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_module, verify_program, verify_shared_library, VerifyErrorKind};
 
 fn temp_bin_path(tag: &str) -> std::path::PathBuf {
@@ -109,7 +109,7 @@ fn optimizer_const_pooling_dce_remap_and_stdlib_equivalence() -> Result<(), Stri
 
     let mut assembled_stdlib = Vec::with_capacity(stdlib_files.len());
     for (name, src) in stdlib_files {
-        let prog = assemble_rls(src).map_err(|e| format!("assemble stdlib/{name}.rul: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("assemble stdlib/{name}.rul: {e}"))?;
         assembled_stdlib.push((name, prog));
     }
 
@@ -238,7 +238,7 @@ fn optimizer_const_pooling_dce_remap_and_stdlib_equivalence() -> Result<(), Stri
     }
 
     // 3. DCE + Cmp* / MaskNot(Cmp*) sinking + Tier 0 == AOT equivalence!
-    let dce_sink_rls = "\
+    let dce_sink_rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
 node $fn = Func i64x1 a=0 b=0
@@ -260,7 +260,7 @@ node $end1 = End i64x1 a=0 b=0
 node $end0 = End i64x1 a=$sep2 b=1
 output $fn
 ";
-    let dce_prog = assemble_rls(dce_sink_rls).map_err(|e| e.to_string())?;
+    let dce_prog = assemble_rul(dce_sink_rul).map_err(|e| e.to_string())?;
     let (opt_dce, rep_dce) = optimize_program(&dce_prog).map_err(|e| e.to_string())?;
     assert!(
         rep_dce.eliminated_dead_nodes >= 5,
@@ -291,7 +291,7 @@ output $fn
     );
 
     // 4. Trapping dead integer Div by zero MUST NOT be eliminated by DCE!
-    let trap_div_rls = "\
+    let trap_div_rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
 node $fn = Func i64x1 a=0 b=0
@@ -301,7 +301,7 @@ node $dead_div = Div i64x1 a=$a b=$z
 node $end = End i64x1 a=$a b=1
 output $fn
 ";
-    let trap_prog = assemble_rls(trap_div_rls).map_err(|e| e.to_string())?;
+    let trap_prog = assemble_rul(trap_div_rul).map_err(|e| e.to_string())?;
     let (opt_trap, _rep_trap) = optimize_program(&trap_prog).map_err(|e| e.to_string())?;
     assert!(
         opt_trap.nodes.iter().any(|f| f.opcode == Opcode::Div),
@@ -399,7 +399,7 @@ output $fn
     assert_eq!(r_orig.output, r_opt.output);
 
     // 6. RLFX shared-library `RulProgram` optimization + `verify_shared_library`!
-    let rlfx_rls = "\
+    let rlfx_rul = "\
 cap NONE
 c_export 0 func=0 sym=\"add_const\" params=i64 ret=i64
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -413,14 +413,14 @@ node $dead = Mul i64x1 a=$c1 b=$c2
 node $end = End i64x1 a=$s2 b=1
 output $fn
 ";
-    let rlfx_prog = assemble_rls(rlfx_rls).map_err(|e| e.to_string())?;
+    let rlfx_prog = assemble_rul(rlfx_rul).map_err(|e| e.to_string())?;
     let (opt_rlfx, rep_rlfx) = optimize_program(&rlfx_prog).map_err(|e| e.to_string())?;
     verify_shared_library(&opt_rlfx).map_err(|e| e.to_string())?;
     assert_eq!(rep_rlfx.pooled_constants, 1);
     assert_eq!(rep_rlfx.eliminated_dead_nodes, 1);
 
     // 7. Linked stdlib executable (`string` + main) Tier 0 == AOT before & after optimize!
-    let main_rls = "\
+    let main_rul = "\
 cap STDIO
 export region std.io.in 0
 export region std.io.out 1
@@ -447,8 +447,8 @@ node $sum = Add i64x1 a=$ok b=$copied
 node $end = End i64x1 a=$sum b=1
 output $fn
 ";
-    let str_mod = assemble_rls(include_str!("../stdlib/string.rul")).map_err(|e| e.to_string())?;
-    let main_mod = assemble_rls(main_rls).map_err(|e| e.to_string())?;
+    let str_mod = assemble_rul(include_str!("../stdlib/string.rul")).map_err(|e| e.to_string())?;
+    let main_mod = assemble_rul(main_rul).map_err(|e| e.to_string())?;
     let linked =
         link_modules(&[str_mod, main_mod], &LinkOptions::default()).map_err(|e| e.to_string())?;
     let (opt_linked, rep_linked) = optimize_program(&linked.program).map_err(|e| e.to_string())?;
@@ -474,7 +474,7 @@ output $fn
 
 #[test]
 fn aot_non_adjacent_branch_fusion_x86_64_and_aarch64() -> Result<(), String> {
-    let rls = "\
+    let rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
 node $fn = Func i64x1 a=0 b=0
@@ -511,7 +511,7 @@ node $res = LocalGet i64x1 a=0
 node $end_fn = End i64x1 a=$res b=1
 output $fn
 ";
-    let prog = assemble_rls(rls).map_err(|e| e.to_string())?;
+    let prog = assemble_rul(rul).map_err(|e| e.to_string())?;
     verify_program(&prog).map_err(|e| e.to_string())?;
 
     let scan = ScProgramFlags::scan_program(&prog).map_err(|e| e.to_string())?;
@@ -602,7 +602,7 @@ output $fn
     clippy::too_many_arguments,
     reason = "test program builder parameterizes slot, offsets, length, bound, and scalar override"
 )]
-fn build_region_to_region_copy_rls(
+fn build_region_to_region_copy_rul(
     src_slot: usize,
     dst_slot: usize,
     src_off: i64,
@@ -677,7 +677,7 @@ output $fn
     )
 }
 
-fn build_same_slot_copy_rls(src_off: i64, dst_off: i64, count: i64) -> String {
+fn build_same_slot_copy_rul(src_off: i64, dst_off: i64, count: i64) -> String {
     format!(
         "\
 cap STDIO
@@ -739,7 +739,7 @@ output $fn
     )
 }
 
-fn build_const_data_to_region_copy_rls(
+fn build_const_data_to_region_copy_rul(
     seg_bytes: &str,
     src_off: i64,
     dst_off: i64,
@@ -791,7 +791,7 @@ output $fn
     )
 }
 
-fn build_byte_eq_rls(a_off: i64, b_off: i64, count: i64) -> String {
+fn build_byte_eq_rul(a_off: i64, b_off: i64, count: i64) -> String {
     format!(
         "\
 cap STDIO
@@ -838,7 +838,7 @@ output $fn
     )
 }
 
-fn build_1mib_bench_rls(iters: i64, force_scalar: bool) -> String {
+fn build_1mib_bench_rul(iters: i64, force_scalar: bool) -> String {
     let chunk_size: i64 = 1_048_576; // 1 MiB
     let val_expr = if force_scalar {
         "node $z_u8 = ConstI64 i64x1 const_i64=0\n\
@@ -904,7 +904,7 @@ output $fn
 fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
     // 1. Verify O(1) detector recognizes ConstDataLoad->RegionStore both before AND after optimize_program.
     {
-        let rls = build_const_data_to_region_copy_rls(
+        let rul = build_const_data_to_region_copy_rul(
             "0123456789abcdefghijklmnopqrstuvwxyz",
             2,
             3,
@@ -912,7 +912,7 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
             30,
             100,
         );
-        let prog = assemble_rls(&rls).map_err(|e| e.to_string())?;
+        let prog = assemble_rul(&rul).map_err(|e| e.to_string())?;
         let (opt_prog, _) = optimize_program(&prog).map_err(|e| e.to_string())?;
         for p in [&prog, &opt_prog] {
             let scan = ScProgramFlags::scan_program(p).map_err(|e| e.to_string())?;
@@ -974,7 +974,7 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
         (5, 3, 33, 64),
         (0, 0, 64, 64),
     ] {
-        let rls = build_const_data_to_region_copy_rls(
+        let rul = build_const_data_to_region_copy_rul(
             const_payload,
             src_off,
             dst_off,
@@ -982,7 +982,7 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
             dst_len,
             1000,
         );
-        let prog = assemble_rls(&rls).map_err(|e| e.to_string())?;
+        let prog = assemble_rul(&rul).map_err(|e| e.to_string())?;
         let r0 =
             execute_tier0_interpreter_with_input(&prog, &[], &[]).map_err(|e| e.to_string())?;
         let aout = run_aot_output_bytes(&prog, &format!("cd_cp_{src_off}_{dst_off}_{count}"), &[])
@@ -996,8 +996,8 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
 
     // ConstData OOB trap (71).
     {
-        let rls = build_const_data_to_region_copy_rls(const_payload, 50, 0, 20, 64, 1000);
-        let prog = assemble_rls(&rls).map_err(|e| e.to_string())?;
+        let rul = build_const_data_to_region_copy_rul(const_payload, 50, 0, 20, 64, 1000);
+        let prog = assemble_rul(&rul).map_err(|e| e.to_string())?;
         assert!(matches!(
             execute_tier0_interpreter_with_input(&prog, &[], &[]),
             Err(ExecError::ConstDataOutOfBounds { .. })
@@ -1025,7 +1025,7 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
         let input: Vec<u8> = (0..in_len)
             .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8)
             .collect();
-        let rls = build_region_to_region_copy_rls(
+        let rul = build_region_to_region_copy_rul(
             0,
             1,
             src_off,
@@ -1035,7 +1035,7 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
             dst_len,
             false,
         );
-        let prog = assemble_rls(&rls).map_err(|e| e.to_string())?;
+        let prog = assemble_rul(&rul).map_err(|e| e.to_string())?;
         let r0 =
             execute_tier0_interpreter_with_input(&prog, &[], &input).map_err(|e| e.to_string())?;
         let aout =
@@ -1054,7 +1054,7 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
         let input: Vec<u8> = (0..one_mib + 13)
             .map(|i| ((i.wrapping_mul(131).wrapping_add(7)) & 0xFF) as u8)
             .collect();
-        let rls = build_region_to_region_copy_rls(
+        let rul = build_region_to_region_copy_rul(
             0,
             1,
             5,
@@ -1064,7 +1064,7 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
             (one_mib + 13) as i64,
             false,
         );
-        let prog = assemble_rls(&rls).map_err(|e| e.to_string())?;
+        let prog = assemble_rul(&rul).map_err(|e| e.to_string())?;
         let aout = run_aot_output_bytes(&prog, "rr_cp_1mib", &input).map_err(|e| e.to_string())?;
         assert_eq!(aout.len(), one_mib + 13);
         assert_eq!(aout.get(0..3), Some(&[0u8, 0, 0][..]));
@@ -1083,8 +1083,8 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
             (5, 4, 40, "same_slot_bwd_shift"),
             (0, 32, 32, "same_slot_disjoint"),
         ] {
-            let rls = build_same_slot_copy_rls(src_off, dst_off, count);
-            let prog = assemble_rls(&rls).map_err(|e| e.to_string())?;
+            let rul = build_same_slot_copy_rul(src_off, dst_off, count);
+            let prog = assemble_rul(&rul).map_err(|e| e.to_string())?;
             let r0 = execute_tier0_interpreter_with_input(&prog, &[], &input)
                 .map_err(|e| e.to_string())?;
             let aout = run_aot_output_bytes(&prog, tag, &input).map_err(|e| e.to_string())?;
@@ -1133,8 +1133,8 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
         ),
     ];
     for (tag, bound, count, dst_len, expected_code) in trap_cases {
-        let rls = build_region_to_region_copy_rls(0, 1, 0, 0, count, bound, dst_len, false);
-        let prog = assemble_rls(&rls).map_err(|e| e.to_string())?;
+        let rul = build_region_to_region_copy_rul(0, 1, 0, 0, count, bound, dst_len, false);
+        let prog = assemble_rul(&rul).map_err(|e| e.to_string())?;
         let t0 = execute_tier0_interpreter_with_input(&prog, &[], &trap_input);
         let aot = run_aot_output_bytes(&prog, tag, &trap_input);
         if expected_code == AOT_EXIT_CONTRACT_FAILED {
@@ -1170,8 +1170,8 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
                 *dst = v;
             }
         }
-        let eq_rls = build_byte_eq_rls(3, 67, 45);
-        let eq_prog = assemble_rls(&eq_rls).map_err(|e| e.to_string())?;
+        let eq_rul = build_byte_eq_rul(3, 67, 45);
+        let eq_prog = assemble_rul(&eq_rul).map_err(|e| e.to_string())?;
         let r0 =
             execute_tier0_interpreter_with_input(&eq_prog, &[], &buf).map_err(|e| e.to_string())?;
         let av = run_aot_scalar_i64(&eq_prog, "bulk_eq_match", &buf).map_err(|e| e.to_string())?;
@@ -1195,8 +1195,8 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
         }
 
         // Early mismatch BEFORE later OOB: buf[0] != buf[100] returns 0 instead of falsely trapping OOB!
-        let oob_eq_rls = build_byte_eq_rls(0, 100, 40);
-        let oob_eq_prog = assemble_rls(&oob_eq_rls).map_err(|e| e.to_string())?;
+        let oob_eq_rul = build_byte_eq_rul(0, 100, 40);
+        let oob_eq_prog = assemble_rul(&oob_eq_rul).map_err(|e| e.to_string())?;
         let r_early = execute_tier0_interpreter_with_input(&oob_eq_prog, &[], &buf)
             .map_err(|e| e.to_string())?;
         let av_early = run_aot_scalar_i64(&oob_eq_prog, "bulk_eq_early_before_oob", &buf)
@@ -1230,9 +1230,9 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
     // 7. Wall-clock 1 MiB copy speedup benchmark (64 x 1 MiB = 64 MiB): bulk vs forced scalar.
     {
         let bulk_prog =
-            assemble_rls(&build_1mib_bench_rls(64, false)).map_err(|e| e.to_string())?;
+            assemble_rul(&build_1mib_bench_rul(64, false)).map_err(|e| e.to_string())?;
         let scalar_prog =
-            assemble_rls(&build_1mib_bench_rls(64, true)).map_err(|e| e.to_string())?;
+            assemble_rul(&build_1mib_bench_rul(64, true)).map_err(|e| e.to_string())?;
         let bulk_exe = temp_bin_path("bench_1mib_bulk");
         let scalar_exe = temp_bin_path("bench_1mib_scalar");
         compile_rl_to_executable(&bulk_prog, &bulk_exe).map_err(|e| e.to_string())?;
@@ -1296,7 +1296,7 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
         );
 
         // Cross-target AArch64 Linux/macOS + Windows x64 compilation parity for bulk copy & eq.
-        let eq_prog = assemble_rls(&build_byte_eq_rls(0, 64, 32)).map_err(|e| e.to_string())?;
+        let eq_prog = assemble_rul(&build_byte_eq_rul(0, 64, 32)).map_err(|e| e.to_string())?;
         for (label, target) in [
             ("a64_linux", AotTarget::AArch64Linux),
             ("a64_macos", AotTarget::AArch64Macos),
@@ -1324,7 +1324,7 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
 #[test]
 fn optimizer_preserves_dead_trapping_float_to_int_casts() -> Result<(), String> {
     // 1. Dead `Cast i64x1` / `Cast u8x1` of `ConstF64` carrying an `i64x1` `type_lane` tag.
-    let const_f64_mislabelled_rls = "\
+    let const_f64_mislabelled_rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
 node $fn = Func i64x1 a=0 b=0
@@ -1334,7 +1334,7 @@ node $ret = ConstI64 i64x1 const_i64=7
 node $end = End i64x1 a=$ret b=1
 output $fn
 ";
-    let p1 = assemble_rls(const_f64_mislabelled_rls).map_err(|e| e.to_string())?;
+    let p1 = assemble_rul(const_f64_mislabelled_rul).map_err(|e| e.to_string())?;
     verify_program(&p1).map_err(|e| e.to_string())?;
     let (opt1, _rep1) = optimize_program(&p1).map_err(|e| e.to_string())?;
     assert!(
@@ -1351,7 +1351,7 @@ output $fn
     ));
 
     // 2. Dead `Cast u8x1` of `ConstF64` tagged `i64x1`.
-    let const_f64_u8_rls = "\
+    let const_f64_u8_rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
 node $fn = Func i64x1 a=0 b=0
@@ -1361,7 +1361,7 @@ node $ret = ConstI64 i64x1 const_i64=7
 node $end = End i64x1 a=$ret b=1
 output $fn
 ";
-    let p2 = assemble_rls(const_f64_u8_rls).map_err(|e| e.to_string())?;
+    let p2 = assemble_rul(const_f64_u8_rul).map_err(|e| e.to_string())?;
     verify_program(&p2).map_err(|e| e.to_string())?;
     let (opt2, _rep2) = optimize_program(&p2).map_err(|e| e.to_string())?;
     assert!(
@@ -1378,7 +1378,7 @@ output $fn
     ));
 
     // 3. Dead `Cast i64x1` of `Div i64x1` operating on `F64` (0.0 / 0.0 = NaN).
-    let div_nan_rls = "\
+    let div_nan_rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
 node $fn = Func i64x1 a=0 b=0
@@ -1389,7 +1389,7 @@ node $ret = ConstI64 i64x1 const_i64=42
 node $end = End i64x1 a=$ret b=1
 output $fn
 ";
-    let p3 = assemble_rls(div_nan_rls).map_err(|e| e.to_string())?;
+    let p3 = assemble_rul(div_nan_rul).map_err(|e| e.to_string())?;
     verify_program(&p3).map_err(|e| e.to_string())?;
     let (opt3, _rep3) = optimize_program(&p3).map_err(|e| e.to_string())?;
     assert!(
@@ -1410,7 +1410,7 @@ output $fn
 #[test]
 fn optimizer_rejects_invalid_inputs_with_dead_pure_errors() -> Result<(), String> {
     // 1. Dead `LocalGet` of uninitialized local slot 7.
-    let uninit_rls = "\
+    let uninit_rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
 node $fn = Func i64x1 a=0 b=0
@@ -1419,7 +1419,7 @@ node $ret = ConstI64 i64x1 const_i64=1
 node $end = End i64x1 a=$ret b=1
 output $fn
 ";
-    let p_uninit = assemble_rls(uninit_rls).map_err(|e| e.to_string())?;
+    let p_uninit = assemble_rul(uninit_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         optimize_program(&p_uninit),
         Err(OptimizeError::InputVerifyFailed(d))
@@ -1427,7 +1427,7 @@ output $fn
     ));
 
     // 2. Dead `Add i64x1` mixing `I64` and `F64`.
-    let mismatch_rls = "\
+    let mismatch_rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
 node $fn = Func i64x1 a=0 b=0
@@ -1437,7 +1437,7 @@ node $bad = Add i64x1 a=$ci b=$cf
 node $end = End i64x1 a=$ci b=1
 output $fn
 ";
-    let p_mismatch = assemble_rls(mismatch_rls).map_err(|e| e.to_string())?;
+    let p_mismatch = assemble_rul(mismatch_rul).map_err(|e| e.to_string())?;
     assert!(matches!(
         optimize_program(&p_mismatch),
         Err(OptimizeError::InputVerifyFailed(d))
@@ -1500,7 +1500,7 @@ fn aot_bulk_eq_loop_bound_parity_when_if_continues() -> Result<(), String> {
 
     // 1. Bounded `If (!eq)` body modifies `limit` (`local[1] = 105`) and continues looping
     //    (LoopBound hi=100, mismatch at byte 95 -> 105 iterations > 100 -> must trap exit 70!).
-    let modify_limit_rls = "\
+    let modify_limit_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:input
 proof 2 rule=loop_bound target=0 lo=0 hi=100 witness=0
@@ -1542,7 +1542,7 @@ node $res = LocalGet i64x1 a=0
 node $end_fn = End i64x1 a=$res b=1
 output $fn
 ";
-    let prog_lim = assemble_rls(modify_limit_rls).map_err(|e| e.to_string())?;
+    let prog_lim = assemble_rul(modify_limit_rul).map_err(|e| e.to_string())?;
     verify_program(&prog_lim).map_err(|e| e.to_string())?;
     assert!(
         check_detected(&prog_lim)?.is_none(),
@@ -1563,7 +1563,7 @@ output $fn
 
     // 2. Bounded `If (!eq)` body resets `i` (`local[0] = 0`) once and continues looping
     //    (LoopBound hi=60, mismatch at byte 40 -> 100 back-edges > 60 -> must trap exit 70!).
-    let reset_i_rls = "\
+    let reset_i_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:input
 proof 2 rule=loop_bound target=0 lo=0 hi=60 witness=0
@@ -1612,7 +1612,7 @@ node $res = LocalGet i64x1 a=4
 node $end_fn = End i64x1 a=$res b=1
 output $fn
 ";
-    let prog_rst = assemble_rls(reset_i_rls).map_err(|e| e.to_string())?;
+    let prog_rst = assemble_rul(reset_i_rul).map_err(|e| e.to_string())?;
     verify_program(&prog_rst).map_err(|e| e.to_string())?;
     assert!(
         check_detected(&prog_rst)?.is_none(),
@@ -1633,7 +1633,7 @@ output $fn
 
     // 3. Positive control: bounded `If (!eq)` that unconditionally exits the enclosing `Block`
     //    via `Br 2` IS still detected as `BulkU8LoopKind::Eq` and matches Tier 0 == AOT.
-    let br2_exit_rls = "\
+    let br2_exit_rul = "\
 cap STDIO
 proof 1 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:input
 proof 2 rule=loop_bound target=0 lo=0 hi=100 witness=0
@@ -1677,7 +1677,7 @@ node $res = LocalGet i64x1 a=4
 node $end_fn = End i64x1 a=$res b=1
 output $fn
 ";
-    let prog_br2 = assemble_rls(br2_exit_rls).map_err(|e| e.to_string())?;
+    let prog_br2 = assemble_rul(br2_exit_rul).map_err(|e| e.to_string())?;
     verify_program(&prog_br2).map_err(|e| e.to_string())?;
     assert!(
         matches!(check_detected(&prog_br2)?, Some(BulkU8LoopKind::Eq { .. })),

@@ -1053,9 +1053,9 @@ node $exit_9_526 = SysExit i64x1 fg=0 pol=l1 proof=0 tok=pure a=$ci_9_525 b=0
 node $end_9_527 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $lg_9_528 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
 node $rnew_9_529 = RegionNew f64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_9_528
-node $rls_9_530 = RegionLease f64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
-node $rls_9_531 = RegionLease f64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
-node $rls_9_532 = RegionLease maskx1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $lease_9_530 = RegionLease f64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $lease_9_531 = RegionLease f64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $lease_9_532 = RegionLease maskx1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
 node $call_9_533 = Call f64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$lg_9_528 c=none
 node $call_9_534 = Call f64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$lg_9_528 c=none
 node $call_9_535 = Call f64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$lg_9_528 c=none

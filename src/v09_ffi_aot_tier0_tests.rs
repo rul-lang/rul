@@ -13,7 +13,7 @@ use crate::aot::{
 use crate::bytecode::RulProgram;
 use crate::engine::{execute_tier0_with_io, ExecError, RuntimeValue, Tier0IoEnv};
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::verifier::verify_program;
 
 static FFI_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -209,9 +209,9 @@ fn assert_bounds_trap_tier0_and_aot(
     Ok(())
 }
 
-/// Generates `.rls` instructions that populate a `U8` region `slot` from a constant byte slice
+/// Generates `.rul` instructions that populate a `U8` region `slot` from a constant byte slice
 /// starting at offset `0`.
-fn rls_write_u8_literal(prefix: &str, slot: usize, bytes: &[u8]) -> String {
+fn rul_write_u8_literal(prefix: &str, slot: usize, bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
     for (i, &b) in bytes.iter().enumerate() {
@@ -241,7 +241,7 @@ node $b = ConstI64 i64x1 const_i64=22
 node $s = Add i64x1 a=$a b=$b
 output $s
 ";
-    let p_static = assemble_rls(static_plain).map_err(|e| format!("assemble static: {e}"))?;
+    let p_static = assemble_rul(static_plain).map_err(|e| format!("assemble static: {e}"))?;
     let (elf_static, _) =
         compile_to_elf64_bytes_for_target(&p_static, crate::aot::AotTarget::X86_64Linux)
             .map_err(|e| format!("compile static: {e}"))?;
@@ -261,7 +261,7 @@ node $len = ConstDataLen i64x1 a=0 b=0
 output $len
 ";
     let p_static_ro =
-        assemble_rls(static_rodata).map_err(|e| format!("assemble static_ro: {e}"))?;
+        assemble_rul(static_rodata).map_err(|e| format!("assemble static_ro: {e}"))?;
     let (elf_static_ro, _) =
         compile_to_elf64_bytes_for_target(&p_static_ro, crate::aot::AotTarget::X86_64Linux)
             .map_err(|e| format!("compile static_ro: {e}"))?;
@@ -278,7 +278,7 @@ output $len
     // 2. CAP_FFI program with multiple SONAMEs + const_data must emit a valid dynamic ELF64 with
     //    PT_PHDR, PT_INTERP, PT_LOAD(RX), PT_LOAD(R const_data), PT_LOAD(RW .dynamic+.got),
     //    PT_DYNAMIC, PT_GNU_STACK, DT_NEEDED, .dynsym, .dynstr, and R_X86_64_GLOB_DAT relocations.
-    let dyn_rls = "\
+    let dyn_rul = "\
 cap FFI
 data seg 0 \"hello\\0\"
 ffi 0 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_nul ret=i64
@@ -337,10 +337,10 @@ node $ret = Return i64x1 a=$s8 b=0
 node $end = End i64x1 a=0 b=0
 output $f0
 ";
-    let p_dyn = assemble_rls(dyn_rls).map_err(|e| format!("assemble dyn_rls: {e}"))?;
-    verify_program(&p_dyn).map_err(|e| format!("verify dyn_rls: {e}"))?;
+    let p_dyn = assemble_rul(dyn_rul).map_err(|e| format!("assemble dyn_rul: {e}"))?;
+    verify_program(&p_dyn).map_err(|e| format!("verify dyn_rul: {e}"))?;
     let (elf_dyn, _) = compile_to_elf64_bytes_for_target(&p_dyn, AotTarget::X86_64Linux)
-        .map_err(|e| format!("compile dyn_rls x86_64: {e}"))?;
+        .map_err(|e| format!("compile dyn_rul x86_64: {e}"))?;
 
     assert_eq!(elf_dyn.get(0..4), Some(b"\x7fELF".as_slice()));
     assert_eq!(read_u16_le(&elf_dyn, 16)?, 2, "e_type == ET_EXEC");
@@ -505,7 +505,7 @@ output $f0
     // 2b. Symmetric AArch64 dynamic ELF64 structural check (`EM_AARCH64 = 183`,
     //     `PT_INTERP = "/lib/ld-linux-aarch64.so.1\0"`, `p_align = 0x10000`, `R_AARCH64_GLOB_DAT = 1025`).
     let (elf_a64, _) = compile_to_elf64_bytes_for_target(&p_dyn, AotTarget::AArch64Linux)
-        .map_err(|e| format!("compile dyn_rls aarch64: {e}"))?;
+        .map_err(|e| format!("compile dyn_rul aarch64: {e}"))?;
     assert_eq!(elf_a64.get(0..4), Some(b"\x7fELF".as_slice()));
     assert_eq!(read_u16_le(&elf_a64, 16)?, 2, "aarch64 e_type == ET_EXEC");
     assert_eq!(
@@ -671,11 +671,11 @@ fn test_v09_ffi_libc_libm_libcrypto_and_bounds_traps_tier0_vs_aot() -> Result<()
     // 1. libc.so.6: strlen (empty, non-zero offset), memcmp (equal, diff, empty non-NULL, NULL/NULL len 0),
     //    snprintf (variadic with I64 + F64 + PtrMut + PtrNul, PLUS snprintf(NULL, 0, ...) PtrMut NULL probe!),
     //    and srand (Void return -> 0).
-    let hello_writes = rls_write_u8_literal("h", 0, b"XXhello\0");
-    let cmp_a_writes = rls_write_u8_literal("ca", 1, b"abcde");
-    let cmp_b_writes = rls_write_u8_literal("cb", 2, b"abcdf");
-    let fmt_writes = rls_write_u8_literal("f", 3, b"n=%ld x=%.2f\0");
-    let libc_rls = format!(
+    let hello_writes = rul_write_u8_literal("h", 0, b"XXhello\0");
+    let cmp_a_writes = rul_write_u8_literal("ca", 1, b"abcde");
+    let cmp_b_writes = rul_write_u8_literal("cb", 2, b"abcdf");
+    let fmt_writes = rul_write_u8_literal("f", 3, b"n=%ld x=%.2f\0");
+    let libc_rul = format!(
         r#"
 cap FFI
 ffi 0 lib="libc.so.6" sym="strlen" params=ptr_nul ret=i64
@@ -767,7 +767,7 @@ node $st27 = RegionStore u8x1 a=4 b=$idx27 c=$u_wr
 output $void_r
 "#
     );
-    let p_libc = assemble_rls(&libc_rls).map_err(|e| format!("assemble libc_rls: {e}"))?;
+    let p_libc = assemble_rul(&libc_rul).map_err(|e| format!("assemble libc_rul: {e}"))?;
     #[cfg(target_os = "linux")]
     {
         let (void_bits, out_bytes) = run_tier0_and_aot_scalar(&p_libc, "ac2_libc", &[])?;
@@ -788,7 +788,7 @@ output $void_r
         // not export `snprintf` as a bare symbol. Verify non-variadic `strlen`, `memcmp` (including
         // NULL/empty), and `srand` natively on non-Linux hosts.
         let _ = p_libc;
-        let mac_libc_rls = format!(
+        let mac_libc_rul = format!(
             r#"
 cap FFI
 ffi 0 lib="libc.so.6" sym="strlen" params=ptr_nul ret=i64
@@ -861,7 +861,7 @@ output $void_r
 "#
         );
         let p_mac =
-            assemble_rls(&mac_libc_rls).map_err(|e| format!("assemble mac_libc_rls: {e}"))?;
+            assemble_rul(&mac_libc_rul).map_err(|e| format!("assemble mac_libc_rul: {e}"))?;
         let (void_bits, out_bytes) = run_tier0_and_aot_scalar(&p_mac, "ac2_libc_mac", &[])?;
         assert_eq!(void_bits, 0);
         assert_eq!(out_bytes.get(20), Some(&5));
@@ -874,7 +874,7 @@ output $void_r
 
     // 2. libm.so.6: hypot(3.0, 4.0) = 5.0, fma(2.5, 4.0, 1.25) = 11.25, ldexp(1.5, 4) = 24.0
     //    (mixed F64 + I64 arguments!). Total = 5.0 + 11.25 + 24.0 = 40.25.
-    let libm_rls = r#"
+    let libm_rul = r#"
 cap FFI
 ffi 0 lib="libm.so.6" sym="hypot" params=f64,f64 ret=f64
 ffi 1 lib="libm.so.6" sym="fma" params=f64,f64,f64 ret=f64
@@ -892,13 +892,13 @@ node $s1 = Add f64x1 a=$h b=$m
 node $s2 = Add f64x1 a=$s1 b=$l
 output $s2
 "#;
-    let p_libm = assemble_rls(libm_rls).map_err(|e| format!("assemble libm_rls: {e}"))?;
+    let p_libm = assemble_rul(libm_rul).map_err(|e| format!("assemble libm_rul: {e}"))?;
     let (libm_bits, _) = run_tier0_and_aot_scalar(&p_libm, "ac2_libm", &[])?;
     assert_eq!(f64::from_bits(libm_bits), 40.25);
 
     // 3. libcrypto.so.3: SHA256 over empty (0B), small ("abc", 3B), and 64 KiB (65536B) payloads
     //    read via Input region and written into PtrMut U8 Output region.
-    let sha256_rls = r#"
+    let sha256_rul = r#"
 cap FFI
 ffi 0 lib="libcrypto.so.3" sym="SHA256" params=ptr_ro,i64,ptr_mut ret=void
 proof 1 rule=region_decl target=0 lo=0 hi=65536 witness=u8:input
@@ -913,7 +913,7 @@ node $rc = FfiCall i64x1 a=0 b=$bin c=$in_len d=$bout
 node $u0 = RegionEndLease u8x1 a=0 b=0
 output $rc
 "#;
-    let p_sha = assemble_rls(sha256_rls).map_err(|e| format!("assemble sha256_rls: {e}"))?;
+    let p_sha = assemble_rul(sha256_rul).map_err(|e| format!("assemble sha256_rul: {e}"))?;
     let (_, sha_empty) = run_tier0_and_aot_scalar(&p_sha, "ac2_sha256_empty", b"")?;
     let expected_empty: [u8; 32] = [
         0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9,
@@ -959,7 +959,7 @@ output $rc
         ("ptr_ro_oob", 5, 4),
     ];
     for (name, off, len) in ptr_ro_trap_cases {
-        let rls = format!(
+        let rul = format!(
             r#"
 cap FFI
 ffi 0 lib="libc.so.6" sym="memcmp" params=ptr_ro,ptr_ro,i64 ret=i64
@@ -974,7 +974,7 @@ node $u0 = RegionEndLease u8x1 a=0 b=0
 output $r
 "#
         );
-        let prog = assemble_rls(&rls).map_err(|e| format!("assemble {name}: {e}"))?;
+        let prog = assemble_rul(&rul).map_err(|e| format!("assemble {name}: {e}"))?;
         assert_bounds_trap_tier0_and_aot(&prog, name, &[])?;
     }
 
@@ -990,7 +990,7 @@ node $r = FfiCall i64x1 a=0 b=$b c=$z d=$z
 output $r
 "#;
     let p_mut_oob =
-        assemble_rls(ptr_mut_i64_oob).map_err(|e| format!("assemble ptr_mut_i64_oob: {e}"))?;
+        assemble_rul(ptr_mut_i64_oob).map_err(|e| format!("assemble ptr_mut_i64_oob: {e}"))?;
     assert_bounds_trap_tier0_and_aot(&p_mut_oob, "ptr_mut_i64_oob", &[])?;
 
     //    (c) PtrNul traps: NULL sentinel (-1, 0), len == 0, missing trailing NUL, interior NUL.
@@ -1001,7 +1001,7 @@ output $r
         ("ptr_nul_interior_nul", b"a\0b\0", 0, 4),
     ];
     for (name, input_bytes, off, len) in ptr_nul_cases {
-        let rls = format!(
+        let rul = format!(
             r#"
 cap FFI
 ffi 0 lib="libc.so.6" sym="strlen" params=ptr_nul ret=i64
@@ -1015,7 +1015,7 @@ node $u0 = RegionEndLease u8x1 a=0 b=0
 output $r
 "#
         );
-        let prog = assemble_rls(&rls).map_err(|e| format!("assemble {name}: {e}"))?;
+        let prog = assemble_rul(&rul).map_err(|e| format!("assemble {name}: {e}"))?;
         assert_bounds_trap_tier0_and_aot(&prog, name, input_bytes)?;
     }
 
@@ -1033,7 +1033,7 @@ fn test_v09_ffi_sqlite3_stateful_handles_tier0_vs_aot() -> Result<(), String> {
     // I64 handle scratch region `stmt_slot` + U8 SQL/label buffer `sql_buf`.
     let insert_sql = b"INSERT INTO items(id, label, amount) VALUES(?, ?, ?)\0";
     let label_bytes = b"rul-row";
-    let mut mod_a_writes = rls_write_u8_literal("ins", 1, insert_sql);
+    let mut mod_a_writes = rul_write_u8_literal("ins", 1, insert_sql);
     let label_off = insert_sql.len();
     for (i, &b) in label_bytes.iter().enumerate() {
         use std::fmt::Write as _;
@@ -1054,7 +1054,7 @@ fn test_v09_ffi_sqlite3_stateful_handles_tier0_vs_aot() -> Result<(), String> {
     }
     let insert_sql_len = insert_sql.len() - 1;
     let label_len = label_bytes.len();
-    let mod_a_rls = format!(
+    let mod_a_rul = format!(
         r#"
 cap FFI
 export func insert_row 0
@@ -1111,7 +1111,7 @@ node $end = End i64x1 a=0 b=0
 output $f0
 "#
     );
-    let mod_a = assemble_rls(&mod_a_rls).map_err(|e| format!("assemble mod_a: {e}"))?;
+    let mod_a = assemble_rul(&mod_a_rul).map_err(|e| format!("assemble mod_a: {e}"))?;
 
     // Module B (`main`): reads NUL-terminated DB path from Input region (slot 0), opens DB via
     // sqlite3_open_v2, creates table, calls `insert_row` 3 times (amounts 100, 250, 650 => SUM=1000),
@@ -1130,12 +1130,12 @@ output $f0
     main_sql_all.extend_from_slice(create_sql);
     main_sql_all.extend_from_slice(sum_sql);
     main_sql_all.extend_from_slice(lbl_sql);
-    let main_sql_writes = rls_write_u8_literal("msql", 2, &main_sql_all);
+    let main_sql_writes = rul_write_u8_literal("msql", 2, &main_sql_all);
     let len_create = create_sql.len();
     let len_sum = sum_sql.len();
     let len_lbl = lbl_sql.len();
 
-    let mod_b_rls = format!(
+    let mod_b_rul = format!(
         r#"
 cap FFI
 import func insert_row 0
@@ -1270,7 +1270,7 @@ node $end = End i64x1 a=0 b=0
 output $main
 "#
     );
-    let mod_b = assemble_rls(&mod_b_rls).map_err(|e| format!("assemble mod_b: {e}"))?;
+    let mod_b = assemble_rul(&mod_b_rul).map_err(|e| format!("assemble mod_b: {e}"))?;
 
     // Link Module A + Module B into a single verified multi-module program.
     let link_report = link_modules(&[mod_a, mod_b], &LinkOptions::default())

@@ -38,7 +38,7 @@ use crate::engine::{
 };
 use crate::linker::{link_modules, LinkOptions};
 use crate::mcp::handle_mcp_request;
-use crate::transpiler::{assemble_rls, SymbolicGraphBuilder};
+use crate::transpiler::{assemble_rul, SymbolicGraphBuilder};
 use crate::verifier::{verify_module, verify_program};
 
 static V10_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -469,10 +469,10 @@ fn verify_aarch64_dynamic_elf_and_objdump(
     Ok(disasm)
 }
 
-fn load_repo_rls(rel_path: &str) -> Result<RulProgram, String> {
+fn load_repo_rul(rel_path: &str) -> Result<RulProgram, String> {
     let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e:?}"))
+    assemble_rul(&src).map_err(|e| format!("assemble {rel_path}: {e:?}"))
 }
 
 type SuiteCase = (&'static str, RulProgram, Vec<Vec<f64>>, bool);
@@ -1412,7 +1412,7 @@ fn test_v10_aarch64_columnar_and_bridge() -> Result<(), String> {
 
     // 6. v0.7 Bridged `RegionColumn` / `RegionColumnStore` NEON SIMD Kernels.
     {
-        let bridge_rls = "\
+        let bridge_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=128 witness=f64:plain
 proof 2 rule=region_decl target=1 lo=0 hi=128 witness=bool:plain
@@ -1480,7 +1480,7 @@ node $ret1 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$itot b=0
 node $f1_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $f1
 ";
-        let prog = assemble_rls(bridge_rls).map_err(|e| format!("bridge assemble: {e:?}"))?;
+        let prog = assemble_rul(bridge_rul).map_err(|e| format!("bridge assemble: {e:?}"))?;
         verify_program(&prog).map_err(|e| format!("bridge verify: {e}"))?;
         let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
             .map_err(|e| format!("bridge aarch64 compile: {e}"))?;
@@ -1503,7 +1503,7 @@ output $f1
 
     // 7. MCP `rul_compile_standalone` with `"target": "aarch64"` and unknown target rejection.
     {
-        let rls_src = "\
+        let rul_src = "\
 cap NONE
 arena 0 len=64 lane=f64x8 mut=false
 node $a = ArenaInput f64x8 fg=1 pol=simd proof=0 tok=read(0,1) a=0 b=1
@@ -1513,10 +1513,10 @@ node $s = ReduceSum f64x1 fg=1 pol=simd proof=0 tok=pure a=$p b=0
 output $s
 ";
         let out_elf = tmp_path("mcp_a64", ".elf");
-        let escaped_rls = rls_src.replace('\n', "\\n");
+        let escaped_rul = rul_src.replace('\n', "\\n");
         let escaped_out = crate::mcp::escape_json_string(&out_elf.display().to_string());
         let req = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"rul_compile_standalone\",\"arguments\":{{\"rls_source\":\"{escaped_rls}\",\"output_path\":\"{escaped_out}\",\"target\":\"aarch64\"}}}}}}"
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"rul_compile_standalone\",\"arguments\":{{\"rul_source\":\"{escaped_rul}\",\"output_path\":\"{escaped_out}\",\"target\":\"aarch64\"}}}}}}"
         );
         let resp = handle_mcp_request(&req);
         assert!(
@@ -1529,7 +1529,7 @@ output $s
 
         // Unknown target rejected cleanly.
         let bad_req = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"rul_compile_standalone\",\"arguments\":{{\"rls_source\":\"{escaped_rls}\",\"output_path\":\"{escaped_out}\",\"target\":\"mips\"}}}}}}"
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"rul_compile_standalone\",\"arguments\":{{\"rul_source\":\"{escaped_rul}\",\"output_path\":\"{escaped_out}\",\"target\":\"mips\"}}}}}}"
         );
         let bad_resp = handle_mcp_request(&bad_req);
         assert!(
@@ -1553,7 +1553,7 @@ fn test_v10_aarch64_structured_and_v05_v06_exits() -> Result<(), String> {
     //    RegionNew/Grow/Len/Load/Store/Free/Lease/EndLease/Move/Drop,
     //    u8:input / u8:output stdio, ConstDataLen / ConstDataLoad (W^X PF_R).
     {
-        let comprehensive_rls = "\
+        let comprehensive_rul = "\
 cap NONE
 data seg 0 \"HelloRul\"
 br_table 0 default=3 targets=0,1,2
@@ -1657,7 +1657,7 @@ node $r2_ret = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$sum6 b=0
 node $e2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $f2
 ";
-        let prog = assemble_rls(comprehensive_rls)
+        let prog = assemble_rul(comprehensive_rul)
             .map_err(|e| format!("comprehensive assemble: {e:?}"))?;
         verify_program(&prog).map_err(|e| format!("comprehensive verify: {e}"))?;
         let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
@@ -1683,7 +1683,7 @@ output $f2
     let v05_programs = ["brainfuck", "fib", "quicksort", "sieve", "sha256"];
     for name in v05_programs {
         let rel = format!("perf/v0_5_exit/{name}.rul");
-        let prog = load_repo_rls(&rel)?;
+        let prog = load_repo_rul(&rel)?;
         verify_program(&prog).map_err(|e| format!("v0.5 {name} verify: {e}"))?;
         let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
             .map_err(|e| format!("v0.5 {name} aarch64 compile: {e}"))?;
@@ -1709,26 +1709,26 @@ output $f2
     }
 
     // 3. All 3 linked `v0.6` exit programs (`json_parser`, `kv_store`, `wc_grep`).
-    let m_str = load_repo_rls("stdlib/string.rul")?;
-    let m_vec = load_repo_rls("stdlib/vec.rul")?;
-    let m_map = load_repo_rls("stdlib/hashmap.rul")?;
+    let m_str = load_repo_rul("stdlib/string.rul")?;
+    let m_vec = load_repo_rul("stdlib/vec.rul")?;
+    let m_map = load_repo_rul("stdlib/hashmap.rul")?;
 
     let json_prog = {
-        let m_app = load_repo_rls("perf/v0_6_exit/json_parser.rul")?;
+        let m_app = load_repo_rul("perf/v0_6_exit/json_parser.rul")?;
         let rep = link_modules(&[m_str.clone(), m_vec, m_app], &LinkOptions::default())
             .map_err(|e| format!("link json_parser: {e}"))?;
         assert_eq!(rep.capability_mask, CAP_DIVERGE);
         rep.program
     };
     let kv_prog = {
-        let m_app = load_repo_rls("perf/v0_6_exit/kv_store.rul")?;
+        let m_app = load_repo_rul("perf/v0_6_exit/kv_store.rul")?;
         let rep = link_modules(&[m_map, m_str.clone(), m_app], &LinkOptions::default())
             .map_err(|e| format!("link kv_store: {e}"))?;
         assert_eq!(rep.capability_mask, CAP_DIVERGE);
         rep.program
     };
     let wc_prog = {
-        let m_app = load_repo_rls("perf/v0_6_exit/wc_grep.rul")?;
+        let m_app = load_repo_rul("perf/v0_6_exit/wc_grep.rul")?;
         let rep = link_modules(&[m_str, m_app], &LinkOptions::default())
             .map_err(|e| format!("link wc_grep: {e}"))?;
         assert_eq!(rep.capability_mask, CAP_DIVERGE);
@@ -1772,13 +1772,13 @@ output $f2
     // 4. Smoke-verify that `v0.7` (`Sys*`), `v0.8` (`Chan*`), and `v0.9` (`Ffi*`)
     //    now compile cleanly on `AArch64` (Slice 2 full 105-opcode parity).
     {
-        let sys_rls = "\
+        let sys_rul = "\
 cap CLOCK
 node $z = ConstI64 i64x1 const_i64=1
 node $t = SysClockGettime i64x1 a=$z b=0
 output $t
 ";
-        let sys_prog = assemble_rls(sys_rls).map_err(|e| format!("sys assemble: {e:?}"))?;
+        let sys_prog = assemble_rul(sys_rul).map_err(|e| format!("sys assemble: {e:?}"))?;
         verify_program(&sys_prog).map_err(|e| format!("sys verify: {e}"))?;
         let (sys_elf, sys_rep) =
             compile_to_elf64_bytes_for_target(&sys_prog, AotTarget::AArch64Linux)
@@ -1792,14 +1792,14 @@ output $t
             );
         }
 
-        let chan_rls = "\
+        let chan_rul = "\
 cap TASK
 chan 0 cap=2 kind=i64
 node $v = ConstI64 i64x1 const_i64=1
 node $r = ChanTrySend i64x1 a=0 b=$v
 output $r
 ";
-        let chan_prog = assemble_rls(chan_rls).map_err(|e| format!("chan assemble: {e:?}"))?;
+        let chan_prog = assemble_rul(chan_rul).map_err(|e| format!("chan assemble: {e:?}"))?;
         verify_program(&chan_prog).map_err(|e| format!("chan verify: {e}"))?;
         let (chan_elf, chan_rep) =
             compile_to_elf64_bytes_for_target(&chan_prog, AotTarget::AArch64Linux)
@@ -1816,14 +1816,14 @@ output $r
             );
         }
 
-        let ffi_rls = "\
+        let ffi_rul = "\
 cap FFI
 ffi 0 lib=\"libc.so.6\" sym=\"abs\" params=i64 ret=i64
 node $cm5 = ConstI64 i64x1 const_i64=-5
 node $res = FfiCall i64x1 a=0 b=$cm5 c=none d=none
 output $res
 ";
-        let ffi_prog = assemble_rls(ffi_rls).map_err(|e| format!("ffi assemble: {e:?}"))?;
+        let ffi_prog = assemble_rul(ffi_rul).map_err(|e| format!("ffi assemble: {e:?}"))?;
         verify_program(&ffi_prog).map_err(|e| format!("ffi verify: {e}"))?;
         let (ffi_elf, ffi_rep) =
             compile_to_elf64_bytes_for_target(&ffi_prog, AotTarget::AArch64Linux)
@@ -2055,8 +2055,8 @@ output $f1
             ),
         ];
 
-        for (tag, rls, stdin_bytes, expected_exit) in trap_cases {
-            let prog = assemble_rls(rls).map_err(|e| format!("{tag} assemble: {e:?}"))?;
+        for (tag, rul, stdin_bytes, expected_exit) in trap_cases {
+            let prog = assemble_rul(rul).map_err(|e| format!("{tag} assemble: {e:?}"))?;
             verify_program(&prog).map_err(|e| format!("{tag} verify: {e}"))?;
             let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
                 .map_err(|e| format!("{tag} compile: {e}"))?;
@@ -2075,7 +2075,7 @@ output $f1
 }
 
 fn load_and_verify_repo_module(rel_path: &str) -> Result<RulProgram, String> {
-    let prog = load_repo_rls(rel_path)?;
+    let prog = load_repo_rul(rel_path)?;
     verify_module(&prog).map_err(|e| format!("verify_module {rel_path}: {e}"))?;
     Ok(prog)
 }
@@ -2093,7 +2093,7 @@ fn load_and_verify_repo_module(rel_path: &str) -> Result<RulProgram, String> {
 fn test_v10_aarch64_sys_task_ffi_and_exit_programs() -> Result<(), String> {
     // 1. All 21 `v0.7` OS syscall, socket, and `epoll` opcodes in one verified program.
     {
-        let sys_all_rls = "\
+        let sys_all_rul = "\
 cap FS_READ|FS_WRITE|NET|CLOCK|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=4096 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=128 hi=4096 witness=u8:plain
@@ -2175,7 +2175,7 @@ node $ret = Return i64x1 a=$sum18 b=0
 node $end = End i64x1 a=0 b=0
 output $f0
 ";
-        let prog = assemble_rls(sys_all_rls).map_err(|e| format!("sys_all assemble: {e:?}"))?;
+        let prog = assemble_rul(sys_all_rul).map_err(|e| format!("sys_all assemble: {e:?}"))?;
         verify_program(&prog).map_err(|e| format!("sys_all verify: {e}"))?;
         let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
             .map_err(|e| format!("sys_all aarch64 compile: {e}"))?;
@@ -2197,7 +2197,7 @@ output $f0
     //    `ChanRecvVal`, `ChanClose`, `SysEventfd`, `ChanBindEventfd`, `TaskSpawn`, `TaskJoin`,
     //    `TaskSelf`, `SysCpuCount`), including linear region-channel ownership transfer.
     {
-        let conc_all_rls = "\
+        let conc_all_rul = "\
 cap TASK|NET|DIVERGE
 chan 0 cap=4 kind=i64
 chan 1 cap=4 kind=region:i64 max=16
@@ -2265,7 +2265,7 @@ node $m_ret = Return i64x1 a=$a9 b=0
 node $m_end = End i64x1 a=0 b=0
 output $m_fn
 ";
-        let prog = assemble_rls(conc_all_rls).map_err(|e| format!("conc_all assemble: {e:?}"))?;
+        let prog = assemble_rul(conc_all_rul).map_err(|e| format!("conc_all assemble: {e:?}"))?;
         verify_program(&prog).map_err(|e| format!("conc_all verify: {e}"))?;
         let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
             .map_err(|e| format!("conc_all aarch64 compile: {e}"))?;
@@ -2288,7 +2288,7 @@ output $m_fn
     // 3. `v0.9` dynamic `ELF64` `CAP_FFI` across `libc.so.6`, `libm.so.6`, `libcrypto.so.3`,
     //    and `libsqlite3.so.0` + out-of-process `Tier 0` FFI bridge worker binary for `AArch64`.
     {
-        let ffi_all_rls = "\
+        let ffi_all_rul = "\
 cap FFI
 data seg 0 \"hello\\0\"
 ffi 0 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_nul ret=i64
@@ -2344,7 +2344,7 @@ node $ret = Return i64x1 a=$s2 b=0
 node $end = End i64x1 a=0 b=0
 output $f0
 ";
-        let prog = assemble_rls(ffi_all_rls).map_err(|e| format!("ffi_all assemble: {e:?}"))?;
+        let prog = assemble_rul(ffi_all_rul).map_err(|e| format!("ffi_all assemble: {e:?}"))?;
         verify_program(&prog).map_err(|e| format!("ffi_all verify: {e}"))?;
         let (elf, report) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
             .map_err(|e| format!("ffi_all aarch64 compile: {e}"))?;
@@ -2543,7 +2543,7 @@ output $f0
     //    `ChanRecvVal` and `TaskSelf` do not record call/syscall barriers, so `X0` may hold
     //    a live SSA value (`$ok` from `ChanTryRecv` or `arg0` pinned to `X0` in a `Func`).
     {
-        let live_x0_rls = "\
+        let live_x0_rul = "\
 cap TASK
 chan 0 cap=4 kind=i64
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -2566,11 +2566,11 @@ node $f1_end = End i64x1 a=0 b=0
 output $f1
 ";
         let prog_x0 =
-            assemble_rls(live_x0_rls).map_err(|e| format!("assemble live_x0_rls: {e}"))?;
-        verify_program(&prog_x0).map_err(|e| format!("verify live_x0_rls: {e}"))?;
+            assemble_rul(live_x0_rul).map_err(|e| format!("assemble live_x0_rul: {e}"))?;
+        verify_program(&prog_x0).map_err(|e| format!("verify live_x0_rul: {e}"))?;
         let (elf_x0, _rep_x0) =
             compile_to_elf64_bytes_for_target(&prog_x0, AotTarget::AArch64Linux)
-                .map_err(|e| format!("compile live_x0_rls aarch64: {e}"))?;
+                .map_err(|e| format!("compile live_x0_rul aarch64: {e}"))?;
         let disasm_x0 =
             verify_aarch64_elf_and_objdump(&elf_x0, false, "v10_live_x0_chan_taskself")?;
         if has_llvm_objdump() {
@@ -2589,7 +2589,7 @@ output $f1
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            let out = assert_aarch64_structured_parity("live_x0_rls", &prog_x0, b"")?;
+            let out = assert_aarch64_structured_parity("live_x0_rul", &prog_x0, b"")?;
             assert_eq!(out, 42i64.to_le_bytes().to_vec());
         }
     }

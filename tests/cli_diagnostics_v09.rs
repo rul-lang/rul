@@ -354,15 +354,15 @@ fn test_v09_cli_check_module_and_json_diagnostics() -> Result<(), String> {
         .contains("--module"));
 
     // 2. Program with 2 FFI imports reports `ffi_import_count: 2` in `rul check --json`.
-    let ffi_rls = "\
+    let ffi_rul = "\
 cap FFI
 ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64
 ffi 1 lib=\"libc.so.6\" sym=\"getppid\" params=none ret=i64
 node $p = FfiCall i64x1 a=0 b=none c=none d=none
 output $p
 ";
-    let ffi_path = work_dir.join("ffi_ok.rls");
-    std::fs::write(&ffi_path, ffi_rls).map_err(|e| e.to_string())?;
+    let ffi_path = work_dir.join("ffi_ok.rul");
+    std::fs::write(&ffi_path, ffi_rul).map_err(|e| e.to_string())?;
     let ffi_json = Command::new(rul_bin)
         .args(["check", "--json"])
         .arg(&ffi_path)
@@ -374,7 +374,7 @@ output $p
     assert_eq!(ffi_val.field("ffi_import_count")?.as_i64()?, 2);
 
     // 3. Assemble error (`RUL-E014`) includes 1-based `line` number and repair hint.
-    let bad_syntax_path = work_dir.join("bad_syntax.rls");
+    let bad_syntax_path = work_dir.join("bad_syntax.rul");
     std::fs::write(
         &bad_syntax_path,
         "cap NONE\nnode $a = ConstI64 i64x1 const_i64=1\nnode $b = Ad i64x1 a=$a b=$a\noutput $b\n",
@@ -412,7 +412,7 @@ output $p
     assert_eq!(fmt_diag.field("code")?.as_str()?, "RUL-E001");
 
     // 5. Verify error inside a function populates `func_id`, `node_idx`, `opcode`, `expected`, `actual`.
-    let bad_verify_path = work_dir.join("bad_verify.rls");
+    let bad_verify_path = work_dir.join("bad_verify.rul");
     std::fs::write(
         &bad_verify_path,
         "\
@@ -491,8 +491,8 @@ node $r = Call i64x1 a=0 b=$c41 c=none
 node $e1 = End i64x1 a=$r b=1
 output $f1
 ";
-    let lib_a_path = work_dir.join("lib_a.rls");
-    let main_ok_path = work_dir.join("main_ok.rls");
+    let lib_a_path = work_dir.join("lib_a.rul");
+    let main_ok_path = work_dir.join("main_ok.rul");
     let out_rl = work_dir.join("linked.rl");
     std::fs::write(&lib_a_path, lib_a).map_err(|e| e.to_string())?;
     std::fs::write(&main_ok_path, main_ok).map_err(|e| e.to_string())?;
@@ -577,7 +577,7 @@ output $f1
         .contains("math::inc"));
 
     // 4. `rul link --json` CapabilityEscalation (`RUL-E072`) names missing symbolic capability
-    let lib_stdio_path = work_dir.join("lib_stdio.rls");
+    let lib_stdio_path = work_dir.join("lib_stdio.rul");
     std::fs::write(&lib_stdio_path, lib_a.replace("cap NONE", "cap STDIO"))
         .map_err(|e| e.to_string())?;
     let cap_out = Command::new(rul_bin)

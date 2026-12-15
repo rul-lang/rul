@@ -41,7 +41,7 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_with_io, Tier0IoEnv, Tier0IoReport};
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::verifier::verify_module;
 
 const V08_HTTP_KV_CAP: u64 = CAP_TASK | CAP_STDIO | CAP_NET | CAP_DIVERGE;
@@ -77,7 +77,7 @@ fn unique_tmp_dir(tag: &str) -> Result<TempDirGuard, String> {
 fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    let prog = assemble_rls(&src).map_err(|e| format!("assemble {}: {e}", full.display()))?;
+    let prog = assemble_rul(&src).map_err(|e| format!("assemble {}: {e}", full.display()))?;
     verify_module(&prog).map_err(|e| format!("verify_module {}: {e}", full.display()))?;
     Ok(prog)
 }
@@ -1494,8 +1494,8 @@ fn build_v08_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram
     s1.push_str("node $fe2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\n");
     s1.push_str("output $f2\n");
 
-    let m0 = assemble_rls(&s0).map_err(|e| format!("assemble v08 syn m0 ({total_nodes}): {e}"))?;
-    let m1 = assemble_rls(&s1).map_err(|e| format!("assemble v08 syn m1 ({total_nodes}): {e}"))?;
+    let m0 = assemble_rul(&s0).map_err(|e| format!("assemble v08 syn m0 ({total_nodes}): {e}"))?;
+    let m1 = assemble_rul(&s1).map_err(|e| format!("assemble v08 syn m1 ({total_nodes}): {e}"))?;
     Ok(vec![m0, m1])
 }
 

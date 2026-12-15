@@ -1,4 +1,4 @@
-//! End-to-end CLI tests for `rul link` (AC-4): mixed `.rl`/`.rls` inputs,
+//! End-to-end CLI tests for `rul link` (AC-4): mixed `.rl`/`.rul` inputs,
 //! capability escalation rejection, `rul check`, `rul build`, and `rul run`
 //! (`Tier 0 == ELF64 AOT`) on a 3-module program with shared regions, constant
 //! segments, `BrTable`, and `CallIndirect`.
@@ -14,7 +14,7 @@
 use std::process::Command;
 
 use rul::suite10::save_rl_file;
-use rul::transpiler::assemble_rls;
+use rul::transpiler::assemble_rul;
 
 #[test]
 fn test_cli_rul_link_end_to_end() -> Result<(), String> {
@@ -27,9 +27,9 @@ fn test_cli_rul_link_end_to_end() -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&work_dir);
     std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
 
-    // Module 0 (saved as binary `.rl` to verify mixed `.rl` + `.rls` inputs!):
+    // Module 0 (saved as binary `.rl` to verify mixed `.rl` + `.rul` inputs!):
     // Pure leaf with ConstDataSeg ("XYZ" len=3, byte[0]='X'=88) + BrTable.
-    let mod0_rls = "\
+    let mod0_rul = "\
 cap 0x0
 export func leaf.eval 0
 data seg 0 \"XYZ\"
@@ -52,16 +52,16 @@ node $r = Add i64x1 a=$x b=$len
 node $e0 = End i64x1 a=$r b=1
 output $f0
 ";
-    let mod0_prog = assemble_rls(mod0_rls).map_err(|e| e.to_string())?;
+    let mod0_prog = assemble_rul(mod0_rul).map_err(|e| e.to_string())?;
     let mod0_rl_path = work_dir.join("mod0_leaf.rl");
     let mod0_rl_str = mod0_rl_path
         .to_str()
         .ok_or_else(|| "non-UTF8 temp path".to_owned())?;
     save_rl_file(mod0_rl_str, &mod0_prog).map_err(|e| e.to_string())?;
 
-    // Module 1 (`.rls`): exports shared region `shared.slot`, imports `leaf.eval`,
+    // Module 1 (`.rul`): exports shared region `shared.slot`, imports `leaf.eval`,
     // dispatches via CallIndirect (CallTable with imported + local function), writes result to `shared.slot`.
-    let mod1_rls = "\
+    let mod1_rul = "\
 cap 0x0
 import func leaf.eval 0
 export region shared.slot 0
@@ -94,13 +94,13 @@ node $st = RegionStore i64x1 proof=3 a=0 b=$c0 c=$sum2
 node $e2 = End i64x1 a=$sum2 b=1
 output $f2
 ";
-    let mod1_path = work_dir.join("mod1_mid.rls");
-    std::fs::write(&mod1_path, mod1_rls).map_err(|e| e.to_string())?;
+    let mod1_path = work_dir.join("mod1_mid.rul");
+    std::fs::write(&mod1_path, mod1_rul).map_err(|e| e.to_string())?;
 
-    // Module 2 (`.rls`): entry module importing `shared.slot` and `mid.step`,
+    // Module 2 (`.rul`): entry module importing `shared.slot` and `mid.step`,
     // has its own private region slot 0, holds a live lease on slot 0 across `mid.step(5)`
     // -> mid.step(5) = 'X'(88) + 5*10(50) + len("HI")(2) = 140; + priv(100) + shared(140) = 380!
-    let mod2_rls = "\
+    let mod2_rul = "\
 cap 0x0
 import region shared.slot 1
 import func mid.step 0
@@ -129,10 +129,10 @@ node $s2 = Add i64x1 a=$s1 b=$sh
 node $e1 = End i64x1 a=$s2 b=1
 output $f1
 ";
-    let mod2_path = work_dir.join("mod2_entry.rls");
-    std::fs::write(&mod2_path, mod2_rls).map_err(|e| e.to_string())?;
+    let mod2_path = work_dir.join("mod2_entry.rul");
+    std::fs::write(&mod2_path, mod2_rul).map_err(|e| e.to_string())?;
 
-    // 1. Run `rul link` on mixed `.rl` + `.rls` inputs with `--entry app.entry`.
+    // 1. Run `rul link` on mixed `.rl` + `.rul` inputs with `--entry app.entry`.
     let out_rl = work_dir.join("linked_app.rl");
     let link_out = Command::new(rul_bin)
         .current_dir(&work_dir)
@@ -217,7 +217,7 @@ output $f1
     );
 
     // 5. Capability escalation failure via CLI: library with `cap 0x8` linked into `cap 0x0` entry fails closed!
-    let esc_lib_rls = "\
+    let esc_lib_rul = "\
 cap 0x8
 export func esc.fn 0
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -226,7 +226,7 @@ node $c = ConstI64 i64x1 const_i64=11
 node $e = End i64x1 a=$c b=1
 output $f0
 ";
-    let esc_entry_rls = "\
+    let esc_entry_rul = "\
 cap 0x0
 import func esc.fn 0
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -236,11 +236,11 @@ node $r = Call i64x1 a=0 b=none c=none
 node $e = End i64x1 a=$r b=1
 output $f1
 ";
-    let esc_lib_path = work_dir.join("esc_lib.rls");
-    let esc_entry_path = work_dir.join("esc_entry.rls");
+    let esc_lib_path = work_dir.join("esc_lib.rul");
+    let esc_entry_path = work_dir.join("esc_entry.rul");
     let esc_out_rl = work_dir.join("esc_out.rl");
-    std::fs::write(&esc_lib_path, esc_lib_rls).map_err(|e| e.to_string())?;
-    std::fs::write(&esc_entry_path, esc_entry_rls).map_err(|e| e.to_string())?;
+    std::fs::write(&esc_lib_path, esc_lib_rul).map_err(|e| e.to_string())?;
+    std::fs::write(&esc_entry_path, esc_entry_rul).map_err(|e| e.to_string())?;
 
     let esc_fail = Command::new(rul_bin)
         .current_dir(&work_dir)

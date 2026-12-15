@@ -9,13 +9,13 @@ use crate::bytecode::{
     CAP_NET_RING, CAP_NONE, CAP_STDIO, CAP_TASK,
 };
 use crate::diagnostics::{
-    diagnose_format_error, diagnose_link_error, diagnose_rls_error, diagnose_transpile_error,
+    diagnose_format_error, diagnose_link_error, diagnose_rul_error, diagnose_transpile_error,
     diagnose_verify_error, diagnose_verify_error_detached, StructuredDiagnostic,
     DIAGNOSTIC_CODE_COUNT,
 };
 use crate::linker::LinkError;
 use crate::mcp::{escape_json_string, RulMcpServer};
-use crate::transpiler::{assemble_rls, RlsError, TranspileError};
+use crate::transpiler::{assemble_rul, RulError, TranspileError};
 use crate::verifier::{verify_program, ValueShape, VerifyDiagnostic, VerifyErrorKind};
 
 // ============================================================================
@@ -385,18 +385,18 @@ fn test_v09_structured_diagnostics_exhaustive_codes_and_hints() -> Result<(), St
         all_diags.push(d);
     }
 
-    // 2. All 5 RlsError / TranspileError leaf variants (RUL-E014..=RUL-E018)
-    let rls_line = RlsError::LineParse {
+    // 2. All 5 RulError / TranspileError leaf variants (RUL-E014..=RUL-E018)
+    let rul_line = RulError::LineParse {
         line: 7,
         message: "unknown opcode 'Ad'".to_owned(),
     };
-    let d_line = diagnose_rls_error(&rls_line);
+    let d_line = diagnose_rul_error(&rul_line);
     assert_eq!(d_line.stage, "assemble");
     assert_eq!(d_line.line, Some(7));
     assert!(d_line.repair_hint.contains("Add"));
     all_diags.push(d_line);
 
-    let d_empty = diagnose_rls_error(&RlsError::EmptyProgram);
+    let d_empty = diagnose_rul_error(&RulError::EmptyProgram);
     assert_eq!(d_empty.stage, "assemble");
     all_diags.push(d_empty);
 
@@ -410,7 +410,7 @@ fn test_v09_structured_diagnostics_exhaustive_codes_and_hints() -> Result<(), St
     ] {
         let d = diagnose_transpile_error(&te);
         assert_eq!(d.stage, "assemble");
-        assert_eq!(d, diagnose_rls_error(&RlsError::Symbol(te)));
+        assert_eq!(d, diagnose_rul_error(&RulError::Symbol(te)));
         all_diags.push(d);
     }
 
@@ -719,7 +719,7 @@ fn test_v09_structured_diagnostics_exhaustive_codes_and_hints() -> Result<(), St
     }
 
     // (b) Multi-function program context enrichment: enclosing func_id + opcode + region slot hint
-    let prog_footprint = assemble_rls(
+    let prog_footprint = assemble_rul(
         "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=1 hi=8 witness=i64:plain
@@ -757,7 +757,7 @@ output $f1
     );
 
     // (c) Loop missing LoopBound witness mentions both loop_bound and DIVERGE
-    let prog_loop = assemble_rls(
+    let prog_loop = assemble_rul(
         "\
 cap NONE
 node $b = Block i64x1 a=0 b=0
@@ -782,7 +782,7 @@ output $c
     assert!(loop_diag.example_fix.contains("rule=loop_bound"));
 
     // (d) FfiBuf mode mismatch identifies exact expected mode (ptr_nul) & actual mode (ptr_ro)
-    let prog_ffi = assemble_rls(
+    let prog_ffi = assemble_rul(
         "\
 cap FFI
 ffi 0 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_nul ret=i64
@@ -835,12 +835,12 @@ fn mcp_call_tool(
     Ok((is_error, inner))
 }
 
-/// Inserts `new_lines` immediately before the `node_idx`-th `node ` line in `rls`.
-fn insert_before_node(rls: &str, node_idx: usize, new_lines: &str) -> Result<String, String> {
+/// Inserts `new_lines` immediately before the `node_idx`-th `node ` line in `rul`.
+fn insert_before_node(rul: &str, node_idx: usize, new_lines: &str) -> Result<String, String> {
     let mut out = Vec::new();
     let mut seen_nodes = 0usize;
     let mut inserted = false;
-    for line in rls.lines() {
+    for line in rul.lines() {
         if line.trim_start().starts_with("node ") {
             if seen_nodes == node_idx {
                 for ins in new_lines.lines() {
@@ -853,17 +853,17 @@ fn insert_before_node(rls: &str, node_idx: usize, new_lines: &str) -> Result<Str
         out.push(line.to_owned());
     }
     if !inserted {
-        return Err(format!("could not find node #{node_idx} in .rls"));
+        return Err(format!("could not find node #{node_idx} in .rul"));
     }
     Ok(format!("{}\n", out.join("\n")))
 }
 
-/// Inserts `after_line` immediately after the `node_idx`-th `node ` line in `rls`.
-fn insert_after_node(rls: &str, node_idx: usize, after_line: &str) -> Result<String, String> {
+/// Inserts `after_line` immediately after the `node_idx`-th `node ` line in `rul`.
+fn insert_after_node(rul: &str, node_idx: usize, after_line: &str) -> Result<String, String> {
     let mut out = Vec::new();
     let mut seen_nodes = 0usize;
     let mut inserted = false;
-    for line in rls.lines() {
+    for line in rul.lines() {
         out.push(line.to_owned());
         if line.trim_start().starts_with("node ") {
             if seen_nodes == node_idx {
@@ -874,16 +874,16 @@ fn insert_after_node(rls: &str, node_idx: usize, after_line: &str) -> Result<Str
         }
     }
     if !inserted {
-        return Err(format!("could not find node #{node_idx} in .rls"));
+        return Err(format!("could not find node #{node_idx} in .rul"));
     }
     Ok(format!("{}\n", out.join("\n")))
 }
 
-/// Inserts `proof_line` right before the first `node ` line in `rls`.
-fn insert_header_line(rls: &str, header_line: &str) -> String {
+/// Inserts `proof_line` right before the first `node ` line in `rul`.
+fn insert_header_line(rul: &str, header_line: &str) -> String {
     let mut out = Vec::new();
     let mut inserted = false;
-    for line in rls.lines() {
+    for line in rul.lines() {
         if !inserted && line.trim_start().starts_with("node ") {
             out.push(header_line.to_owned());
             inserted = true;
@@ -902,7 +902,7 @@ fn find_attr_value<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn replace_node_line(
-    rls: &str,
+    rul: &str,
     node_idx: usize,
     transform: impl FnOnce(&str) -> String,
 ) -> Result<String, String> {
@@ -910,7 +910,7 @@ fn replace_node_line(
     let mut seen_nodes = 0usize;
     let mut replaced = false;
     let mut tf = Some(transform);
-    for line in rls.lines() {
+    for line in rul.lines() {
         if line.trim_start().starts_with("node ") {
             if seen_nodes == node_idx {
                 if let Some(f) = tf.take() {
@@ -934,7 +934,7 @@ fn replace_node_line(
 /// Deterministic, generic rule-based fixer driven SOLELY by the structured JSON diagnostic
 /// (`code`, `line`, `node_idx`, `opcode`, `repair_hint`, `example_fix`) — zero case-specific
 /// hardcoding.
-fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, String> {
+fn apply_diagnostic_guided_fix(rul: &str, diag: &JsonVal) -> Result<String, String> {
     let code = diag.field("code")?.as_str()?;
     let line_opt = diag.field("line")?.as_opt_u64()?;
     let node_idx_opt = diag.field("node_idx")?.as_opt_u64()?;
@@ -953,7 +953,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                     .split_whitespace()
                     .nth(1)
                     .ok_or_else(|| "missing proof id in example_fix".to_owned())?;
-                let with_proof = insert_header_line(rls, proof_line);
+                let with_proof = insert_header_line(rul, proof_line);
                 let idx = usize::try_from(
                     node_idx_opt.ok_or_else(|| "missing node_idx for Loop".to_owned())?,
                 )
@@ -967,7 +967,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 })
             } else if example_fix.starts_with("cap ") {
                 let mut replaced = false;
-                let lines: Vec<String> = rls
+                let lines: Vec<String> = rul
                     .lines()
                     .map(|l| {
                         if !replaced && l.trim_start().starts_with("cap ") {
@@ -981,7 +981,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 if replaced {
                     Ok(format!("{}\n", lines.join("\n")))
                 } else {
-                    Ok(format!("{example_fix}\n{rls}"))
+                    Ok(format!("{example_fix}\n{rul}"))
                 }
             } else {
                 Err(format!("unsupported capability example_fix: {example_fix}"))
@@ -994,7 +994,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 node_idx_opt.ok_or_else(|| format!("missing node_idx for {code}"))?,
             )
             .map_err(|e| e.to_string())?;
-            insert_before_node(rls, idx, example_fix)
+            insert_before_node(rul, idx, example_fix)
         }
         // RegionTypestateMismatch -> insert transition from example_fix before offending node;
         // if wrapping a Call that requires a lease, also release the lease after the Call so
@@ -1004,7 +1004,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 node_idx_opt.ok_or_else(|| "missing node_idx for RUL-E048".to_owned())?,
             )
             .map_err(|e| e.to_string())?;
-            let with_pre = insert_before_node(rls, idx, example_fix)?;
+            let with_pre = insert_before_node(rul, idx, example_fix)?;
             if opcode_opt == Some("Call") && example_fix.contains("RegionLease") {
                 let slot = find_attr_value(example_fix, "a=").unwrap_or("0");
                 let end_lease =
@@ -1016,14 +1016,14 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
             }
         }
         // RegionOutsideFootprint -> insert func_region_effect proof from example_fix
-        "RUL-E046" => Ok(insert_header_line(rls, example_fix)),
+        "RUL-E046" => Ok(insert_header_line(rul, example_fix)),
         // ShapeMismatch -> insert ReduceSum from example_fix and rewire column operand
         "RUL-E026" => {
             let idx = usize::try_from(
                 node_idx_opt.ok_or_else(|| "missing node_idx for RUL-E026".to_owned())?,
             )
             .map_err(|e| e.to_string())?;
-            let target_line = rls
+            let target_line = rul
                 .lines()
                 .filter(|l| l.trim_start().starts_with("node "))
                 .nth(idx)
@@ -1033,7 +1033,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 .ok_or_else(|| "missing operand on shape-mismatched node".to_owned())?
                 .to_owned();
             let reduce_line = example_fix.replace("a=$col", &format!("a={col_sym}"));
-            let with_reduce = insert_before_node(rls, idx, &reduce_line)?;
+            let with_reduce = insert_before_node(rul, idx, &reduce_line)?;
             replace_node_line(&with_reduce, idx + 1, |line| {
                 line.replacen(&format!("b={col_sym}"), "b=$sum", 1)
             })
@@ -1044,7 +1044,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 node_idx_opt.ok_or_else(|| "missing node_idx for RUL-E027".to_owned())?,
             )
             .map_err(|e| e.to_string())?;
-            let target_line = rls
+            let target_line = rul
                 .lines()
                 .filter(|l| l.trim_start().starts_with("node "))
                 .nth(idx)
@@ -1053,7 +1053,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 .ok_or_else(|| "missing b= operand on type-mismatched node".to_owned())?
                 .to_owned();
             let cast_line = example_fix.replace("a=$val", &format!("a={b_sym}"));
-            let with_cast = insert_before_node(rls, idx, &cast_line)?;
+            let with_cast = insert_before_node(rul, idx, &cast_line)?;
             replace_node_line(&with_cast, idx + 1, |line| {
                 line.replacen(&format!("b={b_sym}"), "b=$casted", 1)
             })
@@ -1068,7 +1068,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 .lines()
                 .find(|l| l.contains("CallArg"))
                 .ok_or_else(|| format!("expected CallArg in example_fix: {example_fix}"))?;
-            insert_before_node(rls, idx, call_arg_line)
+            insert_before_node(rul, idx, call_arg_line)
         }
         // FfiBuf mode mismatch -> update `b=<mode>` on FfiBuf for the slot in example_fix
         "RUL-E062" => {
@@ -1076,7 +1076,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 .ok_or_else(|| format!("missing b= mode in example_fix: {example_fix}"))?;
             let target_slot = find_attr_value(example_fix, "a=").unwrap_or("0");
             let mut fixed_any = false;
-            let lines: Vec<String> = rls
+            let lines: Vec<String> = rul
                 .lines()
                 .map(|line| {
                     if !fixed_any
@@ -1107,7 +1107,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 .last()
                 .ok_or_else(|| "missing id in export example_fix".to_owned())?;
             let mut replaced = false;
-            let lines: Vec<String> = rls
+            let lines: Vec<String> = rul
                 .lines()
                 .map(|line| {
                     let trimmed = line.trim();
@@ -1127,7 +1127,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
             }
             Ok(format!("{}\n", lines.join("\n")))
         }
-        // Malformed .rls opcode on 1-based line -> replace bad opcode token with suggested opcode
+        // Malformed .rul opcode on 1-based line -> replace bad opcode token with suggested opcode
         "RUL-E014" => {
             let line_no = usize::try_from(
                 line_opt.ok_or_else(|| "missing line number for RUL-E014".to_owned())?,
@@ -1138,7 +1138,7 @@ fn apply_diagnostic_guided_fix(rls: &str, diag: &JsonVal) -> Result<String, Stri
                 .nth(3)
                 .ok_or_else(|| format!("missing opcode in example_fix: {example_fix}"))?;
             let mut replaced = false;
-            let lines: Vec<String> = rls
+            let lines: Vec<String> = rul
                 .lines()
                 .enumerate()
                 .map(|(i, line)| {
@@ -1188,7 +1188,7 @@ fn test_v09_mcp_json_diagnostics_and_closed_loop_repair() -> Result<(), String> 
         }
         if name == "rul_diagnose_and_repair_hint" {
             let props = tool.field("inputSchema")?.field("properties")?.as_obj()?;
-            assert!(props.contains_key("rls_source"));
+            assert!(props.contains_key("rul_source"));
             assert!(props.contains_key("mode"));
             found_diagnose = true;
         }
@@ -1203,7 +1203,7 @@ fn test_v09_mcp_json_diagnostics_and_closed_loop_repair() -> Result<(), String> 
     );
 
     // 2. Verify `mode: "module"` + `format: "json"` accepts linkable library modules with unresolved imports.
-    let lib_rls = "\
+    let lib_rul = "\
 cap NONE
 import func ext::helper 0
 export func lib::wrap 1
@@ -1216,8 +1216,8 @@ node $e1 = End i64x1 a=$r b=1
 output $f1
 ";
     let lib_args = format!(
-        r#"{{"rls_source":"{}","mode":"module","format":"json"}}"#,
-        escape_json_string(lib_rls)
+        r#"{{"rul_source":"{}","mode":"module","format":"json"}}"#,
+        escape_json_string(lib_rul)
     );
     let (lib_err, lib_payload) = mcp_call_tool(&server, 2, "rul_assemble_and_verify", &lib_args)?;
     assert!(!lib_err, "module mode should verify linkable library");
@@ -1396,7 +1396,7 @@ output $f1
 ",
         ),
         (
-            "12_malformed_rls_opcode",
+            "12_malformed_rul_opcode",
             "RUL-E014",
             "\
 cap NONE
@@ -1408,15 +1408,15 @@ output $z
         ),
     ];
 
-    for (idx, (name, expected_code, broken_rls)) in cases.iter().enumerate() {
+    for (idx, (name, expected_code, broken_rul)) in cases.iter().enumerate() {
         let req_id = u32::try_from(100 + idx * 3).unwrap_or(100);
-        let escaped_broken = escape_json_string(broken_rls);
+        let escaped_broken = escape_json_string(broken_rul);
 
         // (a) `rul_assemble_and_verify` with format="json" returns isError=true + structured diagnostic
-        let verify_args = format!(r#"{{"rls_source":"{escaped_broken}","format":"json"}}"#);
+        let verify_args = format!(r#"{{"rul_source":"{escaped_broken}","format":"json"}}"#);
         let (is_err, err_payload) =
             mcp_call_tool(&server, req_id, "rul_assemble_and_verify", &verify_args)?;
-        assert!(is_err, "case {name}: expected isError=true on broken .rls");
+        assert!(is_err, "case {name}: expected isError=true on broken .rul");
         assert_eq!(err_payload.field("status")?.as_str()?, "error");
         let diag = err_payload.field("diagnostic")?;
         assert_eq!(
@@ -1426,7 +1426,7 @@ output $z
         );
 
         // (b) `rul_diagnose_and_repair_hint` returns identical diagnostic with isError=false
-        let diag_args = format!(r#"{{"rls_source":"{escaped_broken}"}}"#);
+        let diag_args = format!(r#"{{"rul_source":"{escaped_broken}"}}"#);
         let (diag_tool_err, diag_payload) = mcp_call_tool(
             &server,
             req_id + 1,
@@ -1440,13 +1440,13 @@ output $z
         assert_eq!(diag_payload.field("diagnostic")?, diag);
 
         // (c) Apply deterministic single-pass rule-based repair driven solely by JSON diagnostic
-        let repaired_rls = apply_diagnostic_guided_fix(broken_rls, diag)
+        let repaired_rul = apply_diagnostic_guided_fix(broken_rul, diag)
             .map_err(|e| format!("case {name}: fixer failed: {e}"))?;
 
         // (d) Re-verify via `rul_assemble_and_verify` (format="json") -> must be VERIFIED_OK!
         let repaired_args = format!(
-            r#"{{"rls_source":"{}","format":"json"}}"#,
-            escape_json_string(&repaired_rls)
+            r#"{{"rul_source":"{}","format":"json"}}"#,
+            escape_json_string(&repaired_rul)
         );
         let (fixed_err, fixed_payload) = mcp_call_tool(
             &server,
@@ -1456,7 +1456,7 @@ output $z
         )?;
         assert!(
             !fixed_err,
-            "case {name}: repaired .rls still failed verification!\nRepaired:\n{repaired_rls}\nResponse:\n{fixed_payload:?}"
+            "case {name}: repaired .rul still failed verification!\nRepaired:\n{repaired_rul}\nResponse:\n{fixed_payload:?}"
         );
         assert_eq!(
             fixed_payload.field("status")?.as_str()?,

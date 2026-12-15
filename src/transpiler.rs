@@ -668,7 +668,7 @@ pub fn disassemble_rl(program: &RulProgram) -> String {
 
 /// Error returned when parsing or assembling a flat `.rul` symbolic text program.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RlsError {
+pub enum RulError {
     /// Syntax or token error on a specific 1-based line number.
     LineParse {
         /// 1-based line index.
@@ -682,7 +682,7 @@ pub enum RlsError {
     EmptyProgram,
 }
 
-impl fmt::Display for RlsError {
+impl fmt::Display for RulError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LineParse { line, message } => {
@@ -694,13 +694,13 @@ impl fmt::Display for RlsError {
     }
 }
 
-impl std::error::Error for RlsError {}
+impl std::error::Error for RulError {}
 
 /// Decompiles a binary [`RulProgram`] into the canonical flat `.rul` text representation.
 ///
-/// The emitted `.rul` text is 100% lossless and round-trips through [`assemble_rls`].
+/// The emitted `.rul` text is 100% lossless and round-trips through [`assemble_rul`].
 #[must_use]
-pub fn program_to_rls(program: &RulProgram) -> String {
+pub fn program_to_rul(program: &RulProgram) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Rul Flat Symbolic IR (.rul)");
     let _ = writeln!(out, "cap {:#x}", program.capability_mask);
@@ -819,12 +819,12 @@ pub fn program_to_rls(program: &RulProgram) -> String {
                     let lo = proof.bound_lo as usize;
                     let hi = lo.saturating_add(proof.bound_hi as usize);
                     if let Some(slice) = program.const_data.get(lo..hi) {
-                        if is_printable_rls_string(slice) {
+                        if is_printable_rul_string(slice) {
                             let _ = writeln!(
                                 out,
                                 "data seg {} \"{}\"",
                                 proof.target_arena,
-                                escape_rls_string(slice)
+                                escape_rul_string(slice)
                             );
                         } else {
                             let _ = writeln!(
@@ -3310,11 +3310,11 @@ fn write_compact_canonical_fallback(
 
 /// Decompiles a binary [`RulProgram`] into lossless Compact `.rul` shorthand text.
 ///
-/// Re-assembling the returned text via [`assemble_rls`] reproduces the exact same `NodeFrame`,
+/// Re-assembling the returned text via [`assemble_rul`] reproduces the exact same `NodeFrame`,
 /// `ProofEntry`, and binary `.rl` image byte-for-byte (`to_rl_bytes()` and `compute_graph_hash()`),
 /// while reducing character and token footprint by >= 55-75% on structured programs.
 #[must_use]
-pub fn program_to_compact_rls(program: &RulProgram) -> String {
+pub fn program_to_compact_rul(program: &RulProgram) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "cap {:#x}", program.capability_mask);
 
@@ -3473,12 +3473,12 @@ pub fn program_to_compact_rls(program: &RulProgram) -> String {
                     let lo = proof.bound_lo as usize;
                     let hi = lo.saturating_add(proof.bound_hi as usize);
                     if let Some(slice) = program.const_data.get(lo..hi) {
-                        if is_printable_rls_string(slice) {
+                        if is_printable_rul_string(slice) {
                             let _ = writeln!(
                                 out,
                                 "data seg {} \"{}\"",
                                 proof.target_arena,
-                                escape_rls_string(slice)
+                                escape_rul_string(slice)
                             );
                         } else {
                             let _ = writeln!(
@@ -4131,27 +4131,27 @@ impl AssembleState {
 /// directly into a binary [`RulProgram`] in a single $O(N)$ pass without invoking `rustc`.
 ///
 /// # Errors
-/// Returns [`RlsError`] if any directive, opcode, type lane, or symbol reference is invalid.
-pub fn assemble_rls(source: &str) -> Result<RulProgram, RlsError> {
-    assemble_rls_inner(source, false).map(|(prog, _)| prog)
+/// Returns [`RulError`] if any directive, opcode, type lane, or symbol reference is invalid.
+pub fn assemble_rul(source: &str) -> Result<RulProgram, RulError> {
+    assemble_rul_inner(source, false).map(|(prog, _)| prog)
 }
 
 /// Assembles a flat `.rul` symbolic text source and additionally records the 1-based source line
 /// number corresponding to each emitted 128-bit [`NodeFrame`].
 ///
 /// Intended for cold-path diagnostic snippet extraction without adding allocation overhead to
-/// [`assemble_rls`].
+/// [`assemble_rul`].
 ///
 /// # Errors
-/// Returns [`RlsError`] if any directive, opcode, type lane, or symbol reference is invalid.
-pub fn assemble_rls_with_node_lines(source: &str) -> Result<(RulProgram, Vec<usize>), RlsError> {
-    assemble_rls_inner(source, true)
+/// Returns [`RulError`] if any directive, opcode, type lane, or symbol reference is invalid.
+pub fn assemble_rul_with_node_lines(source: &str) -> Result<(RulProgram, Vec<usize>), RulError> {
+    assemble_rul_inner(source, true)
 }
 
-fn assemble_rls_inner(
+fn assemble_rul_inner(
     source: &str,
     track_lines: bool,
-) -> Result<(RulProgram, Vec<usize>), RlsError> {
+) -> Result<(RulProgram, Vec<usize>), RulError> {
     let mut capability_mask: u64 = 0;
     let mut arenas: Vec<ArenaDescriptor> = Vec::new();
     let mut proofs: Vec<ProofEntry> = Vec::new();
@@ -4177,7 +4177,7 @@ fn assemble_rls_inner(
     for (line_idx, raw_line) in source.lines().enumerate() {
         let line_no = line_idx + 1;
         state.current_line = line_no;
-        let line = strip_rls_comment(raw_line).trim();
+        let line = strip_rul_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
@@ -4185,7 +4185,7 @@ fn assemble_rls_inner(
         if let Some(mut rec) = active_record.take() {
             if let Some((before_close, after_close)) = line.split_once('}') {
                 if !after_close.trim().is_empty() {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!(
                             "unexpected tokens after '}}' closing record '{}': '{}'",
@@ -4261,12 +4261,12 @@ fn assemble_rls_inner(
             }
             "cap" => {
                 let Some((raw_val, _)) = split_first_token(rest) else {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "missing capability mask value".to_owned(),
                     });
                 };
-                capability_mask = parse_cap_mask(raw_val).ok_or_else(|| RlsError::LineParse {
+                capability_mask = parse_cap_mask(raw_val).ok_or_else(|| RulError::LineParse {
                     line: line_no,
                     message: format!("invalid capability mask: {raw_val}"),
                 })?;
@@ -4299,7 +4299,7 @@ fn assemble_rls_inner(
             }
             "link_meta" => {
                 if !link_entries.is_empty() {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "cannot mix raw link_meta directive with export/import directives"
                             .to_owned(),
@@ -4311,7 +4311,7 @@ fn assemble_rls_inner(
             }
             "export" | "import" => {
                 if has_raw_link_meta {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "cannot mix export/import directives with raw link_meta directive"
                             .to_owned(),
@@ -4330,7 +4330,7 @@ fn assemble_rls_inner(
             }
             "ffi_meta" => {
                 if !ffi_imports.is_empty() {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "cannot mix raw ffi_meta directive with ffi directives".to_owned(),
                     });
@@ -4341,7 +4341,7 @@ fn assemble_rls_inner(
             }
             "ffi" => {
                 if has_raw_ffi_meta {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "cannot mix ffi directives with raw ffi_meta directive".to_owned(),
                     });
@@ -4356,7 +4356,7 @@ fn assemble_rls_inner(
             }
             "export_meta" => {
                 if !c_exports.is_empty() {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "cannot mix raw export_meta directive with c_export directives"
                             .to_owned(),
@@ -4368,7 +4368,7 @@ fn assemble_rls_inner(
             }
             "c_export" => {
                 if has_raw_export_meta {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "cannot mix c_export directives with raw export_meta directive"
                             .to_owned(),
@@ -4428,7 +4428,7 @@ fn assemble_rls_inner(
             }
             "output" => {
                 let Some((sym, _)) = split_first_token(rest) else {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "missing output node symbol or index".to_owned(),
                     });
@@ -4437,13 +4437,13 @@ fn assemble_rls_inner(
             }
             other if other.starts_with('$') || other == "_" => {
                 let Some((eq, after_eq)) = split_first_token(rest) else {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("expected '=' after '{other}'"),
                     });
                 };
                 if eq != "=" {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("expected '=' after '{other}', got '{eq}'"),
                     });
@@ -4453,13 +4453,13 @@ fn assemble_rls_inner(
             }
             other if other.starts_with('%') => {
                 let Some((eq, after_eq)) = split_first_token(rest) else {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("expected '=' after local target '{other}'"),
                     });
                 };
                 if eq != "=" {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("expected '=' after local target '{other}', got '{eq}'"),
                     });
@@ -4470,7 +4470,7 @@ fn assemble_rls_inner(
                 if let Some(opcode) = try_parse_opcode(other) {
                     let _ = parse_node_body(line_no, None, opcode, rest, &mut state)?;
                 } else {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("unknown directive '{other}'"),
                     });
@@ -4480,21 +4480,21 @@ fn assemble_rls_inner(
     }
 
     if let Some(unclosed) = active_record {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: unclosed.start_line,
             message: format!("unclosed record '{}' block (missing '}}')", unclosed.name),
         });
     }
 
     if let Some(unclosed) = active_data_seg {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: unclosed.start_line,
             message: format!("unclosed data seg {} block (missing '}}')", unclosed.seg_id),
         });
     }
 
     if state.nodes.is_empty() {
-        return Err(RlsError::EmptyProgram);
+        return Err(RulError::EmptyProgram);
     }
 
     if !link_entries.is_empty() {
@@ -4502,7 +4502,7 @@ fn assemble_rls_inner(
             entries: link_entries,
         }
         .to_bytes()
-        .map_err(|e| RlsError::LineParse {
+        .map_err(|e| RulError::LineParse {
             line: 0,
             message: e.to_string(),
         })?;
@@ -4514,7 +4514,7 @@ fn assemble_rls_inner(
             imports: ffi_imports,
         }
         .to_bytes()
-        .map_err(|e| RlsError::LineParse {
+        .map_err(|e| RulError::LineParse {
             line: 0,
             message: e.to_string(),
         })?;
@@ -4523,7 +4523,7 @@ fn assemble_rls_inner(
     if !c_exports.is_empty() {
         export_meta = ExportMetadata { exports: c_exports }
             .to_bytes()
-            .map_err(|e| RlsError::LineParse {
+            .map_err(|e| RulError::LineParse {
                 line: 0,
                 message: e.to_string(),
             })?;
@@ -4555,11 +4555,11 @@ fn parse_default_schedule_line(
     line_no: usize,
     rest: &str,
     default_schedule: &mut ScheduleHint,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     let mut saw_any = false;
     for kv in rest.split_whitespace() {
         let Some((k, v)) = kv.split_once('=') else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected key=value in default directive, got '{kv}'"),
             });
@@ -4567,7 +4567,7 @@ fn parse_default_schedule_line(
         saw_any = true;
         match k {
             "fg" => {
-                let fg = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                let fg = v.parse::<u8>().map_err(|_e| RulError::LineParse {
                     line: line_no,
                     message: format!("invalid default fusion_group '{v}'"),
                 })?;
@@ -4577,7 +4577,7 @@ fn parse_default_schedule_line(
                 default_schedule.policy = parse_policy(line_no, v)?;
             }
             _ => {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!("unknown default attribute '{k}' (expected fg= or pol=)"),
                 });
@@ -4585,7 +4585,7 @@ fn parse_default_schedule_line(
         }
     }
     if !saw_any {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "default directive requires at least one of fg=<u8> or pol=<policy>"
                 .to_owned(),
@@ -4599,41 +4599,41 @@ fn parse_local_alias_line(
     rest: &str,
     local_aliases: &mut HashMap<String, u32>,
     const_symbols: &HashMap<String, i64>,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     let Some((lhs, rhs)) = rest.split_once('=') else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "local directive requires '=' (expected 'local %name = <slot>')".to_owned(),
         });
     };
     let raw_name = lhs.trim();
     let Some(name) = raw_name.strip_prefix('%') else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("local alias must start with '%', got '{raw_name}'"),
         });
     };
-    if !is_valid_rls_ident(name) {
-        return Err(RlsError::LineParse {
+    if !is_valid_rul_ident(name) {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("invalid local alias identifier '%{name}'"),
         });
     }
     if local_aliases.contains_key(name) {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("duplicate local alias '%{name}' in current function scope"),
         });
     }
     let slot_expr = rhs.trim();
     if slot_expr.is_empty() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("local alias '%{name}' requires a slot index 0..63"),
         });
     }
     let slot = if let Some(num) = parse_u64_auto(slot_expr) {
-        u32::try_from(num).map_err(|_e| RlsError::LineParse {
+        u32::try_from(num).map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid local slot '{slot_expr}'"),
         })?
@@ -4641,7 +4641,7 @@ fn parse_local_alias_line(
         eval_const_expr_u32(line_no, slot_expr, const_symbols, "local slot")?
     };
     if (slot as usize) >= MAX_LOCAL_SLOTS {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("local slot {slot} out of bounds (must be 0..63)"),
         });
@@ -4654,26 +4654,26 @@ fn resolve_local_slot(
     line_no: usize,
     raw: &str,
     local_aliases: &HashMap<String, u32>,
-) -> Result<u32, RlsError> {
+) -> Result<u32, RulError> {
     let Some(body) = raw.strip_prefix('%') else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("expected '%<slot_or_name>', got '{raw}'"),
         });
     };
     if body.is_empty() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "empty local slot reference '%'".to_owned(),
         });
     }
     if body.bytes().all(|b| b.is_ascii_digit()) {
-        let slot = body.parse::<u32>().map_err(|_e| RlsError::LineParse {
+        let slot = body.parse::<u32>().map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid numeric local slot '{raw}'"),
         })?;
         if (slot as usize) >= MAX_LOCAL_SLOTS {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("local slot {slot} out of bounds (must be 0..63)"),
             });
@@ -4683,7 +4683,7 @@ fn resolve_local_slot(
     local_aliases
         .get(body)
         .copied()
-        .ok_or_else(|| RlsError::LineParse {
+        .ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("unknown local alias '{raw}'"),
         })
@@ -4693,8 +4693,8 @@ fn parse_arena_line<'a>(
     line_no: usize,
     mut parts: impl Iterator<Item = &'a str>,
     default_id: usize,
-) -> Result<ArenaDescriptor, RlsError> {
-    let id_token = parts.next().ok_or_else(|| RlsError::LineParse {
+) -> Result<ArenaDescriptor, RulError> {
+    let id_token = parts.next().ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "missing arena id".to_owned(),
     })?;
@@ -4710,14 +4710,14 @@ fn parse_arena_line<'a>(
 
     for kv in parts {
         let Some((k, v)) = kv.split_once('=') else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected key=value in arena directive, got '{kv}'"),
             });
         };
         match k {
             "len" => {
-                element_count = Some(v.parse::<u32>().map_err(|_e| RlsError::LineParse {
+                element_count = Some(v.parse::<u32>().map_err(|_e| RulError::LineParse {
                     line: line_no,
                     message: format!("invalid arena len '{v}'"),
                 })?);
@@ -4730,7 +4730,7 @@ fn parse_arena_line<'a>(
                     "true" | "1" => true,
                     "false" | "0" => false,
                     _ => {
-                        return Err(RlsError::LineParse {
+                        return Err(RulError::LineParse {
                             line: line_no,
                             message: format!("invalid arena mutability '{v}'"),
                         })
@@ -4738,19 +4738,19 @@ fn parse_arena_line<'a>(
                 };
             }
             "align" => {
-                alignment = v.parse::<u16>().map_err(|_e| RlsError::LineParse {
+                alignment = v.parse::<u16>().map_err(|_e| RulError::LineParse {
                     line: line_no,
                     message: format!("invalid arena alignment '{v}'"),
                 })?;
             }
             "ver" => {
-                initial_version = v.parse::<u16>().map_err(|_e| RlsError::LineParse {
+                initial_version = v.parse::<u16>().map_err(|_e| RulError::LineParse {
                     line: line_no,
                     message: format!("invalid arena initial version '{v}'"),
                 })?;
             }
             _ => {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!("unknown arena attribute '{k}'"),
                 });
@@ -4758,7 +4758,7 @@ fn parse_arena_line<'a>(
         }
     }
 
-    let len = element_count.ok_or_else(|| RlsError::LineParse {
+    let len = element_count.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "arena directive requires len=<u32>".to_owned(),
     })?;
@@ -4781,9 +4781,9 @@ fn format_region_state(state: RegionState) -> &'static str {
     }
 }
 
-fn parse_region_state(line_no: usize, raw: &str) -> Result<u32, RlsError> {
+fn parse_region_state(line_no: usize, raw: &str) -> Result<u32, RulError> {
     if let Some(num) = parse_u64_auto(raw) {
-        return u32::try_from(num).map_err(|_e| RlsError::LineParse {
+        return u32::try_from(num).map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid region state '{raw}'"),
         });
@@ -4792,7 +4792,7 @@ fn parse_region_state(line_no: usize, raw: &str) -> Result<u32, RlsError> {
         "owned" | "Owned" => Ok(RegionState::Owned as u32),
         "leased" | "Leased" => Ok(RegionState::Leased as u32),
         "moved" | "Moved" => Ok(RegionState::Moved as u32),
-        _ => Err(RlsError::LineParse {
+        _ => Err(RulError::LineParse {
             line: line_no,
             message: format!("unknown region state '{raw}'"),
         }),
@@ -4803,12 +4803,12 @@ fn parse_slot_list_spec(
     line_no: usize,
     raw: &str,
     const_symbols: &HashMap<String, i64>,
-) -> Result<Vec<u32>, RlsError> {
+) -> Result<Vec<u32>, RulError> {
     let mut slots = Vec::new();
     for item_raw in raw.split(',') {
         let item = item_raw.trim();
         if item.is_empty() {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("empty slot entry in slots='{raw}'"),
             });
@@ -4821,7 +4821,7 @@ fn parse_slot_list_spec(
             let lo = parse_slot_endpoint(line_no, lo_s.trim(), const_symbols)?;
             let hi = parse_slot_endpoint(line_no, hi_s.trim(), const_symbols)?;
             if lo > hi || (hi as usize) >= MAX_REGION_SLOTS {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!(
                         "invalid inclusive slot range '{item}' (must satisfy 0 <= lo <= hi < {MAX_REGION_SLOTS})"
@@ -4837,7 +4837,7 @@ fn parse_slot_list_spec(
             let lo = parse_slot_endpoint(line_no, lo_s.trim(), const_symbols)?;
             let hi = parse_slot_endpoint(line_no, hi_s.trim(), const_symbols)?;
             if lo >= hi || (hi as usize) > MAX_REGION_SLOTS {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!(
                         "invalid exclusive slot range '{item}' (must satisfy 0 <= lo < hi <= {MAX_REGION_SLOTS})"
@@ -4853,7 +4853,7 @@ fn parse_slot_list_spec(
         slots.push(s);
     }
     if slots.is_empty() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "func_region_effect slots= requires at least one slot".to_owned(),
         });
@@ -4865,9 +4865,9 @@ fn parse_slot_endpoint(
     line_no: usize,
     raw: &str,
     const_symbols: &HashMap<String, i64>,
-) -> Result<u32, RlsError> {
+) -> Result<u32, RulError> {
     if let Some(num) = parse_u64_auto(raw) {
-        u32::try_from(num).map_err(|_e| RlsError::LineParse {
+        u32::try_from(num).map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid slot '{raw}'"),
         })
@@ -4883,11 +4883,11 @@ fn parse_proof_line<'a>(
     seg_symbols: &HashMap<String, u16>,
     func_name_to_id: &HashMap<String, u16>,
     const_symbols: &HashMap<String, i64>,
-) -> Result<Vec<ProofEntry>, RlsError> {
+) -> Result<Vec<ProofEntry>, RulError> {
     let mut rule_kind = if let Some(rule) = implicit_rule {
         rule
     } else {
-        let first_tok = parts.next().ok_or_else(|| RlsError::LineParse {
+        let first_tok = parts.next().ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "missing proof index".to_owned(),
         })?;
@@ -4906,7 +4906,7 @@ fn parse_proof_line<'a>(
 
     for kv in parts {
         let Some((k, v)) = kv.split_once('=') else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected key=value in proof directive, got '{kv}'"),
             });
@@ -4937,7 +4937,7 @@ fn parse_proof_line<'a>(
                     "chan_decl" | "ChanDecl" | "13" => ProofRuleKind::ChanDecl,
                     "func_proof_base" | "FuncProofBase" | "14" => ProofRuleKind::FuncProofBase,
                     _ => {
-                        return Err(RlsError::LineParse {
+                        return Err(RulError::LineParse {
                             line: line_no,
                             message: format!("unknown proof rule '{v}'"),
                         })
@@ -4954,7 +4954,7 @@ fn parse_proof_line<'a>(
                 bound_lo = if v == "none" || v == "None" {
                     REGION_FOOTPRINT_NONE
                 } else if let Some(num) = parse_u64_auto(v) {
-                    u32::try_from(num).map_err(|_e| RlsError::LineParse {
+                    u32::try_from(num).map_err(|_e| RulError::LineParse {
                         line: line_no,
                         message: format!("invalid bound_lo '{v}'"),
                     })?
@@ -4972,7 +4972,7 @@ fn parse_proof_line<'a>(
                 raw_witness = Some(v);
             }
             _ => {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!("unknown proof attribute '{k}'"),
                 });
@@ -4992,7 +4992,7 @@ fn parse_proof_line<'a>(
                 seg_symbols
                     .get(v)
                     .copied()
-                    .ok_or_else(|| RlsError::LineParse {
+                    .ok_or_else(|| RulError::LineParse {
                         line: line_no,
                         message: format!("invalid target arena '{v}'"),
                     })?
@@ -5005,12 +5005,12 @@ fn parse_proof_line<'a>(
                 func_name_to_id
                     .get(v)
                     .copied()
-                    .ok_or_else(|| RlsError::LineParse {
+                    .ok_or_else(|| RulError::LineParse {
                         line: line_no,
                         message: format!("invalid target arena '{v}'"),
                     })?
             } else {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!("invalid target arena '{v}'"),
                 });
@@ -5020,7 +5020,7 @@ fn parse_proof_line<'a>(
 
     if rule_kind == ProofRuleKind::FuncRegionEffect {
         if raw_slots.is_some() && saw_single_slot {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: "func_region_effect cannot specify both slot= and slots=".to_owned(),
             });
@@ -5036,7 +5036,7 @@ fn parse_proof_line<'a>(
                 Some(hi_str) => parse_region_state(line_no, hi_str)?,
                 None if slot == REGION_FOOTPRINT_NONE => 0,
                 None => {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "func_region_effect requires pre=<owned|leased|moved>".to_owned(),
                     });
@@ -5046,7 +5046,7 @@ fn parse_proof_line<'a>(
                 Some(w_str) => parse_region_state(line_no, w_str)?,
                 None if slot == REGION_FOOTPRINT_NONE => 0,
                 None => {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "func_region_effect requires post=<owned|leased|moved>".to_owned(),
                     });
@@ -5064,18 +5064,18 @@ fn parse_proof_line<'a>(
     }
 
     if raw_slots.is_some() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "slots= attribute is only valid on func_region_effect".to_owned(),
         });
     }
 
-    let hi_str = raw_hi.ok_or_else(|| RlsError::LineParse {
+    let hi_str = raw_hi.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "proof directive requires hi=<u32>".to_owned(),
     })?;
     let bound_hi = if let Some(num) = parse_u64_auto(hi_str) {
-        u32::try_from(num).map_err(|_e| RlsError::LineParse {
+        u32::try_from(num).map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid bound_hi '{hi_str}'"),
         })?
@@ -5086,7 +5086,7 @@ fn parse_proof_line<'a>(
             let mut packed: u32 = 0;
             for (idx, tok) in hi_str.split(',').enumerate() {
                 if idx >= 4 {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("FuncSig supports at most 4 parameters, got '{hi_str}'"),
                     });
@@ -5102,7 +5102,7 @@ fn parse_proof_line<'a>(
 
     let witness_node = if let Some(v) = raw_witness {
         if let Some(num) = parse_u64_auto(v) {
-            u32::try_from(num).map_err(|_e| RlsError::LineParse {
+            u32::try_from(num).map_err(|_e| RulError::LineParse {
                 line: line_no,
                 message: format!("invalid witness_node '{v}'"),
             })?
@@ -5117,7 +5117,7 @@ fn parse_proof_line<'a>(
                 "bool" | "BoolMask" | "mask" => ElemType::BoolMask,
                 "u8" | "U8" => ElemType::U8,
                 _ => {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("unknown region element type '{elem_str}'"),
                     })
@@ -5128,7 +5128,7 @@ fn parse_proof_line<'a>(
                 "input" | "Input" => RegionRole::Input,
                 "output" | "Output" => RegionRole::Output,
                 _ => {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("unknown region role '{role_str}'"),
                     })
@@ -5170,21 +5170,21 @@ fn parse_explicit_node_line(
     line_no: usize,
     rest: &str,
     state: &mut AssembleState,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     let Some((label_tok, after_label)) = split_first_token(rest) else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "missing node label".to_owned(),
         });
     };
     let Some((eq, after_eq)) = split_first_token(after_label) else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "expected '=' after node label".to_owned(),
         });
     };
     if eq != "=" {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("expected '=' after '{label_tok}', got '{eq}'"),
         });
@@ -5202,9 +5202,9 @@ fn parse_assigned_node_rhs(
     label: Option<&str>,
     after_eq: &str,
     state: &mut AssembleState,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     let Some((op_tok, after_op)) = split_first_token(after_eq) else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "missing opcode".to_owned(),
         });
@@ -5219,17 +5219,17 @@ fn parse_local_set_shorthand(
     lhs_tok: &str,
     after_eq: &str,
     state: &mut AssembleState,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     let slot = resolve_local_slot(line_no, lhs_tok, &state.local_aliases)?;
     let rhs = after_eq.trim();
     if rhs.is_empty() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("missing value expression after '{lhs_tok} ='"),
         });
     }
     let Some((first_tok, rest_rhs)) = split_first_token(rhs) else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("missing value expression after '{lhs_tok} ='"),
         });
@@ -5281,13 +5281,13 @@ fn parse_local_set_shorthand(
     .flatten()
     {
         let Some((val_tok, extra)) = split_first_token(rest_rhs) else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("missing value after lane '{first_tok}' in '{lhs_tok} ='"),
             });
         };
         if !extra.is_empty() {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("unexpected trailing tokens '{extra}' in '{lhs_tok} ='"),
             });
@@ -5330,7 +5330,7 @@ fn resolve_value_operand(
     line_no: usize,
     src: OperandSource<'_>,
     state: &mut AssembleState,
-) -> Result<u32, RlsError> {
+) -> Result<u32, RulError> {
     match src {
         OperandSource::Positional(tok) => {
             if tok.starts_with('$') {
@@ -5359,7 +5359,7 @@ fn resolve_value_operand(
                     state.push_synthetic_frame(NodeFrame::const_i64(val, state.default_schedule))
                 );
             }
-            Err(RlsError::LineParse {
+            Err(RulError::LineParse {
                 line: line_no,
                 message: format!("unknown node symbol or immediate '{tok}'"),
             })
@@ -5403,10 +5403,10 @@ fn resolve_value_operand_u16(
     line_no: usize,
     src: OperandSource<'_>,
     state: &mut AssembleState,
-) -> Result<u16, RlsError> {
+) -> Result<u16, RulError> {
     let idx = resolve_value_operand(line_no, src, state)?;
     u16::try_from(idx).map_err(|_e| {
-        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+        RulError::Symbol(TranspileError::FmaOperandIndexOverflow {
             symbol: src.as_str().to_owned(),
             node_idx: idx,
         })
@@ -5417,7 +5417,7 @@ fn resolve_opt_value_operand_u16(
     line_no: usize,
     opt: Option<OperandSource<'_>>,
     state: &mut AssembleState,
-) -> Result<u16, RlsError> {
+) -> Result<u16, RulError> {
     match opt {
         None => Ok(CALL_ARG_SENTINEL),
         Some(src) if src.as_str() == "none" => Ok(CALL_ARG_SENTINEL),
@@ -5429,14 +5429,14 @@ fn resolve_func_id_operand(
     line_no: usize,
     raw: &str,
     state: &AssembleState,
-) -> Result<u32, RlsError> {
+) -> Result<u32, RulError> {
     if let Ok(num) = raw.parse::<u32>() {
         return Ok(num);
     }
     if let Some(&fid) = state.func_name_to_id.get(raw) {
         return Ok(u32::from(fid));
     }
-    Err(RlsError::LineParse {
+    Err(RulError::LineParse {
         line: line_no,
         message: format!("expected numeric or symbolic func id, got '{raw}'"),
     })
@@ -5447,17 +5447,17 @@ fn resolve_imm_u16_operand(
     raw: &str,
     desc: &str,
     state: &AssembleState,
-) -> Result<u16, RlsError> {
+) -> Result<u16, RulError> {
     if let Ok(num) = raw.parse::<u16>() {
         return Ok(num);
     }
     if let Ok(val) = eval_const_expr_u32(line_no, raw, &state.const_symbols, desc) {
-        return u16::try_from(val).map_err(|_e| RlsError::LineParse {
+        return u16::try_from(val).map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("expected numeric {desc}, got '{raw}'"),
         });
     }
-    Err(RlsError::LineParse {
+    Err(RulError::LineParse {
         line: line_no,
         message: format!("expected numeric {desc}, got '{raw}'"),
     })
@@ -5468,14 +5468,14 @@ fn resolve_imm_u32_operand(
     raw: &str,
     attr: &str,
     state: &AssembleState,
-) -> Result<u32, RlsError> {
+) -> Result<u32, RulError> {
     if let Ok(num) = raw.parse::<u32>() {
         return Ok(num);
     }
     if let Ok(val) = eval_const_expr_u32(line_no, raw, &state.const_symbols, attr) {
         return Ok(val);
     }
-    Err(RlsError::LineParse {
+    Err(RulError::LineParse {
         line: line_no,
         message: format!("expected numeric operand for {attr}, got '{raw}'"),
     })
@@ -5486,7 +5486,7 @@ fn resolve_sym_or_imm_u32(
     raw: &str,
     attr: &str,
     state: &AssembleState,
-) -> Result<u32, RlsError> {
+) -> Result<u32, RulError> {
     if let Some(idx) = state.active_symbols().get(raw).copied() {
         return Ok(idx);
     }
@@ -5501,7 +5501,7 @@ fn resolve_sym_or_imm_u32(
     resolve_sym_or_u32(line_no, raw, state.active_symbols())
 }
 
-fn split_call_parens(line_no: usize, s: &str) -> Result<Option<(&str, &str, &str)>, RlsError> {
+fn split_call_parens(line_no: usize, s: &str) -> Result<Option<(&str, &str, &str)>, RulError> {
     let trimmed = s.trim_start();
     let Some(open_pos) = trimmed.find('(') else {
         return Ok(None);
@@ -5530,7 +5530,7 @@ fn split_call_parens(line_no: usize, s: &str) -> Result<Option<(&str, &str, &str
         }
     }
     let Some(cp) = close_pos else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("unclosed '(' in call argument list '{trimmed}'"),
         });
@@ -5540,7 +5540,7 @@ fn split_call_parens(line_no: usize, s: &str) -> Result<Option<(&str, &str, &str
     Ok(Some((target, args_inner, tail)))
 }
 
-fn split_top_level_csv(line_no: usize, csv: &str) -> Result<Vec<&str>, RlsError> {
+fn split_top_level_csv(line_no: usize, csv: &str) -> Result<Vec<&str>, RulError> {
     let trimmed = csv.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -5556,7 +5556,7 @@ fn split_top_level_csv(line_no: usize, csv: &str) -> Result<Vec<&str>, RlsError>
             b',' if depth == 0 => {
                 let piece = trimmed.get(start..i).unwrap_or("").trim();
                 if piece.is_empty() {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("empty argument in call argument list '({csv})'"),
                     });
@@ -5569,7 +5569,7 @@ fn split_top_level_csv(line_no: usize, csv: &str) -> Result<Vec<&str>, RlsError>
     }
     let last = trimmed.get(start..).unwrap_or("").trim();
     if last.is_empty() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("trailing comma in call argument list '({csv})'"),
         });
@@ -5714,7 +5714,7 @@ fn parse_node_body(
     opcode: Opcode,
     rest: &str,
     state: &mut AssembleState,
-) -> Result<(u32, TypeLane), RlsError> {
+) -> Result<(u32, TypeLane), RulError> {
     let mut rem = rest.trim_start();
     let mut explicit_lane: Option<TypeLane> = None;
 
@@ -5784,7 +5784,7 @@ fn parse_node_body(
             if let Some((k, v)) = tok.split_once('=') {
                 match k {
                     "fg" => {
-                        lead_fg = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                        lead_fg = v.parse::<u8>().map_err(|_e| RulError::LineParse {
                             line: line_no,
                             message: format!("invalid fusion_group '{v}'"),
                         })?;
@@ -5793,7 +5793,7 @@ fn parse_node_body(
                         lead_pol = parse_policy(line_no, v)?;
                     }
                     "proof" => {
-                        lead_proof = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                        lead_proof = v.parse::<u8>().map_err(|_e| RulError::LineParse {
                             line: line_no,
                             message: format!("invalid proof_idx '{v}'"),
                         })?;
@@ -5819,7 +5819,7 @@ fn parse_node_body(
                 explicit_token = lead_tok;
                 for kv in tail.split_whitespace() {
                     let Some((k, v)) = kv.split_once('=') else {
-                        return Err(RlsError::LineParse {
+                        return Err(RulError::LineParse {
                             line: line_no,
                             message: format!(
                                 "unexpected trailing token '{kv}' after call argument list"
@@ -5828,7 +5828,7 @@ fn parse_node_body(
                     };
                     match k {
                         "fg" => {
-                            fusion_group = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                            fusion_group = v.parse::<u8>().map_err(|_e| RulError::LineParse {
                                 line: line_no,
                                 message: format!("invalid fusion_group '{v}'"),
                             })?;
@@ -5837,7 +5837,7 @@ fn parse_node_body(
                             policy = parse_policy(line_no, v)?;
                         }
                         "proof" => {
-                            proof_idx = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                            proof_idx = v.parse::<u8>().map_err(|_e| RulError::LineParse {
                                 line: line_no,
                                 message: format!("invalid proof_idx '{v}'"),
                             })?;
@@ -5846,7 +5846,7 @@ fn parse_node_body(
                             explicit_token = Some(parse_token_op(line_no, v)?);
                         }
                         _ => {
-                            return Err(RlsError::LineParse {
+                            return Err(RulError::LineParse {
                                 line: line_no,
                                 message: format!("unknown node attribute '{k}'"),
                             });
@@ -5856,7 +5856,7 @@ fn parse_node_body(
                 let func_id = resolve_func_id_operand(line_no, target, state)?;
                 let raw_args = split_top_level_csv(line_no, args_inner)?;
                 if raw_args.len() > 4 {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!(
                             "{opcode:?} supports at most 4 arguments, got {}",
@@ -5889,7 +5889,7 @@ fn parse_node_body(
                 let arg0_u16 = match arg_nodes.first().copied() {
                     None => CALL_ARG_SENTINEL,
                     Some(idx) => u16::try_from(idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                        RulError::Symbol(TranspileError::FmaOperandIndexOverflow {
                             symbol: target.to_owned(),
                             node_idx: idx,
                         })
@@ -5898,7 +5898,7 @@ fn parse_node_body(
                 let arg1_u16 = match arg_nodes.get(1).copied() {
                     None => CALL_ARG_SENTINEL,
                     Some(idx) => u16::try_from(idx).map_err(|_e| {
-                        RlsError::Symbol(TranspileError::FmaOperandIndexOverflow {
+                        RulError::Symbol(TranspileError::FmaOperandIndexOverflow {
                             symbol: target.to_owned(),
                             node_idx: idx,
                         })
@@ -5937,7 +5937,7 @@ fn parse_node_body(
         if let Some((k, v)) = tok.split_once('=') {
             match k {
                 "fg" => {
-                    fusion_group = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                    fusion_group = v.parse::<u8>().map_err(|_e| RulError::LineParse {
                         line: line_no,
                         message: format!("invalid fusion_group '{v}'"),
                     })?;
@@ -5946,7 +5946,7 @@ fn parse_node_body(
                     policy = parse_policy(line_no, v)?;
                 }
                 "proof" => {
-                    proof_idx = v.parse::<u8>().map_err(|_e| RlsError::LineParse {
+                    proof_idx = v.parse::<u8>().map_err(|_e| RulError::LineParse {
                         line: line_no,
                         message: format!("invalid proof_idx '{v}'"),
                     })?;
@@ -5962,7 +5962,7 @@ fn parse_node_body(
                             eval_const_expr(line_no, v, &state.const_symbols)?
                         });
                     } else {
-                        const_val = Some(v.parse::<f64>().map_err(|_e| RlsError::LineParse {
+                        const_val = Some(v.parse::<f64>().map_err(|_e| RulError::LineParse {
                             line: line_no,
                             message: format!("invalid f64 constant '{v}'"),
                         })?);
@@ -5994,7 +5994,7 @@ fn parse_node_body(
                     raw_idx = Some(OperandSource::Keyed(v));
                 }
                 _ => {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("unknown node attribute '{k}'"),
                     });
@@ -6017,13 +6017,13 @@ fn parse_node_body(
         if has_keyed_operand {
             if positional.len() == 1 && explicit_lane.is_none() {
                 if let Some(&bad_lane) = positional.first() {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("unknown type lane '{bad_lane}'"),
                     });
                 }
             }
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: "cannot mix positional operands with keyed operand attributes".to_owned(),
             });
@@ -6031,13 +6031,13 @@ fn parse_node_body(
         match opcode {
             Opcode::ConstF64 => {
                 if positional.len() > 1 {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "ConstF64 expects a single f64 literal operand".to_owned(),
                     });
                 }
                 if let Some(&v) = positional.first() {
-                    const_val = Some(v.parse::<f64>().map_err(|_e| RlsError::LineParse {
+                    const_val = Some(v.parse::<f64>().map_err(|_e| RulError::LineParse {
                         line: line_no,
                         message: format!("invalid f64 constant '{v}'"),
                     })?);
@@ -6045,7 +6045,7 @@ fn parse_node_body(
             }
             Opcode::ConstI64 => {
                 if positional.len() > 1 {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "ConstI64 expects a single i64 literal or const operand"
                             .to_owned(),
@@ -6061,7 +6061,7 @@ fn parse_node_body(
             }
             Opcode::CallIndirect => {
                 if positional.len() > 4 {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!(
                             "CallIndirect accepts at most 4 positional operands, got {}",
@@ -6085,7 +6085,7 @@ fn parse_node_body(
             _ => {
                 let max_pos = max_positional_operands(opcode);
                 if positional.len() > max_pos {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!(
                             "{opcode:?} accepts at most {max_pos} positional operand(s), got {}",
@@ -6115,7 +6115,7 @@ fn parse_node_body(
     };
 
     let frame = if opcode == Opcode::ConstF64 {
-        let c = const_val.ok_or_else(|| RlsError::LineParse {
+        let c = const_val.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "ConstF64 requires const=<f64>".to_owned(),
         })?;
@@ -6127,7 +6127,7 @@ fn parse_node_body(
         }
         f
     } else if opcode == Opcode::ConstI64 {
-        let c = const_i64_val.ok_or_else(|| RlsError::LineParse {
+        let c = const_i64_val.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "ConstI64 requires const_i64=<i64>".to_owned(),
         })?;
@@ -6173,13 +6173,13 @@ fn resolve_node_operands(
     raw_table: Option<OperandSource<'_>>,
     raw_idx: Option<OperandSource<'_>>,
     state: &mut AssembleState,
-) -> Result<(u32, u32), RlsError> {
+) -> Result<(u32, u32), RulError> {
     if opcode == Opcode::CallIndirect {
-        let table_src = raw_table.or(raw_a).ok_or_else(|| RlsError::LineParse {
+        let table_src = raw_table.or(raw_a).ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "CallIndirect requires table=<u16> and idx=<node>".to_owned(),
         })?;
-        let idx_src = raw_idx.ok_or_else(|| RlsError::LineParse {
+        let idx_src = raw_idx.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "CallIndirect requires table=<u16> and idx=<node>".to_owned(),
         })?;
@@ -6206,11 +6206,11 @@ fn resolve_node_operands(
     }
 
     if opcode == Opcode::CallArg && (raw_c.is_some() || raw_d.is_some()) {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "packed CallArg requires a=, b=, and c=".to_owned(),
         })?;
-        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+        let b_src = raw_b.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "packed CallArg requires a=, b=, and c=".to_owned(),
         })?;
@@ -6225,7 +6225,7 @@ fn resolve_node_operands(
         };
         let b16 = resolve_opt_value_operand_u16(line_no, Some(b_src), state)?;
         let in_b = if let Some(d_src) = raw_d {
-            let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+            let c_src = raw_c.ok_or_else(|| RulError::LineParse {
                 line: line_no,
                 message: "CallArg with d= also requires c=".to_owned(),
             })?;
@@ -6269,19 +6269,19 @@ fn resolve_node_operands(
             | Opcode::SysSendTo
             | Opcode::SysRecvFrom
     ) {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("{opcode:?} requires a=, b=, c=, and d="),
         })?;
-        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+        let b_src = raw_b.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("{opcode:?} requires a=, b=, c=, and d="),
         })?;
-        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+        let c_src = raw_c.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("{opcode:?} requires a=, b=, c=, and d="),
         })?;
-        let d_src = raw_d.ok_or_else(|| RlsError::LineParse {
+        let d_src = raw_d.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("{opcode:?} requires a=, b=, c=, and d="),
         })?;
@@ -6296,15 +6296,15 @@ fn resolve_node_operands(
     }
 
     if opcode == Opcode::SysEpollWait {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysEpollWait requires a=, b=, and c=".to_owned(),
         })?;
-        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+        let b_src = raw_b.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysEpollWait requires a=, b=, and c=".to_owned(),
         })?;
-        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+        let c_src = raw_c.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysEpollWait requires a=, b=, and c=".to_owned(),
         })?;
@@ -6318,15 +6318,15 @@ fn resolve_node_operands(
         opcode,
         Opcode::SysSocket | Opcode::SysSetsockopt | Opcode::SysEpollCtl
     ) {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("{opcode:?} requires a=, b=, and c="),
         })?;
-        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+        let b_src = raw_b.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("{opcode:?} requires a=, b=, and c="),
         })?;
-        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+        let c_src = raw_c.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("{opcode:?} requires a=, b=, and c="),
         })?;
@@ -6337,19 +6337,19 @@ fn resolve_node_operands(
     }
 
     if opcode == Opcode::SysAccept {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
         })?;
-        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+        let b_src = raw_b.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
         })?;
-        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+        let c_src = raw_c.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
         })?;
-        let d_src = raw_d.ok_or_else(|| RlsError::LineParse {
+        let d_src = raw_d.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysAccept requires a=, b=, c=, and d=".to_owned(),
         })?;
@@ -6373,19 +6373,19 @@ fn resolve_node_operands(
     }
 
     if opcode == Opcode::SysStat {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysStat requires a=, b=, c=, and d=".to_owned(),
         })?;
-        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+        let b_src = raw_b.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysStat requires a=, b=, c=, and d=".to_owned(),
         })?;
-        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+        let c_src = raw_c.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysStat requires a=, b=, c=, and d=".to_owned(),
         })?;
-        let d_src = raw_d.ok_or_else(|| RlsError::LineParse {
+        let d_src = raw_d.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "SysStat requires a=, b=, c=, and d=".to_owned(),
         })?;
@@ -6410,19 +6410,19 @@ fn resolve_node_operands(
     }
 
     if opcode == Opcode::FfiBuf {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
         })?;
-        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+        let b_src = raw_b.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
         })?;
-        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+        let c_src = raw_c.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
         })?;
-        let d_src = raw_d.ok_or_else(|| RlsError::LineParse {
+        let d_src = raw_d.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "FfiBuf requires a=<slot>, b=<mode>, c=<off>, and d=<len>".to_owned(),
         })?;
@@ -6438,7 +6438,7 @@ fn resolve_node_operands(
     }
 
     if opcode == Opcode::FfiCall {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "FfiCall requires a=<ffi_id>".to_owned(),
         })?;
@@ -6458,11 +6458,11 @@ fn resolve_node_operands(
     }
 
     if opcode == Opcode::RegionColumnStore {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "RegionColumnStore requires a=, b=, and c=".to_owned(),
         })?;
-        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+        let c_src = raw_c.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "RegionColumnStore requires a=, b=, and c=".to_owned(),
         })?;
@@ -6473,15 +6473,15 @@ fn resolve_node_operands(
     }
 
     if opcode == Opcode::Fma {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "Fma requires a=, b=, and c=".to_owned(),
         })?;
-        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+        let b_src = raw_b.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "Fma requires a=, b=, and c=".to_owned(),
         })?;
-        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+        let c_src = raw_c.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "Fma requires a=, b=, and c=".to_owned(),
         })?;
@@ -6492,15 +6492,15 @@ fn resolve_node_operands(
     }
 
     if opcode == Opcode::RegionStore {
-        let a_src = raw_a.ok_or_else(|| RlsError::LineParse {
+        let a_src = raw_a.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "RegionStore requires a=, b=, and c=".to_owned(),
         })?;
-        let b_src = raw_b.ok_or_else(|| RlsError::LineParse {
+        let b_src = raw_b.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "RegionStore requires a=, b=, and c=".to_owned(),
         })?;
-        let c_src = raw_c.ok_or_else(|| RlsError::LineParse {
+        let c_src = raw_c.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "RegionStore requires a=, b=, and c=".to_owned(),
         })?;
@@ -6619,7 +6619,7 @@ fn resolve_node_operands(
                 } else if let Some(&id) = state.seg_symbols.get(a_src.as_str()) {
                     u32::from(id)
                 } else {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!(
                             "expected numeric or named const data segment for a=, got '{}'",
@@ -6786,14 +6786,14 @@ fn push_node_and_register(
     label: Option<&str>,
     frame: NodeFrame,
     state: &mut AssembleState,
-) -> Result<u32, RlsError> {
+) -> Result<u32, RulError> {
     let idx = u32::try_from(state.nodes.len()).unwrap_or(0);
     let opcode = frame.opcode;
     let rel_idx = if opcode == Opcode::Func {
         if state.ctrl_depth == 0 {
             if let Some(lbl) = label {
                 if state.global_symbols.contains_key(lbl) {
-                    return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
+                    return Err(RulError::Symbol(TranspileError::DuplicateSymbol(
                         lbl.to_owned(),
                     )));
                 }
@@ -6822,7 +6822,7 @@ fn push_node_and_register(
             let rel = idx.saturating_sub(state.current_func_start.unwrap_or(0));
             if let Some(lbl) = label {
                 if state.func_symbols.contains_key(lbl) {
-                    return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
+                    return Err(RulError::Symbol(TranspileError::DuplicateSymbol(
                         lbl.to_owned(),
                     )));
                 }
@@ -6834,7 +6834,7 @@ fn push_node_and_register(
         let rel = idx.saturating_sub(fn_start);
         if let Some(lbl) = label {
             if state.func_symbols.contains_key(lbl) {
-                return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
+                return Err(RulError::Symbol(TranspileError::DuplicateSymbol(
                     lbl.to_owned(),
                 )));
             }
@@ -6860,7 +6860,7 @@ fn push_node_and_register(
     } else {
         if let Some(lbl) = label {
             if state.global_symbols.contains_key(lbl) {
-                return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
+                return Err(RulError::Symbol(TranspileError::DuplicateSymbol(
                     lbl.to_owned(),
                 )));
             }
@@ -6884,7 +6884,7 @@ fn resolve_sym_or_u32(
     line_no: usize,
     raw: &str,
     symbols: &HashMap<String, u32>,
-) -> Result<u32, RlsError> {
+) -> Result<u32, RulError> {
     if let Some(idx) = symbols.get(raw).copied() {
         return Ok(idx);
     }
@@ -6892,11 +6892,11 @@ fn resolve_sym_or_u32(
         return Ok(num);
     }
     if line_no == 0 {
-        Err(RlsError::Symbol(TranspileError::UnknownSymbol(
+        Err(RulError::Symbol(TranspileError::UnknownSymbol(
             raw.to_owned(),
         )))
     } else {
-        Err(RlsError::LineParse {
+        Err(RulError::LineParse {
             line: line_no,
             message: format!("unknown node symbol or index '{raw}'"),
         })
@@ -6942,7 +6942,7 @@ struct ActiveRecordBuilder {
     seen_fields: HashSet<String>,
 }
 
-fn is_valid_rls_ident(s: &str) -> bool {
+fn is_valid_rul_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
     let Some(&first) = bytes.first() else {
         return false;
@@ -6955,7 +6955,7 @@ fn is_valid_rls_ident(s: &str) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn is_reserved_rls_const_or_record_name(name: &str) -> bool {
+fn is_reserved_rul_const_or_record_name(name: &str) -> bool {
     matches!(
         name,
         "none"
@@ -7024,11 +7024,11 @@ fn align_up_i64(offset: i64, align: i64) -> Option<i64> {
     }
 }
 
-fn parse_record_field_layout(line_no: usize, ty: &str) -> Result<(i64, i64), RlsError> {
+fn parse_record_field_layout(line_no: usize, ty: &str) -> Result<(i64, i64), RulError> {
     match ty {
         "u8" | "U8" | "mask" | "Mask" | "bool" | "Bool" | "BoolMask" => Ok((1, 1)),
         "i64" | "I64" | "f64" | "F64" => Ok((8, 8)),
-        _ => Err(RlsError::LineParse {
+        _ => Err(RulError::LineParse {
             line: line_no,
             message: format!(
                 "unknown record field type '{ty}' (expected u8, mask, bool, i64, or f64)"
@@ -7042,29 +7042,29 @@ fn parse_const_line(
     line: &str,
     const_symbols: &mut HashMap<String, i64>,
     declared_records: &HashSet<String>,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     let Some(rest) = line.strip_prefix("const") else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "expected 'const <NAME> = <expr>'".to_owned(),
         });
     };
     let rest = rest.trim();
     let Some((lhs, rhs)) = rest.split_once('=') else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "const directive requires '=' (expected 'const <NAME> = <expr>')".to_owned(),
         });
     };
     let name = lhs.trim();
-    if !is_valid_rls_ident(name) {
-        return Err(RlsError::LineParse {
+    if !is_valid_rul_ident(name) {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("invalid const identifier '{name}'"),
         });
     }
-    if is_reserved_rls_const_or_record_name(name) {
-        return Err(RlsError::LineParse {
+    if is_reserved_rul_const_or_record_name(name) {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("const name '{name}' is a reserved keyword or literal"),
         });
@@ -7074,14 +7074,14 @@ fn parse_const_line(
         || const_symbols.contains_key(&format!("{name}.off"))
         || const_symbols.contains_key(&format!("{name}.len"))
     {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("duplicate const symbol '{name}'"),
         });
     }
     let expr = rhs.trim();
     if expr.is_empty() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("const '{name}' requires a constant expression"),
         });
@@ -7096,29 +7096,29 @@ fn parse_record_start_line(
     line: &str,
     const_symbols: &mut HashMap<String, i64>,
     declared_records: &mut HashSet<String>,
-) -> Result<Option<ActiveRecordBuilder>, RlsError> {
+) -> Result<Option<ActiveRecordBuilder>, RulError> {
     let Some(rest) = line.strip_prefix("record") else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "expected 'record <Name> { ... }'".to_owned(),
         });
     };
     let rest = rest.trim();
     let Some((raw_name, after_open)) = rest.split_once('{') else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "record directive requires '{' (expected 'record <Name> { ... }')".to_owned(),
         });
     };
     let name = raw_name.trim();
-    if !is_valid_rls_ident(name) {
-        return Err(RlsError::LineParse {
+    if !is_valid_rul_ident(name) {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("invalid record identifier '{name}'"),
         });
     }
-    if is_reserved_rls_const_or_record_name(name) {
-        return Err(RlsError::LineParse {
+    if is_reserved_rul_const_or_record_name(name) {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("record name '{name}' is a reserved keyword or literal"),
         });
@@ -7128,7 +7128,7 @@ fn parse_record_start_line(
         || const_symbols.contains_key(&format!("{name}.off"))
         || const_symbols.contains_key(&format!("{name}.len"))
     {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("duplicate record symbol '{name}'"),
         });
@@ -7145,7 +7145,7 @@ fn parse_record_start_line(
 
     if let Some((before_close, after_close)) = after_open.split_once('}') {
         if !after_close.trim().is_empty() {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "unexpected tokens after '}}' closing record '{}': '{}'",
@@ -7168,9 +7168,9 @@ fn parse_record_fields_chunk(
     chunk: &str,
     builder: &mut ActiveRecordBuilder,
     const_symbols: &mut HashMap<String, i64>,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     if chunk.contains('{') || chunk.contains('}') {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("unexpected brace inside record '{}' body", builder.name),
         });
@@ -7181,7 +7181,7 @@ fn parse_record_fields_chunk(
             continue;
         }
         let Some((raw_field, raw_ty)) = item.split_once(':') else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "invalid field declaration '{item}' in record '{}' (expected '<field>: <type>')",
@@ -7190,7 +7190,7 @@ fn parse_record_fields_chunk(
             });
         };
         if raw_ty.contains(':') {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "invalid field declaration '{item}' in record '{}' (unexpected extra ':')",
@@ -7200,8 +7200,8 @@ fn parse_record_fields_chunk(
         }
         let field_name = raw_field.trim();
         let field_ty = raw_ty.trim();
-        if !is_valid_rls_ident(field_name) {
-            return Err(RlsError::LineParse {
+        if !is_valid_rul_ident(field_name) {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "invalid field identifier '{field_name}' in record '{}'",
@@ -7210,7 +7210,7 @@ fn parse_record_fields_chunk(
             });
         }
         if matches!(field_name, "SIZE" | "ALIGN") {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "field name '{field_name}' is reserved in record '{}'",
@@ -7219,7 +7219,7 @@ fn parse_record_fields_chunk(
             });
         }
         if !builder.seen_fields.insert(field_name.to_owned()) {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "duplicate field '{field_name}' in record '{}'",
@@ -7229,7 +7229,7 @@ fn parse_record_fields_chunk(
         }
         let (size, align) = parse_record_field_layout(line_no, field_ty)?;
         let aligned_off =
-            align_up_i64(builder.cursor, align).ok_or_else(|| RlsError::LineParse {
+            align_up_i64(builder.cursor, align).ok_or_else(|| RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "byte offset overflow laying out field '{}.{}'",
@@ -7238,7 +7238,7 @@ fn parse_record_fields_chunk(
             })?;
         let next_cursor = aligned_off
             .checked_add(size)
-            .ok_or_else(|| RlsError::LineParse {
+            .ok_or_else(|| RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "byte size overflow laying out field '{}.{}'",
@@ -7247,7 +7247,7 @@ fn parse_record_fields_chunk(
             })?;
         let field_key = format!("{}.{field_name}", builder.name);
         if const_symbols.contains_key(&field_key) {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("duplicate const symbol '{field_key}'"),
             });
@@ -7267,15 +7267,15 @@ fn finalize_record_builder(
     builder: ActiveRecordBuilder,
     const_symbols: &mut HashMap<String, i64>,
     declared_records: &mut HashSet<String>,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     if builder.field_count == 0 {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("record '{}' must declare at least one field", builder.name),
         });
     }
     let total_size =
-        align_up_i64(builder.cursor, builder.max_align).ok_or_else(|| RlsError::LineParse {
+        align_up_i64(builder.cursor, builder.max_align).ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("byte size overflow finalizing record '{}'", builder.name),
         })?;
@@ -7304,8 +7304,8 @@ impl<'a> ConstExprParser<'a> {
         }
     }
 
-    fn err(&self, msg: impl Into<String>) -> RlsError {
-        RlsError::LineParse {
+    fn err(&self, msg: impl Into<String>) -> RulError {
+        RulError::LineParse {
             line: self.line_no,
             message: msg.into(),
         }
@@ -7325,7 +7325,7 @@ impl<'a> ConstExprParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_expr(&mut self, depth: usize) -> Result<i64, RlsError> {
+    fn parse_expr(&mut self, depth: usize) -> Result<i64, RulError> {
         if depth > MAX_CONST_EXPR_DEPTH {
             return Err(self.err("const expression nesting exceeds maximum depth (64)"));
         }
@@ -7353,7 +7353,7 @@ impl<'a> ConstExprParser<'a> {
         Ok(lhs)
     }
 
-    fn parse_term(&mut self, depth: usize) -> Result<i64, RlsError> {
+    fn parse_term(&mut self, depth: usize) -> Result<i64, RulError> {
         let mut lhs = self.parse_unary(depth)?;
         loop {
             self.skip_ws();
@@ -7376,7 +7376,7 @@ impl<'a> ConstExprParser<'a> {
         Ok(lhs)
     }
 
-    fn parse_unary(&mut self, depth: usize) -> Result<i64, RlsError> {
+    fn parse_unary(&mut self, depth: usize) -> Result<i64, RulError> {
         if depth > MAX_CONST_EXPR_DEPTH {
             return Err(self.err("const expression nesting exceeds maximum depth (64)"));
         }
@@ -7403,7 +7403,7 @@ impl<'a> ConstExprParser<'a> {
         self.parse_primary(depth)
     }
 
-    fn parse_primary(&mut self, depth: usize) -> Result<i64, RlsError> {
+    fn parse_primary(&mut self, depth: usize) -> Result<i64, RulError> {
         self.skip_ws();
         match self.peek() {
             Some(b'(') => {
@@ -7462,7 +7462,7 @@ impl<'a> ConstExprParser<'a> {
         }
     }
 
-    fn parse_unsigned_literal(&mut self) -> Result<u64, RlsError> {
+    fn parse_unsigned_literal(&mut self) -> Result<u64, RulError> {
         let start = self.pos;
         if self.bytes.get(self.pos) == Some(&b'0')
             && matches!(self.bytes.get(self.pos + 1), Some(b'x' | b'X'))
@@ -7507,13 +7507,13 @@ fn eval_const_expr(
     line_no: usize,
     expr: &str,
     const_symbols: &HashMap<String, i64>,
-) -> Result<i64, RlsError> {
+) -> Result<i64, RulError> {
     let mut parser = ConstExprParser::new(line_no, expr, const_symbols);
     let val = parser.parse_expr(0)?;
     parser.skip_ws();
     if parser.peek().is_some() {
         let tail = expr.get(parser.pos..).unwrap_or("");
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("unexpected trailing token '{tail}' in const expression '{expr}'"),
         });
@@ -7526,9 +7526,9 @@ fn eval_const_expr_u32(
     expr: &str,
     const_symbols: &HashMap<String, i64>,
     attr_name: &str,
-) -> Result<u32, RlsError> {
+) -> Result<u32, RulError> {
     let val = eval_const_expr(line_no, expr, const_symbols)?;
-    u32::try_from(val).map_err(|_e| RlsError::LineParse {
+    u32::try_from(val).map_err(|_e| RulError::LineParse {
         line: line_no,
         message: format!("{attr_name} '{expr}' evaluated to {val}, outside 0..=u32::MAX"),
     })
@@ -7612,8 +7612,8 @@ fn try_parse_type_lane(raw: &str) -> Option<TypeLane> {
     Some(lane)
 }
 
-fn parse_type_lane(line_no: usize, raw: &str) -> Result<TypeLane, RlsError> {
-    try_parse_type_lane(raw).ok_or_else(|| RlsError::LineParse {
+fn parse_type_lane(line_no: usize, raw: &str) -> Result<TypeLane, RulError> {
+    try_parse_type_lane(raw).ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: format!("unknown type lane '{raw}'"),
     })
@@ -7738,13 +7738,13 @@ fn format_elem_short(elem: ElemType) -> &'static str {
     }
 }
 
-fn parse_elem_short(line_no: usize, raw: &str) -> Result<ElemType, RlsError> {
+fn parse_elem_short(line_no: usize, raw: &str) -> Result<ElemType, RulError> {
     match raw.trim() {
         "f64" | "F64" => Ok(ElemType::F64),
         "i64" | "I64" => Ok(ElemType::I64),
         "bool" | "BoolMask" | "mask" => Ok(ElemType::BoolMask),
         "u8" | "U8" => Ok(ElemType::U8),
-        other => Err(RlsError::LineParse {
+        other => Err(RulError::LineParse {
             line: line_no,
             message: format!("unknown element type '{other}'"),
         }),
@@ -7863,8 +7863,8 @@ fn try_parse_opcode(raw: &str) -> Option<Opcode> {
     Some(op)
 }
 
-fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RlsError> {
-    try_parse_opcode(raw).ok_or_else(|| RlsError::LineParse {
+fn parse_opcode(line_no: usize, raw: &str) -> Result<Opcode, RulError> {
+    try_parse_opcode(raw).ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: format!("unknown opcode '{raw}'"),
     })
@@ -7879,13 +7879,13 @@ fn format_policy(policy: ExecPolicy) -> &'static str {
     }
 }
 
-fn parse_policy(line_no: usize, raw: &str) -> Result<ExecPolicy, RlsError> {
+fn parse_policy(line_no: usize, raw: &str) -> Result<ExecPolicy, RulError> {
     match raw {
         "l1" | "AutoL1Tile" => Ok(ExecPolicy::AutoL1Tile),
         "simd" | "SimdStream" | "scalar" | "Scalar" => Ok(ExecPolicy::SimdStream),
         "multicore" | "MultiCore" => Ok(ExecPolicy::MultiCore),
         "gpudma" | "GpuDma" => Ok(ExecPolicy::GpuDma),
-        _ => Err(RlsError::LineParse {
+        _ => Err(RulError::LineParse {
             line: line_no,
             message: format!("unknown execution policy '{raw}'"),
         }),
@@ -7900,20 +7900,20 @@ fn format_token_op(tok: TokenOp) -> String {
     }
 }
 
-fn parse_token_op(line_no: usize, raw: &str) -> Result<TokenOp, RlsError> {
+fn parse_token_op(line_no: usize, raw: &str) -> Result<TokenOp, RulError> {
     if raw == "pure" {
         return Ok(TokenOp::PURE);
     }
     if let Some(inner) = raw.strip_prefix("read(").and_then(|s| s.strip_suffix(')')) {
-        let (a_str, v_str) = inner.split_once(',').ok_or_else(|| RlsError::LineParse {
+        let (a_str, v_str) = inner.split_once(',').ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("invalid read token '{raw}'"),
         })?;
-        let arena_id = a_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
+        let arena_id = a_str.parse::<u16>().map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid arena_id in '{raw}'"),
         })?;
-        let version = v_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
+        let version = v_str.parse::<u16>().map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid version in '{raw}'"),
         })?;
@@ -7923,21 +7923,21 @@ fn parse_token_op(line_no: usize, raw: &str) -> Result<TokenOp, RlsError> {
         .strip_prefix("consume(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        let (a_str, v_str) = inner.split_once(',').ok_or_else(|| RlsError::LineParse {
+        let (a_str, v_str) = inner.split_once(',').ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("invalid consume token '{raw}'"),
         })?;
-        let arena_id = a_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
+        let arena_id = a_str.parse::<u16>().map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid arena_id in '{raw}'"),
         })?;
-        let version = v_str.parse::<u16>().map_err(|_e| RlsError::LineParse {
+        let version = v_str.parse::<u16>().map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid version in '{raw}'"),
         })?;
         return Ok(TokenOp::affine_consume(arena_id, version));
     }
-    Err(RlsError::LineParse {
+    Err(RulError::LineParse {
         line: line_no,
         message: format!("unknown token op '{raw}'"),
     })
@@ -7991,7 +7991,7 @@ fn format_node_ref(
     }
 }
 
-fn strip_rls_comment(raw_line: &str) -> &str {
+fn strip_rul_comment(raw_line: &str) -> &str {
     let bytes = raw_line.as_bytes();
     let mut in_quotes = false;
     let mut escaped = false;
@@ -8077,7 +8077,7 @@ fn const_data_is_contiguous_partition(program: &RulProgram) -> bool {
     cursor == program.const_data.len()
 }
 
-fn is_printable_rls_string(bytes: &[u8]) -> bool {
+fn is_printable_rul_string(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
@@ -8085,7 +8085,7 @@ fn is_printable_rls_string(bytes: &[u8]) -> bool {
         .all(|c| matches!(c, '\n' | '\r' | '\t' | '\0') || !c.is_control())
 }
 
-fn escape_rls_string(bytes: &[u8]) -> String {
+fn escape_rul_string(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     if let Ok(text) = std::str::from_utf8(bytes) {
         for c in text.chars() {
@@ -8142,20 +8142,20 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_hex(line_no: usize, raw: &str) -> Result<Vec<u8>, RlsError> {
+fn decode_hex(line_no: usize, raw: &str) -> Result<Vec<u8>, RulError> {
     let mut nibbles: Vec<u8> = Vec::with_capacity(raw.len());
     for b in raw.bytes() {
         if b.is_ascii_whitespace() || b == b'_' {
             continue;
         }
-        let n = hex_nibble(b).ok_or_else(|| RlsError::LineParse {
+        let n = hex_nibble(b).ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: format!("invalid hex byte in '{raw}'"),
         })?;
         nibbles.push(n);
     }
     if (nibbles.len() & 1) != 0 {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: "hex literal must have an even number of hex digits".to_owned(),
         });
@@ -8167,10 +8167,10 @@ fn decode_hex(line_no: usize, raw: &str) -> Result<Vec<u8>, RlsError> {
     Ok(out)
 }
 
-fn parse_quoted_rls_string(line_no: usize, raw: &str) -> Result<Vec<u8>, RlsError> {
+fn parse_quoted_rul_string(line_no: usize, raw: &str) -> Result<Vec<u8>, RulError> {
     let trimmed = raw.trim();
     let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("expected double-quoted string literal, got '{trimmed}'"),
         });
@@ -8183,14 +8183,14 @@ fn parse_quoted_rls_string(line_no: usize, raw: &str) -> Result<Vec<u8>, RlsErro
             break;
         };
         if b == b'"' {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: "unescaped '\"' inside string literal".to_owned(),
             });
         }
         if b == b'\\' {
             let Some(&esc) = bytes.get(i + 1) else {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: "unterminated escape sequence in string literal".to_owned(),
                 });
@@ -8222,13 +8222,13 @@ fn parse_quoted_rls_string(line_no: usize, raw: &str) -> Result<Vec<u8>, RlsErro
                 }
                 b'x' => {
                     let (Some(&h1), Some(&h2)) = (bytes.get(i + 2), bytes.get(i + 3)) else {
-                        return Err(RlsError::LineParse {
+                        return Err(RulError::LineParse {
                             line: line_no,
                             message: "truncated \\xHH escape in string literal".to_owned(),
                         });
                     };
                     let (Some(n1), Some(n2)) = (hex_nibble(h1), hex_nibble(h2)) else {
-                        return Err(RlsError::LineParse {
+                        return Err(RulError::LineParse {
                             line: line_no,
                             message: "invalid hex digit in \\xHH escape".to_owned(),
                         });
@@ -8237,7 +8237,7 @@ fn parse_quoted_rls_string(line_no: usize, raw: &str) -> Result<Vec<u8>, RlsErro
                     i += 4;
                 }
                 other => {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("unknown string escape '\\{}'", char::from(other)),
                     });
@@ -8271,10 +8271,10 @@ enum DataSegParseResult {
     OpenBlock(ActiveDataSegBuilder),
 }
 
-fn scan_quoted_rls_slice(line_no: usize, s: &str, start: usize) -> Result<usize, RlsError> {
+fn scan_quoted_rul_slice(line_no: usize, s: &str, start: usize) -> Result<usize, RulError> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&b'"') {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!(
                 "expected double-quoted string literal, got '{}'",
@@ -8300,7 +8300,7 @@ fn scan_quoted_rls_slice(line_no: usize, s: &str, start: usize) -> Result<usize,
             i += 1;
         }
     }
-    Err(RlsError::LineParse {
+    Err(RulError::LineParse {
         line: line_no,
         message: "unterminated double-quoted string literal in data seg block".to_owned(),
     })
@@ -8312,7 +8312,7 @@ fn parse_data_seg_entries_chunk(
     builder: &mut ActiveDataSegBuilder,
     const_symbols: &mut HashMap<String, i64>,
     declared_records: &HashSet<String>,
-) -> Result<bool, RlsError> {
+) -> Result<bool, RulError> {
     let bytes = chunk.as_bytes();
     let mut pos = 0usize;
     loop {
@@ -8330,7 +8330,7 @@ fn parse_data_seg_entries_chunk(
             pos += 1;
             let trailing = chunk.get(pos..).unwrap_or("").trim();
             if !trailing.is_empty() {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!(
                         "unexpected tokens after '}}' closing data seg {}: '{trailing}'",
@@ -8341,7 +8341,7 @@ fn parse_data_seg_entries_chunk(
             return Ok(true);
         }
         if bytes.get(pos) == Some(&b'{') {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("unexpected '{{' inside data seg {} block", builder.seg_id),
             });
@@ -8355,8 +8355,8 @@ fn parse_data_seg_entries_chunk(
             }
         }
         let name = chunk.get(name_start..pos).unwrap_or("");
-        if !is_valid_rls_ident(name) {
-            return Err(RlsError::LineParse {
+        if !is_valid_rul_ident(name) {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "invalid data seg entry identifier '{}' in data seg {}",
@@ -8365,8 +8365,8 @@ fn parse_data_seg_entries_chunk(
                 ),
             });
         }
-        if is_reserved_rls_const_or_record_name(name) {
-            return Err(RlsError::LineParse {
+        if is_reserved_rul_const_or_record_name(name) {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("data seg entry name '{name}' is a reserved keyword or literal"),
             });
@@ -8375,7 +8375,7 @@ fn parse_data_seg_entries_chunk(
             || const_symbols.contains_key(name)
             || !builder.seen_entries.insert(name.to_owned())
         {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("duplicate data seg entry '{name}'"),
             });
@@ -8383,7 +8383,7 @@ fn parse_data_seg_entries_chunk(
         let off_key = format!("{name}.off");
         let len_key = format!("{name}.len");
         if const_symbols.contains_key(&off_key) || const_symbols.contains_key(&len_key) {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("duplicate data seg symbol '{name}'"),
             });
@@ -8397,7 +8397,7 @@ fn parse_data_seg_entries_chunk(
             }
         }
         if bytes.get(pos) != Some(&b'=') {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected '=' after data seg entry '{name}'"),
             });
@@ -8418,7 +8418,7 @@ fn parse_data_seg_entries_chunk(
                 .next()
                 .is_some_and(|b| b.is_ascii_whitespace())
             {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: "expected whitespace and quoted hex string after 'hex'".to_owned(),
                 });
@@ -8431,24 +8431,24 @@ fn parse_data_seg_entries_chunk(
                     break;
                 }
             }
-            let end_quote = scan_quoted_rls_slice(line_no, chunk, pos)?;
+            let end_quote = scan_quoted_rul_slice(line_no, chunk, pos)?;
             let inner = chunk
                 .get(pos + 1..end_quote.saturating_sub(1))
                 .unwrap_or("");
             pos = end_quote;
             decode_hex(line_no, inner)?
         } else {
-            let end_quote = scan_quoted_rls_slice(line_no, chunk, pos)?;
+            let end_quote = scan_quoted_rul_slice(line_no, chunk, pos)?;
             let quoted = chunk.get(pos..end_quote).unwrap_or("");
             pos = end_quote;
-            parse_quoted_rls_string(line_no, quoted)?
+            parse_quoted_rul_string(line_no, quoted)?
         };
 
-        let off_i64 = i64::try_from(builder.bytes.len()).map_err(|_e| RlsError::LineParse {
+        let off_i64 = i64::try_from(builder.bytes.len()).map_err(|_e| RulError::LineParse {
             line: line_no,
             message: "data seg entry offset exceeds i64::MAX".to_owned(),
         })?;
-        let len_i64 = i64::try_from(entry_bytes.len()).map_err(|_e| RlsError::LineParse {
+        let len_i64 = i64::try_from(entry_bytes.len()).map_err(|_e| RulError::LineParse {
             line: line_no,
             message: "data seg entry length exceeds i64::MAX".to_owned(),
         })?;
@@ -8462,12 +8462,12 @@ fn finalize_data_seg_builder(
     line_no: usize,
     builder: ActiveDataSegBuilder,
     const_data: &mut Vec<u8>,
-) -> Result<ProofEntry, RlsError> {
-    let offset = u32::try_from(const_data.len()).map_err(|_e| RlsError::LineParse {
+) -> Result<ProofEntry, RulError> {
+    let offset = u32::try_from(const_data.len()).map_err(|_e| RulError::LineParse {
         line: line_no,
         message: "const_data section offset exceeds u32::MAX".to_owned(),
     })?;
-    let len = u32::try_from(builder.bytes.len()).map_err(|_e| RlsError::LineParse {
+    let len = u32::try_from(builder.bytes.len()).map_err(|_e| RulError::LineParse {
         line: line_no,
         message: "const_data segment length exceeds u32::MAX".to_owned(),
     })?;
@@ -8483,22 +8483,22 @@ fn parse_data_seg_line_or_block(
     next_seg_id: &mut u16,
     const_symbols: &mut HashMap<String, i64>,
     declared_records: &HashSet<String>,
-) -> Result<DataSegParseResult, RlsError> {
-    let (_, rest) = split_first_token(line).ok_or_else(|| RlsError::LineParse {
+) -> Result<DataSegParseResult, RulError> {
+    let (_, rest) = split_first_token(line).ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "malformed data directive".to_owned(),
     })?;
-    let (kw, rest) = split_first_token(rest).ok_or_else(|| RlsError::LineParse {
+    let (kw, rest) = split_first_token(rest).ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "expected 'seg' after 'data'".to_owned(),
     })?;
     if kw != "seg" {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("expected 'data seg <id> ...', got 'data {kw}'"),
         });
     }
-    let (id_tok, rest) = split_first_token(rest).ok_or_else(|| RlsError::LineParse {
+    let (id_tok, rest) = split_first_token(rest).ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "missing segment id after 'data seg'".to_owned(),
     })?;
@@ -8507,7 +8507,7 @@ fn parse_data_seg_line_or_block(
         num
     } else {
         if seg_symbols.contains_key(id_tok) {
-            return Err(RlsError::Symbol(TranspileError::DuplicateSymbol(
+            return Err(RulError::Symbol(TranspileError::DuplicateSymbol(
                 id_tok.to_owned(),
             )));
         }
@@ -8545,28 +8545,28 @@ fn parse_data_seg_line_or_block(
                 .next()
                 .is_some_and(|b| b.is_ascii_whitespace())
         {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: "expected whitespace and quoted hex string after 'hex'".to_owned(),
             });
         }
         let trimmed = after_hex.trim();
         let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected quoted hex string, got '{trimmed}'"),
             });
         };
         decode_hex(line_no, inner)?
     } else {
-        parse_quoted_rls_string(line_no, rest)?
+        parse_quoted_rul_string(line_no, rest)?
     };
 
-    let offset = u32::try_from(const_data.len()).map_err(|_e| RlsError::LineParse {
+    let offset = u32::try_from(const_data.len()).map_err(|_e| RulError::LineParse {
         line: line_no,
         message: "const_data section offset exceeds u32::MAX".to_owned(),
     })?;
-    let len = u32::try_from(bytes.len()).map_err(|_e| RlsError::LineParse {
+    let len = u32::try_from(bytes.len()).map_err(|_e| RulError::LineParse {
         line: line_no,
         message: "const_data segment length exceeds u32::MAX".to_owned(),
     })?;
@@ -8580,24 +8580,24 @@ fn parse_hex_section_line(
     line_no: usize,
     line: &str,
     directive: &str,
-) -> Result<Vec<u8>, RlsError> {
-    let (_, rest) = split_first_token(line).ok_or_else(|| RlsError::LineParse {
+) -> Result<Vec<u8>, RulError> {
+    let (_, rest) = split_first_token(line).ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: format!("malformed {directive} directive"),
     })?;
-    let (kw, rest) = split_first_token(rest).ok_or_else(|| RlsError::LineParse {
+    let (kw, rest) = split_first_token(rest).ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: format!("expected 'hex' after '{directive}'"),
     })?;
     if kw != "hex" {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("expected '{directive} hex \"...\"', got '{kw}'"),
         });
     }
     let trimmed = rest.trim();
     let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("expected quoted hex string in {directive}"),
         });
@@ -8609,12 +8609,12 @@ fn parse_br_table_line<'a>(
     line_no: usize,
     mut parts: impl Iterator<Item = &'a str>,
     const_data: &mut Vec<u8>,
-) -> Result<ProofEntry, RlsError> {
-    let id_tok = parts.next().ok_or_else(|| RlsError::LineParse {
+) -> Result<ProofEntry, RulError> {
+    let id_tok = parts.next().ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "missing br_table id".to_owned(),
     })?;
-    let br_table_id = id_tok.parse::<u32>().map_err(|_e| RlsError::LineParse {
+    let br_table_id = id_tok.parse::<u32>().map_err(|_e| RulError::LineParse {
         line: line_no,
         message: format!("invalid br_table id '{id_tok}'"),
     })?;
@@ -8622,14 +8622,14 @@ fn parse_br_table_line<'a>(
     let mut targets_raw: Option<&str> = None;
     for kv in parts {
         let Some((k, v)) = kv.split_once('=') else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected key=value in br_table directive, got '{kv}'"),
             });
         };
         match k {
             "default" => {
-                default_depth = Some(v.parse::<u16>().map_err(|_e| RlsError::LineParse {
+                default_depth = Some(v.parse::<u16>().map_err(|_e| RulError::LineParse {
                     line: line_no,
                     message: format!("invalid br_table default depth '{v}'"),
                 })?);
@@ -8638,22 +8638,22 @@ fn parse_br_table_line<'a>(
                 targets_raw = Some(v);
             }
             _ => {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!("unknown br_table attribute '{k}'"),
                 });
             }
         }
     }
-    let def = default_depth.ok_or_else(|| RlsError::LineParse {
+    let def = default_depth.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "br_table requires default=<u16>".to_owned(),
     })?;
-    let targets_str = targets_raw.ok_or_else(|| RlsError::LineParse {
+    let targets_str = targets_raw.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "br_table requires targets=<d0,d1,...>".to_owned(),
     })?;
-    let offset = u32::try_from(const_data.len()).map_err(|_e| RlsError::LineParse {
+    let offset = u32::try_from(const_data.len()).map_err(|_e| RulError::LineParse {
         line: line_no,
         message: "const_data section offset exceeds u32::MAX".to_owned(),
     })?;
@@ -8662,7 +8662,7 @@ fn parse_br_table_line<'a>(
         let d = tok
             .trim()
             .parse::<u32>()
-            .map_err(|_e| RlsError::LineParse {
+            .map_err(|_e| RulError::LineParse {
                 line: line_no,
                 message: format!("invalid br_table target depth '{tok}'"),
             })?;
@@ -8677,19 +8677,19 @@ fn parse_call_table_line<'a>(
     mut parts: impl Iterator<Item = &'a str>,
     func_name_to_id: &HashMap<String, u16>,
     const_data: &mut Vec<u8>,
-) -> Result<ProofEntry, RlsError> {
-    let id_tok = parts.next().ok_or_else(|| RlsError::LineParse {
+) -> Result<ProofEntry, RulError> {
+    let id_tok = parts.next().ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "missing call_table id".to_owned(),
     })?;
-    let table_id = id_tok.parse::<u16>().map_err(|_e| RlsError::LineParse {
+    let table_id = id_tok.parse::<u16>().map_err(|_e| RulError::LineParse {
         line: line_no,
         message: format!("invalid call_table id '{id_tok}'"),
     })?;
     let mut funcs_raw: Option<&str> = None;
     for kv in parts {
         let Some((k, v)) = kv.split_once('=') else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected key=value in call_table directive, got '{kv}'"),
             });
@@ -8697,17 +8697,17 @@ fn parse_call_table_line<'a>(
         if k == "funcs" {
             funcs_raw = Some(v);
         } else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("unknown call_table attribute '{k}'"),
             });
         }
     }
-    let funcs_str = funcs_raw.ok_or_else(|| RlsError::LineParse {
+    let funcs_str = funcs_raw.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "call_table requires funcs=<f0,f1,...>".to_owned(),
     })?;
-    let offset = u32::try_from(const_data.len()).map_err(|_e| RlsError::LineParse {
+    let offset = u32::try_from(const_data.len()).map_err(|_e| RulError::LineParse {
         line: line_no,
         message: "const_data section offset exceeds u32::MAX".to_owned(),
     })?;
@@ -8719,7 +8719,7 @@ fn parse_call_table_line<'a>(
         } else if let Some(&id) = func_name_to_id.get(trimmed) {
             u32::from(id)
         } else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("invalid call_table func_id '{tok}'"),
             });
@@ -8734,12 +8734,12 @@ fn parse_link_symbol_line<'a>(
     line_no: usize,
     direction: LinkDirection,
     mut parts: impl Iterator<Item = &'a str>,
-) -> Result<LinkSymbol, RlsError> {
+) -> Result<LinkSymbol, RulError> {
     let dir_label = match direction {
         LinkDirection::Export => "export",
         LinkDirection::Import => "import",
     };
-    let kind_tok = parts.next().ok_or_else(|| RlsError::LineParse {
+    let kind_tok = parts.next().ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: format!("{dir_label} requires kind ('func', 'region', or 'chan')"),
     })?;
@@ -8748,7 +8748,7 @@ fn parse_link_symbol_line<'a>(
         "region" => LinkSymbolKind::Region,
         "chan" => LinkSymbolKind::Chan,
         other => {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!(
                     "invalid {dir_label} kind '{other}' (expected 'func', 'region', or 'chan')"
@@ -8756,28 +8756,28 @@ fn parse_link_symbol_line<'a>(
             });
         }
     };
-    let name = parts.next().ok_or_else(|| RlsError::LineParse {
+    let name = parts.next().ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: format!("{dir_label} {kind_tok} requires symbol name"),
     })?;
     if !is_valid_link_symbol_name(name) {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!(
                 "invalid {dir_label} symbol name '{name}' (expected 1..=128 ASCII chars in [A-Za-z0-9_.:/-])"
             ),
         });
     }
-    let id_tok = parts.next().ok_or_else(|| RlsError::LineParse {
+    let id_tok = parts.next().ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: format!("{dir_label} {kind_tok} '{name}' requires local id"),
     })?;
-    let local_id = id_tok.parse::<u16>().map_err(|_e| RlsError::LineParse {
+    let local_id = id_tok.parse::<u16>().map_err(|_e| RulError::LineParse {
         line: line_no,
         message: format!("invalid {dir_label} local id '{id_tok}'"),
     })?;
     if let Some(extra) = parts.next() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("unexpected trailing token '{extra}' in {dir_label} directive"),
         });
@@ -8794,12 +8794,12 @@ fn parse_chan_line<'a>(
     line_no: usize,
     mut parts: impl Iterator<Item = &'a str>,
     const_symbols: &HashMap<String, i64>,
-) -> Result<ProofEntry, RlsError> {
-    let slot_tok = parts.next().ok_or_else(|| RlsError::LineParse {
+) -> Result<ProofEntry, RulError> {
+    let slot_tok = parts.next().ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "chan directive requires <slot>".to_owned(),
     })?;
-    let slot = slot_tok.parse::<u16>().map_err(|_e| RlsError::LineParse {
+    let slot = slot_tok.parse::<u16>().map_err(|_e| RulError::LineParse {
         line: line_no,
         message: format!("invalid chan slot '{slot_tok}'"),
     })?;
@@ -8810,7 +8810,7 @@ fn parse_chan_line<'a>(
 
     for kv in parts {
         let Some((k, v)) = kv.split_once('=') else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected key=value in chan directive, got '{kv}'"),
             });
@@ -8818,7 +8818,7 @@ fn parse_chan_line<'a>(
         match k {
             "cap" => {
                 let parsed = if let Some(n) = parse_u64_auto(v) {
-                    u32::try_from(n).map_err(|_e| RlsError::LineParse {
+                    u32::try_from(n).map_err(|_e| RulError::LineParse {
                         line: line_no,
                         message: format!("invalid chan capacity '{v}'"),
                     })?
@@ -8837,7 +8837,7 @@ fn parse_chan_line<'a>(
                     let elem = parse_elem_short(line_no, elem_raw)?;
                     kind_elem = Some((ChanKind::Region, elem));
                 } else {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!(
                             "invalid chan kind '{v}' (expected 'i64' or 'region:<f64|i64|mask|u8>')"
@@ -8847,7 +8847,7 @@ fn parse_chan_line<'a>(
             }
             "max" => {
                 let parsed = if let Some(n) = parse_u64_auto(v) {
-                    u32::try_from(n).map_err(|_e| RlsError::LineParse {
+                    u32::try_from(n).map_err(|_e| RulError::LineParse {
                         line: line_no,
                         message: format!("invalid chan max_len '{v}'"),
                     })?
@@ -8857,7 +8857,7 @@ fn parse_chan_line<'a>(
                 max_len = Some(parsed);
             }
             _ => {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!("unknown chan attribute '{k}'"),
                 });
@@ -8865,17 +8865,17 @@ fn parse_chan_line<'a>(
         }
     }
 
-    let cap = capacity.ok_or_else(|| RlsError::LineParse {
+    let cap = capacity.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "chan directive requires cap=<1..65536>".to_owned(),
     })?;
-    let (kind, elem) = kind_elem.ok_or_else(|| RlsError::LineParse {
+    let (kind, elem) = kind_elem.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "chan directive requires kind=<i64|region:<f64|i64|mask|u8>>".to_owned(),
     })?;
     let region_max_len = match kind {
         ChanKind::Scalar => max_len.unwrap_or(0),
-        ChanKind::Region => max_len.ok_or_else(|| RlsError::LineParse {
+        ChanKind::Region => max_len.ok_or_else(|| RulError::LineParse {
             line: line_no,
             message: "region chan directive requires max=<bound_hi>".to_owned(),
         })?,
@@ -8891,12 +8891,12 @@ fn format_ffi_buf_mode(mode: FfiBufMode) -> &'static str {
     }
 }
 
-fn parse_ffi_buf_mode(line_no: usize, raw: &str) -> Result<u16, RlsError> {
+fn parse_ffi_buf_mode(line_no: usize, raw: &str) -> Result<u16, RulError> {
     match raw {
         "ptr_ro" | "PtrRo" | "ptrro" => Ok(FfiBufMode::PtrRo as u16),
         "ptr_nul" | "PtrNul" | "ptrnul" => Ok(FfiBufMode::PtrNul as u16),
         "ptr_mut" | "PtrMut" | "ptrmut" => Ok(FfiBufMode::PtrMut as u16),
-        other => other.parse::<u16>().map_err(|_e| RlsError::LineParse {
+        other => other.parse::<u16>().map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!(
                 "invalid FfiBuf mode '{other}' (expected ptr_ro, ptr_nul, ptr_mut, or u16)"
@@ -8915,14 +8915,14 @@ fn format_ffi_param(kind: FfiParamKind) -> &'static str {
     }
 }
 
-fn parse_ffi_param(line_no: usize, raw: &str) -> Result<FfiParamKind, RlsError> {
+fn parse_ffi_param(line_no: usize, raw: &str) -> Result<FfiParamKind, RulError> {
     match raw.trim() {
         "i64" | "I64" => Ok(FfiParamKind::I64),
         "f64" | "F64" => Ok(FfiParamKind::F64),
         "ptr_ro" | "PtrRo" | "ptrro" => Ok(FfiParamKind::PtrRo),
         "ptr_nul" | "PtrNul" | "ptrnul" => Ok(FfiParamKind::PtrNul),
         "ptr_mut" | "PtrMut" | "ptrmut" => Ok(FfiParamKind::PtrMut),
-        other => Err(RlsError::LineParse {
+        other => Err(RulError::LineParse {
             line: line_no,
             message: format!(
                 "invalid ffi parameter kind '{other}' (expected i64, f64, ptr_ro, ptr_nul, or ptr_mut)"
@@ -8955,12 +8955,12 @@ fn format_ffi_ret(kind: FfiRetKind) -> &'static str {
     }
 }
 
-fn parse_ffi_ret(line_no: usize, raw: &str) -> Result<FfiRetKind, RlsError> {
+fn parse_ffi_ret(line_no: usize, raw: &str) -> Result<FfiRetKind, RulError> {
     match raw.trim() {
         "void" | "Void" => Ok(FfiRetKind::Void),
         "i64" | "I64" => Ok(FfiRetKind::I64),
         "f64" | "F64" => Ok(FfiRetKind::F64),
-        other => Err(RlsError::LineParse {
+        other => Err(RulError::LineParse {
             line: line_no,
             message: format!("invalid ffi return kind '{other}' (expected void, i64, or f64)"),
         }),
@@ -8986,7 +8986,7 @@ fn ffi_libs_in_first_seen_order(meta: &FfiMetadata) -> bool {
     expected_next == meta.libs.len()
 }
 
-fn split_quote_aware_tokens(line_no: usize, s: &str) -> Result<Vec<&str>, RlsError> {
+fn split_quote_aware_tokens(line_no: usize, s: &str) -> Result<Vec<&str>, RulError> {
     let bytes = s.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
@@ -9013,7 +9013,7 @@ fn split_quote_aware_tokens(line_no: usize, s: &str) -> Result<Vec<&str>, RlsErr
             }
         }
         if in_quotes {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: "unterminated double-quoted string in ffi directive".to_owned(),
             });
@@ -9031,20 +9031,20 @@ fn parse_ffi_line(
     ffi_libs: &mut Vec<String>,
     ffi_lib_indices: &mut HashMap<String, u16>,
     ffi_imports: &mut Vec<FfiImport>,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     let tokens = split_quote_aware_tokens(line_no, line)?;
     let mut iter = tokens.into_iter();
     let _directive = iter.next();
-    let id_tok = iter.next().ok_or_else(|| RlsError::LineParse {
+    let id_tok = iter.next().ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "ffi directive requires dense <id>".to_owned(),
     })?;
-    let id = id_tok.parse::<u16>().map_err(|_e| RlsError::LineParse {
+    let id = id_tok.parse::<u16>().map_err(|_e| RulError::LineParse {
         line: line_no,
         message: format!("invalid ffi import id '{id_tok}'"),
     })?;
     if usize::from(id) != ffi_imports.len() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!(
                 "ffi import id {id} must be dense and sequential (expected {})",
@@ -9061,20 +9061,20 @@ fn parse_ffi_line(
 
     for kv in iter {
         let Some((k, v)) = kv.split_once('=') else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected key=value in ffi directive, got '{kv}'"),
             });
         };
         match k {
             "lib" => {
-                let raw_bytes = parse_quoted_rls_string(line_no, v)?;
-                let lib_str = String::from_utf8(raw_bytes).map_err(|_e| RlsError::LineParse {
+                let raw_bytes = parse_quoted_rul_string(line_no, v)?;
+                let lib_str = String::from_utf8(raw_bytes).map_err(|_e| RulError::LineParse {
                     line: line_no,
                     message: "ffi lib SONAME must be valid ASCII/UTF-8".to_owned(),
                 })?;
                 if !is_valid_ffi_lib_name(&lib_str) {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("invalid ffi library SONAME '{lib_str}'"),
                     });
@@ -9082,13 +9082,13 @@ fn parse_ffi_line(
                 lib_val = Some(lib_str);
             }
             "sym" => {
-                let raw_bytes = parse_quoted_rls_string(line_no, v)?;
-                let sym_str = String::from_utf8(raw_bytes).map_err(|_e| RlsError::LineParse {
+                let raw_bytes = parse_quoted_rul_string(line_no, v)?;
+                let sym_str = String::from_utf8(raw_bytes).map_err(|_e| RulError::LineParse {
                     line: line_no,
                     message: "ffi C symbol name must be valid ASCII/UTF-8".to_owned(),
                 })?;
                 if !is_valid_ffi_sym_name(&sym_str) {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("invalid ffi C symbol identifier '{sym_str}'"),
                     });
@@ -9103,7 +9103,7 @@ fn parse_ffi_line(
                     let mut count = 0usize;
                     for tok in v.split(',') {
                         if count >= MAX_FFI_ARITY {
-                            return Err(RlsError::LineParse {
+                            return Err(RulError::LineParse {
                                 line: line_no,
                                 message: "ffi directive supports at most 6 parameters".to_owned(),
                             });
@@ -9122,7 +9122,7 @@ fn parse_ffi_line(
             }
             "worker_safe" => {
                 if worker_safe_val.is_some() {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: "duplicate worker_safe attribute in ffi directive".to_owned(),
                     });
@@ -9131,7 +9131,7 @@ fn parse_ffi_line(
                     "true" => true,
                     "false" => false,
                     _ => {
-                        return Err(RlsError::LineParse {
+                        return Err(RulError::LineParse {
                             line: line_no,
                             message: format!(
                                 "invalid ffi worker_safe value '{v}' (expected true or false)"
@@ -9142,7 +9142,7 @@ fn parse_ffi_line(
                 worker_safe_val = Some(parsed_bool);
             }
             _ => {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!("unknown ffi attribute '{k}'"),
                 });
@@ -9150,19 +9150,19 @@ fn parse_ffi_line(
         }
     }
 
-    let lib = lib_val.ok_or_else(|| RlsError::LineParse {
+    let lib = lib_val.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "ffi directive requires lib=\"<soname>\"".to_owned(),
     })?;
-    let sym = sym_val.ok_or_else(|| RlsError::LineParse {
+    let sym = sym_val.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "ffi directive requires sym=\"<c_symbol>\"".to_owned(),
     })?;
-    let (arity, params) = params_val.ok_or_else(|| RlsError::LineParse {
+    let (arity, params) = params_val.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "ffi directive requires params=<none|p0,p1,...>".to_owned(),
     })?;
-    let ret = ret_val.ok_or_else(|| RlsError::LineParse {
+    let ret = ret_val.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "ffi directive requires ret=<void|i64|f64>".to_owned(),
     })?;
@@ -9170,7 +9170,7 @@ fn parse_ffi_line(
     let lib_idx = if let Some(&existing) = ffi_lib_indices.get(&lib) {
         existing
     } else {
-        let next_idx = u16::try_from(ffi_libs.len()).map_err(|_e| RlsError::LineParse {
+        let next_idx = u16::try_from(ffi_libs.len()).map_err(|_e| RulError::LineParse {
             line: line_no,
             message: "ffi library table exceeds u16::MAX".to_owned(),
         })?;
@@ -9183,7 +9183,7 @@ fn parse_ffi_line(
         .iter()
         .any(|existing| existing.lib_idx == lib_idx && existing.sym == sym)
     {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!(
                 "duplicate ffi import ({}, {sym})",
@@ -9245,7 +9245,7 @@ fn format_c_export_params(
     out
 }
 
-fn parse_c_export_param(line_no: usize, tok: &str) -> Result<(ExportParamKind, u8), RlsError> {
+fn parse_c_export_param(line_no: usize, tok: &str) -> Result<(ExportParamKind, u8), RulError> {
     if tok == "i64" {
         return Ok((ExportParamKind::I64, 0));
     }
@@ -9256,12 +9256,12 @@ fn parse_c_export_param(line_no: usize, tok: &str) -> Result<(ExportParamKind, u
         .strip_prefix("buf_ro(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        let slot = inner.parse::<u8>().map_err(|_e| RlsError::LineParse {
+        let slot = inner.parse::<u8>().map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid buf_ro slot '{inner}' in c_export params"),
         })?;
         if usize::from(slot) >= MAX_REGION_SLOTS {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("c_export buf_ro slot {slot} out of bounds (must be 0..64)"),
             });
@@ -9272,19 +9272,19 @@ fn parse_c_export_param(line_no: usize, tok: &str) -> Result<(ExportParamKind, u
         .strip_prefix("buf_mut(")
         .and_then(|s| s.strip_suffix(')'))
     {
-        let slot = inner.parse::<u8>().map_err(|_e| RlsError::LineParse {
+        let slot = inner.parse::<u8>().map_err(|_e| RulError::LineParse {
             line: line_no,
             message: format!("invalid buf_mut slot '{inner}' in c_export params"),
         })?;
         if usize::from(slot) >= MAX_REGION_SLOTS {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("c_export buf_mut slot {slot} out of bounds (must be 0..64)"),
             });
         }
         return Ok((ExportParamKind::CallerBufMut, slot));
     }
-    Err(RlsError::LineParse {
+    Err(RulError::LineParse {
         line: line_no,
         message: format!(
             "invalid c_export param '{tok}' (expected i64, f64, buf_ro(<slot>), or buf_mut(<slot>))"
@@ -9292,12 +9292,12 @@ fn parse_c_export_param(line_no: usize, tok: &str) -> Result<(ExportParamKind, u
     })
 }
 
-fn parse_c_export_ret(line_no: usize, tok: &str) -> Result<ExportRetKind, RlsError> {
+fn parse_c_export_ret(line_no: usize, tok: &str) -> Result<ExportRetKind, RulError> {
     match tok {
         "void" => Ok(ExportRetKind::Void),
         "i64" => Ok(ExportRetKind::I64),
         "f64" => Ok(ExportRetKind::F64),
-        _ => Err(RlsError::LineParse {
+        _ => Err(RulError::LineParse {
             line: line_no,
             message: format!("invalid c_export ret '{tok}' (expected void, i64, or f64)"),
         }),
@@ -9309,20 +9309,20 @@ fn parse_c_export_line(
     line: &str,
     func_name_to_id: &HashMap<String, u16>,
     c_exports: &mut Vec<ExportSymbol>,
-) -> Result<(), RlsError> {
+) -> Result<(), RulError> {
     let tokens = split_quote_aware_tokens(line_no, line)?;
     let mut iter = tokens.into_iter();
     let _directive = iter.next();
-    let id_tok = iter.next().ok_or_else(|| RlsError::LineParse {
+    let id_tok = iter.next().ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "c_export directive requires dense <id>".to_owned(),
     })?;
-    let id = id_tok.parse::<u16>().map_err(|_e| RlsError::LineParse {
+    let id = id_tok.parse::<u16>().map_err(|_e| RulError::LineParse {
         line: line_no,
         message: format!("invalid c_export id '{id_tok}'"),
     })?;
     if usize::from(id) != c_exports.len() {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!(
                 "c_export id {id} must be dense and sequential (expected {})",
@@ -9342,7 +9342,7 @@ fn parse_c_export_line(
 
     for kv in iter {
         let Some((k, v)) = kv.split_once('=') else {
-            return Err(RlsError::LineParse {
+            return Err(RulError::LineParse {
                 line: line_no,
                 message: format!("expected key=value in c_export directive, got '{kv}'"),
             });
@@ -9354,7 +9354,7 @@ fn parse_c_export_line(
                 } else if let Some(&mapped) = func_name_to_id.get(v) {
                     mapped
                 } else {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("invalid c_export func id '{v}'"),
                     });
@@ -9362,13 +9362,13 @@ fn parse_c_export_line(
                 func_val = Some(fid);
             }
             "sym" => {
-                let raw_bytes = parse_quoted_rls_string(line_no, v)?;
-                let sym_str = String::from_utf8(raw_bytes).map_err(|_e| RlsError::LineParse {
+                let raw_bytes = parse_quoted_rul_string(line_no, v)?;
+                let sym_str = String::from_utf8(raw_bytes).map_err(|_e| RulError::LineParse {
                     line: line_no,
                     message: "c_export C symbol name must be valid ASCII/UTF-8".to_owned(),
                 })?;
                 if !is_valid_c_export_sym_name(&sym_str) {
-                    return Err(RlsError::LineParse {
+                    return Err(RulError::LineParse {
                         line: line_no,
                         message: format!("invalid c_export C symbol identifier '{sym_str}'"),
                     });
@@ -9385,7 +9385,7 @@ fn parse_c_export_line(
                     let mut used_slots: u64 = 0;
                     for tok in v.split(',') {
                         if count >= MAX_C_EXPORT_ARITY {
-                            return Err(RlsError::LineParse {
+                            return Err(RulError::LineParse {
                                 line: line_no,
                                 message: "c_export directive supports at most 6 parameters"
                                     .to_owned(),
@@ -9395,7 +9395,7 @@ fn parse_c_export_line(
                         if kind.is_buffer() {
                             let bit = 1u64 << slot;
                             if (used_slots & bit) != 0 {
-                                return Err(RlsError::LineParse {
+                                return Err(RulError::LineParse {
                                     line: line_no,
                                     message: format!(
                                         "duplicate buffer slot {slot} in c_export params"
@@ -9420,7 +9420,7 @@ fn parse_c_export_line(
                 ret_val = Some(parse_c_export_ret(line_no, v)?);
             }
             _ => {
-                return Err(RlsError::LineParse {
+                return Err(RulError::LineParse {
                     line: line_no,
                     message: format!("unknown c_export attribute '{k}'"),
                 });
@@ -9428,25 +9428,25 @@ fn parse_c_export_line(
         }
     }
 
-    let func_id = func_val.ok_or_else(|| RlsError::LineParse {
+    let func_id = func_val.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "c_export directive requires func=<func_id>".to_owned(),
     })?;
-    let sym = sym_val.ok_or_else(|| RlsError::LineParse {
+    let sym = sym_val.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "c_export directive requires sym=\"<c_symbol>\"".to_owned(),
     })?;
-    let (c_arity, params, bound_slots) = params_val.ok_or_else(|| RlsError::LineParse {
+    let (c_arity, params, bound_slots) = params_val.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "c_export directive requires params=<void|p0,p1,...>".to_owned(),
     })?;
-    let ret = ret_val.ok_or_else(|| RlsError::LineParse {
+    let ret = ret_val.ok_or_else(|| RulError::LineParse {
         line: line_no,
         message: "c_export directive requires ret=<void|i64|f64>".to_owned(),
     })?;
 
     if c_exports.iter().any(|existing| existing.sym == sym) {
-        return Err(RlsError::LineParse {
+        return Err(RulError::LineParse {
             line: line_no,
             message: format!("duplicate c_export symbol '{sym}'"),
         });
@@ -9480,7 +9480,7 @@ mod tests {
             proofs.push(ProofEntry::const_data_seg(seg_id, offset, len));
         }
 
-        let mut prog = assemble_rls(
+        let mut prog = assemble_rul(
             "cap 0x0\nnode $c0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0\noutput $c0\n",
         )
         .map_err(|e| format!("assemble base program: {e}"))?;
@@ -9511,7 +9511,7 @@ mod tests {
         ];
 
         let prog = build_const_data_program(&segments)?;
-        let decompiled = program_to_rls(&prog);
+        let decompiled = program_to_rul(&prog);
 
         assert!(
             !decompiled.contains(" hex \""),
@@ -9531,8 +9531,8 @@ mod tests {
         );
         assert!(decompiled.contains("data seg 7 \"\u{1f680}\u{1f9ea} #4\\0\"\n"));
 
-        let reassembled = assemble_rls(&decompiled)
-            .map_err(|e| format!("reassemble utf8/nul rls failed: {e}\n{decompiled}"))?;
+        let reassembled = assemble_rul(&decompiled)
+            .map_err(|e| format!("reassemble utf8/nul rul failed: {e}\n{decompiled}"))?;
         verify_program(&reassembled).map_err(|e| format!("verify reassembled: {e}"))?;
         assert_eq!(reassembled, prog);
         assert_eq!(reassembled.to_rl_bytes(), prog.to_rl_bytes());
@@ -9542,7 +9542,7 @@ mod tests {
         let mut quoted_literal_chars: usize = 0;
         let mut hex_literal_chars: usize = 0;
         for seg in segments {
-            let quoted_lit = format!("\"{}\"", escape_rls_string(seg));
+            let quoted_lit = format!("\"{}\"", escape_rul_string(seg));
             let hex_lit = format!("hex \"{}\"", encode_hex(seg));
             quoted_literal_chars = quoted_literal_chars.saturating_add(quoted_lit.chars().count());
             hex_literal_chars = hex_literal_chars.saturating_add(hex_lit.chars().count());
@@ -9552,7 +9552,7 @@ mod tests {
             "expected >2x character-count reduction (quoted={quoted_literal_chars}, hex={hex_literal_chars})"
         );
 
-        let cjk_quoted_line = format!("data seg 6 \"{}\"", escape_rls_string(cjk.as_bytes()));
+        let cjk_quoted_line = format!("data seg 6 \"{}\"", escape_rul_string(cjk.as_bytes()));
         let cjk_hex_line = format!("data seg 6 hex \"{}\"", encode_hex(cjk.as_bytes()));
         assert!(
             cjk_quoted_line.chars().count().saturating_mul(2) < cjk_hex_line.chars().count(),
@@ -9587,7 +9587,7 @@ mod tests {
         ];
 
         let prog = build_const_data_program(&segments)?;
-        let decompiled = program_to_rls(&prog);
+        let decompiled = program_to_rul(&prog);
 
         for (idx, seg) in segments.iter().enumerate() {
             let expected = format!("data seg {idx} hex \"{}\"\n", encode_hex(seg));
@@ -9597,33 +9597,33 @@ mod tests {
             );
         }
 
-        let reassembled = assemble_rls(&decompiled)
-            .map_err(|e| format!("reassemble binary/control rls failed: {e}\n{decompiled}"))?;
+        let reassembled = assemble_rul(&decompiled)
+            .map_err(|e| format!("reassemble binary/control rul failed: {e}\n{decompiled}"))?;
         verify_program(&reassembled).map_err(|e| format!("verify reassembled: {e}"))?;
         assert_eq!(reassembled, prog);
         assert_eq!(reassembled.to_rl_bytes(), prog.to_rl_bytes());
         assert_eq!(reassembled.compute_graph_hash(), prog.compute_graph_hash());
 
-        // Exhaustively check all C0, DEL, and C1 control codepoints against is_printable_rls_string.
+        // Exhaustively check all C0, DEL, and C1 control codepoints against is_printable_rul_string.
         for b in 0u8..=0x1Fu8 {
             let expected = matches!(b, b'\0' | b'\t' | b'\n' | b'\r');
-            assert_eq!(is_printable_rls_string(&[b]), expected, "byte 0x{b:02x}");
+            assert_eq!(is_printable_rul_string(&[b]), expected, "byte 0x{b:02x}");
         }
-        assert!(!is_printable_rls_string(&[0x7F]));
+        assert!(!is_printable_rul_string(&[0x7F]));
         for cp in 0x80u32..=0x9Fu32 {
             let ch = char::from_u32(cp).ok_or_else(|| format!("invalid char U+{cp:04X}"))?;
             let mut buf = [0u8; 4];
             let encoded = ch.encode_utf8(&mut buf);
             assert!(
-                !is_printable_rls_string(encoded.as_bytes()),
+                !is_printable_rul_string(encoded.as_bytes()),
                 "C1 control U+{cp:04X} must not be treated as printable"
             );
         }
 
-        // Verify defensive fallback paths in escape_rls_string still round-trip via parse_quoted_rls_string.
+        // Verify defensive fallback paths in escape_rul_string still round-trip via parse_quoted_rul_string.
         for raw in [c0_soh, ascii_del, c1_controls, mixed_blob, truncated_utf8] {
-            let quoted = format!("\"{}\"", escape_rls_string(raw));
-            let parsed = parse_quoted_rls_string(1, &quoted)
+            let quoted = format!("\"{}\"", escape_rul_string(raw));
+            let parsed = parse_quoted_rul_string(1, &quoted)
                 .map_err(|e| format!("parse escaped fallback failed for {raw:?}: {e}"))?;
             assert_eq!(parsed, raw);
         }

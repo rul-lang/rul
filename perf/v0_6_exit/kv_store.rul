@@ -125,7 +125,7 @@ node $ci_32 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
 node $ls_33 = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$ci_32
 node $ci_34 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=1048576
 node $rnew_35 = RegionNew u8x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$ci_34
-node $rls_36 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $lease_36 = RegionLease u8x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $blk_37 = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $lp_38 = Loop i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $lg_39 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0

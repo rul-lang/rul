@@ -26,7 +26,7 @@ use crate::bytecode::{
 use crate::engine::{execute_tier0_export_call, execute_tier0_with_io, Tier0ExportArg, Tier0IoEnv};
 use crate::linker::{link_modules, link_shared_modules, LinkOptions};
 use crate::mcp_catalog::stdlib_module_source;
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_module, verify_program, verify_shared_library};
 
 static V12_PROTO_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -270,7 +270,7 @@ const TEST_UNTRUSTED_KEY_DER: &[u8] = &[
 fn v12_stdlib_json_tape_cap_none_rfc8259_and_adversarial() -> Result<(), String> {
     let json_src = stdlib_module_source("json_tape")
         .ok_or_else(|| "missing embedded stdlib/json_tape".to_owned())?;
-    let json_mod = assemble_rls(json_src).map_err(|e| format!("assemble json_tape: {e}"))?;
+    let json_mod = assemble_rul(json_src).map_err(|e| format!("assemble json_tape: {e}"))?;
     assert_eq!(
         json_mod.capability_mask, CAP_NONE,
         "json_tape must declare cap 0x0"
@@ -314,7 +314,7 @@ fn v12_stdlib_json_tape_cap_none_rfc8259_and_adversarial() -> Result<(), String>
 
     // Driver module writing results into `std.io.out` (slot 4):
     // First 26 i64 results (little-endian, 208 bytes), followed by exact unescaped UTF-8 string bytes.
-    let mut rls = format!(
+    let mut rul = format!(
         r#"cap NONE
 import region json.src 0
 import region json.tape 1
@@ -589,10 +589,10 @@ node $m_w22 = Call i64x1 a=15 b=$m_pemp c=none
     );
 
     // Count how many of the 12 adversarial payloads are rejected (< 0)
-    rls.push_str("node $m_bad_cnt = LocalSet i64x1 a=0 b=$m_c0\n");
+    rul.push_str("node $m_bad_cnt = LocalSet i64x1 a=0 b=$m_c0\n");
     for (idx, (bo, bl)) in bad_spans.iter().enumerate() {
         let _ = writeln!(
-            rls,
+            rul,
             "node $b_o{idx} = ConstI64 i64x1 const_i64={bo}\n\
              node $b_l{idx} = ConstI64 i64x1 const_i64={bl}\n\
              node $b_cp{idx} = Call i64x1 a=13 b=$b_o{idx} c=$b_l{idx}\n\
@@ -605,7 +605,7 @@ node $m_w22 = Call i64x1 a=15 b=$m_pemp c=none
              node $b_e{idx} = End i64x1 a=0 b=0"
         );
     }
-    rls.push_str(
+    rul.push_str(
         r#"node $m_bc = LocalGet i64x1 a=0 b=0
 node $m_w23 = Call i64x1 a=15 b=$m_bc c=none
 # Append the unescaped UTF-8 string bytes from json.out[256..256+ulen) to std.io.out
@@ -632,7 +632,7 @@ output $fn_16
 "#,
     );
 
-    let driver = assemble_rls(&rls).map_err(|e| format!("assemble json driver: {e}"))?;
+    let driver = assemble_rul(&rul).map_err(|e| format!("assemble json driver: {e}"))?;
     let linked = link_modules(
         &[json_mod.clone(), driver],
         &LinkOptions {
@@ -780,7 +780,7 @@ node $cnt = Call i64x1 a=1 b=$n c=none
 node $end = End i64x1 a=$cnt b=1
 output $fn_2
 "#;
-    let sw_mod = assemble_rls(shared_wrap).map_err(|e| format!("assemble json shared: {e}"))?;
+    let sw_mod = assemble_rul(shared_wrap).map_err(|e| format!("assemble json shared: {e}"))?;
     let linked_sh = link_shared_modules(&[json_mod, sw_mod], Some(CAP_NONE))
         .map_err(|e| format!("link_shared json_tape: {e:?}"))?
         .program;
@@ -820,8 +820,8 @@ fn v12_stdlib_http_client_chunked_and_ws_frame_rfc6455() -> Result<(), String> {
         .ok_or_else(|| "missing embedded stdlib/http_client".to_owned())?;
     let ws_src = stdlib_module_source("ws_frame")
         .ok_or_else(|| "missing embedded stdlib/ws_frame".to_owned())?;
-    let httpc_mod = assemble_rls(httpc_src).map_err(|e| format!("assemble http_client: {e}"))?;
-    let ws_mod = assemble_rls(ws_src).map_err(|e| format!("assemble ws_frame: {e}"))?;
+    let httpc_mod = assemble_rul(httpc_src).map_err(|e| format!("assemble http_client: {e}"))?;
+    let ws_mod = assemble_rul(ws_src).map_err(|e| format!("assemble ws_frame: {e}"))?;
     assert_eq!(httpc_mod.capability_mask, CAP_NONE);
     assert_eq!(ws_mod.capability_mask, CAP_NONE);
     assert_all_plain_lo0_regions(&httpc_mod, "http_client")?;
@@ -888,7 +888,7 @@ fn v12_stdlib_http_client_chunked_and_ws_frame_rfc6455() -> Result<(), String> {
         bad_ws_spans.push(pool.push(f));
     }
 
-    let mut rls = format!(
+    let mut rul = format!(
         r#"cap NONE
 import region httpc.tx 0
 import region httpc.rx 1
@@ -1519,7 +1519,7 @@ node $ws_bc0 = LocalSet i64x1 a=0 b=$z
 
     for (idx, (bo, bl)) in bad_ws_spans.iter().enumerate() {
         let _ = writeln!(
-            rls,
+            rul,
             "node $wb_o{idx} = ConstI64 i64x1 const_i64={bo}\n\
              node $wb_l{idx} = ConstI64 i64x1 const_i64={bl}\n\
              node $wb_r{idx} = Call i64x1 a=22 b=$wb_o{idx} c=$wb_l{idx}\n\
@@ -1531,7 +1531,7 @@ node $ws_bc0 = LocalSet i64x1 a=0 b=$z
              node $wb_e{idx} = End i64x1 a=0 b=0"
         );
     }
-    rls.push_str(
+    rul.push_str(
         r#"node $ws_bc = LocalGet i64x1 a=0 b=0
 node $o33 = Call i64x1 a=21 b=$ws_bc c=none
 node $end_main = End i64x1 a=$z b=1
@@ -1539,7 +1539,7 @@ output $fn_23
 "#,
     );
 
-    let driver = assemble_rls(&rls).map_err(|e| format!("assemble httpc+ws driver: {e}"))?;
+    let driver = assemble_rul(&rul).map_err(|e| format!("assemble httpc+ws driver: {e}"))?;
     let linked = link_modules(
         &[httpc_mod.clone(), ws_mod.clone(), driver],
         &LinkOptions {
@@ -1852,7 +1852,7 @@ output $fn_9
 "#;
 
     let bounds_driver =
-        assemble_rls(bounds_driver_src).map_err(|e| format!("assemble bounds_driver: {e}"))?;
+        assemble_rul(bounds_driver_src).map_err(|e| format!("assemble bounds_driver: {e}"))?;
     let bounds_linked = link_modules(
         &[httpc_mod, ws_mod, bounds_driver],
         &LinkOptions {
@@ -2023,10 +2023,10 @@ fn v12_stdlib_tls_https_wss_loopback_and_cert_verify() -> Result<(), String> {
     let json_src = stdlib_module_source("json_tape")
         .ok_or_else(|| "missing embedded stdlib/json_tape".to_owned())?;
 
-    let tls_mod = assemble_rls(tls_src).map_err(|e| format!("assemble tls: {e}"))?;
-    let httpc_mod = assemble_rls(httpc_src).map_err(|e| format!("assemble http_client: {e}"))?;
-    let ws_mod = assemble_rls(ws_src).map_err(|e| format!("assemble ws_frame: {e}"))?;
-    let json_mod = assemble_rls(json_src).map_err(|e| format!("assemble json_tape: {e}"))?;
+    let tls_mod = assemble_rul(tls_src).map_err(|e| format!("assemble tls: {e}"))?;
+    let httpc_mod = assemble_rul(httpc_src).map_err(|e| format!("assemble http_client: {e}"))?;
+    let ws_mod = assemble_rul(ws_src).map_err(|e| format!("assemble ws_frame: {e}"))?;
+    let json_mod = assemble_rul(json_src).map_err(|e| format!("assemble json_tape: {e}"))?;
 
     // 1. Static invariants on `stdlib/tls.rul`:
     assert_eq!(tls_mod.capability_mask, CAP_FFI | CAP_DIVERGE);
@@ -2038,7 +2038,7 @@ fn v12_stdlib_tls_https_wss_loopback_and_cert_verify() -> Result<(), String> {
         .map_err(|e| format!("decode tls ffi_meta: {e:?}"))?;
     assert!(
         !ffi_meta.imports.is_empty(),
-        "tls.rls must declare FFI imports"
+        "tls.rul must declare FFI imports"
     );
     for imp in &ffi_meta.imports {
         let lib_name = ffi_meta
@@ -2048,7 +2048,7 @@ fn v12_stdlib_tls_https_wss_loopback_and_cert_verify() -> Result<(), String> {
             .ok_or_else(|| format!("missing lib_idx {} for {}", imp.lib_idx, imp.sym))?;
         assert!(
             imp.is_worker_safe(),
-            "tls.rls FFI import {lib_name}::{} MUST be worker_safe=true (RLFF v2)",
+            "tls.rul FFI import {lib_name}::{} MUST be worker_safe=true (RLFF v2)",
             imp.sym
         );
         if imp.sym.starts_with("BIO_") || imp.sym.starts_with("ERR_") {
@@ -2094,7 +2094,7 @@ fn v12_stdlib_tls_https_wss_loopback_and_cert_verify() -> Result<(), String> {
     //   13..16: json (src, tape, stack, out)
     //   17: std.io.in (u8:input, carries ca_path_str)
     //   18: std.io.out (u8:output, 8-byte little-endian i64 result vector)
-    let driver_rls = format!(
+    let driver_rul = format!(
         r#"cap FFI|TASK|DIVERGE
 import region tls.slots 0
 import region tls.cipher 1
@@ -2929,8 +2929,8 @@ output $fn_35
 "#
     );
 
-    let full_driver = format!("{driver_rls}{driver_tail}");
-    let driver_mod = assemble_rls(&full_driver).map_err(|e| format!("assemble tls driver: {e}"))?;
+    let full_driver = format!("{driver_rul}{driver_tail}");
+    let driver_mod = assemble_rul(&full_driver).map_err(|e| format!("assemble tls driver: {e}"))?;
     let linked = link_modules(
         &[tls_mod, httpc_mod, ws_mod, json_mod, driver_mod],
         &LinkOptions {

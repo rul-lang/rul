@@ -98,7 +98,7 @@ jobs:
             '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
             '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
             '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"topic":"overview"}}}' \
-            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rls\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rul\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
             "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_test_differential\",\"arguments\":{\"rl_path\":\"${RL_OUT}\"}}}" \
             "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_compile_standalone\",\"arguments\":{\"rl_path\":\"${RL_OUT}\",\"output_path\":\"${ELF_OUT}\"}}}" \
             | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"
@@ -234,7 +234,7 @@ jobs:
             '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
             '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
             '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"topic":"overview"}}}' \
-            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rls\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rul\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
             "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_test_differential\",\"arguments\":{\"rl_path\":\"${RL_OUT}\"}}}" \
             "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_compile_standalone\",\"arguments\":{\"rl_path\":\"${RL_OUT}\",\"output_path\":\"${ELF_OUT}\"}}}" \
             | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"
@@ -361,7 +361,7 @@ jobs:
             '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
             '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
             '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"topic":"overview"}}}' \
-            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rls\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rul\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
             "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_test_differential\",\"arguments\":{\"rl_path\":\"${RL_OUT}\"}}}" \
             "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_compile_standalone\",\"arguments\":{\"rl_path\":\"${RL_OUT}\",\"output_path\":\"${BIN_OUT}\"}}}" \
             | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"
@@ -486,7 +486,7 @@ jobs:
             '{"jsonrpc":"2.0","id":5,"method":"tools/list"}' \
             '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"opcode":"ArenaMutate"}}}' \
             '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"rul_isa_reference","arguments":{"topic":"overview"}}}' \
-            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rls\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_link_modules\",\"arguments\":{\"stdlib\":[\"vec\"],\"modules\":[\"${USER_MOD}\"],\"entry\":\"app::entry\",\"include_linked_rul\":false,\"output_rl_path\":\"${RL_OUT}\"}}}" \
             "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_test_differential\",\"arguments\":{\"rl_path\":\"${RL_OUT}\"}}}" \
             "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"rul_compile_standalone\",\"arguments\":{\"rl_path\":\"${RL_OUT}\",\"output_path\":\"${EXE_OUT}\"}}}" \
             | "$RUL_MCP" > "$SMOKE_DIR/out.jsonl"

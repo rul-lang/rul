@@ -7,12 +7,12 @@ This report records the offline corpus/oracle integrity audit and live LLM synth
 - **Corpus**: 50 self-contained English synthesis tasks (`RUL50-01`..`RUL50-50`) stratified evenly across 5 tiers (`10` tasks per tier), paired with 50 ground-truth reference `.rul` solutions in [`bench/rul50/ref/`](../bench/rul50/ref/) and a single compact ISA reference card in [`bench/rul50/isa_card.md`](../bench/rul50/isa_card.md).
 - **Offline Integrity Gate (`cargo test test_v09_rul50_corpus_and_oracle_integrity`)**:
   - 50/50 unique IDs (`RUL50-01`..`RUL50-50`), 100% ASCII English prompts, `>= 3` deterministic test vectors per task.
-  - 50/50 reference `.rul` solutions pass `assemble_rls` -> `verify_program` -> `Tier 0 == ELF64 AOT` byte-for-byte/exact-value equivalence (`0.65s` total).
+  - 50/50 reference `.rul` solutions pass `assemble_rul` -> `verify_program` -> `Tier 0 == ELF64 AOT` byte-for-byte/exact-value equivalence (`0.65s` total).
   - 50/50 negative mutation checks: for every task, a valid verifier-passing mutant matching the task's exact I/O contract that returns a wrong output is rejected by the task's test oracle, proving 100% oracle coverage.
 - **Live LLM Evaluation Protocol (`cargo test --release test_v09_rul50_live_llm_pass_at_1_gate -- --ignored --nocapture --test-threads=1`)**:
   - **Model & Harness**: Local host CLI `claude -p <prompt> --tools "" --no-session-persistence --model sonnet`, `8` bounded worker threads, isolated temp directories per task, zero external tools or repository access.
-  - **Attempt 1 (`pass@1`)**: Prompt provides ONLY `bench/rul50/isa_card.md` + the task description. Generated `.rul` must pass `assemble_rls` + `verify_program` + `Tier 0 == ELF64 AOT` on every test vector.
-  - **Attempt 2 (`pass@2`)**: For any task failing Attempt 1, the harness feeds back Attempt 1's `.rul` plus the exact structured JSON output of `rul::diagnostics::{diagnose_rls_error, diagnose_verify_error}` (`code`, `message`, `expected`, `actual`, `repair_hint`, `example_fix`) — or the concise runtime mismatch summary — for a single repair turn.
+  - **Attempt 1 (`pass@1`)**: Prompt provides ONLY `bench/rul50/isa_card.md` + the task description. Generated `.rul` must pass `assemble_rul` + `verify_program` + `Tier 0 == ELF64 AOT` on every test vector.
+  - **Attempt 2 (`pass@2`)**: For any task failing Attempt 1, the harness feeds back Attempt 1's `.rul` plus the exact structured JSON output of `rul::diagnostics::{diagnose_rul_error, diagnose_verify_error}` (`code`, `message`, `expected`, `actual`, `repair_hint`, `example_fix`) — or the concise runtime mismatch summary — for a single repair turn.
   - **Release Gates**: `pass@1 >= 70.0%` (`>= 35/50`), `pass@2 >= 86.0%` (`>= 43/50`), and `pass@2 >= pass@1`.
 
 ## 2. Measured Live Results Summary

@@ -25,7 +25,7 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_with_io, Tier0IoEnv};
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, program_to_rls};
+use crate::transpiler::{assemble_rul, program_to_rul};
 use crate::verifier::{verify_module, verify_program};
 
 const V07_EXIT_CAP: u64 = CAP_STDIO | CAP_FS_READ | CAP_DIVERGE; // 0x118
@@ -54,7 +54,7 @@ fn unique_tmp_dir(tag: &str) -> Result<PathBuf, String> {
 fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
     let full = repo_root().join(rel_path);
     let src = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-    let prog = assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
+    let prog = assemble_rul(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
     verify_module(&prog).map_err(|e| format!("verify_module({rel_path}): {e}"))?;
     let rl_bytes = prog.to_rl_bytes();
     let decoded =
@@ -62,10 +62,10 @@ fn load_and_verify_module(rel_path: &str) -> Result<RulProgram, String> {
     if decoded != prog {
         return Err(format!("{rel_path}: .rl binary round-trip mismatch"));
     }
-    let rls_rt = program_to_rls(&decoded);
-    let reassembled = assemble_rls(&rls_rt).map_err(|e| format!("reassemble {rel_path}: {e}"))?;
+    let rul_rt = program_to_rul(&decoded);
+    let reassembled = assemble_rul(&rul_rt).map_err(|e| format!("reassemble {rel_path}: {e}"))?;
     if reassembled != prog {
-        return Err(format!("{rel_path}: .rls round-trip mismatch"));
+        return Err(format!("{rel_path}: .rul round-trip mismatch"));
     }
     Ok(prog)
 }
@@ -820,11 +820,11 @@ fn format_cents_expected(cents: i64) -> String {
     reason = "AC-3 tests linked AVX2 csv_kernel + csv_agg across usage, errno, malformed rows, and N=0,1,5,7,8,9,10_003"
 )]
 fn test_v07_exit_csv_agg_tier0_vs_aot() -> Result<(), String> {
-    // Verify csv_kernel.rls independently is CAP_NONE (pure compute sandbox!)
+    // Verify csv_kernel.rul independently is CAP_NONE (pure compute sandbox!)
     let kernel_mod = load_and_verify_module("perf/v0_7_exit/csv_kernel.rul")?;
     assert_eq!(
         kernel_mod.capability_mask, CAP_NONE,
-        "csv_kernel.rls must be CAP_NONE pure compute"
+        "csv_kernel.rul must be CAP_NONE pure compute"
     );
 
     let (csv_prog, aot_rep) = link_v07_program(
@@ -1584,8 +1584,8 @@ fn build_v07_synthetic_multi_module(total_nodes: usize) -> Result<Vec<RulProgram
     s1.push_str("node $fe2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0\n");
     s1.push_str("output $f2\n");
 
-    let m0 = assemble_rls(&s0).map_err(|e| format!("assemble v07 syn m0 ({total_nodes}): {e}"))?;
-    let m1 = assemble_rls(&s1).map_err(|e| format!("assemble v07 syn m1 ({total_nodes}): {e}"))?;
+    let m0 = assemble_rul(&s0).map_err(|e| format!("assemble v07 syn m0 ({total_nodes}): {e}"))?;
+    let m1 = assemble_rul(&s1).map_err(|e| format!("assemble v07 syn m1 ({total_nodes}): {e}"))?;
     Ok(vec![m0, m1])
 }
 

@@ -1,5 +1,5 @@
 //! Milestone 3c (`v0.7`): Region-as-Arena Columnar SIMD Bridge (`RegionColumn = 0x6A`,
-//! `RegionColumnStore = 0x6B`) across single-pass $O(N)$ verifier, `.rls` lossless round-trip,
+//! `RegionColumnStore = 0x6B`) across single-pass $O(N)$ verifier, `.rul` lossless round-trip,
 //! Stage 8 module linker relocation, canonical 8-lane `ReduceSum` (`Tier 0 == ELF64 AOT`
 //! bit-for-bit parity), and release AVX2 throughput gate.
 
@@ -19,7 +19,7 @@ use crate::engine::{
     stencil_reduce_sum_f64x8, ExecError, RuntimeValue,
 };
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{verify_module, verify_program, ValueShape, VerifyErrorKind};
 
 static BRIDGE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -68,7 +68,7 @@ fn scalar_f64_of(rv: &RuntimeValue) -> Result<f64, String> {
 fn test_v07_columnar_bridge_verifier_and_linker() -> Result<(), String> {
     // 1. Positive valid Columnar Kernel Func: read-then-write in-place Fma + BoolMask RegionColumn + ReduceSum,
     //    verifying single-pass O(N) static cost (u64::from(max_len) per columnar op) and columnar stack units.
-    let valid_rls = "\
+    let valid_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=128 witness=f64:plain
 proof 2 rule=region_decl target=1 lo=0 hi=128 witness=bool:plain
@@ -102,8 +102,8 @@ node $r1 = Return f64x1 fg=0 pol=l1 proof=0 tok=pure a=$res b=0
 node $f1_end = End f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $f1
 ";
-    let prog = assemble_rls(valid_rls).map_err(|e| format!("assemble valid_rls: {e}"))?;
-    let summary = verify_program(&prog).map_err(|e| format!("verify valid_rls: {e}"))?;
+    let prog = assemble_rul(valid_rul).map_err(|e| format!("assemble valid_rul: {e}"))?;
+    let summary = verify_program(&prog).map_err(|e| format!("verify valid_rul: {e}"))?;
     assert_eq!(summary.output_shape, ValueShape::Scalar);
     assert_eq!(summary.output_elem, ElemType::F64);
     let cost = summary
@@ -141,8 +141,8 @@ output $f1
         Err(ExecError::UnsupportedInColumnarTier)
     ));
 
-    // 3. Lossless `.rls` <-> `.rl` round-trip (both `b=none` and `b=$len` modes) and disassembly.
-    let full_mode_rls = "\
+    // 3. Lossless `.rul` <-> `.rl` round-trip (both `b=none` and `b=$len` modes) and disassembly.
+    let full_mode_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=f64:plain
 proof 2 rule=func_sig target=0 lo=0 hi=none witness=f64
@@ -155,14 +155,14 @@ node $r = Return f64x1 fg=0 pol=l1 proof=0 tok=pure a=$s b=0
 node $e = End f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $f0
 ";
-    for (tag, src) in [("explicit_len", valid_rls), ("full_region", full_mode_rls)] {
-        let p1 = assemble_rls(src).map_err(|e| format!("assemble {tag}: {e}"))?;
+    for (tag, src) in [("explicit_len", valid_rul), ("full_region", full_mode_rul)] {
+        let p1 = assemble_rul(src).map_err(|e| format!("assemble {tag}: {e}"))?;
         let b1 = p1.to_rl_bytes();
         let p1_dec = RulProgram::from_rl_bytes(&b1).map_err(|e| format!("decode {tag}: {e}"))?;
-        let rls_rt = program_to_rls(&p1_dec);
-        let p2 = assemble_rls(&rls_rt).map_err(|e| format!("re-assemble {tag}: {e}"))?;
+        let rul_rt = program_to_rul(&p1_dec);
+        let p2 = assemble_rul(&rul_rt).map_err(|e| format!("re-assemble {tag}: {e}"))?;
         let b2 = p2.to_rl_bytes();
-        assert_eq!(b1, b2, "{tag}: lossless .rls <-> .rl round-trip mismatch");
+        assert_eq!(b1, b2, "{tag}: lossless .rul <-> .rl round-trip mismatch");
         let disasm = disassemble_rl(&p1_dec);
         assert!(
             disasm.contains("RegionColumn") && disasm.contains("RegionColumnStore"),
@@ -189,7 +189,7 @@ output $z
 ",
     ];
     for (i, src) in outside_func_cases.iter().enumerate() {
-        let p = assemble_rls(src).map_err(|e| format!("outside_func[{i}]: {e}"))?;
+        let p = assemble_rul(src).map_err(|e| format!("outside_func[{i}]: {e}"))?;
         let err = verify_program(&p)
             .err()
             .ok_or_else(|| format!("outside_func[{i}] should fail verification"))?;
@@ -349,7 +349,7 @@ output $f0
         ),
     ];
     for &(tag, src) in mixed_cases {
-        let p = assemble_rls(src).map_err(|e| format!("mixed[{tag}]: {e}"))?;
+        let p = assemble_rul(src).map_err(|e| format!("mixed[{tag}]: {e}"))?;
         let err = verify_program(&p)
             .err()
             .ok_or_else(|| format!("mixed[{tag}] should be rejected"))?;
@@ -373,7 +373,7 @@ node $r = Return f64x1 a=$s b=0
 node $e0 = End f64x1 a=0 b=0
 output $f0
 ";
-    let p_dom = assemble_rls(outside_dom).map_err(|e| format!("outside_dom: {e}"))?;
+    let p_dom = assemble_rul(outside_dom).map_err(|e| format!("outside_dom: {e}"))?;
     assert!(matches!(
         verify_program(&p_dom).err().map(|d| d.kind),
         Some(VerifyErrorKind::RegionOutsideFootprint { slot: 0 })
@@ -396,7 +396,7 @@ node $r1 = Return i64x1 a=$z b=0
 node $e1 = End i64x1 a=0 b=0
 output $f1
 ";
-    let p_leased = assemble_rls(store_leased).map_err(|e| format!("store_leased: {e}"))?;
+    let p_leased = assemble_rul(store_leased).map_err(|e| format!("store_leased: {e}"))?;
     assert!(matches!(
         verify_program(&p_leased).err().map(|d| d.kind),
         Some(VerifyErrorKind::MutationUnderLiveLease { slot: 0 })
@@ -422,7 +422,7 @@ node $r1 = Return i64x1 a=$z b=0
 node $e1 = End i64x1 a=0 b=0
 output $f1
 ";
-    let p_moved = assemble_rls(store_moved).map_err(|e| format!("store_moved: {e}"))?;
+    let p_moved = assemble_rul(store_moved).map_err(|e| format!("store_moved: {e}"))?;
     assert!(matches!(
         verify_program(&p_moved).err().map(|d| d.kind),
         Some(VerifyErrorKind::UseOfMovedRegion { slot: 0 })
@@ -447,7 +447,7 @@ node $r = Return f64x1 a=$s b=0
 node $e = End f64x1 a=0 b=0
 output $f0
 ";
-    let p_len_mis = assemble_rls(len_key_mismatch).map_err(|e| format!("len_key_mismatch: {e}"))?;
+    let p_len_mis = assemble_rul(len_key_mismatch).map_err(|e| format!("len_key_mismatch: {e}"))?;
     assert!(matches!(
         verify_program(&p_len_mis).err().map(|d| d.kind),
         Some(VerifyErrorKind::ShapeMismatch { .. })
@@ -476,7 +476,7 @@ node $r1 = Return i64x1 a=$z b=0
 node $e1 = End i64x1 a=0 b=0
 output $f1
 ";
-    let p_comp = assemble_rls(store_compacted).map_err(|e| format!("store_compacted: {e}"))?;
+    let p_comp = assemble_rul(store_compacted).map_err(|e| format!("store_compacted: {e}"))?;
     assert!(matches!(
         verify_program(&p_comp).err().map(|d| d.kind),
         Some(VerifyErrorKind::ShapeMismatch { .. })
@@ -499,7 +499,7 @@ node $r = Return f64x1 a=$s b=0
 node $e = End f64x1 a=0 b=0
 output $f0
 ";
-    let p_alias1 = assemble_rls(store_then_read).map_err(|e| format!("store_then_read: {e}"))?;
+    let p_alias1 = assemble_rul(store_then_read).map_err(|e| format!("store_then_read: {e}"))?;
     assert!(matches!(
         verify_program(&p_alias1).err().map(|d| d.kind),
         Some(VerifyErrorKind::InvalidControlFlow(_))
@@ -519,7 +519,7 @@ node $r = Return f64x1 a=$s b=0
 node $e = End f64x1 a=0 b=0
 output $f0
 ";
-    let p_alias2 = assemble_rls(double_store).map_err(|e| format!("double_store: {e}"))?;
+    let p_alias2 = assemble_rul(double_store).map_err(|e| format!("double_store: {e}"))?;
     assert!(matches!(
         verify_program(&p_alias2).err().map(|d| d.kind),
         Some(VerifyErrorKind::InvalidControlFlow(_))
@@ -529,7 +529,7 @@ output $f0
     //    so its region slots 0, 1 shift by `+3` to global slots 3, 4!
     let vec_src = std::fs::read_to_string("stdlib/vec.rul")
         .map_err(|e| format!("read stdlib/vec.rul: {e}"))?;
-    let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble stdlib/vec.rul: {e}"))?;
+    let vec_mod = assemble_rul(&vec_src).map_err(|e| format!("assemble stdlib/vec.rul: {e}"))?;
     verify_module(&vec_mod).map_err(|e| format!("verify stdlib/vec.rul: {e}"))?;
 
     let col_mod_src = "\
@@ -583,7 +583,7 @@ node $r1 = Return f64x1 a=$out b=0
 node $e1 = End f64x1 a=0 b=0
 output $f1
 ";
-    let col_mod = assemble_rls(col_mod_src).map_err(|e| format!("assemble col_mod: {e}"))?;
+    let col_mod = assemble_rul(col_mod_src).map_err(|e| format!("assemble col_mod: {e}"))?;
     verify_module(&col_mod).map_err(|e| format!("verify col_mod: {e}"))?;
 
     let link_report = link_modules(
@@ -756,7 +756,7 @@ node $e1 = End f64x1 a=0 b=0
 output $f1
 "
     );
-    assemble_rls(&src).map_err(|e| format!("assemble leased_multiop(n={n}): {e}"))
+    assemble_rul(&src).map_err(|e| format!("assemble leased_multiop(n={n}): {e}"))
 }
 
 /// Builds a program testing in-place `RegionColumnStore` on `Owned` `F64` + `BoolMask` regions
@@ -830,7 +830,7 @@ node $e2 = End f64x1 a=0 b=0
 output $f2
 "
     );
-    assemble_rls(&src).map_err(|e| format!("assemble inplace_and_filter(n={n}): {e}"))
+    assemble_rul(&src).map_err(|e| format!("assemble inplace_and_filter(n={n}): {e}"))
 }
 
 /// Builds a program exercising vectorized AVX2 `Ln` + `Exp` inside a Columnar Kernel `Func`.
@@ -883,7 +883,7 @@ node $e1 = End f64x1 a=0 b=0
 output $f1
 "
     );
-    assemble_rls(&src).map_err(|e| format!("assemble transcendental(n={n}): {e}"))
+    assemble_rul(&src).map_err(|e| format!("assemble transcendental(n={n}): {e}"))
 }
 
 #[test]
@@ -1088,7 +1088,7 @@ output $f1
         ),
     ];
     for &(tag, src) in oob_cases {
-        let p = assemble_rls(src).map_err(|e| format!("oob[{tag}]: {e}"))?;
+        let p = assemble_rul(src).map_err(|e| format!("oob[{tag}]: {e}"))?;
         let t0_err = execute_tier0_interpreter(&p, &[])
             .err()
             .ok_or_else(|| format!("oob[{tag}]: Tier 0 should fail with RegionBoundsOutOfRange"))?;
@@ -1205,7 +1205,7 @@ output $f1
         ),
     ];
     for &(tag, src) in col_assert_cases {
-        let p = assemble_rls(src).map_err(|e| format!("col_assert[{tag}]: {e}"))?;
+        let p = assemble_rul(src).map_err(|e| format!("col_assert[{tag}]: {e}"))?;
         verify_program(&p).map_err(|e| format!("col_assert[{tag}] verify: {e}"))?;
         let aot_err = compile_to_elf64_bytes(&p).err().ok_or_else(|| {
             format!("col_assert[{tag}]: AOT must fail closed on column AssertContract")
@@ -1218,7 +1218,7 @@ output $f1
 
     //    4b. Scalar `AssertContract` on a post-reduction `F64` and on a pre-loop `I64` (`-1`)
     //        must match bit-for-bit across Tier 0 == AOT without spurious NaN/Inf traps on `I64`.
-    let scalar_assert_rls = "\
+    let scalar_assert_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=f64:plain
 proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=f64
@@ -1245,7 +1245,7 @@ node $e1 = End f64x1 a=0 b=0
 output $f1
 ";
     let p_sc_assert =
-        assemble_rls(scalar_assert_rls).map_err(|e| format!("scalar_assert assemble: {e}"))?;
+        assemble_rul(scalar_assert_rul).map_err(|e| format!("scalar_assert assemble: {e}"))?;
     let t0_sc = execute_tier0_interpreter(&p_sc_assert, &[])
         .map_err(|e| format!("scalar_assert Tier0: {e}"))?;
     let t0_sc_val = scalar_f64_of(&t0_sc.output)?;
@@ -1278,7 +1278,7 @@ fn test_v07_columnar_bridge_avx2_perf_gate() -> Result<(), String> {
 
     // 1. Build equivalent standalone `.rl` AVX2 columnar binary over 2 arenas x 8,000,000 F64 (128 MiB).
     //    Pipeline: y = fma(a, 1.25, b); z = sqrt(abs(y) + 0.5); w = fma(z, a, b); sum = ReduceSum(w).
-    let standalone_rls = format!(
+    let standalone_rul = format!(
         "\
 cap NONE
 arena 0 len={N} lane=f64x4 mut=false align=64 ver=1
@@ -1297,13 +1297,13 @@ output $sum
 "
     );
     let standalone_prog =
-        assemble_rls(&standalone_rls).map_err(|e| format!("assemble standalone_rls: {e}"))?;
+        assemble_rul(&standalone_rul).map_err(|e| format!("assemble standalone_rul: {e}"))?;
 
     // 2. Build equivalent bridged Columnar Kernel `Func` binary over 2 regions x 8,000,000 F64 (128 MiB),
     //    initializing both regions once via an AVX2 `RegionColumnStore` kernel and running `ITERS = 20`
     //    back-to-back invocations of the identical compute kernel inside a bounded `Loop`, timing the
     //    exact 20-invocation loop with `CLOCK_MONOTONIC` (`SysClockGettime`) AND also tracking outer wall time!
-    let bridged_rls = format!(
+    let bridged_rul = format!(
         "\
 cap CLOCK
 proof 1 rule=region_decl target=0 lo=0 hi={N} witness=f64:plain
@@ -1378,7 +1378,7 @@ output $f2
 "
     );
     let bridged_prog =
-        assemble_rls(&bridged_rls).map_err(|e| format!("assemble bridged_rls: {e}"))?;
+        assemble_rul(&bridged_rul).map_err(|e| format!("assemble bridged_rul: {e}"))?;
 
     let (_elf_s, rep_s) = compile_to_elf64_bytes(&standalone_prog)
         .map_err(|e| format!("compile standalone bytes: {e}"))?;
@@ -1500,7 +1500,7 @@ fn test_v07_boolmask_proven_const_region_load_page_boundary() -> Result<(), Stri
         let v4094_node = if val_4094 { "$m_true" } else { "$m_false" };
         let v4095_node = if val_4095 { "$m_true" } else { "$m_false" };
         let load_idx_node = if load_idx == 4094 { "$i4094" } else { "$i4095" };
-        let rls = format!(
+        let rul = format!(
             "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=4096 hi=4096 witness=bool:plain
@@ -1517,7 +1517,7 @@ node $ld = RegionLoad maskx1 proof=2 a=0 b={load_idx_node}
 output $ld
 "
         );
-        let prog = assemble_rls(&rls).map_err(|e| format!("{tag} assemble: {e}"))?;
+        let prog = assemble_rul(&rul).map_err(|e| format!("{tag} assemble: {e}"))?;
         let summary = verify_program(&prog).map_err(|e| format!("{tag} verify: {e}"))?;
         assert_eq!(summary.output_elem, ElemType::BoolMask);
 
@@ -1555,7 +1555,7 @@ output $ld
     // 2. Combined single-program differential check exercising `If` (`test r64, r64`), `SelectZero`
     //    (`neg rax; and`), and `Cast i64x1` across both store orientations (`[false, true]` and
     //    `[true, false]`) at `[4094, 4095]` via proven-constant `RegionLoad`.
-    let combined_rls = "\
+    let combined_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=4096 hi=4096 witness=bool:plain
 proof 2 rule=region_index_in_bounds target=0 lo=0 hi=4096 witness=0
@@ -1624,7 +1624,7 @@ node $s7 = Add i64x1 a=$s6 b=$p4
 node $out = Add i64x1 a=$s7 b=$sel_bleed
 output $out
 ";
-    let prog = assemble_rls(combined_rls).map_err(|e| format!("combined assemble: {e}"))?;
+    let prog = assemble_rul(combined_rul).map_err(|e| format!("combined assemble: {e}"))?;
     verify_program(&prog).map_err(|e| format!("combined verify: {e}"))?;
 
     let t0 = execute_tier0_interpreter(&prog, &[]).map_err(|e| format!("combined Tier0: {e}"))?;

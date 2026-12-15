@@ -19,12 +19,12 @@ C_ITERS="${2:-7}"
 RUL_ROUNDS="${3:-5}"
 
 ORIG_ARENA_LINE="$(grep '^arena 0 len=' main.rul || true)"
-restore_main_rls() {
+restore_main_rul() {
   if [ -n "$ORIG_ARENA_LINE" ]; then
     sed -i.bak "s/^arena 0 len=.*$/$ORIG_ARENA_LINE/" main.rul && rm -f main.rul.bak
   fi
 }
-trap restore_main_rls EXIT
+trap restore_main_rul EXIT
 
 # --- locate / build the rul toolchain -------------------------------------
 if [ -n "${RUL_BIN:-}" ]; then

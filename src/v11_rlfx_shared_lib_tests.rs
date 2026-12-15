@@ -25,7 +25,7 @@ use crate::diagnostics::{diagnose_format_error, diagnose_link_error, diagnose_ve
 use crate::engine::{execute_tier0_export_call, RulAbiResult, Tier0ExportArg};
 use crate::linker::{link_modules, link_shared_modules, LinkError, LinkOptions};
 use crate::mcp_catalog::stdlib_module_source;
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{verify_module, verify_shared_library, VerifyErrorKind};
 
 static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -78,9 +78,9 @@ fn read_cstr(buf: &[u8], off: usize) -> Result<String, String> {
 /// functions, and fail-closed runtime trap probes (`70`, `71`, `72`, `73`, `74`, `75`).
 fn build_comprehensive_shared_lib() -> Result<RulProgram, String> {
     let vec_src = stdlib_module_source("vec").ok_or_else(|| "missing stdlib/vec".to_owned())?;
-    let vec_mod = assemble_rls(vec_src).map_err(|e| format!("assemble vec: {e}"))?;
+    let vec_mod = assemble_rul(vec_src).map_err(|e| format!("assemble vec: {e}"))?;
 
-    let user_rls = r#"
+    let user_rul = r#"
 cap FFI|DIVERGE
 import region vec.meta 0
 import region vec.i64_data 1
@@ -370,7 +370,7 @@ node $f17_end = End i64x1 a=$f17_z b=1
 output $f17
 "#;
 
-    let user_mod = assemble_rls(user_rls).map_err(|e| format!("assemble user shared lib: {e}"))?;
+    let user_mod = assemble_rul(user_rul).map_err(|e| format!("assemble user shared lib: {e}"))?;
     let linked = link_shared_modules(&[vec_mod, user_mod], Some(CAP_FFI | CAP_DIVERGE))
         .map_err(|e| format!("link_shared_modules failed: {e}"))?;
     Ok(linked.program)
@@ -442,7 +442,7 @@ fn test_v11_rlfx_format_verifier_and_linker() -> Result<(), String> {
     ));
 
     // 2. Dual-minor `.rl` header gate & `0xD8` graph hash domain separation.
-    let pure_v10 = assemble_rls(
+    let pure_v10 = assemble_rul(
         r#"
 cap NONE
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -480,8 +480,8 @@ output $f0
     );
 
     // Shared library with c_export emits minor = 1, header[52..56] = export_meta_bytes, 0xD8 hash fold,
-    // and lossless `.rls` <-> `.rl` roundtrip.
-    let shared_rls = r#"
+    // and lossless `.rul` <-> `.rl` roundtrip.
+    let shared_rul = r#"
 cap NONE
 c_export 0 func=0 sym="rul_id" params=i64 ret=i64
 c_export 1 func=1 sym="rul_copy" params=buf_ro(0),buf_mut(1) ret=void
@@ -500,7 +500,7 @@ node $z = ConstI64 i64x1 const_i64=0
 node $e1 = End i64x1 a=0 b=0
 output $f1
 "#;
-    let p_shared = assemble_rls(shared_rls).map_err(|e| format!("assemble shared: {e}"))?;
+    let p_shared = assemble_rul(shared_rul).map_err(|e| format!("assemble shared: {e}"))?;
     assert!(p_shared.requires_v1_1_container());
     let shared_bytes = p_shared.to_rl_bytes();
     assert_eq!(shared_bytes.get(0..8), Some(&RL_MAGIC_V1_1[..]));
@@ -534,13 +534,13 @@ output $f1
         Err(RulFormatError::SectionTooLarge)
     );
 
-    // Lossless `.rls` decompile -> re-assemble roundtrip + disassemble_rl summary.
-    let decomp = program_to_rls(&p_shared);
+    // Lossless `.rul` decompile -> re-assemble roundtrip + disassemble_rl summary.
+    let decomp = program_to_rul(&p_shared);
     assert!(decomp.contains("c_export 0 func=0 sym=\"rul_id\" params=i64 ret=i64"));
     assert!(
         decomp.contains("c_export 1 func=1 sym=\"rul_copy\" params=buf_ro(0),buf_mut(1) ret=void")
     );
-    let p_rt = assemble_rls(&decomp).map_err(|e| format!("roundtrip assemble: {e}"))?;
+    let p_rt = assemble_rul(&decomp).map_err(|e| format!("roundtrip assemble: {e}"))?;
     assert_eq!(p_rt.to_rl_bytes(), shared_bytes);
     let dis = disassemble_rl(&p_shared);
     assert!(dis.contains("ExportMeta="));
@@ -552,10 +552,10 @@ output $f1
         use std::fmt::Write as _;
         let _ = write!(hex_str, "{b:02x}");
     }
-    let raw_hex_rls = format!(
+    let raw_hex_rul = format!(
         "cap NONE\nexport_meta hex \"{hex_str}\"\nproof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain\nproof 2 rule=region_decl target=1 lo=0 hi=64 witness=i64:plain\nproof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64\nproof 4 rule=func_sig target=1 lo=0 hi=0 witness=void\nproof 5 rule=func_region_effect func=0 slot=none pre=owned post=owned\nproof 6 rule=func_region_effect func=1 slot=0 pre=leased post=leased\nproof 7 rule=func_region_effect func=1 slot=1 pre=owned post=owned\nnode $f0 = Func i64x1 a=0 b=0\nnode $x = LocalGet i64x1 a=0 b=0\nnode $e0 = End i64x1 a=$x b=1\nnode $f1 = Func i64x1 a=1 b=0\nnode $z = ConstI64 i64x1 const_i64=0\nnode $e1 = End i64x1 a=0 b=0\noutput $f1\n"
     );
-    let p_hex = assemble_rls(&raw_hex_rls).map_err(|e| format!("assemble export_meta hex: {e}"))?;
+    let p_hex = assemble_rul(&raw_hex_rul).map_err(|e| format!("assemble export_meta hex: {e}"))?;
     assert_eq!(p_hex.to_rl_bytes(), shared_bytes);
 
     // 3. Verifier: verify_shared_library succeeds without 0-arity entry & computes StaticCostSummary.
@@ -635,7 +635,7 @@ output $f0
 "#,
     ];
     for (idx, src) in bad_cases.iter().enumerate() {
-        let p = assemble_rls(src).map_err(|e| format!("assemble bad case {idx}: {e}"))?;
+        let p = assemble_rul(src).map_err(|e| format!("assemble bad case {idx}: {e}"))?;
         let err = verify_shared_library(&p)
             .err()
             .ok_or_else(|| format!("bad case {idx} unexpectedly passed verify_shared_library"))?;
@@ -656,7 +656,7 @@ output $f0
     assert!(decoded_exports.exports.iter().all(|e| e.func_id >= 14));
 
     // Duplicate C export across two modules -> LinkError::DuplicateCExport (RUL-E092).
-    let mod_a = assemble_rls(
+    let mod_a = assemble_rul(
         r#"
 cap NONE
 c_export 0 func=0 sym="shared_dup" params=i64 ret=i64
@@ -705,19 +705,19 @@ fn test_v11_rlfx_str_buf_links_into_cap_none_shared_library() -> Result<(), Stri
         .join("examples/desktop_host/rul_core/ai_rule_plugin.rul");
     let plugin_src = fs::read_to_string(&plugin_path)
         .map_err(|e| format!("read {}: {e}", plugin_path.display()))?;
-    let str_mod = assemble_rls(str_src).map_err(|e| format!("assemble string: {e}"))?;
-    let str_buf_mod = assemble_rls(str_buf_src).map_err(|e| format!("assemble str_buf: {e}"))?;
-    let plugin_mod = assemble_rls(&plugin_src).map_err(|e| format!("assemble plugin: {e}"))?;
+    let str_mod = assemble_rul(str_src).map_err(|e| format!("assemble string: {e}"))?;
+    let str_buf_mod = assemble_rul(str_buf_src).map_err(|e| format!("assemble str_buf: {e}"))?;
+    let plugin_mod = assemble_rul(&plugin_src).map_err(|e| format!("assemble plugin: {e}"))?;
     verify_module(&str_buf_mod).map_err(|e| format!("verify_module(str_buf): {e}"))?;
 
-    // Negative control: string.rls still fails the shared link with RUL-E074
+    // Negative control: string.rul still fails the shared link with RUL-E074
     // (its std.io role-region contract is unchanged by this fix).
     let err = link_shared_modules(&[str_mod, plugin_mod.clone()], Some(CAP_NONE))
         .err()
-        .ok_or_else(|| "expected string.rls CAP_NONE shared link to fail".to_owned())?;
+        .ok_or_else(|| "expected string.rul CAP_NONE shared link to fail".to_owned())?;
     assert_eq!(diagnose_link_error(&err).code, "RUL-E074");
 
-    // The fix: str_buf.rls links into the same CAP_NONE shared library.
+    // The fix: str_buf.rul links into the same CAP_NONE shared library.
     let linked = link_shared_modules(&[str_buf_mod, plugin_mod], Some(CAP_NONE))
         .map_err(|e| format!("link_shared_modules str_buf + plugin: {e}"))?;
     assert_eq!(linked.capability_mask, CAP_NONE);
@@ -1355,7 +1355,7 @@ int main(void) {
 /// 4. `SysArgc` / `SysArgv` zero-argc isolation (`SC_SHARED_ZERO_ARGC_OFF`, zero host-stack deref),
 /// 5. `CallIndirect` OOB trap (`76`), completing `70..=76` trap coverage.
 fn build_safety_regression_shared_lib() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap STDIO|NET|TASK|DIVERGE
 chan 0 cap=4 kind=region:i64 max=1024
 call_table 0 funcs=0
@@ -1492,7 +1492,7 @@ node $f11_e = End i64x1 a=$f11_r b=1
 
 output $f11
 "#;
-    let prog = assemble_rls(rls).map_err(|e| format!("assemble safety regression lib: {e}"))?;
+    let prog = assemble_rul(rul).map_err(|e| format!("assemble safety regression lib: {e}"))?;
     verify_shared_library(&prog).map_err(|e| format!("verify safety regression lib: {e}"))?;
     Ok(prog)
 }
@@ -1825,7 +1825,7 @@ fn test_v11_rlfx_shared_lib_dlopen_traps_and_leaks() -> Result<(), String> {
     res?;
 
     // Also verify SysExit and TaskSpawn are rejected in shared-library AOT compilation.
-    let sys_exit_prog = assemble_rls(
+    let sys_exit_prog = assemble_rul(
         r#"
 cap STDIO
 c_export 0 func=0 sym="bad_exit" params=void ret=i64
@@ -2088,7 +2088,7 @@ fn test_v11_rlfx_aarch64_et_dyn() -> Result<(), String> {
 /// - `rul_cap_none_trap72(a, b)` (div-by-zero trap 72),
 /// - `rul_cap_none_trap74(buf_mut(1))` (pinned `RegionGrow` trap 74).
 fn build_pure_cap_none_shared_lib() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap 0x0
 
 c_export 0 func=0 sym="rul_cap_none_scale_sum" params=buf_ro(0),buf_mut(1),i64 ret=i64
@@ -2201,7 +2201,7 @@ node $f4_end = End i64x1 a=$f4_g b=1
 
 output $f2
 "#;
-    let prog = assemble_rls(rls).map_err(|e| format!("assemble pure cap_none lib: {e}"))?;
+    let prog = assemble_rul(rul).map_err(|e| format!("assemble pure cap_none lib: {e}"))?;
     verify_shared_library(&prog).map_err(|e| format!("verify pure cap_none lib: {e}"))?;
     Ok(prog)
 }
@@ -2210,7 +2210,7 @@ output $f2
 /// holding an active `(meta, guarded_stack)` context and writes a caller buffer, enabling
 /// deterministic `> 64` simultaneous active-call pool overflow tests.
 fn build_overflow_sleep_shared_lib() -> Result<RulProgram, String> {
-    let rls = r#"
+    let rul = r#"
 cap FFI
 
 ffi 0 lib="libc.so.6" sym="usleep" params=i64 ret=i64
@@ -2237,7 +2237,7 @@ node $f0_end = End i64x1 a=$f0_ld b=1
 
 output $f0
 "#;
-    let prog = assemble_rls(rls).map_err(|e| format!("assemble overflow sleep lib: {e}"))?;
+    let prog = assemble_rul(rul).map_err(|e| format!("assemble overflow sleep lib: {e}"))?;
     verify_shared_library(&prog).map_err(|e| format!("verify overflow sleep lib: {e}"))?;
     Ok(prog)
 }
@@ -3203,7 +3203,7 @@ fn test_rlfx_shared_lib_context_pool_cross_target_headers() -> Result<(), String
     assert_eq!(dll_rep.target, AotTarget::X86_64Windows);
     crate::aot_windows::validate_pe64_image(&dll_bytes, true, "cap_none_ctx_pool_dll")?;
 
-    let minimal_exe_prog = assemble_rls(
+    let minimal_exe_prog = assemble_rul(
         r#"
 cap 0x0
 node $a = ConstI64 i64x1 const_i64=42

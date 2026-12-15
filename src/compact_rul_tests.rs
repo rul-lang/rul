@@ -1,5 +1,5 @@
 //! Regression & performance-gate tests for Issue #82: Compact `.rul` Shorthand Syntax
-//! and Lossless `program_to_compact_rls` Decompiler.
+//! and Lossless `program_to_compact_rul` Decompiler.
 
 use std::fs;
 use std::time::Instant;
@@ -10,7 +10,7 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_interpreter_with_input, RuntimeValue, TypedScalar};
 use crate::mcp_catalog::STDLIB_MODULES;
-use crate::transpiler::{assemble_rls, program_to_compact_rls, program_to_rls};
+use crate::transpiler::{assemble_rul, program_to_compact_rul, program_to_rul};
 use crate::verifier::{verify_module, verify_program};
 
 /// Deterministic BPE-like lexical token estimator (models GPT/Claude cl100k/o200k splitting:
@@ -56,7 +56,7 @@ fn estimate_bpe_tokens(text: &str) -> usize {
 }
 
 #[test]
-fn compact_rls_shorthand_desugaring_and_tier0_aot_equivalence() -> Result<(), String> {
+fn compact_rul_shorthand_desugaring_and_tier0_aot_equivalence() -> Result<(), String> {
     // 1. Canonical vs Compact bit-for-bit binary equivalence covering all 5 shorthand extensions:
     //    (1) default fg/pol (pol=scalar alias), optional `node`, omitted lane (`CmpLt` -> maskx1,
     //        `MaskNot` -> maskx1, `Add` -> i64x1), positional operands, anonymous `_ =` and bare statements
@@ -217,8 +217,8 @@ End $tot
 output $entry
 ";
 
-    let prog_canon = assemble_rls(canonical).map_err(|e| format!("canonical assemble: {e}"))?;
-    let prog_compact = assemble_rls(compact).map_err(|e| format!("compact assemble: {e}"))?;
+    let prog_canon = assemble_rul(canonical).map_err(|e| format!("canonical assemble: {e}"))?;
+    let prog_compact = assemble_rul(compact).map_err(|e| format!("compact assemble: {e}"))?;
 
     assert_eq!(prog_compact.proofs, prog_canon.proofs, "proofs mismatch");
     assert_eq!(
@@ -309,7 +309,7 @@ $fi = Cast $f
 End $fi
 output $entry
 ";
-    let p2 = assemble_rls(call3_and_lanes).map_err(|e| format!("call3 assemble: {e}"))?;
+    let p2 = assemble_rul(call3_and_lanes).map_err(|e| format!("call3 assemble: {e}"))?;
     verify_program(&p2).map_err(|e| format!("call3 verify: {e}"))?;
     assert!(
         p2.nodes.iter().any(|f| f.opcode == Opcode::CallArg
@@ -331,7 +331,7 @@ output $entry
     assert_eq!(t0_2.output, RuntimeValue::TypedScalar(TypedScalar::i64(42)));
 
     // 3. Verify `default fg=0 pol=l1` applies to subsequent nodes and synthetic inline frames.
-    let sched_prog = assemble_rls(
+    let sched_prog = assemble_rul(
         "\
 cap NONE
 default fg=0 pol=l1
@@ -361,7 +361,7 @@ output $x
         "cap NONE\n$x = Add %missing 1\noutput $x\n",
     ] {
         assert!(
-            assemble_rls(bad).is_err(),
+            assemble_rul(bad).is_err(),
             "expected parse error for invalid compact .rul:\n{bad}"
         );
     }
@@ -388,7 +388,7 @@ output $x
         .get(..fence_end)
         .ok_or_else(|| "invalid Example H body".to_owned())?;
     let ex_h_prog =
-        assemble_rls(ex_h_src).map_err(|e| format!("Example H assemble failed: {e}"))?;
+        assemble_rul(ex_h_src).map_err(|e| format!("Example H assemble failed: {e}"))?;
     verify_program(&ex_h_prog).map_err(|e| format!("Example H verify failed: {e}"))?;
     assert_eq!(
         ex_h_prog
@@ -410,34 +410,34 @@ output $x
 }
 
 #[test]
-fn compact_rls_lossless_roundtrip_and_token_reduction_gate() -> Result<(), String> {
-    // 1. Round-trip ALL 16 embedded stdlib modules byte-for-byte via `program_to_compact_rls` -> `assemble_rls`,
+fn compact_rul_lossless_roundtrip_and_token_reduction_gate() -> Result<(), String> {
+    // 1. Round-trip ALL 16 embedded stdlib modules byte-for-byte via `program_to_compact_rul` -> `assemble_rul`,
     //    and enforce >= 55% character & estimated BPE token reduction on ws_frame, http_client, json_tape,
-    //    and sqlite_stmt while confirming canonical `program_to_rls` remains untouched.
+    //    and sqlite_stmt while confirming canonical `program_to_rul` remains untouched.
     let gated_modules = ["ws_frame", "http_client", "json_tape", "sqlite_stmt"];
 
     for info in STDLIB_MODULES {
-        let prog = assemble_rls(info.source)
+        let prog = assemble_rul(info.source)
             .map_err(|e| format!("assemble stdlib/{}.rul: {e}", info.name))?;
         verify_module(&prog).map_err(|e| format!("verify_module stdlib/{}: {e}", info.name))?;
 
         let orig_bytes = prog.to_rl_bytes();
         let orig_hash = prog.compute_graph_hash();
 
-        let canon = program_to_rls(&prog);
+        let canon = program_to_rul(&prog);
         assert!(
             canon.starts_with("# Rul Flat Symbolic IR (.rul)\n"),
-            "canonical program_to_rls header must remain unchanged"
+            "canonical program_to_rul header must remain unchanged"
         );
         let t_canon = Instant::now();
-        let re_canon = assemble_rls(&canon)
+        let re_canon = assemble_rul(&canon)
             .map_err(|e| format!("re-assemble canonical stdlib/{}: {e}", info.name))?;
         let canon_asm_ns = t_canon.elapsed().as_nanos();
         assert_eq!(re_canon.to_rl_bytes(), orig_bytes);
 
-        let compact = program_to_compact_rls(&prog);
+        let compact = program_to_compact_rul(&prog);
         let t_compact = Instant::now();
-        let re_compact = assemble_rls(&compact)
+        let re_compact = assemble_rul(&compact)
             .map_err(|e| format!("re-assemble compact stdlib/{}: {e}", info.name))?;
         let compact_asm_ns = t_compact.elapsed().as_nanos();
 
@@ -600,12 +600,12 @@ output $f0
     ];
 
     for &(name, is_exec, src) in extra_programs {
-        let prog = assemble_rls(src).map_err(|e| format!("assemble {name}: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("assemble {name}: {e}"))?;
         if is_exec {
             verify_program(&prog).map_err(|e| format!("verify {name}: {e}"))?;
         }
-        let compact = program_to_compact_rls(&prog);
-        let re = assemble_rls(&compact)
+        let compact = program_to_compact_rul(&prog);
+        let re = assemble_rul(&compact)
             .map_err(|e| format!("re-assemble compact {name}: {e}\n{compact}"))?;
         assert_eq!(re.to_rl_bytes(), prog.to_rl_bytes(), "{name}: rl bytes");
         assert_eq!(
@@ -619,7 +619,7 @@ output $f0
 }
 
 #[test]
-fn compact_rls_zero_operand_local_set_unary_in_b_and_repo_roundtrip() -> Result<(), String> {
+fn compact_rul_zero_operand_local_set_unary_in_b_and_repo_roundtrip() -> Result<(), String> {
     // 1. All 4 zero-operand value opcodes (`SysArgc`, `SysCpuCount`, `TaskSelf`, `ChanRecvVal`)
     //    folded into `%slot = <Opcode>` must decompile and re-assemble losslessly.
     let zero_op_local_set_src = "\
@@ -646,9 +646,9 @@ node $sum = Add i64x1 fg=1 pol=simd proof=0 tok=pure a=$a01 b=$a23
 output $sum
 ";
     let zero_op_prog =
-        assemble_rls(zero_op_local_set_src).map_err(|e| format!("zero_op assemble: {e}"))?;
+        assemble_rul(zero_op_local_set_src).map_err(|e| format!("zero_op assemble: {e}"))?;
     verify_program(&zero_op_prog).map_err(|e| format!("zero_op verify: {e}"))?;
-    let zero_op_compact = program_to_compact_rls(&zero_op_prog);
+    let zero_op_compact = program_to_compact_rul(&zero_op_prog);
     for expected_line in [
         "%0 = SysArgc",
         "%1 = SysCpuCount",
@@ -660,7 +660,7 @@ output $sum
             "expected compact line '{expected_line}' in:\n{zero_op_compact}"
         );
     }
-    let zero_op_re = assemble_rls(&zero_op_compact)
+    let zero_op_re = assemble_rul(&zero_op_compact)
         .map_err(|e| format!("zero_op compact re-assemble: {e}\n{zero_op_compact}"))?;
     assert_eq!(zero_op_re.to_rl_bytes(), zero_op_prog.to_rl_bytes());
     assert_eq!(
@@ -674,8 +674,8 @@ output $sum
         fs::read_to_string("stdlib/io.rul").map_err(|e| format!("read stdlib/io.rul: {e}"))?;
     let cat_src = fs::read_to_string("perf/v0_7_exit/cat.rul")
         .map_err(|e| format!("read perf/v0_7_exit/cat.rul: {e}"))?;
-    let io_mod = assemble_rls(&io_src).map_err(|e| format!("assemble io.rul: {e}"))?;
-    let cat_mod = assemble_rls(&cat_src).map_err(|e| format!("assemble cat.rul: {e}"))?;
+    let io_mod = assemble_rul(&io_src).map_err(|e| format!("assemble io.rul: {e}"))?;
+    let cat_mod = assemble_rul(&cat_src).map_err(|e| format!("assemble cat.rul: {e}"))?;
     let linked = crate::linker::link_modules(
         &[io_mod, cat_mod],
         &crate::linker::LinkOptions {
@@ -685,8 +685,8 @@ output $sum
     )
     .map_err(|e| format!("link io + cat: {e}"))?;
     verify_program(&linked.program).map_err(|e| format!("verify linked cat: {e}"))?;
-    let linked_compact = program_to_compact_rls(&linked.program);
-    let linked_re = assemble_rls(&linked_compact)
+    let linked_compact = program_to_compact_rul(&linked.program);
+    let linked_re = assemble_rul(&linked_compact)
         .map_err(|e| format!("re-assemble linked cat compact: {e}"))?;
     assert_eq!(linked_re.to_rl_bytes(), linked.program.to_rl_bytes());
     assert_eq!(
@@ -702,10 +702,10 @@ output $sum
         "perf/v0_8_exit/http_kv_server.rul",
     ] {
         let src = fs::read_to_string(rel_path).map_err(|e| format!("read {rel_path}: {e}"))?;
-        let prog = assemble_rls(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
-        let compact = program_to_compact_rls(&prog);
+        let prog = assemble_rul(&src).map_err(|e| format!("assemble {rel_path}: {e}"))?;
+        let compact = program_to_compact_rul(&prog);
         let re =
-            assemble_rls(&compact).map_err(|e| format!("re-assemble compact {rel_path}: {e}"))?;
+            assemble_rul(&compact).map_err(|e| format!("re-assemble compact {rel_path}: {e}"))?;
         assert_eq!(re.to_rl_bytes(), prog.to_rl_bytes(), "{rel_path}: rl bytes");
         assert_eq!(
             re.compute_graph_hash(),
@@ -716,7 +716,7 @@ output $sum
 
     // 3. Unary opcodes (`AssertContract`, `Abs`) and `ArenaInput` with non-zero `in_b` / symbolic
     //    `b=$sym` must preserve 100% canonical backward compatibility and lossless round-trip in
-    //    both canonical `program_to_rls` and compact `program_to_compact_rls`.
+    //    both canonical `program_to_rul` and compact `program_to_compact_rul`.
     let unary_in_b_cases: &[(&str, bool, bool, &str)] = &[
         (
             "verified_assert_contract_nonzero_in_b",
@@ -784,13 +784,13 @@ output $a0
         ),
     ];
     for &(name, should_verify, check_canonical, src) in unary_in_b_cases {
-        let prog = assemble_rls(src).map_err(|e| format!("assemble {name}: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("assemble {name}: {e}"))?;
         if should_verify {
             verify_program(&prog).map_err(|e| format!("verify {name}: {e}"))?;
         }
         if check_canonical {
-            let canon = program_to_rls(&prog);
-            let re_canon = assemble_rls(&canon)
+            let canon = program_to_rul(&prog);
+            let re_canon = assemble_rul(&canon)
                 .map_err(|e| format!("re-assemble canonical {name}: {e}\n{canon}"))?;
             assert_eq!(
                 re_canon.to_rl_bytes(),
@@ -799,8 +799,8 @@ output $a0
             );
         }
 
-        let compact = program_to_compact_rls(&prog);
-        let re_compact = assemble_rls(&compact)
+        let compact = program_to_compact_rul(&prog);
+        let re_compact = assemble_rul(&compact)
             .map_err(|e| format!("re-assemble compact {name}: {e}\n{compact}"))?;
         assert_eq!(
             re_compact.to_rl_bytes(),
@@ -828,9 +828,9 @@ node $out = Add f64x1 fg=1 pol=simd proof=0 tok=pure a=$g0 b=$f
 output $out
 ";
     let top_ctrl_prog =
-        assemble_rls(top_level_ctrl_local_src).map_err(|e| format!("top_ctrl assemble: {e}"))?;
-    let top_ctrl_compact = program_to_compact_rls(&top_ctrl_prog);
-    let top_ctrl_re = assemble_rls(&top_ctrl_compact)
+        assemble_rul(top_level_ctrl_local_src).map_err(|e| format!("top_ctrl assemble: {e}"))?;
+    let top_ctrl_compact = program_to_compact_rul(&top_ctrl_prog);
+    let top_ctrl_re = assemble_rul(&top_ctrl_compact)
         .map_err(|e| format!("top_ctrl compact re-assemble: {e}\n{top_ctrl_compact}"))?;
     assert_eq!(top_ctrl_re.to_rl_bytes(), top_ctrl_prog.to_rl_bytes());
     assert_eq!(
@@ -842,7 +842,7 @@ output $out
 }
 
 #[test]
-fn compact_rls_symbol_namespace_and_type_lane_collision_regressions() -> Result<(), String> {
+fn compact_rul_symbol_namespace_and_type_lane_collision_regressions() -> Result<(), String> {
     // 1. Numeric `export func 1 0` must not hijack `region_decl target=1`.
     let numeric_export_region_src = "\
 cap NONE
@@ -857,18 +857,18 @@ node $c = ConstI64 i64x1 fg=1 pol=simd proof=0 tok=pure const_i64=7
 node $e = End i64x1 fg=1 pol=simd proof=0 tok=pure a=$c b=1
 output $f0
 ";
-    let numeric_export_region_prog = assemble_rls(numeric_export_region_src)
+    let numeric_export_region_prog = assemble_rul(numeric_export_region_src)
         .map_err(|e| format!("numeric_export_region assemble: {e}"))?;
     verify_program(&numeric_export_region_prog)
         .map_err(|e| format!("numeric_export_region verify: {e}"))?;
     for (mode, emitted) in [
-        ("canonical", program_to_rls(&numeric_export_region_prog)),
+        ("canonical", program_to_rul(&numeric_export_region_prog)),
         (
             "compact",
-            program_to_compact_rls(&numeric_export_region_prog),
+            program_to_compact_rul(&numeric_export_region_prog),
         ),
     ] {
-        let re = assemble_rls(&emitted)
+        let re = assemble_rul(&emitted)
             .map_err(|e| format!("numeric_export_region {mode} re-assemble: {e}\n{emitted}"))?;
         verify_program(&re)
             .map_err(|e| format!("numeric_export_region {mode} verify: {e}\n{emitted}"))?;
@@ -903,14 +903,14 @@ node $call0 = Call i64x1 fg=1 pol=simd proof=0 tok=pure a=0 b=none c=none
 node $e1 = End i64x1 fg=1 pol=simd proof=0 tok=pure a=$call0 b=1
 output $f1
 ";
-    let swapped_prog = assemble_rls(swapped_numeric_exports_src)
+    let swapped_prog = assemble_rul(swapped_numeric_exports_src)
         .map_err(|e| format!("swapped_numeric_exports assemble: {e}"))?;
     verify_program(&swapped_prog).map_err(|e| format!("swapped_numeric_exports verify: {e}"))?;
     for (mode, emitted) in [
-        ("canonical", program_to_rls(&swapped_prog)),
-        ("compact", program_to_compact_rls(&swapped_prog)),
+        ("canonical", program_to_rul(&swapped_prog)),
+        ("compact", program_to_compact_rul(&swapped_prog)),
     ] {
-        let re = assemble_rls(&emitted)
+        let re = assemble_rul(&emitted)
             .map_err(|e| format!("swapped_numeric_exports {mode} re-assemble: {e}\n{emitted}"))?;
         verify_program(&re)
             .map_err(|e| format!("swapped_numeric_exports {mode} verify: {e}\n{emitted}"))?;
@@ -943,10 +943,10 @@ node $c1 = ConstI64 i64x1 const_i64=2
 node $e1 = End i64x1 a=$c1 b=1
 output $f1
 ";
-    let swapped_c_export_prog = assemble_rls(swapped_c_export_src)
+    let swapped_c_export_prog = assemble_rul(swapped_c_export_src)
         .map_err(|e| format!("swapped_c_export assemble: {e}"))?;
-    let swapped_c_export_compact = program_to_compact_rls(&swapped_c_export_prog);
-    let swapped_c_export_re = assemble_rls(&swapped_c_export_compact)
+    let swapped_c_export_compact = program_to_compact_rul(&swapped_c_export_prog);
+    let swapped_c_export_re = assemble_rul(&swapped_c_export_compact)
         .map_err(|e| format!("swapped_c_export compact re-assemble: {e}"))?;
     assert_eq!(
         swapped_c_export_re.to_rl_bytes(),
@@ -978,7 +978,7 @@ $f_foo = Func foo
   End $s 1
 output $f_foo
 ";
-    let seg_func_prog = assemble_rls(seg_func_collision_src)
+    let seg_func_prog = assemble_rul(seg_func_collision_src)
         .map_err(|e| format!("seg_func_collision assemble: {e}"))?;
     verify_program(&seg_func_prog).map_err(|e| format!("seg_func_collision verify: {e}"))?;
     assert_eq!(
@@ -1009,8 +1009,8 @@ output $f_foo
             .map(|p| (p.rule_kind, p.target_arena)),
         Some((crate::bytecode::ProofRuleKind::ConstDataInBounds, 0))
     );
-    let seg_func_compact = program_to_compact_rls(&seg_func_prog);
-    let seg_func_re = assemble_rls(&seg_func_compact)
+    let seg_func_compact = program_to_compact_rul(&seg_func_prog);
+    let seg_func_re = assemble_rul(&seg_func_compact)
         .map_err(|e| format!("seg_func_collision compact re-assemble: {e}\n{seg_func_compact}"))?;
     assert_eq!(seg_func_re.to_rl_bytes(), seg_func_prog.to_rl_bytes());
 
@@ -1022,7 +1022,7 @@ node $c = ConstI64 i64x1 const_i64=0
 output $c
 ";
     assert!(
-        assemble_rls(bad_region_target_src).is_err(),
+        assemble_rul(bad_region_target_src).is_err(),
         "region_decl target=foo must not resolve func symbol 'foo'"
     );
 
@@ -1053,14 +1053,14 @@ $f2 = Func scalar
   End $r2 1
 output $f2
 ";
-    let lane_named_prog = assemble_rls(lane_named_exports_src)
+    let lane_named_prog = assemble_rul(lane_named_exports_src)
         .map_err(|e| format!("lane_named_exports assemble: {e}"))?;
     verify_program(&lane_named_prog).map_err(|e| format!("lane_named_exports verify: {e}"))?;
     for (mode, emitted) in [
-        ("canonical", program_to_rls(&lane_named_prog)),
-        ("compact", program_to_compact_rls(&lane_named_prog)),
+        ("canonical", program_to_rul(&lane_named_prog)),
+        ("compact", program_to_compact_rul(&lane_named_prog)),
     ] {
-        let re = assemble_rls(&emitted)
+        let re = assemble_rul(&emitted)
             .map_err(|e| format!("lane_named_exports {mode} re-assemble: {e}\n{emitted}"))?;
         verify_program(&re)
             .map_err(|e| format!("lane_named_exports {mode} verify: {e}\n{emitted}"))?;
@@ -1092,7 +1092,7 @@ _ = ChanRecv 0 0
 _ = ChanClose 0
 output $k
 ";
-    let const_lane_prog = assemble_rls(const_lane_and_slot_src)
+    let const_lane_prog = assemble_rul(const_lane_and_slot_src)
         .map_err(|e| format!("const_lane_and_slot assemble: {e}"))?;
     verify_program(&const_lane_prog).map_err(|e| format!("const_lane_and_slot verify: {e}"))?;
     assert_eq!(
@@ -1114,7 +1114,7 @@ output $k
 }
 
 #[test]
-fn compact_rls_positional_arity_and_lane_named_const_regressions() -> Result<(), String> {
+fn compact_rul_positional_arity_and_lane_named_const_regressions() -> Result<(), String> {
     // 1. Extra positional operands and malformed attribute typos must be rejected instead of
     //    silently dropped across all opcode arity classes (0..=4).
     let invalid_arity_cases = [
@@ -1181,7 +1181,7 @@ output $n
     ];
     for case in invalid_arity_cases {
         assert!(
-            assemble_rls(case).is_err(),
+            assemble_rul(case).is_err(),
             "expected extra positional operand to fail assembly:\n{case}"
         );
     }
@@ -1210,7 +1210,7 @@ $s12 = Add $s1 $s2
 $tot = Add $s12 $s3
 output $tot
 ";
-    let lane_const_prog = assemble_rls(lane_const_add_region_src)
+    let lane_const_prog = assemble_rul(lane_const_add_region_src)
         .map_err(|e| format!("lane_const_add_region assemble: {e}"))?;
     verify_program(&lane_const_prog).map_err(|e| format!("lane_const_add_region verify: {e}"))?;
     let t0 = execute_tier0_interpreter_with_input(&lane_const_prog, &[], &[])
@@ -1252,7 +1252,7 @@ $main = Func 3
 output $main
 ";
     let f64_end_prog =
-        assemble_rls(f64_and_end_src).map_err(|e| format!("f64_and_end assemble: {e}"))?;
+        assemble_rul(f64_and_end_src).map_err(|e| format!("f64_and_end assemble: {e}"))?;
     verify_program(&f64_end_prog).map_err(|e| format!("f64_and_end verify: {e}"))?;
     let t0_fe = execute_tier0_interpreter_with_input(&f64_end_prog, &[], &[])
         .map_err(|e| format!("f64_and_end tier0: {e:?}"))?;
@@ -1276,7 +1276,7 @@ $b1 = Cast i64x1 %1
 $res = Add $b1 %2
 output $res
 ";
-    let ls_prog = assemble_rls(local_set_lane_const_src)
+    let ls_prog = assemble_rul(local_set_lane_const_src)
         .map_err(|e| format!("local_set_lane_const assemble: {e}"))?;
     verify_program(&ls_prog).map_err(|e| format!("local_set_lane_const verify: {e}"))?;
     let t0_ls = execute_tier0_interpreter_with_input(&ls_prog, &[], &[])
@@ -1294,7 +1294,7 @@ $c = ConstI64 K_A.off
 output $c
 ";
     assert!(
-        assemble_rls(seg_then_record).is_err(),
+        assemble_rul(seg_then_record).is_err(),
         "record K_A must not overwrite data seg entry K_A.off"
     );
     let const_then_seg = "\
@@ -1305,7 +1305,7 @@ $c = ConstI64 K_A
 output $c
 ";
     assert!(
-        assemble_rls(const_then_seg).is_err(),
+        assemble_rul(const_then_seg).is_err(),
         "data seg entry K_A must not collide with const K_A"
     );
     let seg_then_const = "\
@@ -1316,7 +1316,7 @@ $c = ConstI64 K_A
 output $c
 ";
     assert!(
-        assemble_rls(seg_then_const).is_err(),
+        assemble_rul(seg_then_const).is_err(),
         "const K_A must not collide with data seg entry K_A"
     );
 
@@ -1340,7 +1340,7 @@ $entry = Func 1
 output $entry
 ";
     let const_ids_prog =
-        assemble_rls(const_ids_src).map_err(|e| format!("const_ids assemble: {e}"))?;
+        assemble_rul(const_ids_src).map_err(|e| format!("const_ids assemble: {e}"))?;
     verify_program(&const_ids_prog).map_err(|e| format!("const_ids verify: {e}"))?;
 
     Ok(())

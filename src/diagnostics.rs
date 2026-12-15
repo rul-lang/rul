@@ -2,7 +2,7 @@
 //!
 //! Covers 100% of variants across:
 //! - Stage `"format"`   : [`RulFormatError`] (`RUL-E001`..=`RUL-E013`)
-//! - Stage `"assemble"` : [`RlsError`] & [`TranspileError`] (`RUL-E014`..=`RUL-E018`)
+//! - Stage `"assemble"` : [`RulError`] & [`TranspileError`] (`RUL-E014`..=`RUL-E018`)
 //! - Stage `"verify"`   : [`VerifyErrorKind`] (`RUL-E019`..=`RUL-E064`)
 //! - Stage `"link"`     : [`LinkError`] (`RUL-E065`..=`RUL-E088`)
 //!
@@ -23,7 +23,7 @@ use crate::bytecode::{
     CAP_FS_WRITE, CAP_GPU_DISPATCH, CAP_NET, CAP_NET_RING, CAP_STDIO, CAP_STORAGE_DMA, CAP_TASK,
 };
 use crate::linker::LinkError;
-use crate::transpiler::{RlsError, TranspileError};
+use crate::transpiler::{RulError, TranspileError};
 use crate::verifier::{ValueShape, VerifyDiagnostic, VerifyErrorKind};
 
 /// Total number of dense `RUL-E001`..=`RUL-E093` diagnostic codes across all four static stages.
@@ -200,7 +200,7 @@ pub fn format_cap_mask_symbolic(mask: u64) -> String {
     parts.join("|")
 }
 
-const fn elem_rls_name(elem: ElemType) -> &'static str {
+const fn elem_rul_name(elem: ElemType) -> &'static str {
     match elem {
         ElemType::F64 => "f64",
         ElemType::I64 => "i64",
@@ -209,7 +209,7 @@ const fn elem_rls_name(elem: ElemType) -> &'static str {
     }
 }
 
-const fn scalar_lane_rls(elem: ElemType) -> &'static str {
+const fn scalar_lane_rul(elem: ElemType) -> &'static str {
     match elem {
         ElemType::F64 => "f64x1",
         ElemType::I64 => "i64x1",
@@ -218,7 +218,7 @@ const fn scalar_lane_rls(elem: ElemType) -> &'static str {
     }
 }
 
-const fn link_kind_rls(kind: LinkSymbolKind) -> &'static str {
+const fn link_kind_rul(kind: LinkSymbolKind) -> &'static str {
     match kind {
         LinkSymbolKind::Func => "func",
         LinkSymbolKind::Region => "region",
@@ -226,7 +226,7 @@ const fn link_kind_rls(kind: LinkSymbolKind) -> &'static str {
     }
 }
 
-const fn region_role_rls(role: RegionRole) -> &'static str {
+const fn region_role_rul(role: RegionRole) -> &'static str {
     match role {
         RegionRole::Plain => "plain",
         RegionRole::Input => "input",
@@ -234,7 +234,7 @@ const fn region_role_rls(role: RegionRole) -> &'static str {
     }
 }
 
-const fn ffi_param_rls(kind: FfiParamKind) -> &'static str {
+const fn ffi_param_rul(kind: FfiParamKind) -> &'static str {
     match kind {
         FfiParamKind::I64 => "i64",
         FfiParamKind::F64 => "f64",
@@ -244,7 +244,7 @@ const fn ffi_param_rls(kind: FfiParamKind) -> &'static str {
     }
 }
 
-const fn ffi_buf_mode_rls(mode: FfiBufMode) -> &'static str {
+const fn ffi_buf_mode_rul(mode: FfiBufMode) -> &'static str {
     match mode {
         FfiBufMode::PtrRo => "ptr_ro",
         FfiBufMode::PtrNul => "ptr_nul",
@@ -435,7 +435,7 @@ pub fn diagnose_format_error(err: &RulFormatError) -> StructuredDiagnostic {
 }
 
 // ============================================================================
-// Stage 2: Symbolic Assembly Diagnostics (`RlsError` & `TranspileError`: RUL-E014..=RUL-E018)
+// Stage 2: Symbolic Assembly Diagnostics (`RulError` & `TranspileError`: RUL-E014..=RUL-E018)
 // ============================================================================
 
 /// Maps a [`TranspileError`] to a [`StructuredDiagnostic`] (`RUL-E016`..=`RUL-E018`).
@@ -491,7 +491,7 @@ pub fn diagnose_transpile_error(err: &TranspileError) -> StructuredDiagnostic {
     }
 }
 
-fn suggest_rls_line_parse_hint(message: &str) -> (Option<String>, Option<String>, String, String) {
+fn suggest_rul_line_parse_hint(message: &str) -> (Option<String>, Option<String>, String, String) {
     if message.contains("unknown opcode") {
         let actual = extract_single_quoted(message).map(str::to_owned);
         let suggestion = actual
@@ -660,13 +660,13 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev.get(n).copied().unwrap_or(usize::MAX)
 }
 
-/// Maps an [`RlsError`] from [`crate::transpiler::assemble_rls`] to a [`StructuredDiagnostic`]
+/// Maps an [`RulError`] from [`crate::transpiler::assemble_rul`] to a [`StructuredDiagnostic`]
 /// (`RUL-E014`..=`RUL-E018`).
 #[must_use]
-pub fn diagnose_rls_error(err: &RlsError) -> StructuredDiagnostic {
+pub fn diagnose_rul_error(err: &RulError) -> StructuredDiagnostic {
     match err {
-        RlsError::LineParse { line, message } => {
-            let (expected, actual, repair_hint, example_fix) = suggest_rls_line_parse_hint(message);
+        RulError::LineParse { line, message } => {
+            let (expected, actual, repair_hint, example_fix) = suggest_rul_line_parse_hint(message);
             StructuredDiagnostic {
                 stage: "assemble",
                 code: "RUL-E014",
@@ -681,8 +681,8 @@ pub fn diagnose_rls_error(err: &RlsError) -> StructuredDiagnostic {
                 example_fix,
             }
         }
-        RlsError::Symbol(transpile_err) => diagnose_transpile_error(transpile_err),
-        RlsError::EmptyProgram => StructuredDiagnostic {
+        RulError::Symbol(transpile_err) => diagnose_transpile_error(transpile_err),
+        RulError::EmptyProgram => StructuredDiagnostic {
             stage: "assemble",
             code: "RUL-E015",
             line: None,
@@ -755,7 +755,7 @@ impl<'a> VerifyContext<'a> {
                     if let Some((elem, _role)) =
                         ProofEntry::decode_region_decl_witness(proof.witness_node)
                     {
-                        return scalar_lane_rls(elem);
+                        return scalar_lane_rul(elem);
                     }
                 }
             }
@@ -1041,9 +1041,9 @@ fn build_control_flow_guidance(
         let callee_id = ctx.frame.map_or(0, |f| f.in_a);
         if let Some(sig) = ctx.lookup_func_sig(callee_id) {
             let params_s: Vec<&str> = (0..usize::from(sig.arity))
-                .filter_map(|i| sig.params.get(i).copied().map(elem_rls_name))
+                .filter_map(|i| sig.params.get(i).copied().map(elem_rul_name))
                 .collect();
-            let ret_lane = scalar_lane_rls(sig.ret_elem.unwrap_or(ElemType::I64));
+            let ret_lane = scalar_lane_rul(sig.ret_elem.unwrap_or(ElemType::I64));
             let example_fix = match sig.arity {
                 0 => format!("node $res = Call {ret_lane} a={callee_id} b=none c=none"),
                 1 => format!("node $res = Call {ret_lane} a={callee_id} b=$arg0 c=none"),
@@ -1148,8 +1148,8 @@ fn build_ffi_use_guidance(
             if let Some((slot, actual_mode, expected_param, arg_idx, sym)) =
                 ctx.find_ffi_mode_mismatch(node_idx, frame)
             {
-                let exp_s = ffi_param_rls(expected_param);
-                let act_s = ffi_buf_mode_rls(actual_mode);
+                let exp_s = ffi_param_rul(expected_param);
+                let act_s = ffi_buf_mode_rul(actual_mode);
                 return (
                     Some(format!("FfiBuf mode '{exp_s}' for param #{arg_idx} of '{sym}'")),
                     Some(format!("FfiBuf mode '{act_s}' on region slot {slot}")),
@@ -1173,7 +1173,7 @@ fn build_ffi_use_guidance(
             let (ffi_id, _) = frame.decode_in_a_u16_pair();
             if let Some((_, imp)) = ctx.lookup_ffi_import(ffi_id) {
                 let params_s: Vec<&str> = (0..usize::from(imp.arity))
-                    .filter_map(|i| imp.params.get(i).copied().map(ffi_param_rls))
+                    .filter_map(|i| imp.params.get(i).copied().map(ffi_param_rul))
                     .collect();
                 let ret_lane = match imp.ret {
                     crate::bytecode::FfiRetKind::F64 => "f64x1",
@@ -1367,13 +1367,13 @@ fn diagnose_verify_with_ctx(
             )
         }
         VerifyErrorKind::ElementTypeMismatch { expected, actual } => {
-            let exp_lane = scalar_lane_rls(*expected);
-            let exp_name = elem_rls_name(*expected);
-            let act_name = elem_rls_name(*actual);
+            let exp_lane = scalar_lane_rul(*expected);
+            let exp_name = elem_rul_name(*expected);
+            let act_name = elem_rul_name(*actual);
             (
                 "RUL-E027",
                 Some(format!("{expected:?} ({exp_lane})")),
-                Some(format!("{actual:?} ({})", scalar_lane_rls(*actual))),
+                Some(format!("{actual:?} ({})", scalar_lane_rul(*actual))),
                 format!(
                     "Element type mismatch: expected `{exp_name}` ({exp_lane}) but found `{act_name}`. Insert `Cast {exp_lane}` to convert the operand, or change this node's lane to `{exp_lane}`."
                 ),
@@ -1512,15 +1512,15 @@ fn diagnose_verify_with_ctx(
             expected,
             actual,
         } => {
-            let exp_lane = scalar_lane_rls(*expected);
+            let exp_lane = scalar_lane_rul(*expected);
             (
                 "RUL-E036",
                 Some(format!("local slot {slot} type {expected:?} ({exp_lane})")),
                 Some(format!("{actual:?}")),
                 format!(
                     "Local slot {slot} was established as `{}` ({exp_lane}), not `{}`. Cast the value with `Cast {exp_lane}` or store it in a fresh local slot.",
-                    elem_rls_name(*expected),
-                    elem_rls_name(*actual)
+                    elem_rul_name(*expected),
+                    elem_rul_name(*actual)
                 ),
                 format!("node $c = Cast {exp_lane} a=$val b=0\nnode $s = LocalSet {exp_lane} a={slot} b=$c"),
             )
@@ -1766,7 +1766,7 @@ fn diagnose_verify_with_ctx(
             local_id,
             name,
         } => {
-            let kind_s = link_kind_rls(*kind);
+            let kind_s = link_kind_rul(*kind);
             (
                 "RUL-E056",
                 Some(format!("resolved {kind_s} symbol '{name}' (or module-mode verification)")),
@@ -1780,7 +1780,7 @@ fn diagnose_verify_with_ctx(
         VerifyErrorKind::InvalidLinkMetadata { reason } => {
             if reason.contains("duplicate export") {
                 if let Some((kind, dup_name, first_id, second_id)) = ctx.find_duplicate_export() {
-                    let kind_s = link_kind_rls(kind);
+                    let kind_s = link_kind_rul(kind);
                     (
                         "RUL-E057",
                         Some("unique export symbol names within module".to_owned()),
@@ -2071,7 +2071,7 @@ pub fn diagnose_link_error_with_modules(
             first_module,
             second_module,
         } => {
-            let kind_s = link_kind_rls(*kind);
+            let kind_s = link_kind_rul(*kind);
             (
                 "RUL-E073",
                 Some(format!("unique export {kind_s} '{name}' across linked modules")),
@@ -2089,7 +2089,7 @@ pub fn diagnose_link_error_with_modules(
             kind,
             name,
         } => {
-            let kind_s = link_kind_rls(*kind);
+            let kind_s = link_kind_rul(*kind);
             (
                 "RUL-E074",
                 Some(format!("export {kind_s} '{name}' provided by one of the linked modules")),
@@ -2189,7 +2189,7 @@ pub fn diagnose_link_error_with_modules(
             "export chan shared.ch 0".to_owned(),
         ),
         LinkError::ConflictingIoRegion { role } => {
-            let role_s = region_role_rls(*role);
+            let role_s = region_role_rul(*role);
             (
                 "RUL-E083",
                 Some(format!("at most one distinct '{role_s}' I/O region across linked modules")),

@@ -1,6 +1,6 @@
 //! Milestone 3b (`v0.7`): Capability-gated (`CAP_NET = 0x40`) IPv4/IPv6 TCP & UDP socket
 //! opcodes (`SysSocket = 0x79`..`SysRecvFrom = 0x81`) and portable `epoll` multiplexing
-//! (`SysEpollCreate = 0x82`..`SysEpollWait = 0x84`) across verifier, `.rls` roundtrip,
+//! (`SysEpollCreate = 0x82`..`SysEpollWait = 0x84`) across verifier, `.rul` roundtrip,
 //! module linker Stage 8 relocation, `Tier 0`, and standalone `ELF64` AOT.
 
 #[cfg(unix)]
@@ -21,7 +21,7 @@ use crate::bytecode::{
 };
 use crate::engine::{execute_tier0_with_io, ExecError, RuntimeValue, Tier0IoEnv};
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{verify_module, verify_program, VerifyErrorKind};
 
 static NET_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -183,7 +183,7 @@ fn assert_tier0_and_aot_trap_oob(program: &RulProgram, tag: &str) -> Result<(), 
 
 /// Helper snippet that writes a 16-byte `sockaddr_in` for `127.0.0.1:0` at `region_slot[off..off+16]`.
 /// Assumes `$b0..$b16` / `$off` or uses named prefix.
-fn rls_write_ipv4_loopback_zero(prefix: &str, slot: u16, base_off: i64) -> String {
+fn rul_write_ipv4_loopback_zero(prefix: &str, slot: u16, base_off: i64) -> String {
     format!(
         "\
 node ${prefix}_f0 = ConstI64 i64x1 const_i64=2
@@ -205,7 +205,7 @@ node ${prefix}_s7 = RegionStore u8x1 a={slot} b=${prefix}_i7 c=${prefix}_u1
 }
 
 /// Helper snippet that writes a 28-byte `sockaddr_in6` for `[::1]:0` at `region_slot[off..off+28]`.
-fn rls_write_ipv6_loopback_zero(prefix: &str, slot: u16, base_off: i64) -> String {
+fn rul_write_ipv6_loopback_zero(prefix: &str, slot: u16, base_off: i64) -> String {
     format!(
         "\
 node ${prefix}_f0 = ConstI64 i64x1 const_i64=10
@@ -224,17 +224,17 @@ node ${prefix}_s23 = RegionStore u8x1 a={slot} b=${prefix}_i23 c=${prefix}_u1
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "comprehensive AC-1 verification of all 12 net/epoll opcodes, capabilities, typestate, CallArg, .rls roundtrip, and linker Stage 8 relocation"
+    reason = "comprehensive AC-1 verification of all 12 net/epoll opcodes, capabilities, typestate, CallArg, .rul roundtrip, and linker Stage 8 relocation"
 )]
-fn test_v07_net_epoll_verifier_linker_and_rls_roundtrip() -> Result<(), String> {
+fn test_v07_net_epoll_verifier_linker_and_rul_roundtrip() -> Result<(), String> {
     assert_eq!(RL_HEADER_SIZE, 64);
     assert_eq!(RL_FRAME_SIZE, 16);
     assert_eq!(CAP_NET, 0x40);
     assert_ne!(CAP_NET, CAP_NET_RING);
 
-    // 1. Lossless `.rls` <-> `.rl` <-> `.rls` roundtrip covering all 12 opcodes (0x79..=0x84)
+    // 1. Lossless `.rul` <-> `.rl` <-> `.rul` roundtrip covering all 12 opcodes (0x79..=0x84)
     // including both addr_slot and `none` forms of SysAccept, SysSendTo, and SysRecvFrom.
-    let roundtrip_rls = "\
+    let roundtrip_rul = "\
 cap NET
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=64 hi=64 witness=u8:plain
@@ -282,7 +282,7 @@ node $t4 = Add i64x1 a=$t1 b=$t2
 node $out = Add i64x1 a=$t3 b=$t4
 output $out
 ";
-    let p1 = assemble_rls(roundtrip_rls).map_err(|e| format!("assemble roundtrip: {e}"))?;
+    let p1 = assemble_rul(roundtrip_rul).map_err(|e| format!("assemble roundtrip: {e}"))?;
     assert_eq!(p1.capability_mask, CAP_NET);
     assert!(p1.needs_vfd_table());
     let summary1 = verify_program(&p1).map_err(|e| format!("verify roundtrip: {e}"))?;
@@ -290,8 +290,8 @@ output $out
     let bytes = p1.to_rl_bytes();
     let p2 = RulProgram::from_rl_bytes(&bytes).map_err(|e| format!("decode roundtrip: {e}"))?;
     assert_eq!(p1, p2);
-    let rls_out = program_to_rls(&p2);
-    let p3 = assemble_rls(&rls_out).map_err(|e| format!("re-assemble roundtrip: {e}"))?;
+    let rul_out = program_to_rul(&p2);
+    let p3 = assemble_rul(&rul_out).map_err(|e| format!("re-assemble roundtrip: {e}"))?;
     assert_eq!(p1, p3);
     let disasm = disassemble_rl(&p1);
     for expected in [
@@ -370,7 +370,7 @@ output $out
     for (name, body) in cap_snippets {
         for bad_cap in [CAP_NONE, wrong_caps] {
             let src = format!("cap 0x{bad_cap:x}\n{body}");
-            let prog = assemble_rls(&src).map_err(|e| format!("assemble {name}: {e}"))?;
+            let prog = assemble_rul(&src).map_err(|e| format!("assemble {name}: {e}"))?;
             let err = verify_program(&prog)
                 .err()
                 .ok_or_else(|| format!("{name} unexpectedly verified under cap=0x{bad_cap:x}"))?;
@@ -384,7 +384,7 @@ output $out
             );
         }
         let ok_src = format!("cap NET\n{body}");
-        let ok_prog = assemble_rls(&ok_src).map_err(|e| format!("assemble ok {name}: {e}"))?;
+        let ok_prog = assemble_rul(&ok_src).map_err(|e| format!("assemble ok {name}: {e}"))?;
         verify_program(&ok_prog).map_err(|e| format!("{name} failed with CAP_NET: {e}"))?;
     }
 
@@ -408,7 +408,7 @@ node $t = Add i64x1 a=$b b=$c
 node $out = Add i64x1 a=$t b=$s
 output $out
 ";
-    verify_program(&assemble_rls(leased_read_ok).map_err(|e| e.to_string())?)
+    verify_program(&assemble_rul(leased_read_ok).map_err(|e| e.to_string())?)
         .map_err(|e| format!("leased read-only net ops should verify: {e}"))?;
 
     // 3b. Mutating ops (SysGetsockname, SysAccept with addr, SysRecvFrom buf & addr, SysEpollWait)
@@ -436,7 +436,7 @@ output $out
         ),
     ];
     for (tag, src) in mutate_leased_cases {
-        let prog = assemble_rls(src).map_err(|e| format!("{tag}: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("{tag}: {e}"))?;
         let err = verify_program(&prog)
             .err()
             .ok_or_else(|| format!("{tag} should reject leased region"))?;
@@ -466,7 +466,7 @@ output $out
         ),
     ];
     for (tag, src) in moved_cases {
-        let prog = assemble_rls(src).map_err(|e| format!("{tag}: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("{tag}: {e}"))?;
         let err = verify_program(&prog)
             .err()
             .ok_or_else(|| format!("{tag} should reject moved region"))?;
@@ -486,7 +486,7 @@ node $ca = CallArg i64x1 a=$z b=$z
 node $r = SysEpollWait i64x1 a=$z b=0 c=$z
 output $r
 ";
-    let err = verify_program(&assemble_rls(epoll_wrong_elem).map_err(|e| e.to_string())?)
+    let err = verify_program(&assemble_rul(epoll_wrong_elem).map_err(|e| e.to_string())?)
         .err()
         .ok_or_else(|| "SysEpollWait on U8 should fail".to_owned())?;
     assert_eq!(
@@ -504,7 +504,7 @@ node $z = ConstI64 i64x1 const_i64=0
 node $r = SysBind i64x1 a=$z b=0 c=$z d=$z
 output $r
 ";
-    let err = verify_program(&assemble_rls(bind_wrong_elem).map_err(|e| e.to_string())?)
+    let err = verify_program(&assemble_rul(bind_wrong_elem).map_err(|e| e.to_string())?)
         .err()
         .ok_or_else(|| "SysBind on I64 should fail".to_owned())?;
     assert_eq!(
@@ -527,7 +527,7 @@ node $r = SysBind i64x1 a=$z b=0 c=$z d=$z
 node $e0 = End i64x1 a=$r b=1
 output $f0
 ";
-    let err = verify_program(&assemble_rls(oob_footprint).map_err(|e| e.to_string())?)
+    let err = verify_program(&assemble_rul(oob_footprint).map_err(|e| e.to_string())?)
         .err()
         .ok_or_else(|| "SysBind outside dom(f) should fail".to_owned())?;
     assert!(
@@ -556,7 +556,7 @@ output $f0
         ),
     ];
     for (tag, src) in missing_ca_cases {
-        let prog = assemble_rls(src).map_err(|e| format!("{tag}: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("{tag}: {e}"))?;
         let err = verify_program(&prog)
             .err()
             .ok_or_else(|| format!("{tag} should reject missing CallArg"))?;
@@ -568,7 +568,7 @@ output $f0
     }
 
     // 3f. Static cost r15 mapping check: SysSocket/SysAccept/SysEpollCreate -> 16384B; SysListen alone -> 4096B.
-    let listen_only = assemble_rls(
+    let listen_only = assemble_rul(
         "cap NET\nnode $z = ConstI64 i64x1 const_i64=0\nnode $r = SysListen i64x1 a=$z b=$z\noutput $r\n",
     )
     .map_err(|e| e.to_string())?;
@@ -580,7 +580,7 @@ output $f0
             .map(|c| c.max_region_bytes),
         Some(4096)
     );
-    let sock_only = assemble_rls(
+    let sock_only = assemble_rul(
         "cap NET\nnode $z = ConstI64 i64x1 const_i64=0\nnode $r = SysSocket i64x1 a=$z b=$z c=$z\noutput $r\n",
     )
     .map_err(|e| e.to_string())?;
@@ -599,10 +599,10 @@ output $f0
     // SysSendTo (with slot and with none), SysRecvFrom (with slot and with none), and SysEpollWait.
     let vec_src = std::fs::read_to_string("stdlib/vec.rul")
         .map_err(|e| format!("read stdlib/vec.rul: {e}"))?;
-    let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble vec.rls: {e}"))?;
-    verify_module(&vec_mod).map_err(|e| format!("verify vec.rls: {e}"))?;
+    let vec_mod = assemble_rul(&vec_src).map_err(|e| format!("assemble vec.rul: {e}"))?;
+    verify_module(&vec_mod).map_err(|e| format!("verify vec.rul: {e}"))?;
 
-    let net_mod_rls = format!(
+    let net_mod_rul = format!(
         "\
 cap NET|DIVERGE
 export region net.addr 0
@@ -722,10 +722,10 @@ node $out = Add i64x1 a=$q7 b=$s9
 node $e0 = End i64x1 a=$out b=1
 output $f0
 ",
-        write_addr_tcp = rls_write_ipv4_loopback_zero("tcp", 0, 0),
-        write_addr_udp = rls_write_ipv4_loopback_zero("udp", 0, 32),
+        write_addr_tcp = rul_write_ipv4_loopback_zero("tcp", 0, 0),
+        write_addr_udp = rul_write_ipv4_loopback_zero("udp", 0, 32),
     );
-    let net_mod = assemble_rls(&net_mod_rls).map_err(|e| format!("assemble net_mod: {e}"))?;
+    let net_mod = assemble_rul(&net_mod_rul).map_err(|e| format!("assemble net_mod: {e}"))?;
     verify_module(&net_mod).map_err(|e| format!("verify net_mod: {e}"))?;
 
     let link_report = link_modules(
@@ -793,7 +793,7 @@ fn test_v07_tcp_udp_ipv4_ipv6_tier0_vs_aot() -> Result<(), String> {
     std::fs::write(dir_t0.join("f.txt"), b"x").map_err(|e| e.to_string())?;
     std::fs::write(dir_aot.join("f.txt"), b"x").map_err(|e| e.to_string())?;
 
-    let validation_rls = format!(
+    let validation_rul = format!(
         "\
 cap NET|FS_READ|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
@@ -907,10 +907,10 @@ node $w = Mul i64x1 a=$b_ok b=$k1
 node $out = Add i64x1 a=$t3 b=$w
 output $out
 ",
-        write_v4 = rls_write_ipv4_loopback_zero("v4", 0, 0),
-        write_v6 = rls_write_ipv6_loopback_zero("v6", 0, 32),
+        write_v4 = rul_write_ipv4_loopback_zero("v4", 0, 0),
+        write_v6 = rul_write_ipv6_loopback_zero("v6", 0, 32),
     );
-    let val_prog = assemble_rls(&validation_rls).map_err(|e| format!("assemble val: {e}"))?;
+    let val_prog = assemble_rul(&validation_rul).map_err(|e| format!("assemble val: {e}"))?;
     let (_, _, _, val_ret) = assert_tier0_eq_aot_io(
         &val_prog,
         "net_validation",
@@ -926,7 +926,7 @@ output $out
     let _ = std::fs::remove_dir_all(&dir_aot);
 
     // 1b. No-VFD-table fast-reject path (`!needs_vfd_table` -> fd >= 3 returns -9 without reading [r15+8192)).
-    let no_vfd_rls = "\
+    let no_vfd_rul = "\
 cap NET
 proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
 node $fd3 = ConstI64 i64x1 const_i64=3
@@ -941,14 +941,14 @@ node $s2 = Add i64x1 a=$r3 b=$r4
 node $out = Add i64x1 a=$s1 b=$s2
 output $out
 ";
-    let no_vfd_prog = assemble_rls(no_vfd_rls).map_err(|e| e.to_string())?;
+    let no_vfd_prog = assemble_rul(no_vfd_rul).map_err(|e| e.to_string())?;
     assert!(!no_vfd_prog.needs_vfd_table());
     let (_, _, _, no_vfd_ret) =
         assert_tier0_eq_aot_io(&no_vfd_prog, "net_no_vfd_table", &[], &[], None, None)?;
     assert_eq!(no_vfd_ret, Some(-36)); // 4 * (-9)
 
     // 2. Full IPv4 TCP multi-chunk exchange + non-blocking EAGAIN + peer sockaddr trailing-zero verification.
-    let ipv4_tcp_rls = format!(
+    let ipv4_tcp_rul = format!(
         "\
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
@@ -1083,9 +1083,9 @@ node $c2 = Add i64x1 a=$b3 b=$b4
 node $out = Add i64x1 a=$c1 b=$c2
 output $out
 ",
-        write_v4 = rls_write_ipv4_loopback_zero("v4", 0, 0),
+        write_v4 = rul_write_ipv4_loopback_zero("v4", 0, 0),
     );
-    let ipv4_tcp_prog = assemble_rls(&ipv4_tcp_rls).map_err(|e| format!("assemble v4 tcp: {e}"))?;
+    let ipv4_tcp_prog = assemble_rul(&ipv4_tcp_rul).map_err(|e| format!("assemble v4 tcp: {e}"))?;
     let (code, stdout, stderr, ret) =
         assert_tier0_eq_aot_io(&ipv4_tcp_prog, "ipv4_tcp_roundtrip", &[], &[], None, None)?;
     assert_eq!(code, 0);
@@ -1095,7 +1095,7 @@ output $out
     assert_eq!(ret, Some(18));
 
     // 3. IPv4 UDP unconnected datagrams (SysSendTo / SysRecvFrom capturing peer sockaddr & replying).
-    let ipv4_udp_rls = format!(
+    let ipv4_udp_rul = format!(
         "\
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
@@ -1200,10 +1200,10 @@ node $y3 = Add i64x1 a=$y1 b=$y2
 node $out = Add i64x1 a=$y3 b=$x5
 output $out
 ",
-        write_srv = rls_write_ipv4_loopback_zero("s4", 0, 0),
-        write_cli = rls_write_ipv4_loopback_zero("c4", 0, 32),
+        write_srv = rul_write_ipv4_loopback_zero("s4", 0, 0),
+        write_cli = rul_write_ipv4_loopback_zero("c4", 0, 32),
     );
-    let ipv4_udp_prog = assemble_rls(&ipv4_udp_rls).map_err(|e| format!("assemble v4 udp: {e}"))?;
+    let ipv4_udp_prog = assemble_rul(&ipv4_udp_rul).map_err(|e| format!("assemble v4 udp: {e}"))?;
     let (code, stdout, stderr, ret) =
         assert_tier0_eq_aot_io(&ipv4_udp_prog, "ipv4_udp_roundtrip", &[], &[], None, None)?;
     assert_eq!(code, 0);
@@ -1214,7 +1214,7 @@ output $out
 
     // 4. IPv6 TCP & IPv6 UDP `[::1]:0` full round-trips when IPv6 loopback is enabled on the host.
     if ipv6_loopback_available() {
-        let ipv6_tcp_rls = format!(
+        let ipv6_tcp_rul = format!(
             "\
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
@@ -1279,10 +1279,10 @@ node $b1 = Add i64x1 a=$a1 b=$a2
 node $out = Add i64x1 a=$b1 b=$a3
 output $out
 ",
-            write_v6 = rls_write_ipv6_loopback_zero("v6t", 0, 0),
+            write_v6 = rul_write_ipv6_loopback_zero("v6t", 0, 0),
         );
         let ipv6_tcp_prog =
-            assemble_rls(&ipv6_tcp_rls).map_err(|e| format!("assemble v6 tcp: {e}"))?;
+            assemble_rul(&ipv6_tcp_rul).map_err(|e| format!("assemble v6 tcp: {e}"))?;
         let (code, stdout, stderr, ret) =
             assert_tier0_eq_aot_io(&ipv6_tcp_prog, "ipv6_tcp_roundtrip", &[], &[], None, None)?;
         assert_eq!(code, 0);
@@ -1291,7 +1291,7 @@ output $out
         // 28 + 10 + 3 + 3 + 3 + 0 = 47.
         assert_eq!(ret, Some(47));
 
-        let ipv6_udp_rls = format!(
+        let ipv6_udp_rul = format!(
             "\
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=128 hi=128 witness=u8:plain
@@ -1370,11 +1370,11 @@ node $y2 = Add i64x1 a=$x3 b=$x4
 node $out = Add i64x1 a=$y1 b=$y2
 output $out
 ",
-            write_s6 = rls_write_ipv6_loopback_zero("s6u", 0, 0),
-            write_c6 = rls_write_ipv6_loopback_zero("c6u", 0, 32),
+            write_s6 = rul_write_ipv6_loopback_zero("s6u", 0, 0),
+            write_c6 = rul_write_ipv6_loopback_zero("c6u", 0, 32),
         );
         let ipv6_udp_prog =
-            assemble_rls(&ipv6_udp_rls).map_err(|e| format!("assemble v6 udp: {e}"))?;
+            assemble_rul(&ipv6_udp_rul).map_err(|e| format!("assemble v6 udp: {e}"))?;
         let (code, stdout, stderr, ret) =
             assert_tier0_eq_aot_io(&ipv6_udp_prog, "ipv6_udp_roundtrip", &[], &[], None, None)?;
         assert_eq!(code, 0);
@@ -1420,14 +1420,14 @@ output $out
         ),
     ];
     for (tag, src) in oob_cases {
-        let prog = assemble_rls(src).map_err(|e| format!("{tag}: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("{tag}: {e}"))?;
         assert_tier0_and_aot_trap_oob(&prog, tag)?;
     }
 
     // 7. Regression (Fix 1): AOT SysWrite on sockets uses MSG_NOSIGNAL (never dies from SIGPIPE).
     // Verify SysWrite returns -32 (-EPIPE) on unconnected TCP, listening TCP, and peer-closed TCP,
     // and -89 (-EDESTADDRREQ) on unbound UDP, with exit code 0 and Tier 0 == ELF64 AOT.
-    let sigpipe_rls = format!(
+    let sigpipe_rul = format!(
         "\
 cap NET
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
@@ -1499,10 +1499,10 @@ node $b5 = Add i64x1 a=$b3 b=$a7
 node $out = Add i64x1 a=$b4 b=$b5
 output $out
 ",
-        write_v4 = rls_write_ipv4_loopback_zero("sp", 0, 0),
+        write_v4 = rul_write_ipv4_loopback_zero("sp", 0, 0),
     );
     let sigpipe_prog =
-        assemble_rls(&sigpipe_rls).map_err(|e| format!("assemble sigpipe regression: {e}"))?;
+        assemble_rul(&sigpipe_rul).map_err(|e| format!("assemble sigpipe regression: {e}"))?;
     let (code, stdout, stderr, ret) = assert_tier0_eq_aot_io(
         &sigpipe_prog,
         "tcp_write_epipe_no_sigpipe",
@@ -1530,7 +1530,7 @@ output $out
     // 8. Regression (Fix 2): SOCK_NONBLOCK TCP SysConnect matches Tier 0 == ELF64 AOT
     // (returns 0 on listening loopback, preserves O_NONBLOCK for subsequent SysRead -> -11,
     // and returns -111 on bound-but-not-listening TCP target).
-    let nb_connect_rls = format!(
+    let nb_connect_rul = format!(
         "\
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
@@ -1603,11 +1603,11 @@ node $s4 = Add i64x1 a=$s1 b=$s2
 node $out = Add i64x1 a=$s4 b=$s3
 output $out
 ",
-        write_srv = rls_write_ipv4_loopback_zero("nbs", 0, 0),
-        write_nolisten = rls_write_ipv4_loopback_zero("nbn", 0, 32),
+        write_srv = rul_write_ipv4_loopback_zero("nbs", 0, 0),
+        write_nolisten = rul_write_ipv4_loopback_zero("nbn", 0, 32),
     );
     let nb_connect_prog =
-        assemble_rls(&nb_connect_rls).map_err(|e| format!("assemble nb connect: {e}"))?;
+        assemble_rul(&nb_connect_rul).map_err(|e| format!("assemble nb connect: {e}"))?;
     let (code, stdout, stderr, ret) = assert_tier0_eq_aot_io(
         &nb_connect_prog,
         "tcp_nonblocking_connect",
@@ -1636,7 +1636,7 @@ fn test_v07_epoll_multiplexing_tier0_vs_aot() -> Result<(), String> {
     std::fs::write(dir_t0.join("e.txt"), b"x").map_err(|e| e.to_string())?;
     std::fs::write(dir_aot.join("e.txt"), b"x").map_err(|e| e.to_string())?;
 
-    let epoll_err_rls = "\
+    let epoll_err_rul = "\
 cap NET|FS_READ
 proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=64 hi=64 witness=i64:plain
@@ -1757,7 +1757,7 @@ node $out = Add i64x1 a=$q7 b=$q8
 output $out
 ";
     let epoll_err_prog =
-        assemble_rls(epoll_err_rls).map_err(|e| format!("assemble ep err: {e}"))?;
+        assemble_rul(epoll_err_rul).map_err(|e| format!("assemble ep err: {e}"))?;
     let (_, _, _, err_sum) = assert_tier0_eq_aot_io(
         &epoll_err_prog,
         "epoll_validation",
@@ -1778,7 +1778,7 @@ output $out
     // Executed both with `max_events=8` (combined delivery) and `max_events=1` (forced 1+1 split
     // delivery, matching Darwin XNU `lo0` asynchronous loopback) to prove `EPOLL_CTL_MOD(events=0)`
     // prevents duplicate level-triggered wakeups of the first socket.
-    let build_epoll_mux_rls = |both_max_events: &str| {
+    let build_epoll_mux_rul = |both_max_events: &str| {
         format!(
             "\
 cap NET|STDIO|DIVERGE
@@ -2026,17 +2026,17 @@ node $out = Add i64x1 a=$m6 b=$ltot
 node $e0 = End i64x1 a=$out b=1
 output $f0
 ",
-            write_tcp = rls_write_ipv4_loopback_zero("et", 0, 0),
-            write_udp = rls_write_ipv4_loopback_zero("eu", 0, 32),
+            write_tcp = rul_write_ipv4_loopback_zero("et", 0, 0),
+            write_udp = rul_write_ipv4_loopback_zero("eu", 0, 32),
         )
     };
     for (tag, max_events_node) in [
         ("epoll_mux_func", "$eight"),
         ("epoll_mux_func_split_1plus1", "$one"),
     ] {
-        let epoll_mux_rls = build_epoll_mux_rls(max_events_node);
+        let epoll_mux_rul = build_epoll_mux_rul(max_events_node);
         let epoll_mux_prog =
-            assemble_rls(&epoll_mux_rls).map_err(|e| format!("assemble {tag}: {e}"))?;
+            assemble_rul(&epoll_mux_rul).map_err(|e| format!("assemble {tag}: {e}"))?;
         let (code, stdout, stderr, ret) =
             assert_tier0_eq_aot_io(&epoll_mux_prog, tag, &[], &[], None, None)?;
         assert_eq!(code, 0);
@@ -2063,7 +2063,7 @@ node $w = SysEpollWait i64x1 a=$ep b=0 c=$neg1
 output $w
 ";
     assert_tier0_and_aot_trap_oob(
-        &assemble_rls(epoll_oob_neg).map_err(|e| e.to_string())?,
+        &assemble_rul(epoll_oob_neg).map_err(|e| e.to_string())?,
         "epoll_wait_oob_neg",
     )?;
 
@@ -2078,14 +2078,14 @@ node $w = SysEpollWait i64x1 a=$ep b=0 c=$z
 output $w
 ";
     assert_tier0_and_aot_trap_oob(
-        &assemble_rls(epoll_oob_hi).map_err(|e| e.to_string())?,
+        &assemble_rul(epoll_oob_hi).map_err(|e| e.to_string())?,
         "epoll_wait_oob_hi",
     )?;
 
     // 4. Regression (Fix 3): EPOLLHUP (16) on closed / non-listening TCP sockets vs 0 on unbound UDP.
     // Linux `tcp_poll` asserts EPOLLHUP for TCP_CLOSE sockets (fresh unbound or bound-not-listening),
     // even when registered with events=0, whereas `datagram_poll` returns 0 for unbound UDP.
-    let epoll_hup_rls = format!(
+    let epoll_hup_rul = format!(
         "\
 cap NET
 proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
@@ -2164,10 +2164,10 @@ node $y3 = Add i64x1 a=$y1 b=$y2
 node $out = Add i64x1 a=$y3 b=$bn
 output $out
 ",
-        write_v4 = rls_write_ipv4_loopback_zero("eh", 0, 0),
+        write_v4 = rul_write_ipv4_loopback_zero("eh", 0, 0),
     );
     let epoll_hup_prog =
-        assemble_rls(&epoll_hup_rls).map_err(|e| format!("assemble epoll hup: {e}"))?;
+        assemble_rul(&epoll_hup_rul).map_err(|e| format!("assemble epoll hup: {e}"))?;
     let (code, stdout, stderr, ret) =
         assert_tier0_eq_aot_io(&epoll_hup_prog, "epoll_tcp_close_hup", &[], &[], None, None)?;
     assert_eq!(code, 0);
@@ -2188,7 +2188,7 @@ fn test_v07_net_epoll_inherited_host_fd_isolation_and_linear_codegen() -> Result
     let host_file = dir.join("host_secret.txt");
     std::fs::write(&host_file, b"HOST_SECRET_DATA").map_err(|e| e.to_string())?;
 
-    let iso_rls = format!(
+    let iso_rul = format!(
         "\
 cap NET
 proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
@@ -2229,9 +2229,9 @@ node $s7 = Add i64x1 a=$s5 b=$s6
 node $out = Add i64x1 a=$s7 b=$cl_ep
 output $out
 ",
-        write_v4 = rls_write_ipv4_loopback_zero("iso", 0, 0),
+        write_v4 = rul_write_ipv4_loopback_zero("iso", 0, 0),
     );
-    let iso_prog = assemble_rls(&iso_rls).map_err(|e| format!("assemble iso: {e}"))?;
+    let iso_prog = assemble_rul(&iso_rul).map_err(|e| format!("assemble iso: {e}"))?;
 
     // Verify Tier 0 returns -17.
     let t0 = execute_tier0_with_io(&iso_prog, &[], &Tier0IoEnv::default())

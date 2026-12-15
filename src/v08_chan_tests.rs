@@ -1,6 +1,6 @@
 //! Milestone 4a (`v0.8`): Capability-gated (`CAP_TASK = 0x200`) bounded MPMC channels
 //! (`ProofRuleKind::ChanDecl = 13`, `LinkSymbolKind::Chan = 2`, opcodes `ChanSend = 0x85`..`ChanClose = 0x8A`)
-//! across `.rls` round-trip, single-pass $O(N)$ verifier, Stage 8 module linker relocation,
+//! across `.rul` round-trip, single-pass $O(N)$ verifier, Stage 8 module linker relocation,
 //! `Tier 0` shared runtime, standalone `ELF64` AOT, and `rul run --diff-ro`.
 
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use crate::engine::{
     ExecError, RuntimeValue, Tier0IoEnv,
 };
 use crate::linker::{link_modules, LinkError, LinkOptions};
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{verify_module, verify_program, VerifyErrorKind};
 
 static CHAN_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -98,9 +98,9 @@ fn assert_tier0_eq_aot_scalar(prog: &RulProgram, tag: &str) -> Result<i64, Strin
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "comprehensive AC-1 coverage of ChanDecl, capabilities, typestate, StaticCostSummary, .rls roundtrip, and linker relocation"
+    reason = "comprehensive AC-1 coverage of ChanDecl, capabilities, typestate, StaticCostSummary, .rul roundtrip, and linker relocation"
 )]
-fn test_v08_chan_verifier_linker_and_rls_roundtrip() -> Result<(), String> {
+fn test_v08_chan_verifier_linker_and_rul_roundtrip() -> Result<(), String> {
     // 1. Binary layout, capability bit, proof rule, link kind, and opcode invariants.
     assert_eq!(RL_HEADER_SIZE, 64);
     assert_eq!(RL_FRAME_SIZE, 16);
@@ -127,7 +127,7 @@ fn test_v08_chan_verifier_linker_and_rls_roundtrip() -> Result<(), String> {
         sample_proof
     );
 
-    // 2. Lossless `.rls` <-> `.rl` round-trip covering `cap TASK|DIVERGE`, scalar & all 4 region channel kinds,
+    // 2. Lossless `.rul` <-> `.rl` round-trip covering `cap TASK|DIVERGE`, scalar & all 4 region channel kinds,
     //    `export chan` / `import chan`, and both top-level and `Func`-scoped channel opcodes.
     let roundtrip_src = r#"
 cap TASK|DIVERGE
@@ -159,7 +159,7 @@ node $ret = Return i64x1 a=$sum b=0
 node $end = End i64x1 a=0 b=0
 output $f
 "#;
-    let prog1 = assemble_rls(roundtrip_src).map_err(|e| format!("assemble roundtrip: {e}"))?;
+    let prog1 = assemble_rul(roundtrip_src).map_err(|e| format!("assemble roundtrip: {e}"))?;
     assert_eq!(prog1.capability_mask, CAP_TASK | CAP_DIVERGE);
     verify_module(&prog1).map_err(|e| format!("verify_module roundtrip: {e}"))?;
 
@@ -179,19 +179,19 @@ output $f
     let bin1 = prog1.to_rl_bytes();
     let prog_from_bin = RulProgram::from_rl_bytes(&bin1).map_err(|e| e.to_string())?;
     assert_eq!(prog1, prog_from_bin);
-    let rls_out = program_to_rls(&prog_from_bin);
-    assert!(rls_out.contains("chan 0 cap=16 kind=i64"), "{rls_out}");
+    let rul_out = program_to_rul(&prog_from_bin);
+    assert!(rul_out.contains("chan 0 cap=16 kind=i64"), "{rul_out}");
     assert!(
-        rls_out.contains("chan 1 cap=1 kind=region:f64 max=32"),
-        "{rls_out}"
+        rul_out.contains("chan 1 cap=1 kind=region:f64 max=32"),
+        "{rul_out}"
     );
     assert!(
-        rls_out.contains("chan 3 cap=4 kind=region:mask max=64"),
-        "{rls_out}"
+        rul_out.contains("chan 3 cap=4 kind=region:mask max=64"),
+        "{rul_out}"
     );
-    assert!(rls_out.contains("export chan work.q 0"), "{rls_out}");
-    assert!(rls_out.contains("import chan ext.r 1"), "{rls_out}");
-    let prog2 = assemble_rls(&rls_out).map_err(|e| format!("re-assemble roundtrip: {e}"))?;
+    assert!(rul_out.contains("export chan work.q 0"), "{rul_out}");
+    assert!(rul_out.contains("import chan ext.r 1"), "{rul_out}");
+    let prog2 = assemble_rul(&rul_out).map_err(|e| format!("re-assemble roundtrip: {e}"))?;
     assert_eq!(prog1, prog2);
     let bin2 = prog2.to_rl_bytes();
     assert_eq!(bin1, bin2);
@@ -234,7 +234,7 @@ output $f
         ),
     ];
     for &(name, src) in invalid_decl_cases {
-        let p = assemble_rls(src).map_err(|e| format!("{name}: assemble: {e}"))?;
+        let p = assemble_rul(src).map_err(|e| format!("{name}: assemble: {e}"))?;
         let err = verify_program(&p)
             .err()
             .ok_or_else(|| format!("{name}: expected InvalidChanDecl"))?;
@@ -246,7 +246,7 @@ output $f
     }
 
     let unknown_chan_prog =
-        assemble_rls("cap TASK\nnode $c = ChanClose i64x1 a=5 b=0\noutput $c\n")
+        assemble_rul("cap TASK\nnode $c = ChanClose i64x1 a=5 b=0\noutput $c\n")
             .map_err(|e| e.to_string())?;
     let err = verify_program(&unknown_chan_prog)
         .err()
@@ -294,7 +294,7 @@ output $f
         ),
     ];
     for &(name, src, req, act) in cap_cases {
-        let p = assemble_rls(src).map_err(|e| format!("{name}: {e}"))?;
+        let p = assemble_rul(src).map_err(|e| format!("{name}: {e}"))?;
         let err = verify_program(&p)
             .err()
             .ok_or_else(|| format!("{name}: expected MissingCapability"))?;
@@ -323,7 +323,7 @@ node $ret = Return f64x1 a=$s b=0
 node $end = End f64x1 a=0 b=0
 output $f
 "#;
-    let col_p = assemble_rls(columnar_chan_src).map_err(|e| e.to_string())?;
+    let col_p = assemble_rul(columnar_chan_src).map_err(|e| e.to_string())?;
     let col_err = verify_program(&col_p)
         .err()
         .ok_or_else(|| "expected Columnar Kernel Func rejection".to_owned())?;
@@ -332,7 +332,7 @@ output $f
         VerifyErrorKind::InvalidControlFlow(_)
     ));
 
-    let nonblocking_prog = assemble_rls(
+    let nonblocking_prog = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=4 kind=i64
@@ -365,7 +365,7 @@ output $val
 
     // 6. Linear region typestate & operand checks.
     // 6a. ChanSend transitions Owned -> Moved; second use fails with UseOfMovedRegion.
-    let moved_after_send = assemble_rls(
+    let moved_after_send = assemble_rul(
         r#"
 cap TASK|DIVERGE
 chan 0 cap=2 kind=region:i64 max=16
@@ -382,7 +382,7 @@ output $l
     );
 
     // 6b. ChanSend on Leased region fails with MutationUnderLiveLease.
-    let leased_send = assemble_rls(
+    let leased_send = assemble_rul(
         r#"
 cap TASK|DIVERGE
 chan 0 cap=2 kind=region:i64 max=16
@@ -399,7 +399,7 @@ output $s
     );
 
     // 6c. ChanTrySend preserves Owned -> Owned; subsequent RegionLen passes.
-    let trysend_owned = assemble_rls(
+    let trysend_owned = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=2 kind=region:i64 max=16
@@ -413,7 +413,7 @@ output $l
     verify_program(&trysend_owned).map_err(|e| e.to_string())?;
 
     // 6d. ChanRecv/ChanTryRecv rejects already-Owned OR Leased dst_slot with RegionTypestateMismatch.
-    let recv_into_owned = assemble_rls(
+    let recv_into_owned = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=2 kind=region:i64 max=16
@@ -428,7 +428,7 @@ output $r
         Some(VerifyErrorKind::RegionTypestateMismatch { .. })
     ));
 
-    let recv_into_leased = assemble_rls(
+    let recv_into_leased = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=2 kind=region:i64 max=16
@@ -445,7 +445,7 @@ output $r
     ));
 
     // 6e. Region max_len / elem / min_len / role / scalar operand validation.
-    let bad_region_src_too_big = assemble_rls(
+    let bad_region_src_too_big = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=2 kind=region:u8 max=16
@@ -462,7 +462,7 @@ output $s
         Some(VerifyErrorKind::InvalidRegionDecl { slot: 0, .. })
     ));
 
-    let bad_region_dst_too_small = assemble_rls(
+    let bad_region_dst_too_small = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=2 kind=region:u8 max=32
@@ -480,7 +480,7 @@ output $r
         Some(VerifyErrorKind::InvalidRegionDecl { slot: 0, .. })
     ));
 
-    let bad_region_elem = assemble_rls(
+    let bad_region_elem = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=2 kind=region:f64 max=16
@@ -498,7 +498,7 @@ output $s
         })
     );
 
-    let bad_region_min_len = assemble_rls(
+    let bad_region_min_len = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=2 kind=region:i64 max=16
@@ -513,7 +513,7 @@ output $s
         Some(VerifyErrorKind::InvalidRegionDecl { slot: 0, .. })
     ));
 
-    let bad_region_role = assemble_rls(
+    let bad_region_role = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=2 kind=region:u8 max=16
@@ -528,7 +528,7 @@ output $s
         Some(VerifyErrorKind::InvalidRegionDecl { slot: 0, .. })
     ));
 
-    let bad_region_footprint = assemble_rls(
+    let bad_region_footprint = assemble_rul(
         r#"
 cap TASK
 chan 0 cap=2 kind=region:i64 max=16
@@ -548,7 +548,7 @@ output $f
         Some(VerifyErrorKind::RegionOutsideFootprint { slot: 0 })
     );
 
-    let bad_scalar_recv_in_b = assemble_rls(
+    let bad_scalar_recv_in_b = assemble_rul(
         "cap TASK\nchan 0 cap=2 kind=i64\nnode $r = ChanTryRecv i64x1 a=0 b=1\noutput $r\n",
     )
     .map_err(|e| e.to_string())?;
@@ -558,7 +558,7 @@ output $f
     ));
 
     let bad_recv_val_nonzero =
-        assemble_rls("cap TASK\nnode $r = ChanRecvVal i64x1 a=1 b=0\noutput $r\n")
+        assemble_rul("cap TASK\nnode $r = ChanRecvVal i64x1 a=1 b=0\noutput $r\n")
             .map_err(|e| e.to_string())?;
     assert!(matches!(
         verify_program(&bad_recv_val_nonzero).err().map(|e| e.kind),
@@ -569,7 +569,7 @@ output $f
     //    so BOTH `cmap` and `rmap` shift by `> 0`, while scalar `in_b` stays function-relative.
     let vec_src = std::fs::read_to_string("stdlib/vec.rul")
         .map_err(|e| format!("failed reading stdlib/vec.rul: {e}"))?;
-    let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble vec.rls: {e}"))?;
+    let vec_mod = assemble_rul(&vec_src).map_err(|e| format!("assemble vec.rul: {e}"))?;
 
     // Exporter module has a private channel at slot 0, exported scalar chan at slot 1,
     // and exported region chan at slot 2, plus a helper function that pushes onto scalar chan.
@@ -591,10 +591,10 @@ node $end = End i64x1 a=0 b=0
 output $f
 "#;
     let chan_provider =
-        assemble_rls(chan_provider_src).map_err(|e| format!("assemble provider: {e}"))?;
+        assemble_rul(chan_provider_src).map_err(|e| format!("assemble provider: {e}"))?;
 
     // App module imports bus.scalar at local chan slot 0, bus.buf at local chan slot 1,
-    // and declares local region slots 0 and 1 (which shift past vec.rls's 3 regions to >= 3!).
+    // and declares local region slots 0 and 1 (which shift past vec.rul's 3 regions to >= 3!).
     // Also uses a local private channel at local slot 2 (which shifts to >= 3!).
     let app_src = r#"
 cap TASK|DIVERGE
@@ -636,7 +636,7 @@ node $ret = Return i64x1 a=$ans b=0
 node $end = End i64x1 a=0 b=0
 output $main
 "#;
-    let app_mod = assemble_rls(app_src).map_err(|e| format!("assemble app: {e}"))?;
+    let app_mod = assemble_rul(app_src).map_err(|e| format!("assemble app: {e}"))?;
 
     let linked = link_modules(
         &[vec_mod, chan_provider.clone(), app_mod],
@@ -690,7 +690,7 @@ node $ret = Return i64x1 a=$r b=0
 node $end = End i64x1 a=0 b=0
 output $f
 "#;
-    let bad_imp = assemble_rls(bad_imp_src).map_err(|e| e.to_string())?;
+    let bad_imp = assemble_rul(bad_imp_src).map_err(|e| e.to_string())?;
     let mismatch = link_modules(&[chan_provider, bad_imp], &LinkOptions::default())
         .err()
         .ok_or_else(|| "expected ChanDeclMismatch".to_owned())?;
@@ -839,7 +839,7 @@ node $all_ok = MaskAnd maskx1 a=$c0 b=$c1
 node $res = Cast i64x1 a=$all_ok b=0
 output $res
 "#;
-    let prog_top = assemble_rls(top_level_src).map_err(|e| format!("assemble top: {e}"))?;
+    let prog_top = assemble_rul(top_level_src).map_err(|e| format!("assemble top: {e}"))?;
     let val_top = assert_tier0_eq_aot_scalar(&prog_top, "scalar_top_level")?;
     assert_eq!(val_top, 1, "all scalar channel assertions must pass");
 
@@ -923,7 +923,7 @@ node $ret = Return i64x1 a=$tot2 b=0
 node $end = End i64x1 a=0 b=0
 output $f
 "#;
-    let prog_reg = assemble_rls(reg_preserve_src).map_err(|e| format!("assemble reg: {e}"))?;
+    let prog_reg = assemble_rul(reg_preserve_src).map_err(|e| format!("assemble reg: {e}"))?;
     let val_reg = assert_tier0_eq_aot_scalar(&prog_reg, "scalar_reg_preserve")?;
     // Expected:
     // locals 0..5 = 11+22+33+44+55+66 = 231
@@ -948,7 +948,7 @@ node $v1 = ChanRecvVal i64x1 a=0 b=0
 node $sum = Add i64x1 a=$v0 b=$v1
 output $sum
 "#;
-    let prog_nb = assemble_rls(nonblocking_src).map_err(|e| format!("assemble nb: {e}"))?;
+    let prog_nb = assemble_rul(nonblocking_src).map_err(|e| format!("assemble nb: {e}"))?;
     let val_nb = assert_tier0_eq_aot_scalar(&prog_nb, "scalar_nonblocking")?;
     assert_eq!(val_nb, 68);
 
@@ -1122,7 +1122,7 @@ node $ret = Return i64x1 a=$tot b=0
 node $end = End i64x1 a=0 b=0
 output $main
 "#;
-    let prog_all = assemble_rls(all_types_src).map_err(|e| format!("assemble all_types: {e}"))?;
+    let prog_all = assemble_rul(all_types_src).map_err(|e| format!("assemble all_types: {e}"))?;
     let val_all = assert_tier0_eq_aot_scalar(&prog_all, "region_all_types_avx2")?;
     assert_eq!(val_all, 1154);
 
@@ -1174,7 +1174,7 @@ node $c0 = Add i64x1 a=$b0 b=$b1
 node $tot = Add i64x1 a=$c0 b=$a4
 output $tot
 "#;
-    let prog_bp = assemble_rls(backpressure_src).map_err(|e| format!("assemble bp: {e}"))?;
+    let prog_bp = assemble_rul(backpressure_src).map_err(|e| format!("assemble bp: {e}"))?;
     let val_bp = assert_tier0_eq_aot_scalar(&prog_bp, "region_trysend_backpressure")?;
     assert_eq!(val_bp, 462);
 
@@ -1211,7 +1211,7 @@ node $eb = End i64x1 a=0 b=0
 node $out = LocalGet i64x1 a=1 b=0
 output $out
 "#;
-    let prog_unmap = assemble_rls(closed_unmap_src).map_err(|e| format!("assemble unmap: {e}"))?;
+    let prog_unmap = assemble_rul(closed_unmap_src).map_err(|e| format!("assemble unmap: {e}"))?;
     let val_unmap = assert_tier0_eq_aot_scalar(&prog_unmap, "region_closed_unmap_10k")?;
     assert_eq!(val_unmap, -320_000);
 
@@ -1233,7 +1233,7 @@ node $sum1 = Add i64x1 a=$rb b=$len2
 node $tot = Add i64x1 a=$sum0 b=$sum1
 output $tot
 "#;
-    let prog_empty_len = assemble_rls(empty_len_src).map_err(|e| e.to_string())?;
+    let prog_empty_len = assemble_rul(empty_len_src).map_err(|e| e.to_string())?;
     let val_empty_len = assert_tier0_eq_aot_scalar(&prog_empty_len, "region_empty_recv_len")?;
     assert_eq!(val_empty_len, -11);
 
@@ -1267,7 +1267,7 @@ output $oob
         ),
     ];
     for &(tag, src) in oob_trap_cases {
-        let p = assemble_rls(src).map_err(|e| format!("{tag}: {e}"))?;
+        let p = assemble_rul(src).map_err(|e| format!("{tag}: {e}"))?;
         let t0_err = execute_tier0_interpreter(&p, &[])
             .err()
             .ok_or_else(|| format!("{tag}: expected Tier 0 OOB trap"))?;

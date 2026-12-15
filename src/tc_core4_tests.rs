@@ -25,7 +25,7 @@ use crate::engine::{
     execute_tier0_interpreter, execute_tier0_interpreter_with_input, ExecError, RuntimeValue,
     TypedScalar,
 };
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::verifier::verify_program;
 
 struct SplitMix64 {
@@ -70,7 +70,7 @@ impl SplitMix64 {
     }
 }
 
-struct RlsGen {
+struct RulGen {
     cap: String,
     proofs: Vec<String>,
     body: String,
@@ -78,7 +78,7 @@ struct RlsGen {
     last_func: Option<String>,
 }
 
-impl RlsGen {
+impl RulGen {
     fn new(cap: &str) -> Self {
         Self {
             cap: cap.to_owned(),
@@ -491,7 +491,7 @@ fn check_tier0_eq_aot(prog: &RulProgram, label: &str) -> Result<(), String> {
     reason = "self-contained randomized high-register-pressure program generator for AC-1"
 )]
 fn gen_high_pressure_program(rng: &mut SplitMix64) -> String {
-    let mut g = RlsGen::new("NONE");
+    let mut g = RulGen::new("NONE");
     g.add_region(0, 16, 16, "i64", "plain");
     g.add_region(1, 16, 16, "u8", "plain");
     g.add_region(2, 16, 16, "f64", "plain");
@@ -736,7 +736,7 @@ fn gen_high_pressure_program(rng: &mut SplitMix64) -> String {
     reason = "randomized mixed-type structured program generator for AC-1"
 )]
 fn gen_mixed_program(rng: &mut SplitMix64, use_funcs: bool) -> String {
-    let mut g = RlsGen::new("NONE");
+    let mut g = RulGen::new("NONE");
     let use_regions = rng.next_range(2) == 0;
     if use_regions {
         g.add_region(0, 8, 8, "i64", "plain");
@@ -1075,7 +1075,7 @@ fn build_keep_in_rax_window_program(
     use_sub: bool,
     call_ret_val: i64,
 ) -> String {
-    let mut g = RlsGen::new("NONE");
+    let mut g = RulGen::new("NONE");
     let p_blk = g.add_block_sig("i64x1");
     g.add_func_sig(0, &[], "i64");
     g.add_func_sig(1, &[], "i64");
@@ -1188,7 +1188,7 @@ fn test_tc_core4_keep_in_rax_window_exhaustion_regression() -> Result<(), String
     //      c = Call 0; a1 = Add(LocalGet 1, 11); a2 = Add(LocalGet 2, 22);
     //      LocalSet 4 = c; r = Add(Add(LocalGet 4, a1), a2); End x5.
     //    Tier 0 and ELF64 AOT must both return 1031 (not 24).
-    let mut g = RlsGen::new("NONE");
+    let mut g = RulGen::new("NONE");
     let p_blk = g.add_block_sig("i64x1");
     g.add_func_sig(0, &[], "i64");
     g.add_func_sig(1, &[], "i64");
@@ -1227,7 +1227,7 @@ fn test_tc_core4_keep_in_rax_window_exhaustion_regression() -> Result<(), String
     let _ = g.end_val("i64x1", &r);
 
     let exact_prog =
-        assemble_rls(&g.finish(None)).map_err(|e| format!("keep_in_rax exact assemble: {e:?}"))?;
+        assemble_rul(&g.finish(None)).map_err(|e| format!("keep_in_rax exact assemble: {e:?}"))?;
     check_tier0_eq_aot(&exact_prog, "keep_in_rax_exact_repro")?;
     let t0 = execute_tier0_interpreter(&exact_prog, &[])
         .map_err(|e| format!("keep_in_rax exact tier0: {e:?}"))?;
@@ -1241,7 +1241,7 @@ fn test_tc_core4_keep_in_rax_window_exhaustion_regression() -> Result<(), String
     );
 
     // Also test the exact minimal form without touching locals 0/3 after the window (where result is 1007 + 11 + 22 = 1040, or with local 1 = -9 -> 1031):
-    let mut g2 = RlsGen::new("NONE");
+    let mut g2 = RulGen::new("NONE");
     let p_blk2 = g2.add_block_sig("i64x1");
     g2.add_func_sig(0, &[], "i64");
     g2.add_func_sig(1, &[], "i64");
@@ -1272,7 +1272,7 @@ fn test_tc_core4_keep_in_rax_window_exhaustion_regression() -> Result<(), String
         r_2 = g2.end_val("i64x1", &r_2);
     }
     let _ = g2.end_val("i64x1", &r_2);
-    let exact_prog2 = assemble_rls(&g2.finish(None))
+    let exact_prog2 = assemble_rul(&g2.finish(None))
         .map_err(|e| format!("keep_in_rax exact2 assemble: {e:?}"))?;
     check_tier0_eq_aot(&exact_prog2, "keep_in_rax_exact_1031")?;
     let t0_2 = execute_tier0_interpreter(&exact_prog2, &[])
@@ -1290,7 +1290,7 @@ fn test_tc_core4_keep_in_rax_window_exhaustion_regression() -> Result<(), String
             for num_locals in [2usize, 4, 5, 6, 7] {
                 for spanning_vals in 0..=2 {
                     for window_ops in 1..=3 {
-                        let rls = build_keep_in_rax_window_program(
+                        let rul = build_keep_in_rax_window_program(
                             nested_scopes,
                             use_if,
                             num_locals,
@@ -1299,7 +1299,7 @@ fn test_tc_core4_keep_in_rax_window_exhaustion_regression() -> Result<(), String
                             case_idx % 2 == 1,
                             1007 + i64::try_from(case_idx).unwrap_or(0),
                         );
-                        let prog = assemble_rls(&rls)
+                        let prog = assemble_rul(&rul)
                             .map_err(|e| format!("keep_in_rax_{case_idx} assemble: {e:?}"))?;
                         check_tier0_eq_aot(&prog, &format!("keep_in_rax_{case_idx}"))?;
                         case_idx += 1;
@@ -1325,7 +1325,7 @@ fn test_tc_core4_regalloc_differential() -> Result<(), String> {
     let high_pressure_count = 120usize;
 
     for idx in 0..total_programs {
-        let rls = if idx < high_pressure_count {
+        let rul = if idx < high_pressure_count {
             gen_high_pressure_program(&mut rng)
         } else if idx < high_pressure_count + 40 {
             // Randomized Call -> Add/Sub(LocalGet, ConstI64) -> LocalSet windows inside
@@ -1343,7 +1343,7 @@ fn test_tc_core4_regalloc_differential() -> Result<(), String> {
         } else {
             gen_mixed_program(&mut rng, idx % 3 != 0)
         };
-        let prog = assemble_rls(&rls).map_err(|e| format!("prog_{idx} assemble: {e:?}"))?;
+        let prog = assemble_rul(&rul).map_err(|e| format!("prog_{idx} assemble: {e:?}"))?;
         check_tier0_eq_aot(&prog, &format!("diff_{idx}"))?;
     }
 
@@ -1375,7 +1375,7 @@ fn test_tc_core4_regalloc_differential() -> Result<(), String> {
         [3, 2, 0, 1],
         [3, 2, 1, 0],
     ];
-    let mut perm_g = RlsGen::new("NONE");
+    let mut perm_g = RulGen::new("NONE");
     perm_g.add_func_sig(0, &["i64", "i64", "i64", "i64"], "i64");
     perm_g.add_func_sig(1, &["i64", "i64", "i64", "i64"], "i64");
     perm_g.add_func_sig(2, &[], "i64");
@@ -1427,13 +1427,13 @@ fn test_tc_core4_regalloc_differential() -> Result<(), String> {
     let a3 = perm_g.const_i64(4);
     let out = perm_g.call(1, "i64x1", &[&a0, &a1, &a2, &a3]);
     let _ = perm_g.end_val("i64x1", &out);
-    let perm_prog = assemble_rls(&perm_g.finish(None)).map_err(|e| format!("perm: {e:?}"))?;
+    let perm_prog = assemble_rul(&perm_g.finish(None)).map_err(|e| format!("perm: {e:?}"))?;
     check_tier0_eq_aot(&perm_prog, "call_arg_all_24_perms")?;
 
     // Dynamic register Div/Rem, RegionNew/Grow/Len/Free barriers with live GPR + F64 values,
     // and 2-level nested loops with outer values live across inner loops.
     {
-        let mut g = RlsGen::new("NONE");
+        let mut g = RulGen::new("NONE");
         g.add_region(0, 0, 64, "i64", "plain");
         let p_outer = g.add_loop_bound(10);
         let p_inner = g.add_loop_bound(10);
@@ -1525,14 +1525,14 @@ fn test_tc_core4_regalloc_differential() -> Result<(), String> {
         }
         let _ = g.end_val("i64x1", &total);
         let prog =
-            assemble_rls(&g.finish(None)).map_err(|e| format!("barriers assemble: {e:?}"))?;
+            assemble_rul(&g.finish(None)).map_err(|e| format!("barriers assemble: {e:?}"))?;
         check_tier0_eq_aot(&prog, "region_barriers_nested_loops_dyn_div")?;
     }
 
     // Fail-closed parity checks (exit 70, 71, 72, 73): Tier 0 and ELF64 AOT must trap identically.
     // (a) Register divide-by-zero (exit 72)
     {
-        let mut g = RlsGen::new("NONE");
+        let mut g = RulGen::new("NONE");
         g.add_func_sig(0, &["i64", "i64"], "i64");
         g.add_func_sig(1, &[], "i64");
         g.func(0, "i64x1");
@@ -1545,12 +1545,12 @@ fn test_tc_core4_regalloc_differential() -> Result<(), String> {
         let c0 = g.const_i64(0);
         let r = g.call(0, "i64x1", &[&c42, &c0]);
         let _ = g.end_val("i64x1", &r);
-        let prog = assemble_rls(&g.finish(None)).map_err(|e| format!("div0 assemble: {e:?}"))?;
+        let prog = assemble_rul(&g.finish(None)).map_err(|e| format!("div0 assemble: {e:?}"))?;
         check_tier0_eq_aot(&prog, "fail_closed_div_zero")?;
     }
     // (b) Signed i64::MIN / -1 overflow (exit 72)
     {
-        let mut g = RlsGen::new("NONE");
+        let mut g = RulGen::new("NONE");
         g.add_func_sig(0, &["i64", "i64"], "i64");
         g.add_func_sig(1, &[], "i64");
         g.func(0, "i64x1");
@@ -1563,21 +1563,21 @@ fn test_tc_core4_regalloc_differential() -> Result<(), String> {
         let cm1 = g.const_i64(-1);
         let r = g.call(0, "i64x1", &[&cmin, &cm1]);
         let _ = g.end_val("i64x1", &r);
-        let prog = assemble_rls(&g.finish(None)).map_err(|e| format!("divmin assemble: {e:?}"))?;
+        let prog = assemble_rul(&g.finish(None)).map_err(|e| format!("divmin assemble: {e:?}"))?;
         check_tier0_eq_aot(&prog, "fail_closed_div_min_neg1")?;
     }
     // (c) Region out-of-bounds load (exit 71)
     {
-        let mut g = RlsGen::new("NONE");
+        let mut g = RulGen::new("NONE");
         g.add_region(0, 4, 4, "i64", "plain");
         let oob = g.const_i64(4);
         let v = g.reg_load(0, "i64x1", &oob);
-        let prog = assemble_rls(&g.finish(Some(&v))).map_err(|e| format!("oob assemble: {e:?}"))?;
+        let prog = assemble_rul(&g.finish(Some(&v))).map_err(|e| format!("oob assemble: {e:?}"))?;
         check_tier0_eq_aot(&prog, "fail_closed_region_oob")?;
     }
     // (d) Bounded-loop overrun (exit 70)
     {
-        let mut g = RlsGen::new("NONE");
+        let mut g = RulGen::new("NONE");
         let p_lb = g.add_loop_bound(3);
         let z = g.const_i64(0);
         g.lset("i64x1", 0, &z);
@@ -1591,17 +1591,17 @@ fn test_tc_core4_regalloc_differential() -> Result<(), String> {
         g.end_void();
         g.end_void();
         let fin = g.lget("i64x1", 0);
-        let prog = assemble_rls(&g.finish(Some(&fin)))
+        let prog = assemble_rul(&g.finish(Some(&fin)))
             .map_err(|e| format!("lb overrun assemble: {e:?}"))?;
         check_tier0_eq_aot(&prog, "fail_closed_loop_bound")?;
     }
     // (e) Out-of-range F64 -> I64 Cast (exit 73)
     {
-        let mut g = RlsGen::new("NONE");
+        let mut g = RulGen::new("NONE");
         let big = g.const_f64(1.0e20);
         let c = g.cast("i64x1", &big);
         let prog =
-            assemble_rls(&g.finish(Some(&c))).map_err(|e| format!("cast oor assemble: {e:?}"))?;
+            assemble_rul(&g.finish(Some(&c))).map_err(|e| format!("cast oor assemble: {e:?}"))?;
         check_tier0_eq_aot(&prog, "fail_closed_cast_oor")?;
     }
 
@@ -1618,7 +1618,7 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
     let pad_nodes = 320usize; // guarantees MAX_STACK_UNITS hits well before MAX_CALL_DEPTH (4096)
 
     let build_heavy_rec = |n_val: i64| -> Result<(RulProgram, u32, u32), String> {
-        let mut g = RlsGen::new("DIVERGE");
+        let mut g = RulGen::new("DIVERGE");
         g.add_func_sig(0, &["i64"], "i64");
         g.add_func_sig(1, &[], "i64");
 
@@ -1662,7 +1662,7 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
         let _ = g.end_val("i64x1", &res);
 
         let prog =
-            assemble_rls(&g.finish(None)).map_err(|e| format!("heavy_rec assemble: {e:?}"))?;
+            assemble_rul(&g.finish(None)).map_err(|e| format!("heavy_rec assemble: {e:?}"))?;
         verify_program(&prog).map_err(|e| format!("heavy_rec verify: {e:?}"))?;
         let entry_start = prog.output_node as usize;
         let rec_nodes = entry_start;
@@ -1806,7 +1806,7 @@ fn test_tc_core4_heavy_spilled_recursion_budget() -> Result<(), String> {
     // 2. Small recursive function (`func_frame_units <= 256`, `depth_dominates_stack_units == true`)
     //    with early_guard + direct `AliasGpr(REG_RDI)` Call arg0 on `Sub`/`BitXor`/`Add`.
     let build_small_rec = |n_val: i64| -> Result<RulProgram, String> {
-        let mut g = RlsGen::new("DIVERGE");
+        let mut g = RulGen::new("DIVERGE");
         g.add_func_sig(0, &["i64"], "i64");
         g.add_func_sig(1, &[], "i64");
 
@@ -1833,7 +1833,7 @@ fn test_tc_core4_heavy_spilled_recursion_budget() -> Result<(), String> {
         let _ = g.end_val("i64x1", &r);
 
         let prog =
-            assemble_rls(&g.finish(None)).map_err(|e| format!("small_rec assemble: {e:?}"))?;
+            assemble_rul(&g.finish(None)).map_err(|e| format!("small_rec assemble: {e:?}"))?;
         verify_program(&prog).map_err(|e| format!("small_rec verify: {e:?}"))?;
         Ok(prog)
     };
@@ -1976,11 +1976,11 @@ fn test_tc_core4_performance_gate() -> Result<(), String> {
     println!("{}", "-".repeat(66));
 
     for (name, input_bytes) in benchmarks {
-        let rls_path = perf_dir.join(format!("{name}.rul"));
+        let rul_path = perf_dir.join(format!("{name}.rul"));
         let rs_path = perf_dir.join(format!("{name}.rs"));
-        let rls_src = fs::read_to_string(&rls_path)
-            .map_err(|e| format!("read {}: {e}", rls_path.display()))?;
-        let prog = assemble_rls(&rls_src).map_err(|e| format!("{name} assemble: {e:?}"))?;
+        let rul_src = fs::read_to_string(&rul_path)
+            .map_err(|e| format!("read {}: {e}", rul_path.display()))?;
+        let prog = assemble_rul(&rul_src).map_err(|e| format!("{name} assemble: {e:?}"))?;
         verify_program(&prog).map_err(|e| format!("{name} verify: {e:?}"))?;
 
         let rul_exe = tmp_dir.join(format!("{name}_rul"));
@@ -2089,7 +2089,7 @@ fn test_tc_core4_performance_gate() -> Result<(), String> {
 // AC-4: Linear O(N) Codegen Latency Gate
 // =========================================================================
 fn build_linear_codegen_stress_program(target_nodes: usize) -> Result<RulProgram, String> {
-    let mut g = RlsGen::new("NONE");
+    let mut g = RulGen::new("NONE");
     let live_count = 64usize;
     let mut live_vals: Vec<String> = Vec::with_capacity(live_count);
     let seed_a = g.const_i64(7);
@@ -2127,8 +2127,8 @@ fn build_linear_codegen_stress_program(target_nodes: usize) -> Result<RulProgram
         chain = g.bin("Add", "i64x1", &chain, v);
     }
 
-    let rls = g.finish(Some(&chain));
-    let prog = assemble_rls(&rls).map_err(|e| format!("stress {target_nodes} assemble: {e:?}"))?;
+    let rul = g.finish(Some(&chain));
+    let prog = assemble_rul(&rul).map_err(|e| format!("stress {target_nodes} assemble: {e:?}"))?;
     verify_program(&prog).map_err(|e| format!("stress {target_nodes} verify: {e:?}"))?;
     Ok(prog)
 }
@@ -2145,10 +2145,10 @@ fn test_tc_core4_codegen_time_is_linear() -> Result<(), String> {
         ("stress_60k".to_owned(), prog_60k),
     ];
     for name in ["fib", "quicksort", "sieve", "sha256", "brainfuck"] {
-        let rls_path = perf_dir.join(format!("{name}.rul"));
-        let rls_src = fs::read_to_string(&rls_path)
-            .map_err(|e| format!("read {}: {e}", rls_path.display()))?;
-        let prog = assemble_rls(&rls_src).map_err(|e| format!("{name} assemble: {e:?}"))?;
+        let rul_path = perf_dir.join(format!("{name}.rul"));
+        let rul_src = fs::read_to_string(&rul_path)
+            .map_err(|e| format!("read {}: {e}", rul_path.display()))?;
+        let prog = assemble_rul(&rul_src).map_err(|e| format!("{name} assemble: {e:?}"))?;
         cases.push((name.to_owned(), prog));
     }
 

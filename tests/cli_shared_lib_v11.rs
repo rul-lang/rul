@@ -23,7 +23,7 @@ fn unique_dir(tag: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-const HELPER_MOD_RLS: &str = r#"
+const HELPER_MOD_RUL: &str = r#"
 cap NONE
 export func math::mul3 0
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -36,7 +36,7 @@ node $e0 = End i64x1 a=$y b=1
 output $f0
 "#;
 
-const API_MOD_RLS: &str = r#"
+const API_MOD_RUL: &str = r#"
 cap NONE
 import func math::mul3 0
 c_export 0 func=1 sym="rul_cli_triple_plus" params=i64,i64 ret=i64
@@ -57,15 +57,15 @@ output $f1
 fn test_cli_v11_shared_link_check_build_and_dlopen() -> Result<(), String> {
     let rul_bin = env!("CARGO_BIN_EXE_rul");
     let dir = unique_dir("cli")?;
-    let helper_path = dir.join("helper.rls");
-    let api_path = dir.join("api.rls");
+    let helper_path = dir.join("helper.rul");
+    let api_path = dir.join("api.rul");
     let linked_rl = dir.join("libdemo.rl");
     let so_x86 = dir.join("libdemo_x86.so");
     let so_a64 = dir.join("libdemo_a64.so");
     let hdr_path = dir.join("demo.h");
 
-    fs::write(&helper_path, HELPER_MOD_RLS).map_err(|e| format!("write helper: {e}"))?;
-    fs::write(&api_path, API_MOD_RLS).map_err(|e| format!("write api: {e}"))?;
+    fs::write(&helper_path, HELPER_MOD_RUL).map_err(|e| format!("write helper: {e}"))?;
+    fs::write(&api_path, API_MOD_RUL).map_err(|e| format!("write api: {e}"))?;
 
     // 1. `rul link --shared`
     let link_out = Command::new(rul_bin)
@@ -381,9 +381,9 @@ fn test_mcp_v11_shared_link_and_compile_end_to_end() -> Result<(), String> {
 
     let req_init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
     let req_link = format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"modules":["{}","{}"],"shared":true,"include_linked_rls":false,"output_rl_path":"{}"}}}}}}"#,
-        esc(HELPER_MOD_RLS),
-        esc(API_MOD_RLS),
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"modules":["{}","{}"],"shared":true,"include_linked_rul":false,"output_rl_path":"{}"}}}}}}"#,
+        esc(HELPER_MOD_RUL),
+        esc(API_MOD_RUL),
         esc(&linked_rl.display().to_string()),
     );
     let req_compile = format!(

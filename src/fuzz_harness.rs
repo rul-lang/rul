@@ -4,7 +4,7 @@
 //! `#![forbid(unsafe_code)]` and zero-panic library invariants across:
 //! 1. **Adversarial Crash/DoS Fuzzing** ([`run_adversarial_fuzz`]): mutates `.rl` binaries,
 //!    `.rul` symbolic text, Section 5b (`RLMK`) linker metadata, and Section 5c (`RLFF`) FFI tables
-//!    and drives `RulProgram::from_rl_bytes`, `assemble_rls`, `verify_module`, `verify_program`,
+//!    and drives `RulProgram::from_rl_bytes`, `assemble_rul`, `verify_module`, `verify_program`,
 //!    `link_modules`, structured diagnostics (`diagnose_*` + `.to_json()`), and cross-target
 //!    `compile_to_elf64_bytes_for_target` (`X86_64Linux`, `AArch64Linux`, `AArch64Macos`, & `X86_64Windows`).
 //! 2. **Grammar-Guided Differential Fuzzing** ([`run_differential_fuzz`]): synthesizes valid
@@ -32,14 +32,14 @@ use crate::bytecode::{
     RL_MAGIC,
 };
 use crate::diagnostics::{
-    diagnose_format_error, diagnose_link_error, diagnose_rls_error, diagnose_verify_error,
+    diagnose_format_error, diagnose_link_error, diagnose_rul_error, diagnose_verify_error,
     StructuredDiagnostic,
 };
 use crate::engine::{
     execute_tier0_interpreter, execute_tier1_stencil, execute_tier2_fused, RuntimeValue,
 };
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, program_to_rls, SymbolicGraphBuilder};
+use crate::transpiler::{assemble_rul, program_to_rul, SymbolicGraphBuilder};
 use crate::verifier::{verify_module, verify_program, VerifiedSummary};
 
 /// Default deterministic seed (`"RUL1"` in ASCII) for `rul-bench --fuzz`.
@@ -140,7 +140,7 @@ pub struct AdversarialFuzzReport {
     /// Number of `.rl` binary mutation cases executed.
     pub rl_mutations: usize,
     /// Number of `.rul` text mutation cases executed.
-    pub rls_mutations: usize,
+    pub rul_mutations: usize,
     /// Number of Section 5b (`RLMK`) mutation cases executed.
     pub rlmk_mutations: usize,
     /// Number of Section 5c (`RLFF`) mutation cases executed.
@@ -227,8 +227,8 @@ pub fn diagnose_rl_bytes(bytes: &[u8]) -> Result<VerifiedSummary, Box<Structured
 ///
 /// # Errors
 /// Returns a boxed [`StructuredDiagnostic`] for assembly or verification failures.
-pub fn diagnose_rls_source(src: &str) -> Result<VerifiedSummary, Box<StructuredDiagnostic>> {
-    let prog = assemble_rls(src).map_err(|err| Box::new(diagnose_rls_error(&err)))?;
+pub fn diagnose_rul_source(src: &str) -> Result<VerifiedSummary, Box<StructuredDiagnostic>> {
+    let prog = assemble_rul(src).map_err(|err| Box::new(diagnose_rul_error(&err)))?;
     verify_program(&prog).map_err(|diag| Box::new(diagnose_verify_error(&prog, &diag)))
 }
 
@@ -451,7 +451,7 @@ fn try_patch_rl_graph_hash(buf: &mut [u8]) {
 
 struct AdversarialCorpus {
     rl_seeds: Vec<Vec<u8>>,
-    rls_seeds: Vec<String>,
+    rul_seeds: Vec<String>,
     module_base: RulProgram,
     partner_module: RulProgram,
     rlmk_seed: Vec<u8>,
@@ -461,10 +461,10 @@ struct AdversarialCorpus {
 
 fn build_adversarial_corpus() -> AdversarialCorpus {
     let mut rl_seeds = Vec::new();
-    let mut rls_seeds = Vec::new();
+    let mut rul_seeds = Vec::new();
 
     // 1. Canonical columnar pipeline
-    let col_rls = "\
+    let col_rul = "\
 cap NONE
 arena 0 len=16 lane=f64x8
 node $a = ArenaInput f64x8 a=0
@@ -475,13 +475,13 @@ node $sel = SelectZero f64x8 a=$m b=$sq
 node $sum = ReduceSum f64x1 a=$sel
 output $sum
 ";
-    rls_seeds.push(col_rls.to_owned());
-    if let Ok(p) = assemble_rls(col_rls) {
+    rul_seeds.push(col_rul.to_owned());
+    if let Ok(p) = assemble_rul(col_rul) {
         rl_seeds.push(p.to_rl_bytes());
     }
 
     // 2. Structured control-flow + region + loop + function seed
-    let struct_rls = "\
+    let struct_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=i64:plain
 proof 2 rule=loop_bound target=0 lo=0 hi=8 witness=0
@@ -506,13 +506,13 @@ node $el = RegionEndLease i64x1 a=0 b=0
 node $e1 = End i64x1 a=$ld b=1
 output $f1
 ";
-    rls_seeds.push(struct_rls.to_owned());
-    if let Ok(p) = assemble_rls(struct_rls) {
+    rul_seeds.push(struct_rul.to_owned());
+    if let Ok(p) = assemble_rul(struct_rul) {
         rl_seeds.push(p.to_rl_bytes());
     }
 
     // 3. Channel + TaskSelf seed
-    let chan_rls = "\
+    let chan_rul = "\
 cap TASK
 chan 0 cap=4 kind=i64
 node $t = TaskSelf i64x1 a=0 b=0
@@ -524,13 +524,13 @@ node $c = ChanClose i64x1 a=0 b=0
 node $out = Add i64x1 a=$rv b=$t
 output $out
 ";
-    rls_seeds.push(chan_rls.to_owned());
-    if let Ok(p) = assemble_rls(chan_rls) {
+    rul_seeds.push(chan_rul.to_owned());
+    if let Ok(p) = assemble_rul(chan_rul) {
         rl_seeds.push(p.to_rl_bytes());
     }
 
     // 4. Multi-module Section 5b (RLMK) seeds
-    let partner_rls = "\
+    let partner_rul = "\
 cap NONE
 export func helper.inc 0
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -541,7 +541,7 @@ node $sum = Add i64x1 a=$p0 b=$one
 node $e0 = End i64x1 a=$sum b=1
 output $f0
 ";
-    let main_mod_rls = "\
+    let main_mod_rul = "\
 cap NONE
 import func helper.inc 0
 export func app.main 1
@@ -553,9 +553,9 @@ node $res = Call i64x1 a=0 b=$k c=none
 node $e1 = End i64x1 a=$res b=1
 output $f1
 ";
-    rls_seeds.push(partner_rls.to_owned());
-    rls_seeds.push(main_mod_rls.to_owned());
-    let partner_module = assemble_rls(partner_rls).unwrap_or_else(|_| RulProgram {
+    rul_seeds.push(partner_rul.to_owned());
+    rul_seeds.push(main_mod_rul.to_owned());
+    let partner_module = assemble_rul(partner_rul).unwrap_or_else(|_| RulProgram {
         capability_mask: CAP_NONE,
         arenas: Vec::new(),
         proofs: Vec::new(),
@@ -566,7 +566,7 @@ output $f1
         ffi_meta: Vec::new(),
         export_meta: Vec::new(),
     });
-    let module_base = assemble_rls(main_mod_rls).unwrap_or_else(|_| partner_module.clone());
+    let module_base = assemble_rul(main_mod_rul).unwrap_or_else(|_| partner_module.clone());
     rl_seeds.push(module_base.to_rl_bytes());
 
     let rlmk_seed = if module_base.link_meta.is_empty() {
@@ -593,15 +593,15 @@ output $f1
     };
 
     // 5. Section 5c (RLFF) FFI seed
-    let ffi_rls = "\
+    let ffi_rul = "\
 cap FFI
 ffi_import 0 lib=libc.so.6 sym=abs params=i64 ret=i64
 node $k = ConstI64 i64x1 const_i64=-7
 node $c = FfiCall i64x1 a=0 b=$k
 output $c
 ";
-    rls_seeds.push(ffi_rls.to_owned());
-    let ffi_base = assemble_rls(ffi_rls).unwrap_or_else(|_| {
+    rul_seeds.push(ffi_rul.to_owned());
+    let ffi_base = assemble_rul(ffi_rul).unwrap_or_else(|_| {
         let meta = FfiMetadata {
             libs: vec!["libc.so.6".to_owned()],
             imports: vec![FfiImport {
@@ -630,7 +630,7 @@ output $c
 
     AdversarialCorpus {
         rl_seeds,
-        rls_seeds,
+        rul_seeds,
         module_base,
         partner_module,
         rlmk_seed,
@@ -906,7 +906,7 @@ fn mutate_rl_binary(rng: &mut SplitMix64, corpus: &AdversarialCorpus) -> Vec<u8>
     buf
 }
 
-fn mutate_rls_text(rng: &mut SplitMix64, corpus: &AdversarialCorpus) -> Vec<u8> {
+fn mutate_rul_text(rng: &mut SplitMix64, corpus: &AdversarialCorpus) -> Vec<u8> {
     if rng.next_usize(8) == 0 {
         // Generate deep structured nesting or adversarial syntax directly
         let mut s = String::with_capacity(512);
@@ -962,8 +962,8 @@ fn mutate_rls_text(rng: &mut SplitMix64, corpus: &AdversarialCorpus) -> Vec<u8> 
     }
 
     let seed = corpus
-        .rls_seeds
-        .get(rng.next_usize(corpus.rls_seeds.len()))
+        .rul_seeds
+        .get(rng.next_usize(corpus.rul_seeds.len()))
         .cloned()
         .unwrap_or_else(|| {
             "cap NONE\nnode $a = ConstI64 i64x1 const_i64=0\noutput $a\n".to_owned()
@@ -1077,7 +1077,7 @@ fn exercise_program_pipeline(
 
 /// Runs deterministic adversarial byte/text/metadata crash & DoS fuzzing.
 ///
-/// Exercises `from_rl_bytes`, `assemble_rls`, `verify_module`, `verify_program`, `link_modules`,
+/// Exercises `from_rl_bytes`, `assemble_rul`, `verify_module`, `verify_program`, `link_modules`,
 /// `diagnose_*` (+ JSON serialization), and cross-target `ELF64` codegen (`X86_64Linux` &
 /// `AArch64Linux`) with zero panics and bounded memory/time.
 #[must_use]
@@ -1088,7 +1088,7 @@ pub fn run_adversarial_fuzz(config: AdversarialFuzzConfig) -> AdversarialFuzzRep
         iterations: config.iterations,
         seed: config.seed,
         rl_mutations: 0,
-        rls_mutations: 0,
+        rul_mutations: 0,
         rlmk_mutations: 0,
         rlff_mutations: 0,
         decoded_ok: 0,
@@ -1130,10 +1130,10 @@ pub fn run_adversarial_fuzz(config: AdversarialFuzzConfig) -> AdversarialFuzzRep
             }
             1 => {
                 // 2. Adversarial .rul symbolic text mutation
-                report.rls_mutations += 1;
-                let raw = mutate_rls_text(&mut rng, &corpus);
+                report.rul_mutations += 1;
+                let raw = mutate_rul_text(&mut rng, &corpus);
                 match std::str::from_utf8(&raw) {
-                    Ok(src) => match assemble_rls(src) {
+                    Ok(src) => match assemble_rul(src) {
                         Ok(prog) => {
                             report.decoded_ok += 1;
                             let packed = prog.to_rl_bytes();
@@ -1141,7 +1141,7 @@ pub fn run_adversarial_fuzz(config: AdversarialFuzzConfig) -> AdversarialFuzzRep
                             exercise_program_pipeline(&prog, &corpus.partner_module, &mut report);
                         }
                         Err(err) => {
-                            let sd = diagnose_rls_error(&err);
+                            let sd = diagnose_rul_error(&err);
                             let json = sd.to_json();
                             if !json.is_empty() {
                                 report.diagnostics_checked += 1;
@@ -1152,7 +1152,7 @@ pub fn run_adversarial_fuzz(config: AdversarialFuzzConfig) -> AdversarialFuzzRep
                     Err(_) => {
                         // Also test lossy string with replacement chars / embedded NULs
                         let lossy = String::from_utf8_lossy(&raw);
-                        match diagnose_rls_source(&lossy) {
+                        match diagnose_rul_source(&lossy) {
                             Ok(_) => {
                                 report.verified_ok += 1;
                                 mix_digest(&mut report.digest, 0x03);
@@ -1804,7 +1804,7 @@ fn synthesize_structured_case(
             let _ = writeln!(src, "node $s1 = Add i64x1 a=$q b=$r");
             let _ = writeln!(src, "node $out = Add i64x1 a=$s1 b=$f2i");
             src.push_str("output $out\n");
-            let prog = assemble_rls(&src).map_err(|e| format!("family0 assemble: {e}\n{src}"))?;
+            let prog = assemble_rul(&src).map_err(|e| format!("family0 assemble: {e}\n{src}"))?;
             Ok((prog, false))
         }
         1 => {
@@ -1857,7 +1857,7 @@ node $e2 = End i64x1 a=$call1 b=1
 output $f2
 "
             );
-            let prog = assemble_rls(&src).map_err(|e| format!("family1 assemble: {e}\n{src}"))?;
+            let prog = assemble_rul(&src).map_err(|e| format!("family1 assemble: {e}\n{src}"))?;
             Ok((prog, false))
         }
         2 => {
@@ -1927,7 +1927,7 @@ node $out = LocalGet i64x1 a=0 b=0
 output $out
 "
             );
-            let prog = assemble_rls(&src).map_err(|e| format!("family2 assemble: {e}\n{src}"))?;
+            let prog = assemble_rul(&src).map_err(|e| format!("family2 assemble: {e}\n{src}"))?;
             Ok((prog, false))
         }
         3 => {
@@ -1979,7 +1979,7 @@ node $out = Add i64x1 a=$s2 b=$branch_v
 output $out
 "
             );
-            let prog = assemble_rls(&src).map_err(|e| format!("family3 assemble: {e}\n{src}"))?;
+            let prog = assemble_rul(&src).map_err(|e| format!("family3 assemble: {e}\n{src}"))?;
             Ok((prog, false))
         }
         4 => {
@@ -2020,7 +2020,7 @@ node $out = Add i64x1 a=$t8 b=$self_id
 output $out
 "
             );
-            let prog = assemble_rls(&src).map_err(|e| format!("family4 assemble: {e}\n{src}"))?;
+            let prog = assemble_rul(&src).map_err(|e| format!("family4 assemble: {e}\n{src}"))?;
             Ok((prog, false))
         }
         _ => {
@@ -2068,7 +2068,7 @@ node $out = Cast f64x1 a=$x4 b=0
 output $out
 "
             );
-            let prog = assemble_rls(&src).map_err(|e| format!("family5 assemble: {e}\n{src}"))?;
+            let prog = assemble_rul(&src).map_err(|e| format!("family5 assemble: {e}\n{src}"))?;
             Ok((prog, true))
         }
     }
@@ -2114,8 +2114,8 @@ pub fn run_differential_fuzz(
             return Err(format!("columnar case {case_idx} .rl roundtrip mismatch"));
         }
         if case_idx % 8 == 0 {
-            let rls = program_to_rls(&prog);
-            let re = assemble_rls(&rls)
+            let rul = program_to_rul(&prog);
+            let re = assemble_rul(&rul)
                 .map_err(|e| format!("columnar case {case_idx} .rul roundtrip failed: {e}"))?;
             if re != prog {
                 return Err(format!("columnar case {case_idx} .rul roundtrip mismatch"));

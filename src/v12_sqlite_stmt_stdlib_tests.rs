@@ -28,8 +28,8 @@ use crate::aot::{compile_rl_to_executable, run_compiled_structured_executable};
 use crate::bytecode::{FfiParamKind, FfiRetKind, CAP_DIVERGE, CAP_FFI};
 use crate::engine::{execute_tier0_with_io, RuntimeValue, Tier0IoEnv};
 use crate::linker::{link_modules, LinkOptions};
-use crate::mcp_catalog::{stdlib_module_source, STDLIB_SQLITE_STMT_RLS};
-use crate::transpiler::assemble_rls;
+use crate::mcp_catalog::{stdlib_module_source, STDLIB_SQLITE_STMT_RUL};
+use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_module, verify_program};
 
 static SQLITE_STMT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -62,8 +62,8 @@ fn scalar_bits(rv: &RuntimeValue) -> Result<u64, String> {
     }
 }
 
-/// Emits `.rls` nodes writing `bytes` into region `region` starting at offset 0.
-fn rls_write_u8_literal(prefix: &str, region: usize, bytes: &[u8]) -> String {
+/// Emits `.rul` nodes writing `bytes` into region `region` starting at offset 0.
+fn rul_write_u8_literal(prefix: &str, region: usize, bytes: &[u8]) -> String {
     let mut out = String::new();
     for (i, &b) in bytes.iter().enumerate() {
         let _ = writeln!(out, "node ${prefix}_i{i} = ConstI64 i64x1 const_i64={i}");
@@ -84,14 +84,14 @@ const SELECT_SQL: &str = "SELECT name, id, score, note FROM users WHERE id = ?";
 
 /// Builds the caller module source driving `stdlib/sqlite_stmt.rul` against
 /// the DB at `db_path` and returning the packed checksum (see test docs).
-fn build_caller_rls(db_path: &str) -> String {
+fn build_caller_rul(db_path: &str) -> String {
     let path = db_path.as_bytes();
-    let w_path = rls_write_u8_literal("wp", 1, path);
-    let w_ddl1 = rls_write_u8_literal("wd1", 1, DDL1.as_bytes());
-    let w_ddl2 = rls_write_u8_literal("wd2", 1, DDL2.as_bytes());
-    let w_ins = rls_write_u8_literal("wi", 1, INSERT_SQL.as_bytes());
-    let w_sel = rls_write_u8_literal("ws", 1, SELECT_SQL.as_bytes());
-    let w_name = rls_write_u8_literal("wn", 2, b"Ada");
+    let w_path = rul_write_u8_literal("wp", 1, path);
+    let w_ddl1 = rul_write_u8_literal("wd1", 1, DDL1.as_bytes());
+    let w_ddl2 = rul_write_u8_literal("wd2", 1, DDL2.as_bytes());
+    let w_ins = rul_write_u8_literal("wi", 1, INSERT_SQL.as_bytes());
+    let w_sel = rul_write_u8_literal("ws", 1, SELECT_SQL.as_bytes());
+    let w_name = rul_write_u8_literal("wn", 2, b"Ada");
     let path_len = path.len();
     let ddl1_len = DDL1.len();
     let ddl2_len = DDL2.len();
@@ -292,9 +292,9 @@ const EXPECTED_CHECKSUM: u64 = 587;
 fn link_caller(db_path: &str) -> Result<crate::bytecode::RulProgram, String> {
     let stmt_src = stdlib_module_source("sqlite_stmt")
         .ok_or_else(|| "missing embedded stdlib/sqlite_stmt".to_owned())?;
-    let stmt_mod = assemble_rls(stmt_src).map_err(|e| format!("assemble sqlite_stmt: {e}"))?;
+    let stmt_mod = assemble_rul(stmt_src).map_err(|e| format!("assemble sqlite_stmt: {e}"))?;
     let caller =
-        assemble_rls(&build_caller_rls(db_path)).map_err(|e| format!("assemble caller: {e}"))?;
+        assemble_rul(&build_caller_rul(db_path)).map_err(|e| format!("assemble caller: {e}"))?;
     let report = link_modules(&[stmt_mod, caller], &LinkOptions::default())
         .map_err(|e| format!("link sqlite_stmt caller: {e}"))?;
     verify_program(&report.program).map_err(|e| format!("verify linked: {e}"))?;
@@ -336,8 +336,8 @@ fn run_aot(program: &crate::bytecode::RulProgram, tag: &str) -> Result<u64, Stri
 fn test_sqlite_stmt_stdlib_module_static_invariants() -> Result<(), String> {
     let src = stdlib_module_source("sqlite_stmt")
         .ok_or_else(|| "missing embedded stdlib/sqlite_stmt".to_owned())?;
-    assert_eq!(src, STDLIB_SQLITE_STMT_RLS);
-    let module = assemble_rls(src).map_err(|e| format!("assemble sqlite_stmt: {e}"))?;
+    assert_eq!(src, STDLIB_SQLITE_STMT_RUL);
+    let module = assemble_rul(src).map_err(|e| format!("assemble sqlite_stmt: {e}"))?;
     assert_eq!(module.capability_mask, CAP_FFI | CAP_DIVERGE);
     let _ = verify_module(&module).map_err(|d| format!("verify_module sqlite_stmt: {d}"))?;
 
@@ -396,7 +396,7 @@ fn test_sqlite_stmt_stdlib_module_static_invariants() -> Result<(), String> {
     // The pre-existing ledger module is untouched and still valid.
     let ledger_src = stdlib_module_source("sqlite")
         .ok_or_else(|| "missing embedded stdlib/sqlite".to_owned())?;
-    let ledger = assemble_rls(ledger_src).map_err(|e| format!("assemble sqlite: {e}"))?;
+    let ledger = assemble_rul(ledger_src).map_err(|e| format!("assemble sqlite: {e}"))?;
     let _ = verify_module(&ledger).map_err(|d| format!("verify_module sqlite: {d}"))?;
     Ok(())
 }
@@ -439,8 +439,8 @@ fn test_sqlite_stmt_end_to_end_file_wal_tier0() -> Result<(), String> {
     Ok(())
 }
 
-/// Emits an `.rls` assertion returning `fail_code` early if `got != want_const`.
-fn rls_assert_eq_i64(tag: &str, got: &str, want: i64, fail_code: i64) -> String {
+/// Emits an `.rul` assertion returning `fail_code` early if `got != want_const`.
+fn rul_assert_eq_i64(tag: &str, got: &str, want: i64, fail_code: i64) -> String {
     format!(
         "node ${tag}_w = ConstI64 i64x1 const_i64={want}\n\
          node ${tag}_fc = ConstI64 i64x1 const_i64={fail_code}\n\
@@ -452,18 +452,18 @@ fn rls_assert_eq_i64(tag: &str, got: &str, want: i64, fail_code: i64) -> String 
     )
 }
 
-fn build_blob_and_guards_caller_rls() -> String {
+fn build_blob_and_guards_caller_rul() -> String {
     const MEM_PATH: &[u8] = b":memory:";
     const BLOB_DDL: &[u8] = b"CREATE TABLE blobs(id INTEGER PRIMARY KEY, payload BLOB, label TEXT)";
     const BLOB_INS: &[u8] = b"INSERT INTO blobs(id, payload, label) VALUES(?, ?, ?)";
     const BLOB_SEL: &[u8] = b"SELECT payload, label FROM blobs ORDER BY id ASC";
     const PAYLOAD: &[u8] = &[0xDE, 0xAD, 0xBE, 0xEF];
 
-    let w_path = rls_write_u8_literal("bp", 1, MEM_PATH);
-    let w_ddl = rls_write_u8_literal("bd", 1, BLOB_DDL);
-    let w_ins = rls_write_u8_literal("bi", 1, BLOB_INS);
-    let w_sel = rls_write_u8_literal("bs", 1, BLOB_SEL);
-    let w_pay = rls_write_u8_literal("bpay", 2, PAYLOAD);
+    let w_path = rul_write_u8_literal("bp", 1, MEM_PATH);
+    let w_ddl = rul_write_u8_literal("bd", 1, BLOB_DDL);
+    let w_ins = rul_write_u8_literal("bi", 1, BLOB_INS);
+    let w_sel = rul_write_u8_literal("bs", 1, BLOB_SEL);
+    let w_pay = rul_write_u8_literal("bpay", 2, PAYLOAD);
 
     let mut checks = String::new();
     // Pre-init / pre-open misuse guards
@@ -489,24 +489,24 @@ fn build_blob_and_guards_caller_rls() -> String {
          node $g_ct_unprep = Call i64x1 a=19 b=$c5 c=$c0\n{}\
          node $g_cb_unprep = Call i64x1 a=16 b=$c5 c=$c0\n{}\
          node $g_ddl = Call i64x1 a=3 b=$l_ddl c=none\n{}",
-        rls_assert_eq_i64("a01", "$g_pre_step", 21, 1001),
-        rls_assert_eq_i64("a02", "$g_pre_bt", 21, 1002),
-        rls_assert_eq_i64("a03", "$g_pre_chg", 0, 1003),
-        rls_assert_eq_i64("a04", "$g_init", 0, 1004),
-        rls_assert_eq_i64("a05", "$g_closed_bt", 21, 1005),
-        rls_assert_eq_i64("a06", "$g_open1", 0, 1006),
-        rls_assert_eq_i64("a07", "$g_open2", 21, 1007),
-        rls_assert_eq_i64("a08", "$g_bt_ok", 0, 1008),
-        rls_assert_eq_i64("a09", "$g_prep_slot0", 21, 1009),
-        rls_assert_eq_i64("a10", "$g_prep_slot64", 21, 1010),
-        rls_assert_eq_i64("a11", "$g_step_slot0", 21, 1011),
-        rls_assert_eq_i64("a12", "$g_fin_slot0", 21, 1012),
-        rls_assert_eq_i64("a13", "$g_step_unprep", 21, 1013),
-        rls_assert_eq_i64("a14", "$g_fin_empty", 0, 1014),
-        rls_assert_eq_i64("a15", "$g_ci_slot0", 0, 1015),
-        rls_assert_eq_i64("a16", "$g_ct_unprep", 0, 1016),
-        rls_assert_eq_i64("a17", "$g_cb_unprep", -1, 1017),
-        rls_assert_eq_i64("a18", "$g_ddl", 0, 1018),
+        rul_assert_eq_i64("a01", "$g_pre_step", 21, 1001),
+        rul_assert_eq_i64("a02", "$g_pre_bt", 21, 1002),
+        rul_assert_eq_i64("a03", "$g_pre_chg", 0, 1003),
+        rul_assert_eq_i64("a04", "$g_init", 0, 1004),
+        rul_assert_eq_i64("a05", "$g_closed_bt", 21, 1005),
+        rul_assert_eq_i64("a06", "$g_open1", 0, 1006),
+        rul_assert_eq_i64("a07", "$g_open2", 21, 1007),
+        rul_assert_eq_i64("a08", "$g_bt_ok", 0, 1008),
+        rul_assert_eq_i64("a09", "$g_prep_slot0", 21, 1009),
+        rul_assert_eq_i64("a10", "$g_prep_slot64", 21, 1010),
+        rul_assert_eq_i64("a11", "$g_step_slot0", 21, 1011),
+        rul_assert_eq_i64("a12", "$g_fin_slot0", 21, 1012),
+        rul_assert_eq_i64("a13", "$g_step_unprep", 21, 1013),
+        rul_assert_eq_i64("a14", "$g_fin_empty", 0, 1014),
+        rul_assert_eq_i64("a15", "$g_ci_slot0", 0, 1015),
+        rul_assert_eq_i64("a16", "$g_ct_unprep", 0, 1016),
+        rul_assert_eq_i64("a17", "$g_cb_unprep", -1, 1017),
+        rul_assert_eq_i64("a18", "$g_ddl", 0, 1018),
     );
 
     // Prepare INSERT into slot 1; insert Row 1 (X'', ""), Row 2 (X'DEADBEEF', NULL), Row 3 (NULL, NULL)
@@ -537,23 +537,23 @@ fn build_blob_and_guards_caller_rls() -> String {
          node $b_r3_nl1 = Call i64x1 a=10 b=$c1 c=$c2\n{}\
          node $b_r3_nl2 = Call i64x1 a=10 b=$c1 c=$c3\n{}\
          node $st_r3 = Call i64x1 a=11 b=$c1 c=none\n{}",
-        rls_assert_eq_i64("a19", "$p_ins", 0, 1019),
-        rls_assert_eq_i64("a20", "$b_r1_id", 0, 1020),
-        rls_assert_eq_i64("a21", "$b_r1_bl", 0, 1021),
-        rls_assert_eq_i64("a22", "$b_r1_tx", 0, 1022),
-        rls_assert_eq_i64("a23", "$st_r1", 101, 1023),
-        rls_assert_eq_i64("a24", "$rs_r1", 0, 1024),
-        rls_assert_eq_i64("a25", "$cl_r1", 0, 1025),
-        rls_assert_eq_i64("a26", "$b_r2_id", 0, 1026),
-        rls_assert_eq_i64("a27", "$b_r2_bl", 0, 1027),
-        rls_assert_eq_i64("a28", "$b_r2_nl", 0, 1028),
-        rls_assert_eq_i64("a29", "$st_r2", 101, 1029),
-        rls_assert_eq_i64("a30", "$rs_r2", 0, 1030),
-        rls_assert_eq_i64("a31", "$cl_r2", 0, 1031),
-        rls_assert_eq_i64("a32", "$b_r3_id", 0, 1032),
-        rls_assert_eq_i64("a33", "$b_r3_nl1", 0, 1033),
-        rls_assert_eq_i64("a34", "$b_r3_nl2", 0, 1034),
-        rls_assert_eq_i64("a35", "$st_r3", 101, 1035),
+        rul_assert_eq_i64("a19", "$p_ins", 0, 1019),
+        rul_assert_eq_i64("a20", "$b_r1_id", 0, 1020),
+        rul_assert_eq_i64("a21", "$b_r1_bl", 0, 1021),
+        rul_assert_eq_i64("a22", "$b_r1_tx", 0, 1022),
+        rul_assert_eq_i64("a23", "$st_r1", 101, 1023),
+        rul_assert_eq_i64("a24", "$rs_r1", 0, 1024),
+        rul_assert_eq_i64("a25", "$cl_r1", 0, 1025),
+        rul_assert_eq_i64("a26", "$b_r2_id", 0, 1026),
+        rul_assert_eq_i64("a27", "$b_r2_bl", 0, 1027),
+        rul_assert_eq_i64("a28", "$b_r2_nl", 0, 1028),
+        rul_assert_eq_i64("a29", "$st_r2", 101, 1029),
+        rul_assert_eq_i64("a30", "$rs_r2", 0, 1030),
+        rul_assert_eq_i64("a31", "$cl_r2", 0, 1031),
+        rul_assert_eq_i64("a32", "$b_r3_id", 0, 1032),
+        rul_assert_eq_i64("a33", "$b_r3_nl1", 0, 1033),
+        rul_assert_eq_i64("a34", "$b_r3_nl2", 0, 1034),
+        rul_assert_eq_i64("a35", "$st_r3", 101, 1035),
     );
 
     // Re-prepare SELECT directly into occupied slot 1 (tests auto-finalize), then read all 3 rows
@@ -588,24 +588,24 @@ fn build_blob_and_guards_caller_rls() -> String {
          node $b_r3_c0 = Call i64x1 a=16 b=$c1 c=$c0\n{}\
          node $s_eof = Call i64x1 a=11 b=$c1 c=none\n{}\
          node $g_close = Call i64x1 a=2 b=none c=none\n{}",
-        rls_assert_eq_i64("a36", "$p_sel", 0, 1036),
-        rls_assert_eq_i64("a37", "$s_row1", 100, 1037),
-        rls_assert_eq_i64("a38", "$t_r1_c0", 4, 1038),
-        rls_assert_eq_i64("a39", "$n_r1_c0", 0, 1039),
-        rls_assert_eq_i64("a40", "$b_r1_c0", 0, 1040),
-        rls_assert_eq_i64("a41", "$t_r1_c1", 3, 1041),
-        rls_assert_eq_i64("a42", "$x_r1_c1", 0, 1042),
-        rls_assert_eq_i64("a43", "$s_row2", 100, 1043),
-        rls_assert_eq_i64("a44", "$t_r2_c0", 4, 1044),
-        rls_assert_eq_i64("a45", "$b_r2_c0", 4, 1045),
-        rls_assert_eq_i64("a46", "$sum03", 824, 1046),
-        rls_assert_eq_i64("a47", "$t_r2_c1", 5, 1047),
-        rls_assert_eq_i64("a48", "$x_r2_c1", -1, 1048),
-        rls_assert_eq_i64("a49", "$s_row3", 100, 1049),
-        rls_assert_eq_i64("a50", "$t_r3_c0", 5, 1050),
-        rls_assert_eq_i64("a51", "$b_r3_c0", -1, 1051),
-        rls_assert_eq_i64("a52", "$s_eof", 101, 1052),
-        rls_assert_eq_i64("a53", "$g_close", 0, 1053),
+        rul_assert_eq_i64("a36", "$p_sel", 0, 1036),
+        rul_assert_eq_i64("a37", "$s_row1", 100, 1037),
+        rul_assert_eq_i64("a38", "$t_r1_c0", 4, 1038),
+        rul_assert_eq_i64("a39", "$n_r1_c0", 0, 1039),
+        rul_assert_eq_i64("a40", "$b_r1_c0", 0, 1040),
+        rul_assert_eq_i64("a41", "$t_r1_c1", 3, 1041),
+        rul_assert_eq_i64("a42", "$x_r1_c1", 0, 1042),
+        rul_assert_eq_i64("a43", "$s_row2", 100, 1043),
+        rul_assert_eq_i64("a44", "$t_r2_c0", 4, 1044),
+        rul_assert_eq_i64("a45", "$b_r2_c0", 4, 1045),
+        rul_assert_eq_i64("a46", "$sum03", 824, 1046),
+        rul_assert_eq_i64("a47", "$t_r2_c1", 5, 1047),
+        rul_assert_eq_i64("a48", "$x_r2_c1", -1, 1048),
+        rul_assert_eq_i64("a49", "$s_row3", 100, 1049),
+        rul_assert_eq_i64("a50", "$t_r3_c0", 5, 1050),
+        rul_assert_eq_i64("a51", "$b_r3_c0", -1, 1051),
+        rul_assert_eq_i64("a52", "$s_eof", 101, 1052),
+        rul_assert_eq_i64("a53", "$g_close", 0, 1053),
     );
 
     let path_len = MEM_PATH.len();
@@ -737,8 +737,8 @@ output $run
 fn test_sqlite_stmt_empty_blob_vs_null_and_misuse_guards_tier0_vs_aot() -> Result<(), String> {
     let stmt_src = stdlib_module_source("sqlite_stmt")
         .ok_or_else(|| "missing embedded stdlib/sqlite_stmt".to_owned())?;
-    let stmt_mod = assemble_rls(stmt_src).map_err(|e| format!("assemble sqlite_stmt: {e}"))?;
-    let caller = assemble_rls(&build_blob_and_guards_caller_rls())
+    let stmt_mod = assemble_rul(stmt_src).map_err(|e| format!("assemble sqlite_stmt: {e}"))?;
+    let caller = assemble_rul(&build_blob_and_guards_caller_rul())
         .map_err(|e| format!("assemble blob/guards caller: {e}"))?;
     let report = link_modules(&[stmt_mod, caller], &LinkOptions::default())
         .map_err(|e| format!("link blob/guards caller: {e}"))?;

@@ -52,24 +52,24 @@ fn test_v07_cli_link_and_diff_ro_all_four_exit_programs() -> Result<(), String> 
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let dir = unique_dir("all4")?;
 
-    let io_rls = repo.join("stdlib/io.rul");
-    let cat_rls = repo.join("perf/v0_7_exit/cat.rul");
-    let wc_rls = repo.join("perf/v0_7_exit/wc.rul");
-    let grep_rls = repo.join("perf/v0_7_exit/grep.rul");
-    let csvk_rls = repo.join("perf/v0_7_exit/csv_kernel.rul");
-    let csva_rls = repo.join("perf/v0_7_exit/csv_agg.rul");
+    let io_rul = repo.join("stdlib/io.rul");
+    let cat_rul = repo.join("perf/v0_7_exit/cat.rul");
+    let wc_rul = repo.join("perf/v0_7_exit/wc.rul");
+    let grep_rul = repo.join("perf/v0_7_exit/grep.rul");
+    let csvk_rul = repo.join("perf/v0_7_exit/csv_kernel.rul");
+    let csva_rul = repo.join("perf/v0_7_exit/csv_agg.rul");
 
     let cat_rl = dir.join("cat.rl");
     let wc_rl = dir.join("wc.rl");
     let grep_rl = dir.join("grep.rl");
     let csv_rl = dir.join("csv_agg.rl");
 
-    let io_s = io_rls.to_string_lossy().into_owned();
-    let cat_s = cat_rls.to_string_lossy().into_owned();
-    let wc_s = wc_rls.to_string_lossy().into_owned();
-    let grep_s = grep_rls.to_string_lossy().into_owned();
-    let csvk_s = csvk_rls.to_string_lossy().into_owned();
-    let csva_s = csva_rls.to_string_lossy().into_owned();
+    let io_s = io_rul.to_string_lossy().into_owned();
+    let cat_s = cat_rul.to_string_lossy().into_owned();
+    let wc_s = wc_rul.to_string_lossy().into_owned();
+    let grep_s = grep_rul.to_string_lossy().into_owned();
+    let csvk_s = csvk_rul.to_string_lossy().into_owned();
+    let csva_s = csva_rul.to_string_lossy().into_owned();
 
     let cat_o = cat_rl.to_string_lossy().into_owned();
     let wc_o = wc_rl.to_string_lossy().into_owned();

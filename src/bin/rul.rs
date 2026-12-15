@@ -42,7 +42,7 @@ use rul::bytecode::{
     CAP_TASK,
 };
 use rul::diagnostics::{
-    diagnose_format_error, diagnose_link_error_with_modules, diagnose_rls_error,
+    diagnose_format_error, diagnose_link_error_with_modules, diagnose_rul_error,
     diagnose_verify_error, escape_json_string, StructuredDiagnostic,
 };
 use rul::engine::{
@@ -53,7 +53,7 @@ use rul::engine::{
 use rul::graph::{build_program_graph, GraphFormat, HUMAN_READABLE_NODE_LIMIT};
 use rul::issue_report::{
     execute_issue_report, IssueAction, IssueCategory, IssueReportEnv, IssueReportError,
-    IssueReportOutcome, IssueReportRequest, IssueTarget, MAX_ISSUE_RLS_SOURCE_BYTES,
+    IssueReportOutcome, IssueReportRequest, IssueTarget, MAX_ISSUE_RUL_SOURCE_BYTES,
 };
 use rul::linker::{link_modules, link_shared_modules, LinkError, LinkOptions, LinkReport};
 use rul::optimizer::{
@@ -61,7 +61,7 @@ use rul::optimizer::{
     OptimizeReport,
 };
 use rul::suite10::{load_rl_file, save_rl_file, SuiteError, MAX_RL_FILE_BYTES};
-use rul::transpiler::{assemble_rls, disassemble_rl, program_to_compact_rls, program_to_rls};
+use rul::transpiler::{assemble_rul, disassemble_rl, program_to_compact_rul, program_to_rul};
 use rul::verifier::{
     verify_module, verify_program, verify_shared_library, StaticCostSummary, VerifiedSummary,
 };
@@ -180,14 +180,7 @@ fn resolve_entry_path(arg: Option<&str>) -> Result<PathBuf, String> {
     if let Some(p) = arg {
         return Ok(PathBuf::from(p));
     }
-    let candidates = [
-        "src/main.rul",
-        "src/main.rl",
-        "main.rul",
-        "main.rl",
-        "src/main.rls",
-        "main.rls",
-    ];
+    let candidates = ["src/main.rul", "src/main.rl", "main.rul", "main.rl"];
     for c in candidates {
         let path = PathBuf::from(c);
         if path.exists() {
@@ -203,7 +196,7 @@ fn resolve_entry_path(arg: Option<&str>) -> Result<PathBuf, String> {
 fn is_rul_source_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rul") || ext.eq_ignore_ascii_case("rls"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rul"))
 }
 
 fn load_program_with_diag(
@@ -211,7 +204,7 @@ fn load_program_with_diag(
 ) -> Result<RulProgram, (String, Option<Box<StructuredDiagnostic>>)> {
     if is_rul_source_extension(path) {
         let text = read_bounded_utf8(path).map_err(|e| (e, None))?;
-        assemble_rls(&text).map_err(|e| (e.to_string(), Some(Box::new(diagnose_rls_error(&e)))))
+        assemble_rul(&text).map_err(|e| (e.to_string(), Some(Box::new(diagnose_rul_error(&e)))))
     } else {
         let path_str = path
             .to_str()
@@ -1830,16 +1823,16 @@ OPTIONS:
     );
 }
 
-fn read_bounded_rls_file(path: &Path) -> Result<String, String> {
+fn read_bounded_rul_file(path: &Path) -> Result<String, String> {
     let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let mut buf = Vec::new();
-    let max_limit = MAX_ISSUE_RLS_SOURCE_BYTES as u64;
+    let max_limit = MAX_ISSUE_RUL_SOURCE_BYTES as u64;
     file.take(max_limit.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    if buf.len() > MAX_ISSUE_RLS_SOURCE_BYTES {
+    if buf.len() > MAX_ISSUE_RUL_SOURCE_BYTES {
         return Err(format!(
-            "reproducer file {} exceeds {MAX_ISSUE_RLS_SOURCE_BYTES}-byte limit",
+            "reproducer file {} exceeds {MAX_ISSUE_RUL_SOURCE_BYTES}-byte limit",
             path.display()
         ));
     }
@@ -1957,13 +1950,13 @@ fn parse_report_issue_args(args: &[String]) -> Result<ParsedReportIssueArgs, Str
     let summary = summary
         .ok_or_else(|| "missing required `--summary <text>` for `rul report-issue`".to_owned())?;
 
-    let (rls_source, rl_path) = match file_path {
+    let (rul_source, rl_path) = match file_path {
         Some(path_str) => {
             let p = Path::new(&path_str);
             if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rl")) {
                 (None, Some(path_str))
             } else {
-                (Some(read_bounded_rls_file(p)?), None)
+                (Some(read_bounded_rul_file(p)?), None)
             }
         }
         None => (None, None),
@@ -1988,7 +1981,7 @@ fn parse_report_issue_args(args: &[String]) -> Result<ParsedReportIssueArgs, Str
             expected,
             actual,
             diagnostic_or_log,
-            rls_source,
+            rul_source,
             rl_path,
             rl_hex: None,
             confirm_token,
@@ -2260,12 +2253,12 @@ fn cmd_optimize(args: &[String]) -> Result<ExitCode, String> {
                 }
             }
         }
-        let is_out_rls = is_rul_source_extension(out_file);
-        let out_bytes = if is_out_rls {
+        let is_out_rul = is_rul_source_extension(out_file);
+        let out_bytes = if is_out_rul {
             let text = if compact {
-                program_to_compact_rls(&opt_prog)
+                program_to_compact_rul(&opt_prog)
             } else {
-                program_to_rls(&opt_prog)
+                program_to_rul(&opt_prog)
             };
             if let Err(e) = fs::write(out_file, text.as_bytes()) {
                 let msg = format!("failed to write {}: {e}", out_file.display());
@@ -2321,9 +2314,9 @@ fn cmd_optimize(args: &[String]) -> Result<ExitCode, String> {
     } else if json_mode {
         println!("{}", format_optimize_json_ok(&input, None, &report, None));
     } else if compact {
-        print!("{}", program_to_compact_rls(&opt_prog));
+        print!("{}", program_to_compact_rul(&opt_prog));
     } else {
-        print!("{}", program_to_rls(&opt_prog));
+        print!("{}", program_to_rul(&opt_prog));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2355,9 +2348,9 @@ fn cmd_decompile(args: &[String]) -> Result<ExitCode, String> {
         file_path.ok_or_else(|| "usage: rul decompile [--compact] <file.rl>".to_owned())?;
     let prog = load_rl_file(path_str).map_err(|e| e.to_string())?;
     if compact {
-        print!("{}", program_to_compact_rls(&prog));
+        print!("{}", program_to_compact_rul(&prog));
     } else {
-        print!("{}", program_to_rls(&prog));
+        print!("{}", program_to_rul(&prog));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2421,7 +2414,7 @@ mod tests {
 
     #[test]
     fn test_multi_arena_loading_partial_rejection_and_zero_copy_aot_path() -> Result<(), String> {
-        let rls_two = "\
+        let rul_two = "\
             arena 0 len=4 lane=f64x8
             arena 1 len=4 lane=f64x8
             node $a = ArenaInput f64x8 a=0
@@ -2430,7 +2423,7 @@ mod tests {
             node $s = ReduceSum f64x1 a=$p
             output $s
         ";
-        let prog_two = assemble_rls(rls_two).map_err(|e| e.to_string())?;
+        let prog_two = assemble_rul(rul_two).map_err(|e| e.to_string())?;
 
         let tmp_dir =
             std::env::temp_dir().join(format!("rul_cli_test_arenas_dir_{}", std::process::id()));
@@ -2459,13 +2452,13 @@ mod tests {
         assert!(msg.contains("refusing to mix real and synthetic data"));
 
         // 3. Single-arena real data -> `prepare_aot_arena_file` returns `arena_0.bin` directly (zero-copy)
-        let rls_one = "\
+        let rul_one = "\
             arena 0 len=4 lane=f64x8
             node $a = ArenaInput f64x8 a=0
             node $s = ReduceSum f64x1 a=$a
             output $s
         ";
-        let prog_one = assemble_rls(rls_one).map_err(|e| e.to_string())?;
+        let prog_one = assemble_rul(rul_one).map_err(|e| e.to_string())?;
         let (cols1, is_synth1) = load_or_synthesize_arenas_in_dir(&prog_one, &tmp_dir)?;
         assert!(!is_synth1);
         assert_eq!(cols1, vec![col0.to_vec()]);
@@ -2575,13 +2568,13 @@ mod tests {
         let ok_exact = read_bounded_input_bytes(exact.as_slice(), 16)?;
         assert_eq!(ok_exact.len(), 16);
 
-        let out_only_rls = "\
+        let out_only_rul = "\
 cap NONE
 proof 1 rule=region_decl target=0 lo=0 hi=16 witness=u8:output
 node $c = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure const_i64=0
 output $c
 ";
-        let out_only_prog = assemble_rls(out_only_rls).map_err(|e| e.to_string())?;
+        let out_only_prog = assemble_rul(out_only_rul).map_err(|e| e.to_string())?;
         assert_eq!(out_only_prog.input_region_max_len(), None);
         assert!(out_only_prog.has_output_region());
         Ok(())
@@ -2594,16 +2587,16 @@ output $c
         assert_eq!(parse_cap_flag("CAP_FFI")?, CAP_FFI);
 
         let tmp_path = std::env::temp_dir().join(format!(
-            "rul_cli_test_diff_ro_ffi_{}.rls",
+            "rul_cli_test_diff_ro_ffi_{}.rul",
             std::process::id()
         ));
-        let ffi_rls = "\
+        let ffi_rul = "\
 cap FFI
 ffi 0 lib=\"libc.so.6\" sym=\"getpid\" params=none ret=i64
 node $z = ConstI64 i64x1 const_i64=0
 output $z
 ";
-        fs::write(&tmp_path, ffi_rls).map_err(|e| e.to_string())?;
+        fs::write(&tmp_path, ffi_rul).map_err(|e| e.to_string())?;
         let res = cmd_run(&[
             "--diff-ro".to_owned(),
             tmp_path.to_string_lossy().into_owned(),

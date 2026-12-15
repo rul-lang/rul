@@ -1,7 +1,7 @@
 //! Milestone 5d (`v0.9`): Rul-50 LLM Synthesis Benchmark (`pass@1` & `pass@2`)
 //!
 //! - Offline gate (`test_v09_rul50_corpus_and_oracle_integrity`): runs in standard `cargo test`,
-//!   validating all 50 stratified tasks (`RUL50-01`..`RUL50-50`), their reference `.rls` solutions
+//!   validating all 50 stratified tasks (`RUL50-01`..`RUL50-50`), their reference `.rul` solutions
 //!   across `verify_program` + `Tier 0 == ELF64 AOT` on >= 3 test vectors each, and 50/50 negative
 //!   mutation checks proving every task's test oracle rejects wrong outputs.
 //! - Live LLM gate (`test_v09_rul50_live_llm_pass_at_1_gate`, `#[ignore]`): invokes the local host
@@ -25,9 +25,9 @@ use crate::aot::{
     run_compiled_structured_executable,
 };
 use crate::bytecode::RulProgram;
-use crate::diagnostics::{diagnose_rls_error, diagnose_verify_error};
+use crate::diagnostics::{diagnose_rul_error, diagnose_verify_error};
 use crate::engine::{execute_tier0_interpreter, execute_tier0_with_io, RuntimeValue, Tier0IoEnv};
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::verifier::verify_program;
 
 static RUL50_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -152,11 +152,11 @@ pub(crate) enum EvalOutcome {
     RuntimeErr(String),
 }
 
-pub(crate) fn evaluate_rls_on_task(rls_src: &str, task: &Rul50Task) -> EvalOutcome {
-    let prog = match assemble_rls(rls_src) {
+pub(crate) fn evaluate_rul_on_task(rul_src: &str, task: &Rul50Task) -> EvalOutcome {
+    let prog = match assemble_rul(rul_src) {
         Ok(p) => p,
         Err(e) => {
-            let diag = diagnose_rls_error(&e);
+            let diag = diagnose_rul_error(&e);
             return EvalOutcome::AssembleErr {
                 raw: e.to_string(),
                 diag_json: diag.to_json(),
@@ -487,7 +487,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-01",
             tier: Tier::A,
             title: "Column Sum",
-            prompt: "Write a cap 0x0 columnar .rls program with one f64x8 arena (id=0, len=8) that sums all 8 elements using ReduceSum and validates with AssertContract.",
+            prompt: "Write a cap 0x0 columnar .rul program with one f64x8 arena (id=0, len=8) that sums all 8 elements using ReduceSum and validates with AssertContract.",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]], expected: 36.0 },
                 TestCase::ColumnarF64 { arenas: vec![vec![-5.0, 5.0, -2.5, 2.5, 10.0, 0.0, 1.5, -1.5]], expected: 10.0 },
@@ -498,7 +498,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-02",
             tier: Tier::A,
             title: "Threshold Filtered Sum",
-            prompt: "Write a cap 0x0 columnar .rls program with arena 0 (len=8, lane=f64x8) that sums only elements strictly greater than 10.0 (using CmpGt, SelectZero, ReduceSum, AssertContract).",
+            prompt: "Write a cap 0x0 columnar .rul program with arena 0 (len=8, lane=f64x8) that sums only elements strictly greater than 10.0 (using CmpGt, SelectZero, ReduceSum, AssertContract).",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![5.0, 10.0, 10.5, 20.0, -3.0, 15.0, 1.0, 100.0]], expected: 145.5 },
                 TestCase::ColumnarF64 { arenas: vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 10.0]], expected: 0.0 },
@@ -509,7 +509,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-03",
             tier: Tier::A,
             title: "Dot Product",
-            prompt: "Write a cap 0x0 columnar .rls program with two f64x8 arenas (arena 0 and arena 1, both len=8) that computes their dot product sum(a[i]*b[i]) with Mul, ReduceSum, and AssertContract.",
+            prompt: "Write a cap 0x0 columnar .rul program with two f64x8 arenas (arena 0 and arena 1, both len=8) that computes their dot product sum(a[i]*b[i]) with Mul, ReduceSum, and AssertContract.",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0], vec![10.0, 20.0, 30.0, 40.0, 5.0, 6.0, 7.0, 8.0]], expected: 300.0 },
                 TestCase::ColumnarF64 { arenas: vec![vec![1.0; 8], vec![2.5; 8]], expected: 20.0 },
@@ -520,7 +520,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-04",
             tier: Tier::A,
             title: "L1 Norm",
-            prompt: "Write a cap 0x0 columnar .rls program with arena 0 (len=8, lane=f64x8) that computes the L1 norm sum(|x[i]|) using Abs, ReduceSum, and AssertContract.",
+            prompt: "Write a cap 0x0 columnar .rul program with arena 0 (len=8, lane=f64x8) that computes the L1 norm sum(|x[i]|) using Abs, ReduceSum, and AssertContract.",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![-1.0, 2.0, -3.0, 4.0, -5.0, 6.0, -7.0, 8.0]], expected: 36.0 },
                 TestCase::ColumnarF64 { arenas: vec![vec![-0.5; 8]], expected: 4.0 },
@@ -531,7 +531,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-05",
             tier: Tier::A,
             title: "Clamped Maximum",
-            prompt: "Write a cap 0x0 columnar .rls program with arena 0 (len=8, lane=f64x8) that clamps each element to [0.0, 100.0] using Max and Min, then returns ReduceMax with AssertContract.",
+            prompt: "Write a cap 0x0 columnar .rul program with arena 0 (len=8, lane=f64x8) that clamps each element to [0.0, 100.0] using Max and Min, then returns ReduceMax with AssertContract.",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![-10.0, 25.0, 75.5, 40.0, -1.0, 12.0, 0.0, 50.0]], expected: 75.5 },
                 TestCase::ColumnarF64 { arenas: vec![vec![-10.0, -5.0, -1.0, -20.0, -3.0, -4.0, -9.0, -2.0]], expected: 0.0 },
@@ -542,7 +542,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-06",
             tier: Tier::A,
             title: "FMA Affine Transform Sum",
-            prompt: "Write a cap 0x0 columnar .rls program with arena 0 (len=8, lane=f64x8) that computes sum(x[i] * 2.5 + 1.0) using Fma, ReduceSum, and AssertContract.",
+            prompt: "Write a cap 0x0 columnar .rul program with arena 0 (len=8, lane=f64x8) that computes sum(x[i] * 2.5 + 1.0) using Fma, ReduceSum, and AssertContract.",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![0.0; 8]], expected: 8.0 },
                 TestCase::ColumnarF64 { arenas: vec![vec![2.0; 8]], expected: 48.0 },
@@ -553,7 +553,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-07",
             tier: Tier::A,
             title: "Compound Range Filter Sum",
-            prompt: "Write a cap 0x0 columnar .rls program with arena 0 (len=8, lane=f64x8) that sums all elements strictly between 0.0 and 50.0 (0.0 < x < 50.0) using CmpGt, CmpLt, MaskAnd, SelectZero, ReduceSum, AssertContract.",
+            prompt: "Write a cap 0x0 columnar .rul program with arena 0 (len=8, lane=f64x8) that sums all elements strictly between 0.0 and 50.0 (0.0 < x < 50.0) using CmpGt, CmpLt, MaskAnd, SelectZero, ReduceSum, AssertContract.",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![-5.0, 0.0, 10.0, 25.0, 50.0, 60.0, 1.5, 49.5]], expected: 86.0 },
                 TestCase::ColumnarF64 { arenas: vec![vec![-1.0, 0.0, 50.0, 51.0, 100.0, -10.0, 0.0, 50.0]], expected: 0.0 },
@@ -564,7 +564,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-08",
             tier: Tier::A,
             title: "Euclidean L2 Norm",
-            prompt: "Write a cap 0x0 columnar .rls program with arena 0 (len=8, lane=f64x8) that computes sqrt(sum(x[i] * x[i])) using Mul, ReduceSum, Sqrt (f64x1), and AssertContract.",
+            prompt: "Write a cap 0x0 columnar .rul program with arena 0 (len=8, lane=f64x8) that computes sqrt(sum(x[i] * x[i])) using Mul, ReduceSum, Sqrt (f64x1), and AssertContract.",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], expected: 5.0 },
                 TestCase::ColumnarF64 { arenas: vec![vec![2.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0]], expected: 4.0 },
@@ -575,7 +575,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-09",
             tier: Tier::A,
             title: "Floor Then Sum",
-            prompt: "Write a cap 0x0 columnar .rls program with arena 0 (len=8, lane=f64x8) that applies Floor to each element and sums the result with ReduceSum and AssertContract.",
+            prompt: "Write a cap 0x0 columnar .rul program with arena 0 (len=8, lane=f64x8) that applies Floor to each element and sums the result with ReduceSum and AssertContract.",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![1.9, 2.1, 3.5, 4.99, 0.1, 0.9, 5.0, 6.7]], expected: 21.0 },
                 TestCase::ColumnarF64 { arenas: vec![vec![-1.1, -2.5, 0.5, 1.5, 0.0, 0.0, 0.0, 0.0]], expected: -4.0 },
@@ -586,7 +586,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-10",
             tier: Tier::A,
             title: "Slice-Bounded Sum",
-            prompt: "Write a cap 0x0 columnar .rls program with arena 0 (len=8, lane=f64x8) and proof 1 rule=slice_bounds target=0 lo=2 hi=6 witness=0 that slices arena 0 to [2..6) via ArenaSlice and returns ReduceSum with AssertContract.",
+            prompt: "Write a cap 0x0 columnar .rul program with arena 0 (len=8, lane=f64x8) and proof 1 rule=slice_bounds target=0 lo=2 hi=6 witness=0 that slices arena 0 to [2..6) via ArenaSlice and returns ReduceSum with AssertContract.",
             cases: vec![
                 TestCase::ColumnarF64 { arenas: vec![vec![100.0, 200.0, 1.0, 2.0, 3.0, 4.0, 300.0, 400.0]], expected: 10.0 },
                 TestCase::ColumnarF64 { arenas: vec![vec![9.0, 9.0, -5.0, 10.0, 2.5, 2.5, 9.0, 9.0]], expected: 10.0 },
@@ -599,7 +599,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-11",
             tier: Tier::B,
             title: "Sum of Input Bytes",
-            prompt: "Write a cap 0x0 .rls program with a u8:input region (slot 0, lo=0 hi=1024) and a bounded Loop that returns the sum of all input bytes as an i64 scalar.",
+            prompt: "Write a cap 0x0 .rul program with a u8:input region (slot 0, lo=0 hi=1024) and a bounded Loop that returns the sum of all input bytes as an i64 scalar.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"".to_vec(), expected: 0 },
                 TestCase::StructuredI64 { stdin: b"ABC".to_vec(), expected: 198 },
@@ -610,7 +610,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-12",
             tier: Tier::B,
             title: "Count Letter 'a'",
-            prompt: "Write a cap 0x0 .rls program with a u8:input region (slot 0, lo=0 hi=1024) that counts how many bytes equal 97 ('a') and outputs that count as an i64 scalar.",
+            prompt: "Write a cap 0x0 .rul program with a u8:input region (slot 0, lo=0 hi=1024) that counts how many bytes equal 97 ('a') and outputs that count as an i64 scalar.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"banana".to_vec(), expected: 3 },
                 TestCase::StructuredI64 { stdin: b"hello".to_vec(), expected: 0 },
@@ -621,7 +621,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-13",
             tier: Tier::B,
             title: "ASCII Uppercase Transform",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=1024) and u8:output (slot 1, lo=0 hi=1024) that converts lowercase ASCII 'a'..'z' (97..=122) to uppercase ('A'..'Z') while keeping all other bytes unchanged.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=1024) and u8:output (slot 1, lo=0 hi=1024) that converts lowercase ASCII 'a'..'z' (97..=122) to uppercase ('A'..'Z') while keeping all other bytes unchanged.",
             cases: vec![
                 TestCase::StructuredBytes { stdin: b"hello, Rul-09!".to_vec(), expected: b"HELLO, RUL-09!".to_vec() },
                 TestCase::StructuredBytes { stdin: b"abcXYZ123".to_vec(), expected: b"ABCXYZ123".to_vec() },
@@ -632,7 +632,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-14",
             tier: Tier::B,
             title: "Reverse Input Bytes",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=1024) and u8:output (slot 1, lo=0 hi=1024) that writes the input bytes in reverse order into the output region.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=1024) and u8:output (slot 1, lo=0 hi=1024) that writes the input bytes in reverse order into the output region.",
             cases: vec![
                 TestCase::StructuredBytes { stdin: b"abcdef".to_vec(), expected: b"fedcba".to_vec() },
                 TestCase::StructuredBytes { stdin: b"x".to_vec(), expected: b"x".to_vec() },
@@ -643,7 +643,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-15",
             tier: Tier::B,
             title: "Parse Unsigned Decimal",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=64) containing ASCII decimal digits ('0'..'9') that parses the integer and outputs it as an i64 scalar (empty input => 0).",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=64) containing ASCII decimal digits ('0'..'9') that parses the integer and outputs it as an i64 scalar (empty input => 0).",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"0".to_vec(), expected: 0 },
                 TestCase::StructuredI64 { stdin: b"42".to_vec(), expected: 42 },
@@ -654,7 +654,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-16",
             tier: Tier::B,
             title: "Iterative Fibonacci",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=16) where input[0] is n (0..=40) that computes fib(n) (fib(0)=0, fib(1)=1) in a bounded loop and returns i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=16) where input[0] is n (0..=40) that computes fib(n) (fib(0)=0, fib(1)=1) in a bounded loop and returns i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![0], expected: 0 },
                 TestCase::StructuredI64 { stdin: vec![10], expected: 55 },
@@ -665,7 +665,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-17",
             tier: Tier::B,
             title: "Recursive Factorial",
-            prompt: "Write a cap DIVERGE .rls program with u8:input (slot 0, lo=0 hi=16) defining a recursive function fact(n: i64) -> i64 (fact(0)=1, fact(1)=1) and an entry main() that loads n=input[0], calls fact(n), and returns i64.",
+            prompt: "Write a cap DIVERGE .rul program with u8:input (slot 0, lo=0 hi=16) defining a recursive function fact(n: i64) -> i64 (fact(0)=1, fact(1)=1) and an entry main() that loads n=input[0], calls fact(n), and returns i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![0], expected: 1 },
                 TestCase::StructuredI64 { stdin: vec![5], expected: 120 },
@@ -676,7 +676,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-18",
             tier: Tier::B,
             title: "Euclidean GCD",
-            prompt: "Write a cap DIVERGE .rls program with u8:input (slot 0, lo=0 hi=16) that loads unsigned bytes a=input[0] and b=input[1], computes gcd(a, b) via Euclidean Rem loop, and returns i64.",
+            prompt: "Write a cap DIVERGE .rul program with u8:input (slot 0, lo=0 hi=16) that loads unsigned bytes a=input[0] and b=input[1], computes gcd(a, b) via Euclidean Rem loop, and returns i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![48, 18], expected: 6 },
                 TestCase::StructuredI64 { stdin: vec![107, 35], expected: 1 },
@@ -687,7 +687,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-19",
             tier: Tier::B,
             title: "64-Bit Bitwise Popcount",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=16) containing an 8-byte little-endian unsigned 64-bit integer that counts its set bits (popcount) and returns i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=16) containing an 8-byte little-endian unsigned 64-bit integer that counts its set bits (popcount) and returns i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: 0u64.to_le_bytes().to_vec(), expected: 0 },
                 TestCase::StructuredI64 { stdin: 0x00FF_00FF_00FF_00FFu64.to_le_bytes().to_vec(), expected: 32 },
@@ -698,7 +698,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-20",
             tier: Tier::B,
             title: "XOR Checksum Helper Function",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=1024), a helper Func mix(acc: i64, b: i64) -> i64 returning ((acc << 1) ^ b) & 65535, and an entry Func folding mix over all input bytes starting from acc=0 and returning i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=1024), a helper Func mix(acc: i64, b: i64) -> i64 returning ((acc << 1) ^ b) & 65535, and an entry Func folding mix over all input bytes starting from acc=0 and returning i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"".to_vec(), expected: 0 },
                 TestCase::StructuredI64 { stdin: vec![1, 2, 3], expected: 3 },
@@ -711,7 +711,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-21",
             tier: Tier::C,
             title: "ConstData Hex Encoder",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=512), u8:output (slot 1, lo=0 hi=1024), and data seg 0 \"0123456789abcdef\" that encodes each input byte into 2 lowercase hex ASCII characters in u8:output using ConstDataLoad.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=512), u8:output (slot 1, lo=0 hi=1024), and data seg 0 \"0123456789abcdef\" that encodes each input byte into 2 lowercase hex ASCII characters in u8:output using ConstDataLoad.",
             cases: vec![
                 TestCase::StructuredBytes { stdin: vec![0x00, 0xAB, 0xFF], expected: b"00abff".to_vec() },
                 TestCase::StructuredBytes { stdin: b"Hi".to_vec(), expected: b"4869".to_vec() },
@@ -722,7 +722,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-22",
             tier: Tier::C,
             title: "Dense BrTable ALU Dispatch",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=16) reading op=input[0], x=input[1], y=input[2] (cast to i64) and dispatching via BrTable: op=0 => x+y, op=1 => x-y, op=2 => x*y, default => x^y. Return i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=16) reading op=input[0], x=input[1], y=input[2] (cast to i64) and dispatching via BrTable: op=0 => x+y, op=1 => x-y, op=2 => x*y, default => x^y. Return i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![0, 12, 5], expected: 17 },
                 TestCase::StructuredI64 { stdin: vec![1, 12, 5], expected: 7 },
@@ -734,7 +734,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-23",
             tier: Tier::C,
             title: "Typed CallIndirect Table",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=16) defining 3 functions in call_table 0 (f0(x)=x+10, f1(x)=x*3, f2(x)=x*x) and an entry main() that loads idx=input[0], x=input[1] and invokes CallIndirect returning i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=16) defining 3 functions in call_table 0 (f0(x)=x+10, f1(x)=x*3, f2(x)=x*x) and an entry main() that loads idx=input[0], x=input[1] and invokes CallIndirect returning i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![0, 7], expected: 17 },
                 TestCase::StructuredI64 { stdin: vec![1, 7], expected: 21 },
@@ -745,7 +745,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-24",
             tier: Tier::C,
             title: "Read-Leased Helper Function",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=1024) defining a helper Func sum_leased(len: i64) -> i64 with func_region_effect slot=0 pre=leased post=leased, and an entry Func that leases slot 0, calls sum_leased(len), ends the lease, and returns the byte sum (i64).",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=1024) defining a helper Func sum_leased(len: i64) -> i64 with func_region_effect slot=0 pre=leased post=leased, and an entry Func that leases slot 0, calls sum_leased(len), ends the lease, and returns the byte sum (i64).",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"".to_vec(), expected: 0 },
                 TestCase::StructuredI64 { stdin: vec![5, 10, 15, 20], expected: 50 },
@@ -756,7 +756,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-25",
             tier: Tier::C,
             title: "RegionMove Ownership Transfer",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=16) and two i64:plain regions (slot 1 and slot 2, lo=0 hi=64). Read n=input[0], populate slot 1 with squares i*i for i in 0..n, RegionDrop slot 2, RegionMove slot 1 to slot 2, then sum all elements of slot 2 and return i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=16) and two i64:plain regions (slot 1 and slot 2, lo=0 hi=64). Read n=input[0], populate slot 1 with squares i*i for i in 0..n, RegionDrop slot 2, RegionMove slot 1 to slot 2, then sum all elements of slot 2 and return i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![0], expected: 0 },
                 TestCase::StructuredI64 { stdin: vec![5], expected: 30 },
@@ -767,7 +767,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-26",
             tier: Tier::C,
             title: "RegionGrow Prefix Sums",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=256) and i64:plain (slot 1, lo=0 hi=256). Start slot 1 at length 0, and for each input byte grow slot 1 by 1 via RegionGrow storing the running prefix sum. Output the final element of slot 1 (or 0 if input is empty) as i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=256) and i64:plain (slot 1, lo=0 hi=256). Start slot 1 at length 0, and for each input byte grow slot 1 by 1 via RegionGrow storing the running prefix sum. Output the final element of slot 1 (or 0 if input is empty) as i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"".to_vec(), expected: 0 },
                 TestCase::StructuredI64 { stdin: vec![1, 2, 3, 4, 5], expected: 15 },
@@ -778,7 +778,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-27",
             tier: Tier::C,
             title: "64-Bit FNV-1a Hash",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=1024) that computes the 64-bit FNV-1a hash (initial offset basis = -3750763034362895579, prime = 1099511628211; for each byte: h = (h ^ byte) * prime) and returns i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=1024) that computes the 64-bit FNV-1a hash (initial offset basis = -3750763034362895579, prime = 1099511628211; for each byte: h = (h ^ byte) * prime) and returns i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"".to_vec(), expected: fnv1a_64_i64(b"") },
                 TestCase::StructuredI64 { stdin: b"rul".to_vec(), expected: fnv1a_64_i64(b"rul") },
@@ -789,7 +789,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-28",
             tier: Tier::C,
             title: "Run-Length Transition Count",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=1024) that leases slot 0, counts the number of maximal contiguous runs of identical bytes (empty => 0, \"aaabbca\" => 4), ends the lease, and returns i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=1024) that leases slot 0, counts the number of maximal contiguous runs of identical bytes (empty => 0, \"aaabbca\" => 4), ends the lease, and returns i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"".to_vec(), expected: 0 },
                 TestCase::StructuredI64 { stdin: b"aaabbca".to_vec(), expected: 4 },
@@ -800,7 +800,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-29",
             tier: Tier::C,
             title: "ConstData Prefix Match",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=256) and data seg 0 \"RUL:\" that returns 1 (i64) if the input starts with \"RUL:\" using ConstDataLen and ConstDataLoad, else 0.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=256) and data seg 0 \"RUL:\" that returns 1 (i64) if the input starts with \"RUL:\" using ConstDataLen and ConstDataLoad, else 0.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"RUL:hello".to_vec(), expected: 1 },
                 TestCase::StructuredI64 { stdin: b"RUL".to_vec(), expected: 0 },
@@ -811,7 +811,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-30",
             tier: Tier::C,
             title: "Proven In-Bounds 4-Byte Sum",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=16), u8:plain (slot 1, lo=4 hi=4), and proof rule=region_index_in_bounds target=1 lo=0 hi=4 witness=0 that copies the first 4 input bytes into slot 1 using idx = i & 3 with that proof and returns their sum as i64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=16), u8:plain (slot 1, lo=4 hi=4), and proof rule=region_index_in_bounds target=1 lo=0 hi=4 witness=0 that copies the first 4 input bytes into slot 1 using idx = i & 3 with that proof and returns their sum as i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![1, 2, 3, 4], expected: 10 },
                 TestCase::StructuredI64 { stdin: vec![10, 20, 30, 40, 99], expected: 100 },
@@ -824,7 +824,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-31",
             tier: Tier::D,
             title: "Print CLI Argument Count",
-            prompt: "Write a cap STDIO .rls program that queries SysArgc (assumed 0..=9), formats it as a single ASCII digit plus newline ('\\n') into a u8:plain region, writes those 2 bytes to stdout (fd 1) via SysWrite, and exits with SysExit(0).",
+            prompt: "Write a cap STDIO .rul program that queries SysArgc (assumed 0..=9), formats it as a single ASCII digit plus newline ('\\n') into a u8:plain region, writes those 2 bytes to stdout (fd 1) via SysWrite, and exits with SysExit(0).",
             cases: vec![
                 TestCase::OsIo { temp_file_content: None, args: vec![], stdin: vec![], expected_stdout: b"0\n".to_vec() },
                 TestCase::OsIo { temp_file_content: None, args: vec!["one".to_owned(), "two".to_owned()], stdin: vec![], expected_stdout: b"2\n".to_vec() },
@@ -835,7 +835,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-32",
             tier: Tier::D,
             title: "Echo First CLI Argument",
-            prompt: "Write a cap STDIO .rls program that reads CLI argument 0 via SysArgv into a u8:plain region, appends '\\n', writes it to stdout (fd 1) via SysWrite, and exits with SysExit(0).",
+            prompt: "Write a cap STDIO .rul program that reads CLI argument 0 via SysArgv into a u8:plain region, appends '\\n', writes it to stdout (fd 1) via SysWrite, and exits with SysExit(0).",
             cases: vec![
                 TestCase::OsIo { temp_file_content: None, args: vec!["hello".to_owned()], stdin: vec![], expected_stdout: b"hello\n".to_vec() },
                 TestCase::OsIo { temp_file_content: None, args: vec!["rul-v09".to_owned()], stdin: vec![], expected_stdout: b"rul-v09\n".to_vec() },
@@ -846,7 +846,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-33",
             tier: Tier::D,
             title: "Streaming Stdin-to-Stdout Echo",
-            prompt: "Write a cap STDIO|DIVERGE .rls program that loops reading chunks from stdin (fd 0) via SysRead into a u8:plain region and writing them verbatim to stdout (fd 1) via SysWrite until EOF (<= 0), then exits with SysExit(0).",
+            prompt: "Write a cap STDIO|DIVERGE .rul program that loops reading chunks from stdin (fd 0) via SysRead into a u8:plain region and writing them verbatim to stdout (fd 1) via SysWrite until EOF (<= 0), then exits with SysExit(0).",
             cases: vec![
                 TestCase::OsIo { temp_file_content: None, args: vec![], stdin: b"hello world\n".to_vec(), expected_stdout: b"hello world\n".to_vec() },
                 TestCase::OsIo { temp_file_content: None, args: vec![], stdin: b"".to_vec(), expected_stdout: b"".to_vec() },
@@ -857,7 +857,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-34",
             tier: Tier::D,
             title: "File Size via SysStat",
-            prompt: "Write a cap STDIO|FS_READ|DIVERGE .rls program that takes a file path in CLI arg 0 (SysArgv), calls SysStat with dirfd=-100 to read its byte size (field 0 of the 8-i64 stat buffer), prints the decimal size followed by '\\n' to stdout (fd 1), and exits with SysExit(0).",
+            prompt: "Write a cap STDIO|FS_READ|DIVERGE .rul program that takes a file path in CLI arg 0 (SysArgv), calls SysStat with dirfd=-100 to read its byte size (field 0 of the 8-i64 stat buffer), prints the decimal size followed by '\\n' to stdout (fd 1), and exits with SysExit(0).",
             cases: vec![
                 TestCase::OsIo { temp_file_content: Some(b"".to_vec()), args: vec!["__FILE__".to_owned()], stdin: vec![], expected_stdout: b"0\n".to_vec() },
                 TestCase::OsIo { temp_file_content: Some(b"hello".to_vec()), args: vec!["__FILE__".to_owned()], stdin: vec![], expected_stdout: b"5\n".to_vec() },
@@ -868,7 +868,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-35",
             tier: Tier::D,
             title: "Read File via SysOpenAt",
-            prompt: "Write a cap STDIO|FS_READ|DIVERGE .rls program that opens the file path given in CLI arg 0 via SysOpenAt (dirfd=-100, flags=0, mode=0), reads all bytes via SysRead, writes them to stdout (fd 1) via SysWrite, closes the fd with SysClose, and exits with SysExit(0).",
+            prompt: "Write a cap STDIO|FS_READ|DIVERGE .rul program that opens the file path given in CLI arg 0 via SysOpenAt (dirfd=-100, flags=0, mode=0), reads all bytes via SysRead, writes them to stdout (fd 1) via SysWrite, closes the fd with SysClose, and exits with SysExit(0).",
             cases: vec![
                 TestCase::OsIo { temp_file_content: Some(b"alpha\nbeta\n".to_vec()), args: vec!["__FILE__".to_owned()], stdin: vec![], expected_stdout: b"alpha\nbeta\n".to_vec() },
                 TestCase::OsIo { temp_file_content: Some(b"".to_vec()), args: vec!["__FILE__".to_owned()], stdin: vec![], expected_stdout: b"".to_vec() },
@@ -879,7 +879,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-36",
             tier: Tier::D,
             title: "Write File and Read Back",
-            prompt: "Write a cap STDIO|FS_READ|FS_WRITE .rls program that opens the file path in CLI arg 0 with flags=577 (O_CREAT|O_WRONLY|O_TRUNC) and mode=420 (0o644), writes \"rul-v09\", closes it, reopens it read-only (flags=0, mode=0), reads it back, writes the read bytes to stdout (fd 1), closes it, and exits with SysExit(0).",
+            prompt: "Write a cap STDIO|FS_READ|FS_WRITE .rul program that opens the file path in CLI arg 0 with flags=577 (O_CREAT|O_WRONLY|O_TRUNC) and mode=420 (0o644), writes \"rul-v09\", closes it, reopens it read-only (flags=0, mode=0), reads it back, writes the read bytes to stdout (fd 1), closes it, and exits with SysExit(0).",
             cases: vec![
                 TestCase::OsIo { temp_file_content: None, args: vec!["__FILE__".to_owned()], stdin: vec![], expected_stdout: b"rul-v09".to_vec() },
                 TestCase::OsIo { temp_file_content: Some(b"old-data-to-truncate".to_vec()), args: vec!["__FILE__".to_owned()], stdin: vec![], expected_stdout: b"rul-v09".to_vec() },
@@ -890,7 +890,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-37",
             tier: Tier::D,
             title: "Monotonic Clock Check",
-            prompt: "Write a cap STDIO|CLOCK .rls program that calls SysClockGettime(1) twice (t1, t2). If t1 > 0 and t2 >= t1 write \"ok\\n\" to stdout (fd 1), else write \"bad\\n\", then exit with SysExit(0).",
+            prompt: "Write a cap STDIO|CLOCK .rul program that calls SysClockGettime(1) twice (t1, t2). If t1 > 0 and t2 >= t1 write \"ok\\n\" to stdout (fd 1), else write \"bad\\n\", then exit with SysExit(0).",
             cases: vec![
                 TestCase::OsIo { temp_file_content: None, args: vec![], stdin: vec![], expected_stdout: b"ok\n".to_vec() },
                 TestCase::OsIo { temp_file_content: None, args: vec!["run2".to_owned()], stdin: vec![], expected_stdout: b"ok\n".to_vec() },
@@ -901,7 +901,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-38",
             tier: Tier::D,
             title: "UDP Loopback Echo",
-            prompt: "Write a cap STDIO|NET .rls program that creates an IPv4 UDP socket (AF_INET=2, SOCK_DGRAM=2), binds 127.0.0.1:0, queries its bound sockaddr via SysGetsockname, sends CLI arg 0 to itself via SysSendTo, receives it via SysRecvFrom, writes the received bytes to stdout (fd 1), closes the socket, and exits with SysExit(0).",
+            prompt: "Write a cap STDIO|NET .rul program that creates an IPv4 UDP socket (AF_INET=2, SOCK_DGRAM=2), binds 127.0.0.1:0, queries its bound sockaddr via SysGetsockname, sends CLI arg 0 to itself via SysSendTo, receives it via SysRecvFrom, writes the received bytes to stdout (fd 1), closes the socket, and exits with SysExit(0).",
             cases: vec![
                 TestCase::OsIo { temp_file_content: None, args: vec!["ping".to_owned()], stdin: vec![], expected_stdout: b"ping".to_vec() },
                 TestCase::OsIo { temp_file_content: None, args: vec!["udp-v09-ok".to_owned()], stdin: vec![], expected_stdout: b"udp-v09-ok".to_vec() },
@@ -912,7 +912,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-39",
             tier: Tier::D,
             title: "TCP Loopback Epoll Echo",
-            prompt: "Write a cap STDIO|NET|DIVERGE .rls program that binds a TCP IPv4 listener on 127.0.0.1:0, connects a client socket, accepts the server socket, registers the server socket in SysEpollCreate/SysEpollCtl (EPOLLIN=1), writes CLI arg 0 from client, waits via SysEpollWait, reads on server, writes received bytes to stdout (fd 1), closes all fds, and exits with SysExit(0).",
+            prompt: "Write a cap STDIO|NET|DIVERGE .rul program that binds a TCP IPv4 listener on 127.0.0.1:0, connects a client socket, accepts the server socket, registers the server socket in SysEpollCreate/SysEpollCtl (EPOLLIN=1), writes CLI arg 0 from client, waits via SysEpollWait, reads on server, writes received bytes to stdout (fd 1), closes all fds, and exits with SysExit(0).",
             cases: vec![
                 TestCase::OsIo { temp_file_content: None, args: vec!["tcp-hello".to_owned()], stdin: vec![], expected_stdout: b"tcp-hello".to_vec() },
                 TestCase::OsIo { temp_file_content: None, args: vec!["epoll-ok".to_owned()], stdin: vec![], expected_stdout: b"epoll-ok".to_vec() },
@@ -923,7 +923,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-40",
             tier: Tier::D,
             title: "Columnar Region Bridge Scale-Sum",
-            prompt: "Write a cap 0x0 .rls program with u8:input (slot 0, lo=0 hi=64) and f64:plain (slot 1, lo=0 hi=64). In entry main(), copy each input byte cast to f64 into slot 1, then call a Columnar Kernel Func (fg=1 pol=simd) using RegionColumn (f64x4), Mul by 2.0, RegionColumnStore, and ReduceSum returning f64.",
+            prompt: "Write a cap 0x0 .rul program with u8:input (slot 0, lo=0 hi=64) and f64:plain (slot 1, lo=0 hi=64). In entry main(), copy each input byte cast to f64 into slot 1, then call a Columnar Kernel Func (fg=1 pol=simd) using RegionColumn (f64x4), Mul by 2.0, RegionColumnStore, and ReduceSum returning f64.",
             cases: vec![
                 TestCase::StructuredF64 { stdin: vec![1, 2, 3, 4], expected: 20.0 },
                 TestCase::StructuredF64 { stdin: vec![10, 20, 30, 40, 50], expected: 300.0 },
@@ -936,7 +936,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-41",
             tier: Tier::E,
             title: "Bounded Scalar Channel Sum",
-            prompt: "Write a cap TASK .rls program with u8:input (slot 0, lo=0 hi=16) and chan 0 cap=16 kind=i64. Read n=input[0] (1..=10), send integers 1..=n via ChanTrySend, close chan 0 via ChanClose, drain with ChanTryRecv + ChanRecvVal summing all values, and return i64.",
+            prompt: "Write a cap TASK .rul program with u8:input (slot 0, lo=0 hi=16) and chan 0 cap=16 kind=i64. Read n=input[0] (1..=10), send integers 1..=n via ChanTrySend, close chan 0 via ChanClose, drain with ChanTryRecv + ChanRecvVal summing all values, and return i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![1], expected: 1 },
                 TestCase::StructuredI64 { stdin: vec![5], expected: 15 },
@@ -947,7 +947,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-42",
             tier: Tier::E,
             title: "Linear Region Channel Transfer",
-            prompt: "Write a cap TASK|DIVERGE .rls program with u8:input (slot 0, lo=0 hi=256), two u8:plain regions (slot 1 and slot 2, lo=0 hi=256), and chan 0 cap=4 kind=region:u8 max=256. Copy input into slot 1, RegionDrop slot 2, ChanSend slot 1 on chan 0, ChanRecv into slot 2, sum all bytes of slot 2, and return i64.",
+            prompt: "Write a cap TASK|DIVERGE .rul program with u8:input (slot 0, lo=0 hi=256), two u8:plain regions (slot 1 and slot 2, lo=0 hi=256), and chan 0 cap=4 kind=region:u8 max=256. Copy input into slot 1, RegionDrop slot 2, ChanSend slot 1 on chan 0, ChanRecv into slot 2, sum all bytes of slot 2, and return i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"".to_vec(), expected: 0 },
                 TestCase::StructuredI64 { stdin: vec![10, 20, 30], expected: 60 },
@@ -958,7 +958,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-43",
             tier: Tier::E,
             title: "Worker TaskSpawn + TaskJoin",
-            prompt: "Write a cap TASK|DIVERGE .rls program with u8:input (slot 0, lo=0 hi=16), a worker Func f0(x: i64) -> i64 (func_region_effect slot=none) returning x * x + 7, and entry main() that loads x=input[0], spawns f0(x) via TaskSpawn, joins via TaskJoin, and returns i64.",
+            prompt: "Write a cap TASK|DIVERGE .rul program with u8:input (slot 0, lo=0 hi=16), a worker Func f0(x: i64) -> i64 (func_region_effect slot=none) returning x * x + 7, and entry main() that loads x=input[0], spawns f0(x) via TaskSpawn, joins via TaskJoin, and returns i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![0], expected: 7 },
                 TestCase::StructuredI64 { stdin: vec![5], expected: 32 },
@@ -969,7 +969,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-44",
             tier: Tier::E,
             title: "Two-Worker Channel Fan-In",
-            prompt: "Write a cap TASK|DIVERGE .rls program with u8:input (slot 0, lo=0 hi=16), chan 0 cap=4 kind=i64, a worker Func f0(x: i64) -> i64 (slot=none) that sends x * 10 to chan 0 via ChanSend, and entry main() that spawns two workers with input[0] and input[1], receives both values via ChanRecv+ChanRecvVal, joins both tasks, and returns their sum (i64).",
+            prompt: "Write a cap TASK|DIVERGE .rul program with u8:input (slot 0, lo=0 hi=16), chan 0 cap=4 kind=i64, a worker Func f0(x: i64) -> i64 (slot=none) that sends x * 10 to chan 0 via ChanSend, and entry main() that spawns two workers with input[0] and input[1], receives both values via ChanRecv+ChanRecvVal, joins both tasks, and returns their sum (i64).",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![3, 4], expected: 70 },
                 TestCase::StructuredI64 { stdin: vec![0, 9], expected: 90 },
@@ -980,7 +980,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-45",
             tier: Tier::E,
             title: "CAP_FFI libc strlen",
-            prompt: "Write a cap FFI .rls program with u8:input (slot 0, lo=0 hi=256) containing a NUL-terminated ASCII string and ffi 0 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_nul ret=i64. Lease slot 0, construct FfiBuf ptr_nul over [0..len), call strlen via FfiCall, end lease, and return i64.",
+            prompt: "Write a cap FFI .rul program with u8:input (slot 0, lo=0 hi=256) containing a NUL-terminated ASCII string and ffi 0 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_nul ret=i64. Lease slot 0, construct FfiBuf ptr_nul over [0..len), call strlen via FfiCall, end lease, and return i64.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"\0".to_vec(), expected: 0 },
                 TestCase::StructuredI64 { stdin: b"hello\0".to_vec(), expected: 5 },
@@ -991,7 +991,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-46",
             tier: Tier::E,
             title: "CAP_FFI libc memcmp Halves",
-            prompt: "Write a cap FFI .rls program with u8:input (slot 0, lo=0 hi=256) of even length 2*k and ffi 0 lib=\"libc.so.6\" sym=\"memcmp\" params=ptr_ro,ptr_ro,i64 ret=i64. Lease slot 0, compare [0..k) against [k..2*k) via memcmp, end lease, and return 1 (i64) if equal (rc == 0), else 0.",
+            prompt: "Write a cap FFI .rul program with u8:input (slot 0, lo=0 hi=256) of even length 2*k and ffi 0 lib=\"libc.so.6\" sym=\"memcmp\" params=ptr_ro,ptr_ro,i64 ret=i64. Lease slot 0, compare [0..k) against [k..2*k) via memcmp, end lease, and return 1 (i64) if equal (rc == 0), else 0.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: b"abab".to_vec(), expected: 1 },
                 TestCase::StructuredI64 { stdin: b"abcd".to_vec(), expected: 0 },
@@ -1002,7 +1002,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-47",
             tier: Tier::E,
             title: "CAP_FFI libm hypot",
-            prompt: "Write a cap FFI .rls program with u8:input (slot 0, lo=0 hi=16) and ffi 0 lib=\"libm.so.6\" sym=\"hypot\" params=f64,f64 ret=f64. Load a=input[0] and b=input[1], cast both to f64, call hypot(a, b) via FfiCall, and return f64.",
+            prompt: "Write a cap FFI .rul program with u8:input (slot 0, lo=0 hi=16) and ffi 0 lib=\"libm.so.6\" sym=\"hypot\" params=f64,f64 ret=f64. Load a=input[0] and b=input[1], cast both to f64, call hypot(a, b) via FfiCall, and return f64.",
             cases: vec![
                 TestCase::StructuredF64 { stdin: vec![3, 4], expected: 5.0 },
                 TestCase::StructuredF64 { stdin: vec![5, 12], expected: 13.0 },
@@ -1013,7 +1013,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-48",
             tier: Tier::E,
             title: "CAP_FFI libcrypto SHA256",
-            prompt: "Write a cap FFI .rls program with u8:input (slot 0, lo=0 hi=1024), u8:output (slot 1, lo=32 hi=32), and ffi 0 lib=\"libcrypto.so.3\" sym=\"SHA256\" params=ptr_ro,i64,ptr_mut ret=void. Lease slot 0, compute SHA256(input, len, output), end lease, and return the FfiCall result.",
+            prompt: "Write a cap FFI .rul program with u8:input (slot 0, lo=0 hi=1024), u8:output (slot 1, lo=32 hi=32), and ffi 0 lib=\"libcrypto.so.3\" sym=\"SHA256\" params=ptr_ro,i64,ptr_mut ret=void. Lease slot 0, compute SHA256(input, len, output), end lease, and return the FfiCall result.",
             cases: vec![
                 TestCase::StructuredBytes { stdin: b"".to_vec(), expected: sha_empty },
                 TestCase::StructuredBytes { stdin: b"abc".to_vec(), expected: sha_abc },
@@ -1024,7 +1024,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-49",
             tier: Tier::E,
             title: "CAP_FFI SQLite Parameterized Query",
-            prompt: "Write a cap FFI .rls program with u8:input (slot 0, lo=0 hi=16) using libsqlite3.so.0 (sqlite3_open_v2, sqlite3_prepare_v2, sqlite3_bind_int64, sqlite3_step, sqlite3_column_int64, sqlite3_finalize, sqlite3_close_v2). Open \":memory:\" (flags=6, vfs=NULL), prepare \"SELECT ?1 * ?2 + 5\", bind a=input[0] and b=input[1], step, read column 0 as i64, finalize, close DB, and return the i64 result.",
+            prompt: "Write a cap FFI .rul program with u8:input (slot 0, lo=0 hi=16) using libsqlite3.so.0 (sqlite3_open_v2, sqlite3_prepare_v2, sqlite3_bind_int64, sqlite3_step, sqlite3_column_int64, sqlite3_finalize, sqlite3_close_v2). Open \":memory:\" (flags=6, vfs=NULL), prepare \"SELECT ?1 * ?2 + 5\", bind a=input[0] and b=input[1], step, read column 0 as i64, finalize, close DB, and return the i64 result.",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![3, 4], expected: 17 },
                 TestCase::StructuredI64 { stdin: vec![0, 9], expected: 5 },
@@ -1035,7 +1035,7 @@ pub(crate) fn build_rul50_tasks() -> Vec<Rul50Task> {
             id: "RUL50-50",
             tier: Tier::E,
             title: "CAP_FFI SQLite Table Insert & SUM",
-            prompt: "Write a cap FFI .rls program with u8:input (slot 0, lo=0 hi=16) using libsqlite3.so.0. Open \":memory:\" (flags=6), execute \"CREATE TABLE t(v INTEGER)\", insert the 3 unsigned bytes input[0], input[1], input[2] via parameterized \"INSERT INTO t VALUES(?)\" (resetting between steps), query \"SELECT SUM(v) FROM t\" reading column 0 as i64, finalize all statements, close DB, and return the sum (i64).",
+            prompt: "Write a cap FFI .rul program with u8:input (slot 0, lo=0 hi=16) using libsqlite3.so.0. Open \":memory:\" (flags=6), execute \"CREATE TABLE t(v INTEGER)\", insert the 3 unsigned bytes input[0], input[1], input[2] via parameterized \"INSERT INTO t VALUES(?)\" (resetting between steps), query \"SELECT SUM(v) FROM t\" reading column 0 as i64, finalize all statements, close DB, and return the sum (i64).",
             cases: vec![
                 TestCase::StructuredI64 { stdin: vec![10, 20, 30], expected: 60 },
                 TestCase::StructuredI64 { stdin: vec![0, 0, 0], expected: 0 },
@@ -1096,11 +1096,11 @@ fn test_v09_rul50_corpus_and_oracle_integrity() -> Result<(), String> {
             *c += 1;
         }
 
-        // 1. Verify ground-truth reference .rls passes assemble + verify + Tier 0 == ELF64 AOT on all vectors
+        // 1. Verify ground-truth reference .rul passes assemble + verify + Tier 0 == ELF64 AOT on all vectors
         let ref_path = repo_root().join(format!("bench/rul50/ref/{}.rul", task.id));
         let ref_src = fs::read_to_string(&ref_path)
             .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
-        match evaluate_rls_on_task(&ref_src, task) {
+        match evaluate_rul_on_task(&ref_src, task) {
             EvalOutcome::Pass => {}
             other => {
                 return Err(format!(
@@ -1112,11 +1112,11 @@ fn test_v09_rul50_corpus_and_oracle_integrity() -> Result<(), String> {
 
         // 2. Negative mutation check: a valid, verifier-passing mutant returning wrong output MUST be rejected
         let mutant = build_negative_mutant_for_task(task);
-        let mut_prog = assemble_rls(&mutant)
+        let mut_prog = assemble_rul(&mutant)
             .map_err(|e| format!("mutant for {} failed assemble: {e}", task.id))?;
         verify_program(&mut_prog)
             .map_err(|e| format!("mutant for {} failed verify: {e}", task.id))?;
-        match evaluate_rls_on_task(&mutant, task) {
+        match evaluate_rul_on_task(&mutant, task) {
             EvalOutcome::RuntimeErr(_) => {}
             EvalOutcome::Pass => {
                 return Err(format!(
@@ -1145,8 +1145,8 @@ fn test_v09_rul50_corpus_and_oracle_integrity() -> Result<(), String> {
 // AC-2 (Live LLM Gate, `#[ignore]`): pass@1 >= 70% & pass@2 >= 86%
 // =========================================================================
 
-fn extract_rls_from_llm_response(raw: &str) -> String {
-    // 1. Prefer fenced ```rls ... ``` or ``` ... ``` code block if present
+fn extract_rul_from_llm_response(raw: &str) -> String {
+    // 1. Prefer fenced ```rul ... ``` or ``` ... ``` code block if present
     let mut in_fence = false;
     let mut fence_lines: Vec<&str> = Vec::new();
     let mut found_fence = false;
@@ -1278,7 +1278,7 @@ fn test_v09_rul50_live_llm_pass_at_1_gate() -> Result<(), String> {
 
                 // Attempt 1 (zero-shot pass@1)
                 let p1 = format!(
-                    "{card}\n\n---\n## Synthesis Task ({id}: {title})\n{prompt}\n\nRespond with ONLY the complete valid `.rls` program inside a single ```rls fenced code block. Do not include explanations.\n",
+                    "{card}\n\n---\n## Synthesis Task ({id}: {title})\n{prompt}\n\nRespond with ONLY the complete valid `.rul` program inside a single ```rul fenced code block. Do not include explanations.\n",
                     card = card_c,
                     id = task.id,
                     title = task.title,
@@ -1291,8 +1291,8 @@ fn test_v09_rul50_live_llm_pass_at_1_gate() -> Result<(), String> {
                 let (pass1, st1, cand1, feedback) = match resp1 {
                     Err(e) => (false, format!("LLM_ERR: {e}"), String::new(), e),
                     Ok(raw1) => {
-                        let code1 = extract_rls_from_llm_response(&raw1);
-                        match evaluate_rls_on_task(&code1, task) {
+                        let code1 = extract_rul_from_llm_response(&raw1);
+                        match evaluate_rul_on_task(&code1, task) {
                             EvalOutcome::Pass => (true, "PASS".to_owned(), code1, String::new()),
                             EvalOutcome::AssembleErr { raw, diag_json } => (
                                 false,
@@ -1321,7 +1321,7 @@ fn test_v09_rul50_live_llm_pass_at_1_gate() -> Result<(), String> {
                     (true, "PASS(from #1)".to_owned(), 0u64)
                 } else {
                     let p2 = format!(
-                        "{card}\n\n---\n## Repair Task ({id}: {title})\nOriginal prompt:\n{prompt}\n\nYour previous `.rls` attempt failed:\n```rls\n{cand1}\n```\n\nError feedback:\n{feedback}\n\nFix the bug and respond with ONLY the complete corrected `.rls` program inside a single ```rls fenced code block.\n",
+                        "{card}\n\n---\n## Repair Task ({id}: {title})\nOriginal prompt:\n{prompt}\n\nYour previous `.rul` attempt failed:\n```rul\n{cand1}\n```\n\nError feedback:\n{feedback}\n\nFix the bug and respond with ONLY the complete corrected `.rul` program inside a single ```rul fenced code block.\n",
                         card = card_c,
                         id = task.id,
                         title = task.title,
@@ -1333,8 +1333,8 @@ fn test_v09_rul50_live_llm_pass_at_1_gate() -> Result<(), String> {
                     match resp2 {
                         Err(e) => (false, format!("LLM_ERR: {e}"), l2),
                         Ok(raw2) => {
-                            let code2 = extract_rls_from_llm_response(&raw2);
-                            match evaluate_rls_on_task(&code2, task) {
+                            let code2 = extract_rul_from_llm_response(&raw2);
+                            match evaluate_rul_on_task(&code2, task) {
                                 EvalOutcome::Pass => (true, "REPAIRED".to_owned(), l2),
                                 EvalOutcome::AssembleErr { raw, .. } => (
                                     false,

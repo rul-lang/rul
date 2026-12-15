@@ -1,7 +1,7 @@
 //! Milestone 1c (`v0-5-tc-core-3`) test suite:
 //! - AC-1: Function table, `FuncSig`, arity `0..=4`, `CAP_DIVERGE`-gated recursion, and `MAX_CALL_DEPTH = 4096` guard.
 //! - AC-2: Brainf*ck interpreter Turing-completeness proof (`Tier 0 == ELF64 AOT`, microsecond compile).
-//! - AC-3: Exit programs suite (`fib(20)`, in-place `quicksort`, prime `sieve(10_000)`, `sha256`) with `Tier 0 == AOT` and lossless `.rls` round-trip.
+//! - AC-3: Exit programs suite (`fib(20)`, in-place `quicksort`, prime `sieve(10_000)`, `sha256`) with `Tier 0 == AOT` and lossless `.rul` round-trip.
 //! - AC-5: Function table >255 functions & >65,536 total nodes + all layout/verification rejection cases.
 //! - AC-6: Host-independent stack budget (`MAX_STACK_UNITS = 1 << 20`) verified under `ulimit -s 64`.
 
@@ -21,11 +21,11 @@ use crate::engine::{
     execute_tier0_interpreter, execute_tier0_interpreter_with_input, ExecError, RuntimeValue,
     TypedScalar,
 };
-use crate::transpiler::{assemble_rls, program_to_rls};
+use crate::transpiler::{assemble_rul, program_to_rul};
 use crate::verifier::{verify_program, VerifyErrorKind};
 
-/// Lightweight `.rls` emitter for constructing readable, modular multi-function Rul programs in tests.
-struct RlsBuilder {
+/// Lightweight `.rul` emitter for constructing readable, modular multi-function Rul programs in tests.
+struct RulBuilder {
     cap: String,
     proofs: Vec<String>,
     body: String,
@@ -33,7 +33,7 @@ struct RlsBuilder {
     last_func_label: Option<String>,
 }
 
-impl RlsBuilder {
+impl RulBuilder {
     fn new(cap: &str) -> Self {
         Self {
             cap: cap.to_owned(),
@@ -305,11 +305,11 @@ impl RlsBuilder {
     }
 }
 
-fn verify_rls_roundtrip(prog: &RulProgram, tag: &str) -> Result<(), String> {
-    let rls = program_to_rls(prog);
-    let reparsed = assemble_rls(&rls).map_err(|e| format!("{tag} roundtrip assemble: {e:?}"))?;
+fn verify_rul_roundtrip(prog: &RulProgram, tag: &str) -> Result<(), String> {
+    let rul = program_to_rul(prog);
+    let reparsed = assemble_rul(&rul).map_err(|e| format!("{tag} roundtrip assemble: {e:?}"))?;
     if reparsed != *prog {
-        return Err(format!("{tag} program_to_rls -> assemble_rls mismatch"));
+        return Err(format!("{tag} program_to_rul -> assemble_rul mismatch"));
     }
     Ok(())
 }
@@ -376,7 +376,7 @@ fn run_tier0_and_aot_io(
 fn test_tc_core3_functions_recursion_and_stack_guard() -> Result<(), String> {
     // 1. Multi-function non-recursive program with arity 0..=4, mixed scalar types (i64, f64, u8, bool),
     //    void helper writing to region, early Return, and End-return under CAP_NONE.
-    let mut b = RlsBuilder::new("NONE");
+    let mut b = RulBuilder::new("NONE");
     b.add_region(0, 1, 1, "i64", "plain");
     // func 0: const_seven() -> i64 (arity 0)
     b.add_func_sig(0, &[], "i64");
@@ -455,15 +455,15 @@ fn test_tc_core3_functions_recursion_and_stack_guard() -> Result<(), String> {
     let res = b.call(4, "i64x1", &[&reg_v, &f12, &u5, &t_cond]); // (18 + 12) + 5 = 35
     let _ = b.end_val("i64x1", &res);
 
-    let prog = assemble_rls(&b.finish()).map_err(|e| format!("arity0..4 assemble: {e:?}"))?;
+    let prog = assemble_rul(&b.finish()).map_err(|e| format!("arity0..4 assemble: {e:?}"))?;
     verify_program(&prog).map_err(|e| format!("arity0..4 verify: {e:?}"))?;
-    verify_rls_roundtrip(&prog, "arity0..4")?;
+    verify_rul_roundtrip(&prog, "arity0..4")?;
     let (scalar, _) = run_tier0_and_aot_scalar(&prog, "arity0_4")?;
     assert_eq!(scalar.as_i64(), Some(35));
 
     // 2. Self-recursion rejected without CAP_DIVERGE, admitted with CAP_DIVERGE.
     let build_countdown = |cap: &str, start_n: i64| -> Result<RulProgram, String> {
-        let mut cb = RlsBuilder::new(cap);
+        let mut cb = RulBuilder::new(cap);
         cb.add_func_sig(0, &["i64"], "i64");
         cb.add_func_sig(1, &[], "i64");
         cb.func(0, "i64x1");
@@ -486,7 +486,7 @@ fn test_tc_core3_functions_recursion_and_stack_guard() -> Result<(), String> {
         let out = cb.call(0, "i64x1", &[&sn]);
         let _ = cb.end_val("i64x1", &out);
 
-        assemble_rls(&cb.finish()).map_err(|e| format!("countdown assemble: {e:?}"))
+        assemble_rul(&cb.finish()).map_err(|e| format!("countdown assemble: {e:?}"))
     };
 
     let self_rec_no_cap = build_countdown("NONE", 5)?;
@@ -507,7 +507,7 @@ fn test_tc_core3_functions_recursion_and_stack_guard() -> Result<(), String> {
     // 3. Mutual recursion (`is_even` <-> `is_odd`, forward call target_func_id > caller_func_id)
     //    rejected without CAP_DIVERGE and admitted with CAP_DIVERGE.
     let build_mutual = |cap: &str, n_val: i64| -> Result<RulProgram, String> {
-        let mut mb = RlsBuilder::new(cap);
+        let mut mb = RulBuilder::new(cap);
         mb.add_func_sig(0, &["i64"], "i64"); // is_even
         mb.add_func_sig(1, &["i64"], "i64"); // is_odd
         mb.add_func_sig(2, &[], "i64"); // main
@@ -545,7 +545,7 @@ fn test_tc_core3_functions_recursion_and_stack_guard() -> Result<(), String> {
         let res = mb.call(0, "i64x1", &[&nv]);
         let _ = mb.end_val("i64x1", &res);
 
-        assemble_rls(&mb.finish()).map_err(|e| format!("mutual assemble: {e:?}"))
+        assemble_rul(&mb.finish()).map_err(|e| format!("mutual assemble: {e:?}"))
     };
 
     let mutual_no_cap = build_mutual("NONE", 10)?;
@@ -565,7 +565,7 @@ fn test_tc_core3_functions_recursion_and_stack_guard() -> Result<(), String> {
 
     let mutual_ok = build_mutual("DIVERGE", 42)?;
     verify_program(&mutual_ok).map_err(|e| format!("mutual verify: {e:?}"))?;
-    verify_rls_roundtrip(&mutual_ok, "mutual_rec")?;
+    verify_rul_roundtrip(&mutual_ok, "mutual_rec")?;
     let (m_scalar, _) = run_tier0_and_aot_scalar(&mutual_ok, "mutual_42")?;
     assert_eq!(m_scalar.as_i64(), Some(1));
 
@@ -600,7 +600,7 @@ fn test_tc_core3_functions_recursion_and_stack_guard() -> Result<(), String> {
 
     // 5. Negative verifier type-rule tests for every AC-1 invariant (matching exact VerifyErrorKind):
     // 5a. Call argument count mismatch (too few / too many) -> InvalidControlFlow
-    let call_too_few = assemble_rls(
+    let call_too_few = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
@@ -624,7 +624,7 @@ output $f1
         })
     ));
 
-    let call_too_many = assemble_rls(
+    let call_too_many = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -649,7 +649,7 @@ output $f1
     ));
 
     // 5b. Call argument type mismatch (passing f64 to i64 param) -> ElementTypeMismatch
-    let call_bad_arg_type = assemble_rls(
+    let call_bad_arg_type = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -677,7 +677,7 @@ output $f1
     ));
 
     // 5c. Call result type_lane mismatch (Call f64x1 calling -> i64) -> ElementTypeMismatch
-    let call_bad_ret_lane = assemble_rls(
+    let call_bad_ret_lane = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -705,7 +705,7 @@ output $f1
     ));
 
     // 5d. Unknown callee func_id -> UnknownFunction
-    let call_unknown = assemble_rls(
+    let call_unknown = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -725,7 +725,7 @@ output $f0
     ));
 
     // 5e. Return value type mismatch -> ElementTypeMismatch; void Return with value -> InvalidControlFlow
-    let ret_bad_type = assemble_rls(
+    let ret_bad_type = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -748,7 +748,7 @@ output $f0
         })
     ));
 
-    let ret_void_with_val = assemble_rls(
+    let ret_void_with_val = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=void
@@ -773,7 +773,7 @@ output $f1
     ));
 
     // 5f. Closing End of Func: wrong value type -> ElementTypeMismatch; reachable fallthrough -> InvalidControlFlow
-    let end_bad_type = assemble_rls(
+    let end_bad_type = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -795,7 +795,7 @@ output $f0
         })
     ));
 
-    let end_fallthrough = assemble_rls(
+    let end_fallthrough = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -816,7 +816,7 @@ output $f0
 
     // 5g. Local initialization and types reset across function boundaries:
     //     fn0 initializes slot 5; fn1 reading slot 5 must fail with UninitializedLocalRead { slot: 5 }.
-    let local_cross_fn = assemble_rls(
+    let local_cross_fn = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -842,7 +842,7 @@ output $f1
 
     // 5h. CallArg not followed by Call -> InvalidControlFlow; CallArg with <2 args on Call -> InvalidControlFlow;
     //     Call arg1 without arg0 -> InvalidControlFlow
-    let callarg_not_followed = assemble_rls(
+    let callarg_not_followed = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -863,7 +863,7 @@ output $f0
         })
     ));
 
-    let callarg_lt2 = assemble_rls(
+    let callarg_lt2 = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -888,7 +888,7 @@ output $f1
         })
     ));
 
-    let call_arg1_no_arg0 = assemble_rls(
+    let call_arg1_no_arg0 = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -977,7 +977,7 @@ output $f1
     }
 
     // 5j. Br and BrIf targeting the Func scope -> InvalidControlFlow
-    let br_to_func = assemble_rls(
+    let br_to_func = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -996,7 +996,7 @@ output $f0
         })
     ));
 
-    let brif_to_func = assemble_rls(
+    let brif_to_func = assemble_rul(
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -1023,8 +1023,8 @@ output $f0
 // =========================================================================
 // AC-2: Brainf*ck interpreter Turing-completeness proof
 // =========================================================================
-fn build_brainfuck_rls() -> String {
-    let mut b = RlsBuilder::new("DIVERGE");
+fn build_brainfuck_rul() -> String {
+    let mut b = RulBuilder::new("DIVERGE");
     // Slot 0: input (BF source, optional '!' + stdin)
     b.add_region(0, 0, 65_536, "u8", "input");
     // Slot 1: output (bytes emitted by '.')
@@ -1290,10 +1290,10 @@ fn build_brainfuck_rls() -> String {
 
 #[test]
 fn test_tc_core3_brainfuck_turing_completeness() -> Result<(), String> {
-    let rls = build_brainfuck_rls();
-    let prog = assemble_rls(&rls).map_err(|e| format!("bf assemble: {e:?}"))?;
+    let rul = build_brainfuck_rul();
+    let prog = assemble_rul(&rul).map_err(|e| format!("bf assemble: {e:?}"))?;
     verify_program(&prog).map_err(|e| format!("bf verify: {e:?}"))?;
-    verify_rls_roundtrip(&prog, "brainfuck")?;
+    verify_rul_roundtrip(&prog, "brainfuck")?;
 
     // 1. Classic nested-loop "Hello World!\n"
     let hello_bf = b"++++++++[>++++[>++>+++>+++>+<<<<-]>+>+>->>+[<]<-]>>.>---.+++++++..+++.>>.<-.<.+++.------.--------.>>+.>++.";
@@ -1324,8 +1324,8 @@ fn test_tc_core3_brainfuck_turing_completeness() -> Result<(), String> {
 // =========================================================================
 // AC-3: Exit programs suite (fib(20), quicksort, sieve(10_000), sha256)
 // =========================================================================
-fn build_fib_rls(n_val: i64) -> String {
-    let mut b = RlsBuilder::new("DIVERGE");
+fn build_fib_rul(n_val: i64) -> String {
+    let mut b = RulBuilder::new("DIVERGE");
     b.add_func_sig(0, &["i64"], "i64");
     b.add_func_sig(1, &[], "i64");
 
@@ -1356,9 +1356,9 @@ fn build_fib_rls(n_val: i64) -> String {
     b.finish()
 }
 
-fn build_quicksort_rls(values: &[i64]) -> String {
+fn build_quicksort_rul(values: &[i64]) -> String {
     let n = u32::try_from(values.len()).unwrap_or(0);
-    let mut b = RlsBuilder::new("DIVERGE");
+    let mut b = RulBuilder::new("DIVERGE");
     b.add_region(0, n, n, "i64", "plain");
     b.add_region(1, 0, n.saturating_mul(8), "u8", "output");
 
@@ -1508,8 +1508,8 @@ fn build_quicksort_rls(values: &[i64]) -> String {
     b.finish()
 }
 
-fn build_sieve_rls(limit: u32) -> String {
-    let mut b = RlsBuilder::new("DIVERGE");
+fn build_sieve_rul(limit: u32) -> String {
+    let mut b = RulBuilder::new("DIVERGE");
     let size = limit.saturating_add(1);
     b.add_region(0, size, size, "u8", "plain");
 
@@ -1605,9 +1605,9 @@ fn build_sieve_rls(limit: u32) -> String {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "complete FIPS 180-4 SHA-256 implementation emitted as modular .rls"
+    reason = "complete FIPS 180-4 SHA-256 implementation emitted as modular .rul"
 )]
-fn build_sha256_rls() -> String {
+fn build_sha256_rul() -> String {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,
@@ -1685,7 +1685,7 @@ fn build_sha256_rls() -> String {
         0x5be0_cd19,
     ];
 
-    let mut b = RlsBuilder::new("DIVERGE");
+    let mut b = RulBuilder::new("DIVERGE");
     b.add_region(0, 0, 65_536, "u8", "input"); // message
     b.add_region(1, 32, 32, "u8", "output"); // 32-byte digest
     b.add_region(2, 64, 64, "i64", "plain"); // K[0..64]
@@ -2055,9 +2055,9 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 #[test]
 fn test_tc_core3_exit_programs_suite() -> Result<(), String> {
     // 1. Recursive fib(20) == 6765
-    let fib_prog = assemble_rls(&build_fib_rls(20)).map_err(|e| format!("fib assemble: {e:?}"))?;
+    let fib_prog = assemble_rul(&build_fib_rul(20)).map_err(|e| format!("fib assemble: {e:?}"))?;
     verify_program(&fib_prog).map_err(|e| format!("fib verify: {e:?}"))?;
-    verify_rls_roundtrip(&fib_prog, "fib20")?;
+    verify_rul_roundtrip(&fib_prog, "fib20")?;
     let (fib_scalar, _) = run_tier0_and_aot_scalar(&fib_prog, "fib20")?;
     assert_eq!(fib_scalar.as_i64(), Some(6765));
 
@@ -2071,26 +2071,26 @@ fn test_tc_core3_exit_programs_suite() -> Result<(), String> {
     for &v in &expected_sorted {
         expected_bytes.extend_from_slice(&v.to_le_bytes());
     }
-    let qsort_prog = assemble_rls(&build_quicksort_rls(&unsorted))
+    let qsort_prog = assemble_rul(&build_quicksort_rul(&unsorted))
         .map_err(|e| format!("qsort assemble: {e:?}"))?;
     verify_program(&qsort_prog).map_err(|e| format!("qsort verify: {e:?}"))?;
-    verify_rls_roundtrip(&qsort_prog, "quicksort")?;
+    verify_rul_roundtrip(&qsort_prog, "quicksort")?;
     let (qsort_out, _) = run_tier0_and_aot_io(&qsort_prog, &[], "quicksort")?;
     assert_eq!(qsort_out, expected_bytes);
 
     // 3. Prime sieve(N = 10_000) == 1229
     let sieve_prog =
-        assemble_rls(&build_sieve_rls(10_000)).map_err(|e| format!("sieve assemble: {e:?}"))?;
+        assemble_rul(&build_sieve_rul(10_000)).map_err(|e| format!("sieve assemble: {e:?}"))?;
     verify_program(&sieve_prog).map_err(|e| format!("sieve verify: {e:?}"))?;
-    verify_rls_roundtrip(&sieve_prog, "sieve_10000")?;
+    verify_rul_roundtrip(&sieve_prog, "sieve_10000")?;
     let (sieve_scalar, _) = run_tier0_and_aot_scalar(&sieve_prog, "sieve_10000")?;
     assert_eq!(sieve_scalar.as_i64(), Some(1229));
 
     // 4. SHA-256 against NIST FIPS 180-4 reference test vectors
     let sha_prog =
-        assemble_rls(&build_sha256_rls()).map_err(|e| format!("sha256 assemble: {e:?}"))?;
+        assemble_rul(&build_sha256_rul()).map_err(|e| format!("sha256 assemble: {e:?}"))?;
     verify_program(&sha_prog).map_err(|e| format!("sha256 verify: {e:?}"))?;
-    verify_rls_roundtrip(&sha_prog, "sha256")?;
+    verify_rul_roundtrip(&sha_prog, "sha256")?;
 
     let vectors: &[(&str, &[u8], &str)] = &[
         (
@@ -2699,7 +2699,7 @@ fn test_tc_core3_stack_budget_is_host_independent() -> Result<(), String> {
     // well below `MAX_CALL_DEPTH = 4096` and under `ulimit -s 64` (64 KiB host stack).
     let pad_nodes = 1079usize;
     let build_big_rec = |n_val: i64| -> Result<(RulProgram, u32, u32), String> {
-        let mut b = RlsBuilder::new("DIVERGE");
+        let mut b = RulBuilder::new("DIVERGE");
         b.add_func_sig(0, &["i64"], "i64");
         b.add_func_sig(1, &[], "i64");
 
@@ -2728,7 +2728,7 @@ fn test_tc_core3_stack_budget_is_host_independent() -> Result<(), String> {
         let out = b.call(0, "i64x1", &[&nv]);
         let _ = b.end_val("i64x1", &out);
 
-        let prog = assemble_rls(&b.finish()).map_err(|e| format!("big_rec assemble: {e:?}"))?;
+        let prog = assemble_rul(&b.finish()).map_err(|e| format!("big_rec assemble: {e:?}"))?;
         verify_program(&prog).map_err(|e| format!("big_rec verify: {e:?}"))?;
 
         let entry_start = prog.output_node as usize;

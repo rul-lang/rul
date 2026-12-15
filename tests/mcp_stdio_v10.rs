@@ -142,7 +142,7 @@ fn test_rul_mcp_stdio_cold_start_end_to_end_in_empty_dir() -> Result<(), String>
     );
 
     // 5. `rul_link_modules` linking embedded `stdlib: ["vec"]` + inline entry module to an `.rl` file
-    //    with `include_linked_rls: false` (zero-token-copy `.rl` binary handoff).
+    //    with `include_linked_rul: false` (zero-token-copy `.rl` binary handoff).
     let user_mod = "\
 cap NONE
 import region vec.meta 0
@@ -177,7 +177,7 @@ output $f3
 ";
     let linked_rl = work.join("linked_app.rl");
     let link_req = format!(
-        r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["vec"],"modules":["{}"],"entry":"app::entry","include_linked_rls":false,"output_rl_path":"{}"}}}}}}"#,
+        r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["vec"],"modules":["{}"],"entry":"app::entry","include_linked_rul":false,"output_rl_path":"{}"}}}}}}"#,
         escape_json_string(user_mod),
         escape_json_string(&linked_rl.display().to_string())
     );
@@ -220,11 +220,11 @@ output $f3
         .map_err(|e| format!("run linked compiled ELF64: {e}"))?;
     assert_eq!(linked_val.to_bits(), 99u64);
 
-    // 7. `rul_test_differential` + `rul_compile_standalone` on a self-contained `.rls` program.
-    let prog_rls = "cap 0x0\nnode $a = ConstI64 i64x1 const_i64=40\nnode $b = ConstI64 i64x1 const_i64=2\nnode $s = Add i64x1 a=$a b=$b\noutput $s\n";
+    // 7. `rul_test_differential` + `rul_compile_standalone` on a self-contained `.rul` program.
+    let prog_rul = "cap 0x0\nnode $a = ConstI64 i64x1 const_i64=40\nnode $b = ConstI64 i64x1 const_i64=2\nnode $s = Add i64x1 a=$a b=$b\noutput $s\n";
     let diff_req = format!(
-        r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"rul_test_differential","arguments":{{"rls_source":"{}"}}}}}}"#,
-        escape_json_string(prog_rls)
+        r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"rul_test_differential","arguments":{{"rul_source":"{}"}}}}}}"#,
+        escape_json_string(prog_rul)
     );
     let diff_resp = send_and_recv(&mut child_in, &mut reader, &diff_req)?;
     assert!(diff_resp.contains("STATUS: DIFFERENTIAL_EQUIVALENCE_PASS"));
@@ -236,8 +236,8 @@ output $f3
         "answer.elf"
     });
     let comp_req = format!(
-        r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rls_source":"{}","output_path":"{}"}}}}}}"#,
-        escape_json_string(prog_rls),
+        r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"rul_compile_standalone","arguments":{{"rul_source":"{}","output_path":"{}"}}}}}}"#,
+        escape_json_string(prog_rul),
         escape_json_string(&out_elf.display().to_string())
     );
     let comp_resp = send_and_recv(&mut child_in, &mut reader, &comp_req)?;

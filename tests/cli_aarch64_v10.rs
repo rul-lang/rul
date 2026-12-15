@@ -39,8 +39,8 @@ fn test_cli_build_target_flags_and_rejection() -> Result<(), String> {
     let work = tmp_dir("build_target");
     fs::create_dir_all(&work).map_err(|e| format!("create tmp dir: {e}"))?;
 
-    let rls_file = work.join("sample.rls");
-    let rls_src = "\
+    let rul_file = work.join("sample.rul");
+    let rul_src = "\
 cap NONE
 arena 0 len=64 lane=f64x8 mut=false
 node $a = ArenaInput f64x8 fg=1 pol=simd proof=0 tok=read(0,1) a=0 b=1
@@ -49,14 +49,14 @@ node $p = Mul f64x8 fg=1 pol=simd proof=0 tok=pure a=$a b=$k
 node $s = ReduceSum f64x1 fg=1 pol=simd proof=0 tok=pure a=$p b=0
 output $s
 ";
-    fs::write(&rls_file, rls_src).map_err(|e| format!("write sample.rls: {e}"))?;
+    fs::write(&rul_file, rul_src).map_err(|e| format!("write sample.rul: {e}"))?;
 
     let expected_exe = work.join("build").join("sample");
 
     // 1. `--target aarch64` -> EM_AARCH64 (183).
     let out_a64 = Command::new(bin)
         .current_dir(&work)
-        .args(["build", "--target", "aarch64", "sample.rls"])
+        .args(["build", "--target", "aarch64", "sample.rul"])
         .output()
         .map_err(|e| format!("run rul build --target aarch64: {e}"))?;
     if !out_a64.status.success() {
@@ -76,7 +76,7 @@ output $s
     // 2. `--target=arm64` alias -> EM_AARCH64 (183).
     let out_arm64 = Command::new(bin)
         .current_dir(&work)
-        .args(["build", "--target=arm64", "sample.rls"])
+        .args(["build", "--target=arm64", "sample.rul"])
         .output()
         .map_err(|e| format!("run rul build --target=arm64: {e}"))?;
     assert!(out_arm64.status.success());
@@ -85,7 +85,7 @@ output $s
     // 3. `--target x86_64` -> EM_X86_64 (62).
     let out_x64 = Command::new(bin)
         .current_dir(&work)
-        .args(["build", "--target", "x86_64", "sample.rls"])
+        .args(["build", "--target", "x86_64", "sample.rul"])
         .output()
         .map_err(|e| format!("run rul build --target x86_64: {e}"))?;
     assert!(out_x64.status.success());
@@ -98,8 +98,8 @@ output $s
 
     // 3b. `--target aarch64-macos` and `--target=arm64-macos` -> Mach-O 64 `MH_EXECUTE` ARM64.
     for flag_args in [
-        vec!["build", "--target", "aarch64-macos", "sample.rls"],
-        vec!["build", "--target=arm64-macos", "sample.rls"],
+        vec!["build", "--target", "aarch64-macos", "sample.rul"],
+        vec!["build", "--target=arm64-macos", "sample.rul"],
     ] {
         let out_macos = Command::new(bin)
             .current_dir(&work)
@@ -131,8 +131,8 @@ output $s
     // 3c. `--target x86_64-windows` and `--target=win64` -> PE32+ `.exe` (`build/sample.exe`).
     let expected_win_exe = work.join("build").join("sample.exe");
     for flag_args in [
-        vec!["build", "--target", "x86_64-windows", "sample.rls"],
-        vec!["build", "--target=win64", "sample.rls"],
+        vec!["build", "--target", "x86_64-windows", "sample.rul"],
+        vec!["build", "--target=win64", "sample.rul"],
     ] {
         let out_win = Command::new(bin)
             .current_dir(&work)
@@ -161,7 +161,7 @@ output $s
     // 4. Default (no `--target`) matches host architecture/OS.
     let out_host = Command::new(bin)
         .current_dir(&work)
-        .args(["build", "sample.rls"])
+        .args(["build", "sample.rul"])
         .output()
         .map_err(|e| format!("run rul build default target: {e}"))?;
     assert!(out_host.status.success());
@@ -192,7 +192,7 @@ output $s
     // 5. Unknown target rejected with clear diagnostic.
     let out_bad = Command::new(bin)
         .current_dir(&work)
-        .args(["build", "--target", "riscv64", "sample.rls"])
+        .args(["build", "--target", "riscv64", "sample.rul"])
         .output()
         .map_err(|e| format!("run rul build --target riscv64: {e}"))?;
     assert!(!out_bad.status.success());

@@ -39,7 +39,7 @@ use rul::fuzz_harness::{
 use rul::suite10::{
     format_suite10_table, load_rl_file, run_10_pipeline_suite, save_rl_file, MAX_RL_FILE_BYTES,
 };
-use rul::transpiler::{assemble_rls, disassemble_rl, program_to_rls, SymbolicGraphBuilder};
+use rul::transpiler::{assemble_rul, disassemble_rl, program_to_rul, SymbolicGraphBuilder};
 use rul::verifier::verify_program;
 
 /// Traditional human-written Array-of-Structs (AoS) record (64 bytes per record,
@@ -370,10 +370,10 @@ fn read_bounded_utf8(path: &str) -> Result<String, String> {
     Ok(s)
 }
 
-fn load_rl_or_rls(path: &str) -> Result<RulProgram, String> {
+fn load_rl_or_rul(path: &str) -> Result<RulProgram, String> {
     if path.ends_with(".rul") || path.ends_with(".rul") {
         let text = read_bounded_utf8(path)?;
-        assemble_rls(&text).map_err(|e| e.to_string())
+        assemble_rul(&text).map_err(|e| e.to_string())
     } else {
         load_rl_file(path).map_err(|e| e.to_string())
     }
@@ -465,10 +465,10 @@ fn handle_fuzz_cli(args: &[String]) -> Result<(), String> {
     let adv = rep.adversarial;
     let diff = rep.differential;
     println!(
-        "[FUZZ OK] Seed={seed} ({seed:#018x}) | Adversarial={iters} (rl={rl}, rls={rls}, rlmk={rlmk}, rlff={rlff}) | Decoded={dec} | Verified={ver} | ModVerified={mver} | Linked={lnk} | AOT(x64={x64}, a64={a64}) | Diags={diags} | AdvDigest={adig:#018x}",
+        "[FUZZ OK] Seed={seed} ({seed:#018x}) | Adversarial={iters} (rl={rl}, rul={rul}, rlmk={rlmk}, rlff={rlff}) | Decoded={dec} | Verified={ver} | ModVerified={mver} | Linked={lnk} | AOT(x64={x64}, a64={a64}) | Diags={diags} | AdvDigest={adig:#018x}",
         iters = adv.iterations,
         rl = adv.rl_mutations,
-        rls = adv.rls_mutations,
+        rul = adv.rul_mutations,
         rlmk = adv.rlmk_mutations,
         rlff = adv.rlff_mutations,
         dec = adv.decoded_ok,
@@ -511,12 +511,12 @@ fn handle_cli(args: &[String]) -> Result<bool, String> {
 
     match cmd {
         "inspect" => {
-            let prog = load_rl_or_rls(path)?;
+            let prog = load_rl_or_rul(path)?;
             println!("{}", disassemble_rl(&prog));
             Ok(true)
         }
         "trace" => {
-            let prog = load_rl_or_rls(path)?;
+            let prog = load_rl_or_rul(path)?;
             let mut cols = Vec::with_capacity(prog.arenas.len());
             for (idx, desc) in prog.arenas.iter().enumerate() {
                 let len = desc.element_count as usize;
@@ -535,11 +535,11 @@ fn handle_cli(args: &[String]) -> Result<bool, String> {
         }
         "decompile" => {
             let prog = load_rl_file(path).map_err(|e| e.to_string())?;
-            print!("{}", program_to_rls(&prog));
+            print!("{}", program_to_rul(&prog));
             Ok(true)
         }
         "verify" => {
-            let prog = load_rl_or_rls(path)?;
+            let prog = load_rl_or_rul(path)?;
             let t0 = Instant::now();
             let summary = verify_program(&prog).map_err(|e| e.to_string())?;
             let ns = t0.elapsed().as_nanos();
@@ -559,7 +559,7 @@ fn handle_cli(args: &[String]) -> Result<bool, String> {
                 .ok_or_else(|| "usage: rul_bench pack <input.rul> <output.rl>".to_owned())?;
             let text = read_bounded_utf8(path)?;
             let t0 = Instant::now();
-            let prog = assemble_rls(&text).map_err(|e| e.to_string())?;
+            let prog = assemble_rul(&text).map_err(|e| e.to_string())?;
             let summary = verify_program(&prog).map_err(|e| e.to_string())?;
             let pack_ns = t0.elapsed().as_nanos();
             let bytes = save_rl_file(out_path, &prog).map_err(|e| e.to_string())?;
@@ -573,7 +573,7 @@ fn handle_cli(args: &[String]) -> Result<bool, String> {
             let out_exe = args.get(3).map(String::as_str).ok_or_else(|| {
                 "usage: rul_bench compile <input.rl|.rul> <output_exe>".to_owned()
             })?;
-            let prog = load_rl_or_rls(path)?;
+            let prog = load_rl_or_rul(path)?;
             let rep = compile_rl_to_executable(&prog, out_exe).map_err(|e| e.to_string())?;
             println!(
                 "[AOT COMPILED OK] {path} -> {out_exe} | ELF64={0} B (MachineCode={1} B) | Verify={2} ns | Codegen={3} ns | Total={4} ns (< 1 ms, Zero Runtime)",
@@ -613,21 +613,21 @@ fn main() -> Result<(), String> {
     let simd_prog = build_rl_pipeline(record_count, threshold, ExecPolicy::SimdStream)?;
     let multicore_prog = build_rl_pipeline(record_count, threshold, ExecPolicy::MultiCore)?;
     let rl_path = "target/risk_pipeline.rl";
-    let rls_path = "target/risk_pipeline.rul";
+    let rul_path = "target/risk_pipeline.rul";
     let aot_exe_path = "target/risk_pipeline_aot";
     std::fs::create_dir_all("target")
         .map_err(|e| format!("failed to create target/ for benchmark artifacts: {e}"))?;
     let written_bytes = save_rl_file(rl_path, &simd_prog).map_err(|e| e.to_string())?;
-    let rls_text = program_to_rls(&simd_prog);
-    std::fs::write(rls_path, &rls_text).map_err(|e| e.to_string())?;
+    let rul_text = program_to_rul(&simd_prog);
+    std::fs::write(rul_path, &rul_text).map_err(|e| e.to_string())?;
     let reloaded_prog = load_rl_file(rl_path).map_err(|e| e.to_string())?;
 
     // Measure .rul -> .rl assembly speed and Zero-Runtime ELF64 AOT compilation speed
-    let t_rls = Instant::now();
-    let rls_assembled = assemble_rls(black_box(&rls_text)).map_err(|e| e.to_string())?;
-    let rls_assemble_ns = t_rls.elapsed().as_nanos();
-    if rls_assembled != simd_prog {
-        return Err("rls roundtrip mismatch".to_owned());
+    let t_rul = Instant::now();
+    let rul_assembled = assemble_rul(black_box(&rul_text)).map_err(|e| e.to_string())?;
+    let rul_assemble_ns = t_rul.elapsed().as_nanos();
+    if rul_assembled != simd_prog {
+        return Err("rul roundtrip mismatch".to_owned());
     }
     let (_elf_img, aot_mem_rep) =
         compile_to_elf64_bytes(black_box(&simd_prog)).map_err(|e| e.to_string())?;
@@ -635,7 +635,7 @@ fn main() -> Result<(), String> {
         compile_rl_to_executable(&simd_prog, aot_exe_path).map_err(|e| e.to_string())?;
 
     println!(
-        "Saved & reloaded canonical binary: {rl_path} ({written_bytes} B) | {rls_path} (Assemble={rls_assemble_ns} ns) | Standalone ELF64: {aot_exe_path} ({} B, In-RAM Compile={} ns)",
+        "Saved & reloaded canonical binary: {rl_path} ({written_bytes} B) | {rul_path} (Assemble={rul_assemble_ns} ns) | Standalone ELF64: {aot_exe_path} ({} B, In-RAM Compile={} ns)",
         aot_disk_rep.elf_bytes, aot_mem_rep.total_compile_ns
     );
     println!("{}", disassemble_rl(&reloaded_prog));
@@ -892,7 +892,7 @@ fn main() -> Result<(), String> {
     // 7. Run BM-TRANSCENDENTAL-LN-EXP (Vectorized 256-Bit AVX2 Ln + Exp, 1,000,000 Elements = 8 MB SoA)
     let trans_elems: u32 = 1_000_000;
     let trans_bytes = (trans_elems as usize) * 8;
-    let trans_rls = format!(
+    let trans_rul = format!(
         "\
         arena 0 len={trans_elems} lane=f64x8
         node $x = ArenaInput f64x8 a=0
@@ -904,7 +904,7 @@ fn main() -> Result<(), String> {
         output $sum
         "
     );
-    let trans_prog = assemble_rls(&trans_rls).map_err(|e| e.to_string())?;
+    let trans_prog = assemble_rul(&trans_rul).map_err(|e| e.to_string())?;
     let trans_x: Vec<f64> = (0..trans_elems)
         .map(|i| 0.25 + (f64::from(i % 1024) * 0.01))
         .collect();

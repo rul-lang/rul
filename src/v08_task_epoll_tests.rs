@@ -2,7 +2,7 @@
 //! (`TaskSpawn = 0x8D`, `TaskJoin = 0x8E`, `TaskSelf = 0x8F`, `SysCpuCount = 0x90`),
 //! event-loop extensions (`SYS_SOCKOPT_REUSEPORT = 3`, `SYS_EPOLLOUT = 4`,
 //! `SysEventfd = 0x8B`, `ChanBindEventfd = 0x8C`), and thread-safe shared Virtual FD Table
-//! across `.rls` round-trip, $O(N)$ Verifier, Stage 8 module linker, `Tier 0`, and `ELF64` AOT.
+//! across `.rul` round-trip, $O(N)$ Verifier, Stage 8 module linker, `Tier 0`, and `ELF64` AOT.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +21,7 @@ use crate::engine::{
     ExecError, RuntimeValue, Tier0IoEnv,
 };
 use crate::linker::{link_modules, LinkOptions};
-use crate::transpiler::{assemble_rls, disassemble_rl, program_to_rls};
+use crate::transpiler::{assemble_rul, disassemble_rl, program_to_rul};
 use crate::verifier::{verify_module, verify_program, VerifyErrorKind};
 
 static TASK_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -192,9 +192,9 @@ fn compile_and_run_aot_exit(prog: &RulProgram, tag: &str) -> Result<i32, String>
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "comprehensive AC-1 verifier, linker, and lossless .rls/.rl round-trip suite"
+    reason = "comprehensive AC-1 verifier, linker, and lossless .rul/.rl round-trip suite"
 )]
-fn test_v08_task_and_eventfd_verifier_linker_and_rls_roundtrip() -> Result<(), String> {
+fn test_v08_task_and_eventfd_verifier_linker_and_rul_roundtrip() -> Result<(), String> {
     // 1. Constants, opcode numbering (0x8B..=0x90 -> 103 total opcodes), and allocates_vfd().
     assert_eq!(SYS_SOCKOPT_REUSEPORT, 3);
     assert_eq!(SYS_EPOLLOUT, 4);
@@ -226,9 +226,9 @@ fn test_v08_task_and_eventfd_verifier_linker_and_rls_roundtrip() -> Result<(), S
         "v0.9 ISA must have exactly 105 opcodes (103 v0.8 + 2 v0.9 FFI)"
     );
 
-    // 2. Lossless `.rls <-> .rl` round-trip covering all 6 opcodes + 4-arg CallArg->TaskSpawn
+    // 2. Lossless `.rul <-> .rl` round-trip covering all 6 opcodes + 4-arg CallArg->TaskSpawn
     //    + SYS_SOCKOPT_REUSEPORT=3 + SYS_EPOLLOUT=4 + disassemble_rl.
-    let roundtrip_rls = "\
+    let roundtrip_rul = "\
 cap TASK|NET|DIVERGE
 chan 0 cap=4 kind=i64
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
@@ -281,13 +281,13 @@ node $ret = Return i64x1 a=$a2 b=0
 node $e2 = End i64x1 a=0 b=0
 output $f2
 ";
-    let p1 = assemble_rls(roundtrip_rls).map_err(|e| format!("assemble roundtrip: {e}"))?;
+    let p1 = assemble_rul(roundtrip_rul).map_err(|e| format!("assemble roundtrip: {e}"))?;
     verify_program(&p1).map_err(|e| format!("verify roundtrip: {e}"))?;
     let bytes1 = p1.to_rl_bytes();
     let p2 = RulProgram::from_rl_bytes(&bytes1).map_err(|e| format!("from_rl_bytes: {e}"))?;
     assert_eq!(p1, p2);
-    let rls2 = program_to_rls(&p2);
-    let p3 = assemble_rls(&rls2).map_err(|e| format!("re-assemble roundtrip: {e}"))?;
+    let rul2 = program_to_rul(&p2);
+    let p3 = assemble_rul(&rul2).map_err(|e| format!("re-assemble roundtrip: {e}"))?;
     assert_eq!(p1.to_rl_bytes(), p3.to_rl_bytes());
     let dis = disassemble_rl(&p1);
     for kw in [
@@ -352,7 +352,7 @@ output $f2
         ),
     ];
     for (name, src, expected_req) in cap_reject_cases {
-        let prog = assemble_rls(src).map_err(|e| format!("{name}: assemble: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("{name}: assemble: {e}"))?;
         let diag = verify_program(&prog)
             .err()
             .ok_or_else(|| format!("{name}: expected MissingCapability"))?;
@@ -367,7 +367,7 @@ output $f2
     }
 
     // TaskSelf & SysCpuCount succeed under CAP_TASK alone (no CAP_DIVERGE needed).
-    let task_meta_only = assemble_rls(
+    let task_meta_only = assemble_rul(
         "\
 cap TASK
 node $a = TaskSelf i64x1 a=0 b=0
@@ -381,7 +381,7 @@ output $c
 
     // 4. TaskSpawn signature & O(1) transitive region-isolation checks.
     // 4a. Unknown target_func_id -> UnknownFunction.
-    let bad_unknown_fn = assemble_rls(
+    let bad_unknown_fn = assemble_rul(
         "\
 cap TASK|DIVERGE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -399,7 +399,7 @@ output $f0
     ));
 
     // 4b. Non-I64 param -> ElementTypeMismatch.
-    let bad_param_ty = assemble_rls(
+    let bad_param_ty = assemble_rul(
         "\
 cap TASK|DIVERGE
 proof 1 rule=func_sig target=0 lo=1 hi=f64 witness=i64
@@ -426,7 +426,7 @@ output $f1
     ));
 
     // 4c. Non-I64/void return -> ElementTypeMismatch.
-    let bad_ret_ty = assemble_rls(
+    let bad_ret_ty = assemble_rul(
         "\
 cap TASK|DIVERGE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=f64
@@ -555,7 +555,7 @@ output $f1
         ),
     ];
     for (name, src) in region_isolation_rejects {
-        let prog = assemble_rls(src).map_err(|e| format!("{name}: assemble: {e}"))?;
+        let prog = assemble_rul(src).map_err(|e| format!("{name}: assemble: {e}"))?;
         let diag = verify_program(&prog)
             .err()
             .ok_or_else(|| format!("{name}: expected InvalidRegionEffect"))?;
@@ -568,7 +568,7 @@ output $f1
 
     // 4d2. Plain min_len > 0 region with pre=moved MUST fail if read before RegionNew,
     //      and MUST pass + match Tier 0 == ELF64 AOT when allocated via RegionNew (Moved -> Owned).
-    let use_before_new_nonzero = assemble_rls(
+    let use_before_new_nonzero = assemble_rul(
         "\
 cap TASK|DIVERGE
 proof 1 rule=region_decl target=0 lo=8 hi=64 witness=i64:plain
@@ -598,7 +598,7 @@ output $f1
         Some(VerifyErrorKind::UseOfMovedRegion { slot: 0 })
     ));
 
-    let valid_nonzero_min_moved = assemble_rls(
+    let valid_nonzero_min_moved = assemble_rul(
         "\
 cap TASK|DIVERGE
 proof 1 rule=region_decl target=0 lo=8 hi=64 witness=i64:plain
@@ -630,7 +630,7 @@ output $f1
 
     // 4e. Decoupling check: caller does NOT include slot 0 in dom(caller) AND keeps slot 1 Leased,
     //     yet TaskSpawn of worker touching Plain min_len==0 slots 0 & 1 passes!
-    let decoupled_prog = assemble_rls(
+    let decoupled_prog = assemble_rul(
         "\
 cap TASK|DIVERGE
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
@@ -690,7 +690,7 @@ node $e0 = End i64x1 a=0 b=0
 output $f0
 "
         );
-        let prog = assemble_rls(&src).map_err(|e| format!("col_{name}: {e}"))?;
+        let prog = assemble_rul(&src).map_err(|e| format!("col_{name}: {e}"))?;
         let diag = verify_program(&prog)
             .err()
             .ok_or_else(|| format!("col_{name}: expected InvalidControlFlow"))?;
@@ -712,13 +712,13 @@ output $f0
     // 6. Stage 8 linker relocation: link stdlib/hashmap.rul + stdlib/vec.rul + chan/worker module + main module
     //    so BOTH fmap (TaskSpawn.in_a) and cmap (ChanBindEventfd.in_a) shift by > 0, then verify Tier 0 == AOT!
     let hashmap_src = std::fs::read_to_string("stdlib/hashmap.rul")
-        .map_err(|e| format!("read hashmap.rls: {e}"))?;
+        .map_err(|e| format!("read hashmap.rul: {e}"))?;
     let vec_src =
-        std::fs::read_to_string("stdlib/vec.rul").map_err(|e| format!("read vec.rls: {e}"))?;
-    let hashmap_mod = assemble_rls(&hashmap_src).map_err(|e| format!("assemble hashmap: {e}"))?;
-    let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble vec: {e}"))?;
+        std::fs::read_to_string("stdlib/vec.rul").map_err(|e| format!("read vec.rul: {e}"))?;
+    let hashmap_mod = assemble_rul(&hashmap_src).map_err(|e| format!("assemble hashmap: {e}"))?;
+    let vec_mod = assemble_rul(&vec_src).map_err(|e| format!("assemble vec: {e}"))?;
 
-    let io_provider_mod = assemble_rls(
+    let io_provider_mod = assemble_rul(
         "\
 cap 0x0
 export region std.io.in 0
@@ -735,7 +735,7 @@ output $f0
     .map_err(|e| format!("io_provider: {e}"))?;
 
     // Dummy channel exporter placed BEFORE our app channel so cmap shifts > 0.
-    let chan_pad_mod = assemble_rls(
+    let chan_pad_mod = assemble_rul(
         "\
 cap TASK
 chan 0 cap=2 kind=i64
@@ -752,7 +752,7 @@ output $f0
     .map_err(|e| format!("chan_pad: {e}"))?;
 
     // Worker module exporting `work::compute` (takes 3 args, sends result + reads plain min_len==0 region) and `work.ch`.
-    let worker_mod = assemble_rls(
+    let worker_mod = assemble_rul(
         "\
 cap TASK|DIVERGE
 chan 0 cap=4 kind=i64
@@ -783,7 +783,7 @@ output $f0
     verify_module(&worker_mod).map_err(|e| format!("verify_module worker_mod: {e}"))?;
 
     // Main module imports `work::compute` (func 0), `work.buf` (region 0), and `work.ch` (chan 0), uses TaskSpawn + ChanBindEventfd.
-    let main_mod = assemble_rls(
+    let main_mod = assemble_rul(
         "\
 cap TASK|NET|DIVERGE
 chan 0 cap=4 kind=i64
@@ -871,7 +871,7 @@ output $f1
 fn test_v08_task_spawn_join_and_mpmc_backpressure_tier0_vs_aot() -> Result<(), String> {
     // 1. TaskSelf (0 on main, handle > 0 on worker), SysCpuCount >= 1, 0..=4 args, void -> 0,
     //    MAX_LIVE_TASKS = 64 limit (-11 -EAGAIN on 65th), invalid/self/double/stale-gen TaskJoin.
-    let basics_rls = "\
+    let basics_rul = "\
 cap TASK|DIVERGE
 chan 0 cap=4 kind=i64
 proof 2 rule=region_decl target=0 lo=0 hi=128 witness=i64:plain
@@ -1038,13 +1038,13 @@ node $ret4 = Return i64x1 a=$q10 b=0
 node $end4 = End i64x1 a=0 b=0
 output $f4
 ";
-    let basics_prog = assemble_rls(basics_rls).map_err(|e| format!("basics assemble: {e}"))?;
+    let basics_prog = assemble_rul(basics_rul).map_err(|e| format!("basics assemble: {e}"))?;
     let basics_val = assert_tier0_eq_aot_scalar(&basics_prog, "ac2_basics_64_tasks")?;
     assert_eq!(basics_val, 1182);
 
     // 2. Per-thread region isolation with concurrent workers executing both stateful region work
     //    AND an AVX2 RegionColumn / RegionColumnStore kernel on the EXACT SAME region slots (0, 1).
-    let isolation_rls = "\
+    let isolation_rul = "\
 cap TASK|DIVERGE
 proof 1 rule=region_decl target=0 lo=0 hi=4096 witness=f64:plain
 proof 2 rule=region_decl target=1 lo=0 hi=4096 witness=f64:plain
@@ -1162,7 +1162,7 @@ node $ret2 = Return i64x1 a=$tot b=0
 node $end2 = End i64x1 a=0 b=0
 output $f2
 ";
-    let iso_prog = assemble_rls(isolation_rls).map_err(|e| format!("iso assemble: {e}"))?;
+    let iso_prog = assemble_rul(isolation_rul).map_err(|e| format!("iso assemble: {e}"))?;
     let iso_val = assert_tier0_eq_aot_scalar(&iso_prog, "ac2_region_avx2_isolation")?;
     assert_eq!(iso_val, 1_638_400);
 
@@ -1172,12 +1172,12 @@ output $f2
     //     RegionNew (Moved -> Owned), and concurrently invoke `vec::new_i64`/`vec::push_i64`/
     //     `vec::get_i64` and `map::init`/`map::count` on identical linked region slot numbers!
     let hashmap_src = std::fs::read_to_string("stdlib/hashmap.rul")
-        .map_err(|e| format!("read hashmap.rls: {e}"))?;
+        .map_err(|e| format!("read hashmap.rul: {e}"))?;
     let vec_src =
-        std::fs::read_to_string("stdlib/vec.rul").map_err(|e| format!("read vec.rls: {e}"))?;
-    let hashmap_mod = assemble_rls(&hashmap_src).map_err(|e| format!("assemble hashmap: {e}"))?;
-    let vec_mod = assemble_rls(&vec_src).map_err(|e| format!("assemble vec: {e}"))?;
-    let io_provider_mod = assemble_rls(
+        std::fs::read_to_string("stdlib/vec.rul").map_err(|e| format!("read vec.rul: {e}"))?;
+    let hashmap_mod = assemble_rul(&hashmap_src).map_err(|e| format!("assemble hashmap: {e}"))?;
+    let vec_mod = assemble_rul(&vec_src).map_err(|e| format!("assemble vec: {e}"))?;
+    let io_provider_mod = assemble_rul(
         "\
 cap 0x0
 export region std.io.in 0
@@ -1193,7 +1193,7 @@ output $f0
     )
     .map_err(|e| format!("io_provider: {e}"))?;
 
-    let stdlib_workers_mod = assemble_rls(
+    let stdlib_workers_mod = assemble_rul(
         "\
 cap TASK|DIVERGE
 import region vec.meta 0
@@ -1383,7 +1383,7 @@ output $f6
 
     // 3. MPMC linear Region ownership transfer under full bounded-ring backpressure:
     //    chan 0: cap=4, kind=region:i64 max=16; 4 producers x 500 regions = 2,000 regions -> 4 consumers!
-    let mpmc_rls = "\
+    let mpmc_rul = "\
 cap TASK|DIVERGE
 chan 0 cap=4 kind=region:i64 max=16
 proof 2 rule=region_decl target=0 lo=0 hi=16 witness=i64:plain
@@ -1493,14 +1493,14 @@ output $f2
     // Expected sum over pid in 1..=4, i in 0..500 of (pid + i + (pid+i) + 7) = 2*pid + 2*i + 7:
     // Sum_{pid=1..4} (500 * 2 * pid + 2 * (499*500/2) + 500 * 7)
     // = 1000 * 10 + 4 * 249_500 + 4 * 3_500 = 10_000 + 998_000 + 14_000 = 1_022_000.
-    let mpmc_prog = assemble_rls(mpmc_rls).map_err(|e| format!("mpmc assemble: {e}"))?;
+    let mpmc_prog = assemble_rul(mpmc_rul).map_err(|e| format!("mpmc assemble: {e}"))?;
     let mpmc_val = assert_tier0_eq_aot_scalar(&mpmc_prog, "ac2_mpmc_2000_regions")?;
     assert_eq!(mpmc_val, 1_022_000);
 
     // 4. Sequential 260-cycle TaskSpawn + TaskJoin stress test where each worker allocates a 1 MiB
     //    Owned U8 region, touches first/last byte, and exits WITHOUT dropping it (proves stack +
     //    worker_r15 + un-dropped region cleanup with explicit VmSize & ulimit -v leak bounds!).
-    let lifecycle_rls = "\
+    let lifecycle_rul = "\
 cap TASK|DIVERGE
 proof 1 rule=region_decl target=0 lo=0 hi=1048576 witness=u8:plain
 proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=i64
@@ -1545,7 +1545,7 @@ node $r1 = Return i64x1 a=$res b=0
 node $e1 = End i64x1 a=0 b=0
 output $f1
 ";
-    let life_prog = assemble_rls(lifecycle_rls).map_err(|e| format!("lifecycle assemble: {e}"))?;
+    let life_prog = assemble_rul(lifecycle_rul).map_err(|e| format!("lifecycle assemble: {e}"))?;
     let life_val = assert_tier0_eq_aot_scalar(&life_prog, "ac2_260_cycles")?;
     assert_eq!(life_val, 260 * 259 / 2);
 
@@ -1571,7 +1571,7 @@ output $f1
 
     // 5. Cross-thread SysExit & trap propagation without deadlocking peer workers blocked in ChanRecv / SysEpollWait(-1):
     // 5a. Main calls SysExit(17) while worker 0 is blocked in ChanRecv and worker 1 is blocked in SysEpollWait(-1).
-    let main_exit_rls = "\
+    let main_exit_rul = "\
 cap TASK|NET|STDIO|DIVERGE
 chan 0 cap=2 kind=i64
 proof 2 rule=region_decl target=0 lo=0 hi=16 witness=i64:plain
@@ -1608,7 +1608,7 @@ node $ret2 = Return i64x1 a=$h0 b=0
 node $end2 = End i64x1 a=0 b=0
 output $f2
 ";
-    let main_exit_prog = assemble_rls(main_exit_rls).map_err(|e| format!("main_exit: {e}"))?;
+    let main_exit_prog = assemble_rul(main_exit_rul).map_err(|e| format!("main_exit: {e}"))?;
     let t0_ex = execute_tier0_with_io(&main_exit_prog, &[], &Tier0IoEnv::default())
         .map_err(|e| format!("main_exit tier0: {e}"))?;
     assert_eq!(t0_ex.exit_code, 17);
@@ -1618,7 +1618,7 @@ output $f2
     );
 
     // 5b. Worker calls SysExit(23) while main is blocked in TaskJoin.
-    let worker_exit_rls = "\
+    let worker_exit_rul = "\
 cap TASK|STDIO|DIVERGE
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
 proof 2 rule=func_sig target=1 lo=0 hi=0 witness=i64
@@ -1635,7 +1635,7 @@ node $e1 = End i64x1 a=0 b=0
 output $f1
 ";
     let worker_exit_prog =
-        assemble_rls(worker_exit_rls).map_err(|e| format!("worker_exit: {e}"))?;
+        assemble_rul(worker_exit_rul).map_err(|e| format!("worker_exit: {e}"))?;
     let t0_wex = execute_tier0_with_io(&worker_exit_prog, &[], &Tier0IoEnv::default())
         .map_err(|e| format!("worker_exit tier0: {e}"))?;
     assert_eq!(t0_wex.exit_code, 23);
@@ -1645,7 +1645,7 @@ output $f1
     );
 
     // 5c. Worker triggers stack guard overflow (exit 75) while peer worker blocks in ChanRecv.
-    let worker_stack_rls = "\
+    let worker_stack_rul = "\
 cap TASK|DIVERGE
 chan 0 cap=2 kind=i64
 proof 2 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -1672,7 +1672,7 @@ node $end2 = End i64x1 a=0 b=0
 output $f2
 ";
     let worker_stack_prog =
-        assemble_rls(worker_stack_rls).map_err(|e| format!("worker_stack: {e}"))?;
+        assemble_rul(worker_stack_rul).map_err(|e| format!("worker_stack: {e}"))?;
     assert!(matches!(
         execute_tier0_with_io(&worker_stack_prog, &[], &Tier0IoEnv::default()),
         Err(ExecError::CallDepthExceeded { .. })
@@ -1683,7 +1683,7 @@ output $f2
     );
 
     // 5d. Worker triggers region OOB (exit 71) while peer worker blocks in ChanRecv.
-    let worker_oob_rls = "\
+    let worker_oob_rul = "\
 cap TASK|DIVERGE
 chan 0 cap=2 kind=i64
 proof 2 rule=region_decl target=0 lo=0 hi=16 witness=i64:plain
@@ -1712,7 +1712,7 @@ node $ret2 = Return i64x1 a=$j1 b=0
 node $end2 = End i64x1 a=0 b=0
 output $f2
 ";
-    let worker_oob_prog = assemble_rls(worker_oob_rls).map_err(|e| format!("worker_oob: {e}"))?;
+    let worker_oob_prog = assemble_rul(worker_oob_rul).map_err(|e| format!("worker_oob: {e}"))?;
     assert!(matches!(
         execute_tier0_with_io(&worker_oob_prog, &[], &Tier0IoEnv::default()),
         Err(ExecError::RegionBoundsOutOfRange { .. })
@@ -1734,7 +1734,7 @@ fn test_v08_epoll_eventfd_reuseport_and_shared_vfd_tier0_vs_aot() -> Result<(), 
     // 1. SysEventfd validation, 8-byte counter read/write semantics, EPOLLIN/EPOLLOUT readiness,
     //    and ChanBindEventfd validation + cross-thread SysEpollWait(-1) wakeups on ChanSend,
     //    ChanTrySend, and ChanClose!
-    let eventfd_rls = "\
+    let eventfd_rul = "\
 cap TASK|NET|DIVERGE
 chan 0 cap=4 kind=i64
 proof 2 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
@@ -1936,14 +1936,14 @@ node $ret1 = Return i64x1 a=$a16 b=0
 node $end1 = End i64x1 a=0 b=0
 output $f1
 ";
-    let ev_prog = assemble_rls(eventfd_rls).map_err(|e| format!("eventfd assemble: {e}"))?;
+    let ev_prog = assemble_rul(eventfd_rul).map_err(|e| format!("eventfd assemble: {e}"))?;
     let ev_val = assert_tier0_eq_aot_scalar(&ev_prog, "ac3_eventfd_chan_wakeup")?;
     assert_eq!(ev_val, 873);
 
     // 2. Multi-worker SO_REUSEPORT (SYS_SOCKOPT_REUSEPORT = 3) on same loopback (127.0.0.1, port),
     //    EPOLLOUT readiness on connected TCP sockets, cross-thread accepted VFD handoff over I64 channel,
     //    and 32-round concurrent atomic double-close race verification (exactly one 0 and rest -9 -EBADF)!
-    let reuseport_vfd_rls = "\
+    let reuseport_vfd_rul = "\
 cap TASK|NET|DIVERGE
 chan 0 cap=8 kind=i64
 chan 1 cap=8 kind=i64
@@ -2282,14 +2282,14 @@ node $end3 = End i64x1 a=0 b=0
 output $f3
 ";
     let reuse_prog =
-        assemble_rls(reuseport_vfd_rls).map_err(|e| format!("reuseport assemble: {e}"))?;
+        assemble_rul(reuseport_vfd_rul).map_err(|e| format!("reuseport assemble: {e}"))?;
     let reuse_val = assert_tier0_eq_aot_scalar(&reuse_prog, "ac3_reuseport_epollout_vfd")?;
     assert_eq!(reuse_val, -76);
 
     // 3. Regression: closing a bound eventfd via SysClose auto-unbinds it from all channels
     //    (and removes it from epoll) BEFORE SYS_close so subsequent ChanSend / ChanTrySend /
     //    ChanClose wakes never corrupt a reused eventfd or file OS descriptor on AOT or Tier 0!
-    let stale_evfd_reuse_rls = "\
+    let stale_evfd_reuse_rul = "\
 cap TASK|NET|DIVERGE
 chan 0 cap=4 kind=i64
 chan 1 cap=4 kind=i64
@@ -2352,7 +2352,7 @@ node $t1 = Add i64x1 a=$t0 b=$p2
 node $res = Add i64x1 a=$t1 b=$evb_b0
 output $res
 ";
-    let stale_evfd_prog = assemble_rls(stale_evfd_reuse_rls)
+    let stale_evfd_prog = assemble_rul(stale_evfd_reuse_rul)
         .map_err(|e| format!("stale_evfd_reuse assemble: {e}"))?;
     let stale_evfd_val =
         assert_tier0_eq_aot_scalar(&stale_evfd_prog, "ac3_stale_bound_evfd_reuse")?;
@@ -2363,7 +2363,7 @@ output $res
 
     // 4. Regression: bound eventfd closed -> SysOpenAt(O_WRONLY|O_CREAT|O_TRUNC) reuses OS fd ->
     //    ChanSend / ChanTrySend / ChanClose MUST write 0 bytes to the file on both Tier 0 and AOT!
-    let stale_file_rls = "\
+    let stale_file_rul = "\
 cap TASK|NET|FS_WRITE|DIVERGE
 chan 0 cap=4 kind=i64
 proof 1 rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
@@ -2422,7 +2422,7 @@ node $res = Add i64x1 a=$sum3 b=$cl_f
 output $res
 ";
     let stale_file_prog =
-        assemble_rls(stale_file_rls).map_err(|e| format!("stale_file assemble: {e}"))?;
+        assemble_rul(stale_file_rul).map_err(|e| format!("stale_file assemble: {e}"))?;
     let file_probe_dir = std::env::temp_dir().join(format!(
         "rul_v08_stale_evfd_file_{}_{}",
         std::process::id(),
@@ -2507,7 +2507,7 @@ fn test_v08_task_spawn_join_guessed_handle_race_tier0_vs_aot() -> Result<(), Str
     // - Every worker MUST be joined by exactly one thread (spawner or attacker) returning `16`,
     //   and every other `TaskJoin` MUST fail closed with `-3` (`-ESRCH`), never unmapping an
     //   in-progress `Spawning` stack or causing SIGSEGV. Deterministic total: 2 * 128 * 16 = 4096.
-    let race_rls = "\
+    let race_rul = "\
 cap TASK|DIVERGE
 chan 0 cap=16 kind=i64
 chan 1 cap=16 kind=i64
@@ -2721,8 +2721,8 @@ node $mret = Return i64x1 a=$total b=0
 node $e5 = End i64x1 a=0 b=0
 output $f5
 ";
-    let race_prog = assemble_rls(race_rls).map_err(|e| format!("race_rls assemble: {e}"))?;
-    verify_program(&race_prog).map_err(|e| format!("race_rls verify: {e}"))?;
+    let race_prog = assemble_rul(race_rul).map_err(|e| format!("race_rul assemble: {e}"))?;
+    verify_program(&race_prog).map_err(|e| format!("race_rul verify: {e}"))?;
     let val = assert_tier0_eq_aot_scalar(&race_prog, "v08_task_spawn_join_guessed_handle_race")?;
     assert_eq!(
         val, 4096,
@@ -2762,7 +2762,7 @@ output $f5
     // Part 2: Child immediately sends `TaskSelf` over a channel to a sibling joiner before the
     // parent necessarily resumes from `SYS_clone` / `Builder::spawn`, confirming `worker_trampoline`
     // (AOT) and `spawn_task` (Tier 0) publish `Spawning -> Running` before user code runs.
-    let self_handoff_rls = "\
+    let self_handoff_rul = "\
 cap TASK|DIVERGE
 chan 0 cap=32 kind=i64
 proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
@@ -2831,7 +2831,7 @@ node $e2 = End i64x1 a=0 b=0
 output $f2
 ";
     let handoff_prog =
-        assemble_rls(self_handoff_rls).map_err(|e| format!("self_handoff assemble: {e}"))?;
+        assemble_rul(self_handoff_rul).map_err(|e| format!("self_handoff assemble: {e}"))?;
     verify_program(&handoff_prog).map_err(|e| format!("self_handoff verify: {e}"))?;
     let handoff_val =
         assert_tier0_eq_aot_scalar(&handoff_prog, "v08_task_self_handoff_before_parent_resume")?;

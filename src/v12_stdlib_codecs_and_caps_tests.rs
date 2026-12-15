@@ -28,10 +28,10 @@ use crate::engine::{
 use crate::linker::{link_modules, LinkOptions};
 use crate::mcp::{RulMcpServer, MAX_MCP_STDLIB_MODULES};
 use crate::mcp_catalog::{
-    stdlib_module_source, STDLIB_BASE64_RLS, STDLIB_HEX_RLS, STDLIB_MODULES, STDLIB_SHA256_RLS,
+    stdlib_module_source, STDLIB_BASE64_RUL, STDLIB_HEX_RUL, STDLIB_MODULES, STDLIB_SHA256_RUL,
 };
 use crate::suite10::load_rl_file;
-use crate::transpiler::assemble_rls;
+use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_module, verify_program, verify_shared_library};
 
 static CODEC_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -150,8 +150,8 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Emits `.rls` assertion returning `fail_code` early if `got != want`.
-fn rls_assert_eq(tag: &str, got: &str, want: i64, fail_code: i64) -> String {
+/// Emits `.rul` assertion returning `fail_code` early if `got != want`.
+fn rul_assert_eq(tag: &str, got: &str, want: i64, fail_code: i64) -> String {
     format!(
         "node ${tag}_w = ConstI64 i64x1 const_i64={want}\n\
          node ${tag}_fc = ConstI64 i64x1 const_i64={fail_code}\n\
@@ -163,8 +163,8 @@ fn rls_assert_eq(tag: &str, got: &str, want: i64, fail_code: i64) -> String {
     )
 }
 
-/// Emits `.rls` assertion returning `fail_code` early if `got >= 0` (must be negative).
-fn rls_assert_neg(tag: &str, got: &str, fail_code: i64) -> String {
+/// Emits `.rul` assertion returning `fail_code` early if `got >= 0` (must be negative).
+fn rul_assert_neg(tag: &str, got: &str, fail_code: i64) -> String {
     format!(
         "node ${tag}_z = ConstI64 i64x1 const_i64=0\n\
          node ${tag}_fc = ConstI64 i64x1 const_i64={fail_code}\n\
@@ -202,13 +202,13 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
     let hex_src = stdlib_module_source("hex").ok_or("missing embedded hex")?;
     let b64_src = stdlib_module_source("base64").ok_or("missing embedded base64")?;
     let sha_src = stdlib_module_source("sha256").ok_or("missing embedded sha256")?;
-    assert_eq!(hex_src, STDLIB_HEX_RLS);
-    assert_eq!(b64_src, STDLIB_BASE64_RLS);
-    assert_eq!(sha_src, STDLIB_SHA256_RLS);
+    assert_eq!(hex_src, STDLIB_HEX_RUL);
+    assert_eq!(b64_src, STDLIB_BASE64_RUL);
+    assert_eq!(sha_src, STDLIB_SHA256_RUL);
 
-    let hex_mod = assemble_rls(hex_src).map_err(|e| format!("assemble hex: {e}"))?;
-    let b64_mod = assemble_rls(b64_src).map_err(|e| format!("assemble base64: {e}"))?;
-    let sha_mod = assemble_rls(sha_src).map_err(|e| format!("assemble sha256: {e}"))?;
+    let hex_mod = assemble_rul(hex_src).map_err(|e| format!("assemble hex: {e}"))?;
+    let b64_mod = assemble_rul(b64_src).map_err(|e| format!("assemble base64: {e}"))?;
+    let sha_mod = assemble_rul(sha_src).map_err(|e| format!("assemble sha256: {e}"))?;
 
     assert_cap_none_plain_lo0_bounded(&hex_mod, "hex")?;
     assert_cap_none_plain_lo0_bounded(&b64_mod, "base64")?;
@@ -342,19 +342,19 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
              node ${t}_dc = Call i64x1 a=3 b=$c0 c=${t}_eh\n\
              {chk_dc}\
              node ${t}_ap3 = Call i64x1 a=18 b=$c0 c=${t}_dc",
-            chk_el = rls_assert_eq(
+            chk_el = rul_assert_eq(
                 &format!("{t}_elc"),
                 &format!("${t}_el"),
                 (len * 2) as i64,
                 101
             ),
-            chk_eh = rls_assert_eq(
+            chk_eh = rul_assert_eq(
                 &format!("{t}_ehc"),
                 &format!("${t}_eh"),
                 (len * 2) as i64,
                 102
             ),
-            chk_dc = rls_assert_eq(&format!("{t}_dcc"), &format!("${t}_dc"), len as i64, 103),
+            chk_dc = rul_assert_eq(&format!("{t}_dcc"), &format!("${t}_dc"), len as i64, 103),
         );
         expected_out.extend_from_slice(exp_lo.as_bytes());
         expected_out.extend_from_slice(exp_hi.as_bytes());
@@ -373,7 +373,7 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
              node $hm_dc = Call i64x1 a=3 b=$c0 c=$hm_l\n\
              {}\
              node $hm_ap = Call i64x1 a=18 b=$c0 c=$hm_dc",
-            rls_assert_eq("hm_c", "$hm_dc", 4, 104),
+            rul_assert_eq("hm_c", "$hm_dc", 4, 104),
         );
         expected_out.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     }
@@ -412,10 +412,10 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
          node $hg_chk1 = RegionLoad u8x1 a=1 b=$hg_4999\n\
          node $hg_chk1i = Cast i64x1 a=$hg_chk1 b=0\n\
          {}",
-        rls_assert_eq("hg_e", "$hg_enc", 10000, 105),
-        rls_assert_eq("hg_d", "$hg_dec", 5000, 107),
-        rls_assert_eq("hg_v0", "$hg_chk0i", 171, 108),
-        rls_assert_eq("hg_v1", "$hg_chk1i", 205, 109),
+        rul_assert_eq("hg_e", "$hg_enc", 10000, 105),
+        rul_assert_eq("hg_d", "$hg_dec", 5000, 107),
+        rul_assert_eq("hg_v0", "$hg_chk0i", 171, 108),
+        rul_assert_eq("hg_v1", "$hg_chk1i", 205, 109),
     );
 
     // Hex adversarial fail-closed checks
@@ -429,7 +429,7 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
              node ${t}_ca = CallArg i64x1 a=$c0 b=none\n\
              node ${t}_r = Call i64x1 a=3 b=$c0 c=${t}_l\n\
              {}",
-            rls_assert_neg(&format!("{t}_n"), &format!("${t}_r"), 110 + idx as i64),
+            rul_assert_neg(&format!("{t}_n"), &format!("${t}_r"), 110 + idx as i64),
         );
     }
     // Negative span & bounds overflow on hex::encode / decode
@@ -444,8 +444,8 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
          node $hn_ca2 = CallArg i64x1 a=$hn_big b=none\n\
          node $hn_r2 = Call i64x1 a=1 b=$c0 c=$hn_c10\n\
          {}",
-        rls_assert_neg("hn_1", "$hn_r1", 115),
-        rls_assert_neg("hn_2", "$hn_r2", 116),
+        rul_assert_neg("hn_1", "$hn_r1", 115),
+        rul_assert_neg("hn_2", "$hn_r2", 116),
     );
 
     // 3. Base64 RFC 4648 §10 vectors + round-trip
@@ -473,13 +473,13 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
              node ${t}_dec = Call i64x1 a=7 b=$c0 c=${t}_enc\n\
              {chk_dec}\
              node ${t}_ap2 = Call i64x1 a=19 b=$c0 c=${t}_dec",
-            chk_enc = rls_assert_eq(
+            chk_enc = rul_assert_eq(
                 &format!("{t}_ec"),
                 &format!("${t}_enc"),
                 exp.len() as i64,
                 201
             ),
-            chk_dec = rls_assert_eq(&format!("{t}_dc"), &format!("${t}_dec"), len as i64, 202),
+            chk_dec = rul_assert_eq(&format!("{t}_dc"), &format!("${t}_dec"), len as i64, 202),
         );
         expected_out.extend_from_slice(exp.as_bytes());
         expected_out.extend_from_slice(pack.bytes.get(off..off + len).unwrap_or(&[]));
@@ -530,7 +530,7 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
              node ${t}_d = Call i64x1 a=8 b=$c0 c=${t}_l\n\
              {}\
              node ${t}_ap = Call i64x1 a=19 b=$c0 c=${t}_d",
-            rls_assert_eq(&format!("{t}_c"), &format!("${t}_d"), exp.len() as i64, 205),
+            rul_assert_eq(&format!("{t}_c"), &format!("${t}_d"), exp.len() as i64, 205),
         );
         expected_out.extend_from_slice(exp);
     }
@@ -556,9 +556,9 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
          node $bg_ld = RegionLoad u8x1 a=3 b=$bg_4999\n\
          node $bg_ldi = Cast i64x1 a=$bg_ld b=0\n\
          {}",
-        rls_assert_eq("bg_e", "$bg_enc", 6668, 206),
-        rls_assert_eq("bg_d", "$bg_dec", 5000, 207),
-        rls_assert_eq("bg_v", "$bg_ldi", 90, 208),
+        rul_assert_eq("bg_e", "$bg_enc", 6668, 206),
+        rul_assert_eq("bg_d", "$bg_dec", 5000, 207),
+        rul_assert_eq("bg_v", "$bg_ldi", 90, 208),
     );
 
     // Base64 adversarial fail-closed checks (both std decode=7 and url decode=8)
@@ -586,7 +586,7 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
              node ${t}_ca = CallArg i64x1 a=$c0 b=none\n\
              node ${t}_r = Call i64x1 a=7 b=$c0 c=${t}_l\n\
              {}",
-            rls_assert_neg(&format!("{t}_n"), &format!("${t}_r"), 220 + idx as i64),
+            rul_assert_neg(&format!("{t}_n"), &format!("${t}_r"), 220 + idx as i64),
         );
     }
     let url_bad_cases = [
@@ -614,7 +614,7 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
              node ${t}_ca = CallArg i64x1 a=$c0 b=none\n\
              node ${t}_r = Call i64x1 a=8 b=$c0 c=${t}_l\n\
              {}",
-            rls_assert_neg(&format!("{t}_n"), &format!("${t}_r"), 250 + idx as i64),
+            rul_assert_neg(&format!("{t}_n"), &format!("${t}_r"), 250 + idx as i64),
         );
     }
 
@@ -660,8 +660,8 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
              node ${t}_dh = Call i64x1 a=11 b=$c0 c=${t}_l\n\
              {chk_dh}\
              node ${t}_ap2 = Call i64x1 a=20 b=$c0 c=${t}_dh",
-            chk_d = rls_assert_eq(&format!("{t}_dc"), &format!("${t}_d"), 32, 301),
-            chk_dh = rls_assert_eq(&format!("{t}_dhc"), &format!("${t}_dh"), 64, 302),
+            chk_d = rul_assert_eq(&format!("{t}_dc"), &format!("${t}_d"), 32, 301),
+            chk_dh = rul_assert_eq(&format!("{t}_dhc"), &format!("${t}_dh"), 64, 302),
         );
         // Raw 32 bytes + 64 hex bytes
         for pair in exp_hex.as_bytes().as_chunks::<2>().0 {
@@ -728,8 +728,8 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
              node ${t}_hh = Call i64x1 a=13 b=$c0 c=${t}_kl\n\
              {chk_hh}\
              node ${t}_ap2 = Call i64x1 a=20 b=$c0 c=${t}_hh",
-            chk_h = rls_assert_eq(&format!("{t}_hc"), &format!("${t}_h"), 32, 310),
-            chk_hh = rls_assert_eq(&format!("{t}_hhc"), &format!("${t}_hh"), 64, 311),
+            chk_h = rul_assert_eq(&format!("{t}_hc"), &format!("${t}_h"), 32, 310),
+            chk_hh = rul_assert_eq(&format!("{t}_hhc"), &format!("${t}_hh"), 64, 311),
         );
         for pair in exp_hex.as_bytes().as_chunks::<2>().0 {
             let s = std::str::from_utf8(pair).map_err(|e| format!("utf8: {e}"))?;
@@ -749,11 +749,11 @@ fn stdlib_hex_base64_sha256_rfc_vectors_and_adversarial_tier0_vs_aot() -> Result
          node $sa_ca2 = CallArg i64x1 a=$c0 b=$c1\n\
          node $sa_r2 = Call i64x1 a=12 b=$sa_m1 c=$c1\n\
          {}",
-        rls_assert_neg("sa_1", "$sa_r1", 320),
-        rls_assert_neg("sa_2", "$sa_r2", 321),
+        rul_assert_neg("sa_1", "$sa_r1", 320),
+        rul_assert_neg("sa_2", "$sa_r2", 321),
     );
 
-    let caller_rls = format!(
+    let caller_rul = format!(
         r#"cap NONE
 import region hex.in 0
 import region hex.out 1
@@ -1107,7 +1107,7 @@ output $fn_23
 "#
     );
 
-    let caller_mod = assemble_rls(&caller_rls).map_err(|e| format!("assemble caller: {e}"))?;
+    let caller_mod = assemble_rul(&caller_rul).map_err(|e| format!("assemble caller: {e}"))?;
     let _ = verify_module(&caller_mod).map_err(|d| format!("verify_module caller: {d}"))?;
     let report = link_modules(
         &[hex_mod, b64_mod, sha_mod, caller_mod],
@@ -1179,7 +1179,7 @@ fn stdlib_codecs_mcp_and_rlfx_shared_lib() -> Result<(), String> {
     // 1. Standalone CAP_NONE executable linked via `rul_link_modules` using all 3 codec modules:
     //    Input "rul" -> base64::encode_url(pad=0) = "cnVs" -> sha256::digest = 32 B -> hex::encode = 64 hex chars
     let expected_chain = "548fbdbeb5d2a799144f60be1edd8091c1800d6d5bbd77456ce2e68c28453c2d";
-    let standalone_rls = r#"
+    let standalone_rul = r#"
 cap NONE
 import region hex.in 0
 import region hex.out 1
@@ -1311,8 +1311,8 @@ output $f
 
     let rl_standalone = TempFileGuard::new("mcp_codecs_app", "rl");
     let link_req = format!(
-        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["hex","base64","sha256"],"modules":["{}"],"entry":"app::chain","cap":"NONE","include_linked_rls":false,"output_rl_path":"{}"}}}}}}"#,
-        escape_json_string(standalone_rls),
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["hex","base64","sha256"],"modules":["{}"],"entry":"app::chain","cap":"NONE","include_linked_rul":false,"output_rl_path":"{}"}}}}}}"#,
+        escape_json_string(standalone_rul),
         escape_json_string(&rl_standalone.0.to_string_lossy()),
     );
     let link_resp = server.handle_line(&link_req);
@@ -1331,7 +1331,7 @@ output $f
     assert_eq!(out_t0, out_aot);
 
     // 2. RLFX shared library (`shared: true`) linked via `rul_link_modules` using `hex` + `base64` + `sha256`
-    let rlfx_rls = r#"
+    let rlfx_rul = r#"
 cap NONE
 import region hex.in 0
 import region hex.out 1
@@ -1478,8 +1478,8 @@ output $f
     let hdr_shared = TempFileGuard::new("mcp_codecs_rlfx", "h");
 
     let slink_req = format!(
-        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["hex","base64","sha256"],"modules":["{}"],"shared":true,"cap":"NONE","include_linked_rls":false,"output_rl_path":"{}"}}}}}}"#,
-        escape_json_string(rlfx_rls),
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"rul_link_modules","arguments":{{"stdlib":["hex","base64","sha256"],"modules":["{}"],"shared":true,"cap":"NONE","include_linked_rul":false,"output_rl_path":"{}"}}}}}}"#,
+        escape_json_string(rlfx_rul),
         escape_json_string(&rl_shared.0.to_string_lossy()),
     );
     let slink_resp = server.handle_line(&slink_req);
@@ -1537,7 +1537,7 @@ output $f
 fn sqlite_stmt_large_sql_and_blob_above_64k_tier0_vs_aot() -> Result<(), String> {
     let stmt_src =
         stdlib_module_source("sqlite_stmt").ok_or("missing embedded stdlib/sqlite_stmt")?;
-    let stmt_mod = assemble_rls(stmt_src).map_err(|e| format!("assemble sqlite_stmt: {e}"))?;
+    let stmt_mod = assemble_rul(stmt_src).map_err(|e| format!("assemble sqlite_stmt: {e}"))?;
     let _ = verify_module(&stmt_mod).map_err(|d| format!("verify_module sqlite_stmt: {d}"))?;
 
     // Construct a > 8 KiB SQL DDL statement (9,000+ bytes using an SQL comment pad)
@@ -1573,7 +1573,7 @@ fn sqlite_stmt_large_sql_and_blob_above_64k_tier0_vs_aot() -> Result<(), String>
         exp_blob_sum += (i * 7 + 13) & 255;
     }
 
-    let caller_rls = format!(
+    let caller_rul = format!(
         r#"cap FFI|DIVERGE
 import region sqlitx.handles 0
 import region sqlitx.sql 1
@@ -1843,27 +1843,27 @@ output $fn_13
         ilen = p_ins.1,
         soff = p_sel.0,
         slen = p_sel.1,
-        chk_init = rls_assert_eq("a01", "$r_init", 0, 1001),
-        chk_sqllen = rls_assert_eq("a02", "$init_sqllen", 4096, 1002),
-        chk_buflen = rls_assert_eq("a03", "$init_buflen", 65536, 1003),
-        chk_open = rls_assert_eq("a04", "$r_open", 0, 1004),
-        chk_exec = rls_assert_eq("a05", "$r_exec", 0, 1005),
-        chk_prep1 = rls_assert_eq("a06", "$r_prep1", 0, 1006),
-        chk_bid = rls_assert_eq("a07", "$r_bid", 0, 1007),
-        chk_bt = rls_assert_eq("a08", "$r_bt", 0, 1008),
-        chk_bb = rls_assert_eq("a09", "$r_bb", 0, 1009),
-        chk_step1 = rls_assert_eq("a10", "$r_step1", 101, 1010),
-        chk_prep2 = rls_assert_eq("a11", "$r_prep2", 0, 1011),
-        chk_bid2 = rls_assert_eq("a12", "$r_bid2", 0, 1012),
-        chk_step2 = rls_assert_eq("a13", "$r_step2", 100, 1013),
-        chk_ct = rls_assert_eq("a14", "$r_ct", text_len, 1014),
-        chk_tsum = rls_assert_eq("a15", "$got_tsum", exp_text_sum, 1015),
-        chk_cb = rls_assert_eq("a16", "$r_cb", blob_len, 1016),
-        chk_bsum = rls_assert_eq("a17", "$got_bsum", exp_blob_sum, 1017),
-        chk_cl = rls_assert_eq("a18", "$r_cl", 0, 1018),
+        chk_init = rul_assert_eq("a01", "$r_init", 0, 1001),
+        chk_sqllen = rul_assert_eq("a02", "$init_sqllen", 4096, 1002),
+        chk_buflen = rul_assert_eq("a03", "$init_buflen", 65536, 1003),
+        chk_open = rul_assert_eq("a04", "$r_open", 0, 1004),
+        chk_exec = rul_assert_eq("a05", "$r_exec", 0, 1005),
+        chk_prep1 = rul_assert_eq("a06", "$r_prep1", 0, 1006),
+        chk_bid = rul_assert_eq("a07", "$r_bid", 0, 1007),
+        chk_bt = rul_assert_eq("a08", "$r_bt", 0, 1008),
+        chk_bb = rul_assert_eq("a09", "$r_bb", 0, 1009),
+        chk_step1 = rul_assert_eq("a10", "$r_step1", 101, 1010),
+        chk_prep2 = rul_assert_eq("a11", "$r_prep2", 0, 1011),
+        chk_bid2 = rul_assert_eq("a12", "$r_bid2", 0, 1012),
+        chk_step2 = rul_assert_eq("a13", "$r_step2", 100, 1013),
+        chk_ct = rul_assert_eq("a14", "$r_ct", text_len, 1014),
+        chk_tsum = rul_assert_eq("a15", "$got_tsum", exp_text_sum, 1015),
+        chk_cb = rul_assert_eq("a16", "$r_cb", blob_len, 1016),
+        chk_bsum = rul_assert_eq("a17", "$got_bsum", exp_blob_sum, 1017),
+        chk_cl = rul_assert_eq("a18", "$r_cl", 0, 1018),
     );
 
-    let caller = assemble_rls(&caller_rls).map_err(|e| format!("assemble sqlite caller: {e}"))?;
+    let caller = assemble_rul(&caller_rul).map_err(|e| format!("assemble sqlite caller: {e}"))?;
     let report = link_modules(&[stmt_mod, caller], &LinkOptions::default())
         .map_err(|e| format!("link sqlite large: {e}"))?;
     verify_program(&report.program).map_err(|d| format!("verify linked sqlite large: {d}"))?;
@@ -1885,8 +1885,8 @@ fn http_client_and_ws_frame_multi_mib_and_max_body_guard_tier0_vs_aot() -> Resul
     let httpc_src =
         stdlib_module_source("http_client").ok_or("missing embedded stdlib/http_client")?;
     let ws_src = stdlib_module_source("ws_frame").ok_or("missing embedded stdlib/ws_frame")?;
-    let httpc_mod = assemble_rls(httpc_src).map_err(|e| format!("assemble http_client: {e}"))?;
-    let ws_mod = assemble_rls(ws_src).map_err(|e| format!("assemble ws_frame: {e}"))?;
+    let httpc_mod = assemble_rul(httpc_src).map_err(|e| format!("assemble http_client: {e}"))?;
+    let ws_mod = assemble_rul(ws_src).map_err(|e| format!("assemble ws_frame: {e}"))?;
     assert_cap_none_plain_lo0_bounded(&httpc_mod, "http_client")?;
     assert_cap_none_plain_lo0_bounded(&ws_mod, "ws_frame")?;
     let _ = verify_module(&httpc_mod).map_err(|d| format!("verify_module http_client: {d}"))?;
@@ -1927,7 +1927,7 @@ fn http_client_and_ws_frame_multi_mib_and_max_body_guard_tier0_vs_aot() -> Resul
     let p_host = pack.push(host_str.as_bytes());
     let seg0_hex = bytes_to_hex(&pack.bytes);
 
-    let caller_rls = format!(
+    let caller_rul = format!(
         r#"cap NONE
 import region httpc.tx 0
 import region httpc.rx 1
@@ -2572,51 +2572,51 @@ output $fn_24
         pt_l = p_path.1,
         hs_o = p_host.0,
         hs_l = p_host.1,
-        chk_l1 = rls_assert_eq("l1", "$l_htx", 4096, 2001),
-        chk_l2 = rls_assert_eq("l2", "$l_hrx", 4096, 2002),
-        chk_l3 = rls_assert_eq("l3", "$l_hbd", 4096, 2003),
-        chk_l4 = rls_assert_eq("l4", "$l_wrx", 4096, 2004),
-        chk_l5 = rls_assert_eq("l5", "$l_wtx", 4096, 2005),
-        chk_l6 = rls_assert_eq("l6", "$l_wpl", 4096, 2006),
-        chk_cons1 = rls_assert_eq("c1", "$cons1", p_cl_hdr.1 as i64 + big_len, 2010),
-        chk_st1 = rls_assert_eq("s1", "$st1", 200, 2011),
-        chk_bl1 = rls_assert_eq("b1", "$bl1", big_len, 2012),
-        chk_sum1 = rls_assert_eq("u1", "$sum1", exp_big_sum, 2013),
-        chk_cons2 = rls_assert_eq(
+        chk_l1 = rul_assert_eq("l1", "$l_htx", 4096, 2001),
+        chk_l2 = rul_assert_eq("l2", "$l_hrx", 4096, 2002),
+        chk_l3 = rul_assert_eq("l3", "$l_hbd", 4096, 2003),
+        chk_l4 = rul_assert_eq("l4", "$l_wrx", 4096, 2004),
+        chk_l5 = rul_assert_eq("l5", "$l_wtx", 4096, 2005),
+        chk_l6 = rul_assert_eq("l6", "$l_wpl", 4096, 2006),
+        chk_cons1 = rul_assert_eq("c1", "$cons1", p_cl_hdr.1 as i64 + big_len, 2010),
+        chk_st1 = rul_assert_eq("s1", "$st1", 200, 2011),
+        chk_bl1 = rul_assert_eq("b1", "$bl1", big_len, 2012),
+        chk_sum1 = rul_assert_eq("u1", "$sum1", exp_big_sum, 2013),
+        chk_cons2 = rul_assert_eq(
             "c2",
             "$cons2",
             (p_chk_hdr.1 + p_chk_mid.1 + p_chk_end.1) as i64 + big_len,
             2020,
         ),
-        chk_st2 = rls_assert_eq("s2", "$st2", 200, 2021),
-        chk_bl2 = rls_assert_eq("b2", "$bl2", big_len, 2022),
-        chk_sum2 = rls_assert_eq("u2", "$sum2", exp_big_sum, 2023),
-        chk_mb0 = rls_assert_eq("mb0", "$mb_bad0", -1, 2030),
-        chk_mb1 = rls_assert_eq("mb1", "$mb_bad1", -1, 2031),
-        chk_mb2 = rls_assert_eq("mb2", "$mb_bad2", -1, 2032),
-        chk_mbs = rls_assert_eq("mbs", "$mb_set", 0, 2033),
-        chk_rpco = rls_assert_neg("rpco", "$rp_co", 2034),
-        chk_rpko = rls_assert_neg("rpko", "$rp_ko", 2035),
-        chk_rfb = rls_assert_eq("rfb", "$rf_bad", -2, 2036),
-        chk_rpok = rls_assert_eq("rpok", "$rp_ok", p_cl_ok.1 as i64 + 64, 2037),
-        chk_mbrst = rls_assert_eq("mbr", "$mb_rst", 0, 2038),
-        chk_wlen = rls_assert_eq("wl", "$wlen", big_len + 14, 2040),
-        chk_wcons = rls_assert_eq("wc", "$wcons", big_len + 14, 2041),
-        chk_wfin = rls_assert_eq("wf", "$wfin", 1, 2042),
-        chk_wop = rls_assert_eq("wo", "$wop", 2, 2043),
-        chk_wpl = rls_assert_eq("wp", "$wpl", big_len, 2044),
-        chk_wsum = rls_assert_eq("ws", "$wsum", exp_big_sum, 2045),
-        chk_mp0 = rls_assert_eq("mp0", "$mp_bad0", -1, 2050),
-        chk_mp1 = rls_assert_eq("mp1", "$mp_bad1", -1, 2051),
-        chk_mp2 = rls_assert_eq("mp2", "$mp_bad2", -1, 2052),
-        chk_mps = rls_assert_eq("mps", "$mp_set", 0, 2053),
-        chk_we6b = rls_assert_eq("we6", "$we6_bad", -3, 2054),
-        chk_wd6b = rls_assert_eq("wd6", "$wd6_bad", -9, 2055),
-        chk_wd1ok = rls_assert_eq("wd1", "$wd1_ok", 106, 2056),
-        chk_wd1b = rls_assert_eq("wd1b", "$wd1_bad", -9, 2057),
+        chk_st2 = rul_assert_eq("s2", "$st2", 200, 2021),
+        chk_bl2 = rul_assert_eq("b2", "$bl2", big_len, 2022),
+        chk_sum2 = rul_assert_eq("u2", "$sum2", exp_big_sum, 2023),
+        chk_mb0 = rul_assert_eq("mb0", "$mb_bad0", -1, 2030),
+        chk_mb1 = rul_assert_eq("mb1", "$mb_bad1", -1, 2031),
+        chk_mb2 = rul_assert_eq("mb2", "$mb_bad2", -1, 2032),
+        chk_mbs = rul_assert_eq("mbs", "$mb_set", 0, 2033),
+        chk_rpco = rul_assert_neg("rpco", "$rp_co", 2034),
+        chk_rpko = rul_assert_neg("rpko", "$rp_ko", 2035),
+        chk_rfb = rul_assert_eq("rfb", "$rf_bad", -2, 2036),
+        chk_rpok = rul_assert_eq("rpok", "$rp_ok", p_cl_ok.1 as i64 + 64, 2037),
+        chk_mbrst = rul_assert_eq("mbr", "$mb_rst", 0, 2038),
+        chk_wlen = rul_assert_eq("wl", "$wlen", big_len + 14, 2040),
+        chk_wcons = rul_assert_eq("wc", "$wcons", big_len + 14, 2041),
+        chk_wfin = rul_assert_eq("wf", "$wfin", 1, 2042),
+        chk_wop = rul_assert_eq("wo", "$wop", 2, 2043),
+        chk_wpl = rul_assert_eq("wp", "$wpl", big_len, 2044),
+        chk_wsum = rul_assert_eq("ws", "$wsum", exp_big_sum, 2045),
+        chk_mp0 = rul_assert_eq("mp0", "$mp_bad0", -1, 2050),
+        chk_mp1 = rul_assert_eq("mp1", "$mp_bad1", -1, 2051),
+        chk_mp2 = rul_assert_eq("mp2", "$mp_bad2", -1, 2052),
+        chk_mps = rul_assert_eq("mps", "$mp_set", 0, 2053),
+        chk_we6b = rul_assert_eq("we6", "$we6_bad", -3, 2054),
+        chk_wd6b = rul_assert_eq("wd6", "$wd6_bad", -9, 2055),
+        chk_wd1ok = rul_assert_eq("wd1", "$wd1_ok", 106, 2056),
+        chk_wd1b = rul_assert_eq("wd1b", "$wd1_bad", -9, 2057),
     );
 
-    let caller = assemble_rls(&caller_rls).map_err(|e| format!("assemble http/ws caller: {e}"))?;
+    let caller = assemble_rul(&caller_rul).map_err(|e| format!("assemble http/ws caller: {e}"))?;
     let report = link_modules(&[httpc_mod, ws_mod, caller], &LinkOptions::default())
         .map_err(|e| format!("link http/ws multi-mib: {e}"))?;
     let summary =

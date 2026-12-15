@@ -22,7 +22,7 @@ fn test_cli_optimize_build_and_link_flags() -> Result<(), String> {
     let rul_bin = env!("CARGO_BIN_EXE_rul");
     let dir = temp_dir("e2e")?;
 
-    let src_rls = "\
+    let src_rul = "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
 node $fn = Func i64x1 a=0 b=0
@@ -35,17 +35,17 @@ node $s2 = Add i64x1 a=$s1 b=$a3
 node $end = End i64x1 a=$s2 b=1
 output $fn
 ";
-    let in_rls = dir.join("prog.rls");
+    let in_rul = dir.join("prog.rul");
     let out_rl = dir.join("prog_opt.rl");
-    let out_rls = dir.join("prog_opt.rls");
+    let out_rul = dir.join("prog_opt.rul");
     let exe_out = dir.join("prog_opt_bin");
-    fs::write(&in_rls, src_rls).map_err(|e| e.to_string())?;
+    fs::write(&in_rul, src_rul).map_err(|e| e.to_string())?;
 
-    // 1. `rul optimize <in.rls> -o <out.rl> --json`
+    // 1. `rul optimize <in.rul> -o <out.rl> --json`
     let opt_rl_cmd = Command::new(rul_bin)
         .args([
             "optimize",
-            in_rls.to_str().ok_or("utf8")?,
+            in_rul.to_str().ok_or("utf8")?,
             "-o",
             out_rl.to_str().ok_or("utf8")?,
             "--json",
@@ -63,32 +63,32 @@ output $fn
     assert!(stdout_json.contains("\"eliminated_dead_nodes\":1"));
     assert!(out_rl.exists());
 
-    // 2. `rul optimize <out.rl> -o <out.rls> --compact`
-    let opt_rls_cmd = Command::new(rul_bin)
+    // 2. `rul optimize <out.rl> -o <out.rul> --compact`
+    let opt_rul_cmd = Command::new(rul_bin)
         .args([
             "optimize",
             out_rl.to_str().ok_or("utf8")?,
             "-o",
-            out_rls.to_str().ok_or("utf8")?,
+            out_rul.to_str().ok_or("utf8")?,
             "--compact",
         ])
         .output()
         .map_err(|e| e.to_string())?;
     assert!(
-        opt_rls_cmd.status.success(),
-        "rul optimize -o .rls --compact failed: {}",
-        String::from_utf8_lossy(&opt_rls_cmd.stderr)
+        opt_rul_cmd.status.success(),
+        "rul optimize -o .rul --compact failed: {}",
+        String::from_utf8_lossy(&opt_rul_cmd.stderr)
     );
-    assert!(out_rls.exists());
+    assert!(out_rul.exists());
 
-    // 3. `rul build --optimize -o <exe> <in.rls>` and execute!
+    // 3. `rul build --optimize -o <exe> <in.rul>` and execute!
     let build_cmd = Command::new(rul_bin)
         .args([
             "build",
             "--optimize",
             "-o",
             exe_out.to_str().ok_or("utf8")?,
-            in_rls.to_str().ok_or("utf8")?,
+            in_rul.to_str().ok_or("utf8")?,
         ])
         .output()
         .map_err(|e| e.to_string())?;
@@ -103,8 +103,8 @@ output $fn
     assert_eq!(val, 30);
 
     // 4. `rul link -O <mod_a> <mod_b> -o <linked.rl> --json`
-    let mod_a = dir.join("mod_a.rls");
-    let mod_b = dir.join("mod_b.rls");
+    let mod_a = dir.join("mod_a.rul");
+    let mod_b = dir.join("mod_b.rul");
     let linked_rl = dir.join("linked_opt.rl");
     fs::write(
         &mod_a,
@@ -178,9 +178,9 @@ fn test_cli_optimize_and_build_reject_dead_verify_errors() -> Result<(), String>
     let rul_bin = env!("CARGO_BIN_EXE_rul");
     let dir = temp_dir("reject_dead_err")?;
 
-    let uninit_rls = dir.join("dead_uninit.rls");
+    let uninit_rul = dir.join("dead_uninit.rul");
     fs::write(
-        &uninit_rls,
+        &uninit_rul,
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
@@ -193,9 +193,9 @@ output $fn
     )
     .map_err(|e| e.to_string())?;
 
-    let mismatch_rls = dir.join("dead_mismatch.rls");
+    let mismatch_rul = dir.join("dead_mismatch.rul");
     fs::write(
-        &mismatch_rls,
+        &mismatch_rul,
         "\
 cap NONE
 proof 1 rule=func_sig target=0 lo=0 hi=none witness=i64
@@ -209,9 +209,9 @@ output $fn
     )
     .map_err(|e| e.to_string())?;
 
-    let shared_uninit_rls = dir.join("dead_shared_uninit.rls");
+    let shared_uninit_rul = dir.join("dead_shared_uninit.rul");
     fs::write(
-        &shared_uninit_rls,
+        &shared_uninit_rul,
         "\
 cap NONE
 c_export 0 func=0 sym=\"bad_fn\" params=i64 ret=i64
@@ -225,7 +225,7 @@ output $fn
     )
     .map_err(|e| e.to_string())?;
 
-    for (label, path) in [("uninit", &uninit_rls), ("mismatch", &mismatch_rls)] {
+    for (label, path) in [("uninit", &uninit_rul), ("mismatch", &mismatch_rul)] {
         let out_rl = dir.join(format!("{label}.rl"));
         let opt_cmd = Command::new(rul_bin)
             .args([
@@ -279,7 +279,7 @@ output $fn
             "--optimize",
             "-o",
             out_so.to_str().ok_or("utf8")?,
-            shared_uninit_rls.to_str().ok_or("utf8")?,
+            shared_uninit_rul.to_str().ok_or("utf8")?,
         ])
         .output()
         .map_err(|e| e.to_string())?;
