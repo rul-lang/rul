@@ -119,27 +119,101 @@ pub const L1_TILE_LEN: usize = 1024;
 pub struct ArenaZoneMap {
     /// `(min, max)` pair for each `1,024`-element tile.
     pub tile_bounds: Vec<(f64, f64)>,
+    /// Per-tile `NaN` presence flag (`true` if any element in the tile is `NaN`, or unknown).
+    ///
+    /// Note that `NaN` comparisons (`NaN > t`, `NaN < t`, `NaN == t`) are always `false` in
+    /// IEEE-754, so tile **skip** (all-false) remains sound when `has_nan` is `true`, whereas
+    /// unconditional **all-pass** fast paths must be disabled when a tile may contain `NaN`.
+    tile_has_nan: Vec<bool>,
 }
 
 impl ArenaZoneMap {
     /// Builds a zone map for a columnar `f64` slice in one streaming scan.
     #[must_use]
     pub fn build(slice: &[f64]) -> Self {
-        let mut tile_bounds = Vec::with_capacity(slice.len().div_ceil(L1_TILE_LEN));
+        let tile_count = slice.len().div_ceil(L1_TILE_LEN);
+        let mut tile_bounds = Vec::with_capacity(tile_count);
+        let mut tile_has_nan = Vec::with_capacity(tile_count);
         for tile in slice.chunks(L1_TILE_LEN) {
             let mut min_v = f64::INFINITY;
             let mut max_v = f64::NEG_INFINITY;
+            let mut has_nan = false;
             for &x in tile {
-                if x < min_v {
-                    min_v = x;
-                }
-                if x > max_v {
-                    max_v = x;
+                if x.is_nan() {
+                    has_nan = true;
+                } else {
+                    if x < min_v {
+                        min_v = x;
+                    }
+                    if x > max_v {
+                        max_v = x;
+                    }
                 }
             }
             tile_bounds.push((min_v, max_v));
+            tile_has_nan.push(has_nan);
         }
-        Self { tile_bounds }
+        Self {
+            tile_bounds,
+            tile_has_nan,
+        }
+    }
+
+    /// Constructs a zone map from precomputed `(min, max)` tile bounds.
+    ///
+    /// Conservatively marks tiles as potentially containing `NaN` so all-false tile skipping
+    /// remains 100% IEEE-754 sound while unconditional all-pass fast paths are disabled.
+    #[must_use]
+    pub fn from_tile_bounds(tile_bounds: Vec<(f64, f64)>) -> Self {
+        let tile_has_nan = vec![true; tile_bounds.len()];
+        Self {
+            tile_bounds,
+            tile_has_nan,
+        }
+    }
+
+    /// Constructs a zone map from precomputed `(min, max)` tile bounds for a column known to
+    /// contain no `NaN` values, enabling both all-false tile skipping and unconditional all-pass.
+    #[must_use]
+    pub fn from_tile_bounds_no_nan(tile_bounds: Vec<(f64, f64)>) -> Self {
+        let tile_has_nan = vec![false; tile_bounds.len()];
+        Self {
+            tile_bounds,
+            tile_has_nan,
+        }
+    }
+
+    /// Returns `true` if tile `tile_idx` contains (or may conservatively contain) a `NaN` value.
+    #[must_use]
+    pub fn tile_has_nan(&self, tile_idx: usize) -> bool {
+        self.tile_has_nan.get(tile_idx).copied().unwrap_or(true)
+    }
+
+    /// Returns the sound merged `(min, max)` bounds covering element range `[start..end)`.
+    ///
+    /// Returns `None` if `start >= end` or any covered `L1_TILE_LEN` block is missing from
+    /// `self.tile_bounds` (failing safe without pruning).
+    fn bounds_for_range(&self, start: usize, end: usize) -> Option<(f64, f64)> {
+        if start >= end {
+            return None;
+        }
+        let first_block = start / L1_TILE_LEN;
+        let last_block = (end - 1) / L1_TILE_LEN;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for block_idx in first_block..=last_block {
+            let &(b_min, b_max) = self.tile_bounds.get(block_idx)?;
+            if b_min.is_nan() || b_max.is_nan() {
+                return None;
+            }
+            if b_min < min_v {
+                min_v = b_min;
+            }
+            if b_max > max_v {
+                max_v = b_max;
+            }
+        }
+        Some((min_v, max_v))
     }
 }
 
@@ -9762,12 +9836,33 @@ pub fn execute_tier2_fused(
 /// Executes **Tier 2** with an optional precomputed [`ArenaZoneMap`] on `Arena(0)` for
 /// sub-arena block skipping.
 ///
+/// For multi-column pruning across arbitrary arenas, see [`execute_tier2_with_zonemaps`].
+///
 /// # Errors
 /// Returns [`ExecError`] if static verification or execution fails.
 pub fn execute_tier2_with_zonemap(
     program: &RulProgram,
     inputs: &[&[f64]],
     zonemap_a0: Option<&ArenaZoneMap>,
+) -> Result<ExecutionReport, ExecError> {
+    let zonemaps = [zonemap_a0];
+    execute_tier2_with_zonemaps(program, inputs, &zonemaps)
+}
+
+/// Executes **Tier 2** with optional per-arena [`ArenaZoneMap`]s indexed by `arena_id`
+/// (`zonemaps.get(arena_id)`), enabling $O(1)$ multi-column tile skipping across arbitrary
+/// arenas, comparison opcodes (`CmpGt`, `CmpLt`, `CmpEq`), `MaskAnd`/`MaskOr` predicates,
+/// and multi-reduction `SelectZero` DAGs.
+///
+/// Entries in `zonemaps` may be `None` (or `zonemaps` may be shorter than `inputs`) for
+/// columns without precomputed zone maps; missing zone maps fail safe without skipping.
+///
+/// # Errors
+/// Returns [`ExecError`] if static verification or execution fails.
+pub fn execute_tier2_with_zonemaps(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+    zonemaps: &[Option<&ArenaZoneMap>],
 ) -> Result<ExecutionReport, ExecError> {
     let t_verify = monotonic_now();
     verify_program(program).map_err(ExecError::VerificationFailed)?;
@@ -9779,13 +9874,13 @@ pub fn execute_tier2_with_zonemap(
 
     let live = compute_live_nodes(program);
     let plan = build_l1_tile_plan(program, &live);
-    execute_tier2_verified_with_plan(program, inputs, zonemap_a0, &live, plan.as_ref(), verify_ns)
+    execute_tier2_verified_with_plan(program, inputs, zonemaps, &live, plan.as_ref(), verify_ns)
 }
 
 fn execute_tier2_verified_with_plan(
     program: &RulProgram,
     inputs: &[&[f64]],
-    zonemap_a0: Option<&ArenaZoneMap>,
+    zonemaps: &[Option<&ArenaZoneMap>],
     live: &[bool],
     plan: Option<&L1TilePlan>,
     verify_ns: u64,
@@ -9793,7 +9888,7 @@ fn execute_tier2_verified_with_plan(
     if let Some(plan) = plan {
         let elements_processed = validate_inputs(program, inputs)?;
         let t_exec = monotonic_now();
-        let scalar_out = execute_l1_tile_plan(program, inputs, plan, zonemap_a0)?;
+        let scalar_out = execute_l1_tile_plan(program, inputs, plan, zonemaps)?;
         let exec_ns = u64::try_from(t_exec.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         return Ok(ExecutionReport {
@@ -9952,6 +10047,8 @@ impl VerifiedProgram {
 
     /// Executes the pre-verified program on **Tier 2** with an optional [`ArenaZoneMap`] on `Arena(0)`.
     ///
+    /// For multi-column pruning across arbitrary arenas, see [`Self::execute_tier2_with_zonemaps`].
+    ///
     /// Enforces runtime input arena count and slice bounds on every call.
     ///
     /// # Errors
@@ -9962,17 +10059,49 @@ impl VerifiedProgram {
         inputs: &[&[f64]],
         zonemap_a0: Option<&ArenaZoneMap>,
     ) -> Result<ExecutionReport, ExecError> {
+        let zonemaps = [zonemap_a0];
+        self.execute_tier2_with_zonemaps(inputs, &zonemaps)
+    }
+
+    /// Executes the pre-verified program on **Tier 2** with optional per-arena [`ArenaZoneMap`]s
+    /// indexed by `arena_id` (`zonemaps.get(arena_id)`).
+    ///
+    /// Combines verify-once execution (`telemetry.verify_ns == 0`) with $O(1)$ multi-column
+    /// zone-map tile skipping across arbitrary arenas and multi-reduction `SelectZero` DAGs.
+    /// Enforces runtime input arena count and slice bounds on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError::UnsupportedInColumnarTier`] if the program uses structured control
+    /// or locals, or another [`ExecError`] if input validation or execution fails.
+    pub fn execute_tier2_with_zonemaps(
+        &self,
+        inputs: &[&[f64]],
+        zonemaps: &[Option<&ArenaZoneMap>],
+    ) -> Result<ExecutionReport, ExecError> {
         let Some(live) = self.live_nodes.as_deref() else {
             return Err(ExecError::UnsupportedInColumnarTier);
         };
         execute_tier2_verified_with_plan(
             &self.program,
             inputs,
-            zonemap_a0,
+            zonemaps,
             live,
             self.tile_plan.as_ref(),
             0,
         )
+    }
+
+    /// Counts how many [`L1_TILE_LEN`] execution tiles in this program's Tier 2 plan can be
+    /// skipped entirely using `zonemaps` without touching column memory.
+    ///
+    /// Returns `0` for programs without an L1 tile plan or without prunable `SelectZero`
+    /// predicates.
+    #[must_use]
+    pub fn count_prunable_tiles(&self, zonemaps: &[Option<&ArenaZoneMap>]) -> usize {
+        let Some(plan) = self.tile_plan.as_ref() else {
+            return 0;
+        };
+        plan.count_prunable_tiles(zonemaps)
     }
 }
 
@@ -10011,6 +10140,275 @@ struct L1TilePlan {
     multicore: bool,
     /// Optional exact-edge fast path for single-column `SelectZero(CmpGt(col, thr), expr)`.
     fast_predicated: Option<ExactPredicatedKernel>,
+    /// Optional multi-column zone-map tile skip plan proving when every reduction's
+    /// `SelectZero` input evaluates identically to `0.0` across an entire tile.
+    prune_plan: Option<TilePrunePlan>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ZoneBoundOperand {
+    Arena(usize),
+    Const(f64),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ZoneMaskExpr {
+    CmpGt(ZoneBoundOperand, ZoneBoundOperand),
+    CmpLt(ZoneBoundOperand, ZoneBoundOperand),
+    CmpEq(ZoneBoundOperand, ZoneBoundOperand),
+    And(usize, usize),
+    Or(usize, usize),
+}
+
+/// Non-recursive, topologically ordered predicate DAG for sound $O(M)$ multi-column tile pruning.
+#[derive(Debug, Clone)]
+struct TilePrunePlan {
+    /// Predicate expressions in topological SSA order (every `And`/`Or` child index `< own index`).
+    exprs: Vec<ZoneMaskExpr>,
+    /// Indices into `exprs` for each reduction's `SelectZero` guard mask. A tile is skippable iff
+    /// EVERY root mask in `root_masks` is provably all-false on that tile.
+    root_masks: Vec<usize>,
+}
+
+impl TilePrunePlan {
+    fn resolve_bounds(
+        op: ZoneBoundOperand,
+        zonemaps: &[Option<&ArenaZoneMap>],
+        tile_start: usize,
+        tile_end: usize,
+    ) -> Option<(f64, f64)> {
+        match op {
+            ZoneBoundOperand::Const(c) => Some((c, c)),
+            ZoneBoundOperand::Arena(arena_id) => zonemaps
+                .get(arena_id)
+                .copied()
+                .flatten()?
+                .bounds_for_range(tile_start, tile_end),
+        }
+    }
+
+    /// Evaluates in a single non-recursive forward pass whether every reduction's `SelectZero`
+    /// mask is provably all-false across `[tile_start..tile_end)`.
+    ///
+    /// IEEE-754 `NaN` soundness: `NaN > y`, `NaN < y`, and `NaN == y` are all `false`, so an
+    /// all-false proof from non-`NaN` `(min, max)` bounds (or `(+inf, -inf)` for an all-`NaN`
+    /// tile) remains unconditionally sound even when tiles contain `NaN`.
+    fn is_tile_all_false(
+        &self,
+        zonemaps: &[Option<&ArenaZoneMap>],
+        tile_start: usize,
+        tile_end: usize,
+    ) -> bool {
+        if zonemaps.is_empty() || tile_start >= tile_end || self.root_masks.is_empty() {
+            return false;
+        }
+        let mut all_false = vec![false; self.exprs.len()];
+        for (idx, &expr) in self.exprs.iter().enumerate() {
+            let proved_false = match expr {
+                ZoneMaskExpr::CmpGt(lhs, rhs) => {
+                    match (
+                        Self::resolve_bounds(lhs, zonemaps, tile_start, tile_end),
+                        Self::resolve_bounds(rhs, zonemaps, tile_start, tile_end),
+                    ) {
+                        (Some((l_min, l_max)), Some((r_min, r_max))) => {
+                            l_min.is_nan()
+                                || l_max.is_nan()
+                                || r_min.is_nan()
+                                || r_max.is_nan()
+                                || l_max <= r_min
+                        }
+                        _ => false,
+                    }
+                }
+                ZoneMaskExpr::CmpLt(lhs, rhs) => {
+                    match (
+                        Self::resolve_bounds(lhs, zonemaps, tile_start, tile_end),
+                        Self::resolve_bounds(rhs, zonemaps, tile_start, tile_end),
+                    ) {
+                        (Some((l_min, l_max)), Some((r_min, r_max))) => {
+                            l_min.is_nan()
+                                || l_max.is_nan()
+                                || r_min.is_nan()
+                                || r_max.is_nan()
+                                || l_min >= r_max
+                        }
+                        _ => false,
+                    }
+                }
+                ZoneMaskExpr::CmpEq(lhs, rhs) => {
+                    match (
+                        Self::resolve_bounds(lhs, zonemaps, tile_start, tile_end),
+                        Self::resolve_bounds(rhs, zonemaps, tile_start, tile_end),
+                    ) {
+                        (Some((l_min, l_max)), Some((r_min, r_max))) => {
+                            l_min.is_nan()
+                                || l_max.is_nan()
+                                || r_min.is_nan()
+                                || r_max.is_nan()
+                                || l_max < r_min
+                                || l_min > r_max
+                        }
+                        _ => false,
+                    }
+                }
+                ZoneMaskExpr::And(a, b) => {
+                    all_false.get(a).copied().unwrap_or(false)
+                        || all_false.get(b).copied().unwrap_or(false)
+                }
+                ZoneMaskExpr::Or(a, b) => {
+                    all_false.get(a).copied().unwrap_or(false)
+                        && all_false.get(b).copied().unwrap_or(false)
+                }
+            };
+            if let Some(slot) = all_false.get_mut(idx) {
+                *slot = proved_false;
+            }
+        }
+        self.root_masks
+            .iter()
+            .all(|&root_idx| all_false.get(root_idx).copied().unwrap_or(false))
+    }
+}
+
+impl L1TilePlan {
+    fn count_prunable_tiles(&self, zonemaps: &[Option<&ArenaZoneMap>]) -> usize {
+        if zonemaps.is_empty() || self.domain_len == 0 {
+            return 0;
+        }
+        if let Some(fast) = self.fast_predicated {
+            let Some(zm) = zonemaps.get(fast.arena_id).copied().flatten() else {
+                return 0;
+            };
+            let total_tiles = self.domain_len.div_ceil(L1_TILE_LEN);
+            let mut skipped = 0usize;
+            for tile_idx in 0..total_tiles {
+                if let Some(&(_min_v, max_v)) = zm.tile_bounds.get(tile_idx) {
+                    if fast.threshold.is_nan() || max_v <= fast.threshold {
+                        skipped = skipped.saturating_add(1);
+                    }
+                }
+            }
+            return skipped;
+        }
+        let Some(prune) = self.prune_plan.as_ref() else {
+            return 0;
+        };
+        let domain_end = self.domain_start.saturating_add(self.domain_len);
+        let mut tile_start = self.domain_start;
+        let mut skipped = 0usize;
+        while tile_start < domain_end {
+            let tile_end = tile_start.saturating_add(L1_TILE_LEN).min(domain_end);
+            if prune.is_tile_all_false(zonemaps, tile_start, tile_end) {
+                skipped = skipped.saturating_add(1);
+            }
+            tile_start = tile_end;
+        }
+        skipped
+    }
+}
+
+/// Extracts a single-pass $O(N)$ multi-column zone-map pruning plan when every reduction's
+/// direct input is `SelectZero(mask, _)` and every `mask` resolves to a boolean DAG of
+/// `CmpGt`/`CmpLt`/`CmpEq`/`MaskAnd`/`MaskOr` over `ArenaInput`/`ArenaSlice`/`ConstF64`.
+fn build_tile_prune_plan(
+    program: &RulProgram,
+    phases: &[TileNodePhase],
+    reductions: &[TileReductionSpec],
+) -> Option<TilePrunePlan> {
+    if reductions.is_empty() {
+        return None;
+    }
+
+    // Track each node's direct immutable source operand (`ArenaInput` or `ArenaSlice` of it,
+    // or `ConstF64`). `ArenaMutate` intentionally maps to `None` so stale input zone maps are
+    // never applied to mutated columns.
+    let mut node_operand: Vec<Option<ZoneBoundOperand>> = vec![None; program.nodes.len()];
+    let mut node_mask_expr: Vec<Option<usize>> = vec![None; program.nodes.len()];
+    let mut exprs: Vec<ZoneMaskExpr> = Vec::new();
+
+    for (idx, frame) in program.nodes.iter().enumerate() {
+        let phase = phases.get(idx).copied().unwrap_or(TileNodePhase::Dead);
+        if phase == TileNodePhase::Dead {
+            continue;
+        }
+        match frame.opcode {
+            Opcode::ConstF64 => {
+                if let Some(slot) = node_operand.get_mut(idx) {
+                    *slot = Some(ZoneBoundOperand::Const(frame.decode_const_f64()));
+                }
+            }
+            Opcode::ArenaInput => {
+                if let Some(slot) = node_operand.get_mut(idx) {
+                    *slot = Some(ZoneBoundOperand::Arena(frame.in_a as usize));
+                }
+            }
+            Opcode::ArenaSlice => {
+                let src = node_operand.get(frame.in_a as usize).copied().flatten();
+                if let Some(slot) = node_operand.get_mut(idx) {
+                    *slot = src;
+                }
+            }
+            Opcode::CmpGt | Opcode::CmpLt | Opcode::CmpEq => {
+                let lhs = node_operand.get(frame.in_a as usize).copied().flatten();
+                let rhs = node_operand.get(frame.in_b as usize).copied().flatten();
+                if let (Some(l), Some(r)) = (lhs, rhs) {
+                    let expr = match frame.opcode {
+                        Opcode::CmpGt => ZoneMaskExpr::CmpGt(l, r),
+                        Opcode::CmpLt => ZoneMaskExpr::CmpLt(l, r),
+                        _ => ZoneMaskExpr::CmpEq(l, r),
+                    };
+                    let expr_idx = exprs.len();
+                    exprs.push(expr);
+                    if let Some(slot) = node_mask_expr.get_mut(idx) {
+                        *slot = Some(expr_idx);
+                    }
+                }
+            }
+            Opcode::MaskAnd | Opcode::MaskOr => {
+                let ma = node_mask_expr.get(frame.in_a as usize).copied().flatten();
+                let mb = node_mask_expr.get(frame.in_b as usize).copied().flatten();
+                let combined = match (frame.opcode, ma, mb) {
+                    (Opcode::MaskAnd, Some(a), Some(b)) => Some(ZoneMaskExpr::And(a, b)),
+                    // For MaskAnd(known, unknown): if the known branch is all-false, the AND is
+                    // still guaranteed all-false regardless of the unknown branch.
+                    (Opcode::MaskAnd, Some(a), None) => {
+                        if let Some(slot) = node_mask_expr.get_mut(idx) {
+                            *slot = Some(a);
+                        }
+                        None
+                    }
+                    (Opcode::MaskAnd, None, Some(b)) => {
+                        if let Some(slot) = node_mask_expr.get_mut(idx) {
+                            *slot = Some(b);
+                        }
+                        None
+                    }
+                    (Opcode::MaskOr, Some(a), Some(b)) => Some(ZoneMaskExpr::Or(a, b)),
+                    _ => None,
+                };
+                if let Some(expr) = combined {
+                    let expr_idx = exprs.len();
+                    exprs.push(expr);
+                    if let Some(slot) = node_mask_expr.get_mut(idx) {
+                        *slot = Some(expr_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut root_masks = Vec::with_capacity(reductions.len());
+    for spec in reductions {
+        let sel = program.nodes.get(spec.reduce_input_idx)?;
+        if sel.opcode != Opcode::SelectZero {
+            return None;
+        }
+        let mask_expr_idx = node_mask_expr.get(sel.in_a as usize).copied().flatten()?;
+        root_masks.push(mask_expr_idx);
+    }
+
+    Some(TilePrunePlan { exprs, root_masks })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -10320,6 +10718,8 @@ fn build_l1_tile_plan(program: &RulProgram, live: &[bool]) -> Option<L1TilePlan>
         None
     };
 
+    let prune_plan = build_tile_prune_plan(program, &phases, &reductions);
+
     Some(L1TilePlan {
         phases,
         reductions,
@@ -10328,6 +10728,7 @@ fn build_l1_tile_plan(program: &RulProgram, live: &[bool]) -> Option<L1TilePlan>
         domain_len,
         multicore,
         fast_predicated,
+        prune_plan,
     })
 }
 
@@ -10417,10 +10818,10 @@ fn execute_l1_tile_plan(
     program: &RulProgram,
     inputs: &[&[f64]],
     plan: &L1TilePlan,
-    zonemap_a0: Option<&ArenaZoneMap>,
+    zonemaps: &[Option<&ArenaZoneMap>],
 ) -> Result<f64, ExecError> {
     // 1. If exact-edge predicated kernel matches, run the specialized 8-lane SIMD kernel
-    //    (with optional Zone-Map skipping and MultiCore parallel dispatch).
+    //    (with optional Zone-Map skipping for any `fast.arena_id` and MultiCore parallel dispatch).
     let reduced_vals = if let Some(fast) = plan.fast_predicated {
         let slice = inputs
             .get(fast.arena_id)
@@ -10428,7 +10829,7 @@ fn execute_l1_tile_plan(
             .ok_or(ExecError::MissingArenaInput(
                 u32::try_from(fast.arena_id).unwrap_or(0),
             ))?;
-        let zm = if fast.arena_id == 0 { zonemap_a0 } else { None };
+        let zm = zonemaps.get(fast.arena_id).copied().flatten();
         let val = if plan.multicore && slice.len() >= L1_TILE_LEN * 16 {
             run_fast_predicated_multicore(slice, fast, zm)
         } else {
@@ -10437,12 +10838,13 @@ fn execute_l1_tile_plan(
         vec![val]
     } else if plan.multicore && plan.domain_len >= L1_TILE_LEN * 16 {
         // 2. General L1-Cache Tile Evaluator (`[f64; 1024]` stack/L1 buffers, 0 intermediate column bytes)
-        eval_general_tiles_multicore(program, inputs, plan)?
+        eval_general_tiles_multicore(program, inputs, plan, zonemaps)?
     } else {
         eval_general_tiles_range(
             program,
             inputs,
             plan,
+            zonemaps,
             plan.domain_start,
             plan.domain_start + plan.domain_len,
         )?
@@ -10568,12 +10970,12 @@ fn run_fast_predicated_range(
         for (local_tile_idx, tile) in slice.chunks(L1_TILE_LEN).enumerate() {
             let global_tile_idx = base_tile_idx + local_tile_idx;
             if let Some(&(min_v, max_v)) = zm.tile_bounds.get(global_tile_idx) {
-                // Zone-Map Skip: entire 1,024-element block is <= threshold!
-                if max_v <= fast.threshold {
+                // Zone-Map Skip: entire 1,024-element block is <= threshold (or threshold is NaN)!
+                if fast.threshold.is_nan() || max_v <= fast.threshold {
                     continue;
                 }
-                // Zone-Map All-Pass: entire 1,024-element block is > threshold (no comparison needed!)
-                if min_v > fast.threshold {
+                // Zone-Map All-Pass: entire 1,024-element block is > threshold and contains no NaN.
+                if !zm.tile_has_nan(global_tile_idx) && min_v > fast.threshold {
                     total += eval_unconditional_tile_f64x8(tile, fast.expr);
                     continue;
                 }
@@ -10706,6 +11108,7 @@ fn eval_general_tiles_multicore(
     program: &RulProgram,
     inputs: &[&[f64]],
     plan: &L1TilePlan,
+    zonemaps: &[Option<&ArenaZoneMap>],
 ) -> Result<Vec<f64>, ExecError> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
@@ -10720,8 +11123,9 @@ fn eval_general_tiles_multicore(
         let mut start = plan.domain_start;
         while start < domain_end {
             let end = (start + chunk_elems).min(domain_end);
-            handles
-                .push(s.spawn(move || eval_general_tiles_range(program, inputs, plan, start, end)));
+            handles.push(s.spawn(move || {
+                eval_general_tiles_range(program, inputs, plan, zonemaps, start, end)
+            }));
             start = end;
         }
         let mut accs: Vec<f64> = plan
@@ -10759,6 +11163,7 @@ fn eval_general_tiles_range(
     program: &RulProgram,
     inputs: &[&[f64]],
     plan: &L1TilePlan,
+    zonemaps: &[Option<&ArenaZoneMap>],
     range_start: usize,
     range_end: usize,
 ) -> Result<Vec<f64>, ExecError> {
@@ -10793,6 +11198,23 @@ fn eval_general_tiles_range(
     while tile_start < range_end {
         let tile_end = (tile_start + L1_TILE_LEN).min(range_end);
         let tile_len = tile_end - tile_start;
+
+        // Multi-column zone-map tile skip: when every reduction's `SelectZero` guard mask is
+        // provably all-false on `[tile_start..tile_end)`, every element reduces as `0.0` without
+        // touching column memory.
+        if let Some(prune) = plan.prune_plan.as_ref() {
+            if prune.is_tile_all_false(zonemaps, tile_start, tile_end) {
+                for (acc, spec) in global_accs.iter_mut().zip(plan.reductions.iter()) {
+                    *acc = match spec.kind {
+                        ReductionKind::Sum => *acc + 0.0,
+                        ReductionKind::Max => acc.max(0.0),
+                        ReductionKind::Min => acc.min(0.0),
+                    };
+                }
+                tile_start = tile_end;
+                continue;
+            }
+        }
 
         for (idx, frame) in program.nodes.iter().enumerate() {
             if plan.phases.get(idx).copied() != Some(TileNodePhase::Column) {
