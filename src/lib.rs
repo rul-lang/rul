@@ -108,6 +108,8 @@ mod v12_stdlib_codecs_and_caps_tests;
 #[cfg(test)]
 mod v12_windows_pe64_wsapoll_tests;
 #[cfg(test)]
+mod v13_multicolumn_zonemap_tests;
+#[cfg(test)]
 mod v13_verified_program_tests;
 
 #[cfg(test)]
