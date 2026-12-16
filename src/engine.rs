@@ -115,6 +115,11 @@ pub const L1_TILE_LEN: usize = 1024;
 ///
 /// Allows the Rul engine to skip entire 1,024-element blocks in $O(1)$ when a filter
 /// threshold cannot be satisfied, beating sequential C loops that must scan 100% of RAM.
+///
+/// Prefer constructing via [`Self::build`], [`Self::from_tile_bounds`], or
+/// [`Self::from_tile_bounds_no_nan`]; mutating [`Self::tile_bounds`] directly out of sync
+/// with the underlying column invalidates pruning soundness. Note that `PartialEq` also
+/// compares the internal per-tile `NaN` presence flags.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArenaZoneMap {
     /// `(min, max)` pair for each `1,024`-element tile.
@@ -189,10 +194,21 @@ impl ArenaZoneMap {
         self.tile_has_nan.get(tile_idx).copied().unwrap_or(true)
     }
 
+    /// Returns `true` if `(min_v, max_v)` is a sound tile bound pair: neither value is `NaN`,
+    /// and either `min_v <= max_v` (normal tile) or `(min_v, max_v) == (+inf, -inf)` (all-`NaN`
+    /// tile produced by [`Self::build`]). Rejects corrupted `NaN` or inverted external bounds.
+    #[inline]
+    fn is_valid_tile_bounds(min_v: f64, max_v: f64) -> bool {
+        !min_v.is_nan()
+            && !max_v.is_nan()
+            && (min_v <= max_v || (min_v == f64::INFINITY && max_v == f64::NEG_INFINITY))
+    }
+
     /// Returns the sound merged `(min, max)` bounds covering element range `[start..end)`.
     ///
-    /// Returns `None` if `start >= end` or any covered `L1_TILE_LEN` block is missing from
-    /// `self.tile_bounds` (failing safe without pruning).
+    /// Returns `None` if `start >= end`, any covered `L1_TILE_LEN` block is missing from
+    /// `self.tile_bounds`, or any covered block carries invalid (`NaN` or inverted) bounds
+    /// (failing safe without pruning).
     fn bounds_for_range(&self, start: usize, end: usize) -> Option<(f64, f64)> {
         if start >= end {
             return None;
@@ -203,7 +219,7 @@ impl ArenaZoneMap {
         let mut max_v = f64::NEG_INFINITY;
         for block_idx in first_block..=last_block {
             let &(b_min, b_max) = self.tile_bounds.get(block_idx)?;
-            if b_min.is_nan() || b_max.is_nan() {
+            if !Self::is_valid_tile_bounds(b_min, b_max) {
                 return None;
             }
             if b_min < min_v {
@@ -10188,7 +10204,8 @@ impl TilePrunePlan {
     }
 
     /// Evaluates in a single non-recursive forward pass whether every reduction's `SelectZero`
-    /// mask is provably all-false across `[tile_start..tile_end)`.
+    /// mask is provably all-false across `[tile_start..tile_end)`, reusing caller-supplied
+    /// `all_false` scratch memory (`0` per-tile heap allocations).
     ///
     /// IEEE-754 `NaN` soundness: `NaN > y`, `NaN < y`, and `NaN == y` are all `false`, so an
     /// all-false proof from non-`NaN` `(min, max)` bounds (or `(+inf, -inf)` for an all-`NaN`
@@ -10198,11 +10215,15 @@ impl TilePrunePlan {
         zonemaps: &[Option<&ArenaZoneMap>],
         tile_start: usize,
         tile_end: usize,
+        all_false: &mut [bool],
     ) -> bool {
-        if zonemaps.is_empty() || tile_start >= tile_end || self.root_masks.is_empty() {
+        if zonemaps.is_empty()
+            || tile_start >= tile_end
+            || self.root_masks.is_empty()
+            || all_false.len() < self.exprs.len()
+        {
             return false;
         }
-        let mut all_false = vec![false; self.exprs.len()];
         for (idx, &expr) in self.exprs.iter().enumerate() {
             let proved_false = match expr {
                 ZoneMaskExpr::CmpGt(lhs, rhs) => {
@@ -10282,8 +10303,10 @@ impl L1TilePlan {
             let total_tiles = self.domain_len.div_ceil(L1_TILE_LEN);
             let mut skipped = 0usize;
             for tile_idx in 0..total_tiles {
-                if let Some(&(_min_v, max_v)) = zm.tile_bounds.get(tile_idx) {
-                    if fast.threshold.is_nan() || max_v <= fast.threshold {
+                if let Some(&(min_v, max_v)) = zm.tile_bounds.get(tile_idx) {
+                    if ArenaZoneMap::is_valid_tile_bounds(min_v, max_v)
+                        && (fast.threshold.is_nan() || max_v <= fast.threshold)
+                    {
                         skipped = skipped.saturating_add(1);
                     }
                 }
@@ -10293,12 +10316,13 @@ impl L1TilePlan {
         let Some(prune) = self.prune_plan.as_ref() else {
             return 0;
         };
+        let mut scratch = vec![false; prune.exprs.len()];
         let domain_end = self.domain_start.saturating_add(self.domain_len);
         let mut tile_start = self.domain_start;
         let mut skipped = 0usize;
         while tile_start < domain_end {
             let tile_end = tile_start.saturating_add(L1_TILE_LEN).min(domain_end);
-            if prune.is_tile_all_false(zonemaps, tile_start, tile_end) {
+            if prune.is_tile_all_false(zonemaps, tile_start, tile_end, &mut scratch) {
                 skipped = skipped.saturating_add(1);
             }
             tile_start = tile_end;
@@ -10718,7 +10742,11 @@ fn build_l1_tile_plan(program: &RulProgram, live: &[bool]) -> Option<L1TilePlan>
         None
     };
 
-    let prune_plan = build_tile_prune_plan(program, &phases, &reductions);
+    let prune_plan = if fast_predicated.is_some() {
+        None
+    } else {
+        build_tile_prune_plan(program, &phases, &reductions)
+    };
 
     Some(L1TilePlan {
         phases,
@@ -10970,14 +10998,16 @@ fn run_fast_predicated_range(
         for (local_tile_idx, tile) in slice.chunks(L1_TILE_LEN).enumerate() {
             let global_tile_idx = base_tile_idx + local_tile_idx;
             if let Some(&(min_v, max_v)) = zm.tile_bounds.get(global_tile_idx) {
-                // Zone-Map Skip: entire 1,024-element block is <= threshold (or threshold is NaN)!
-                if fast.threshold.is_nan() || max_v <= fast.threshold {
-                    continue;
-                }
-                // Zone-Map All-Pass: entire 1,024-element block is > threshold and contains no NaN.
-                if !zm.tile_has_nan(global_tile_idx) && min_v > fast.threshold {
-                    total += eval_unconditional_tile_f64x8(tile, fast.expr);
-                    continue;
+                if ArenaZoneMap::is_valid_tile_bounds(min_v, max_v) {
+                    // Zone-Map Skip: entire 1,024-element block is <= threshold (or threshold is NaN)!
+                    if fast.threshold.is_nan() || max_v <= fast.threshold {
+                        continue;
+                    }
+                    // Zone-Map All-Pass: entire 1,024-element block is > threshold and contains no NaN.
+                    if !zm.tile_has_nan(global_tile_idx) && min_v > fast.threshold {
+                        total += eval_unconditional_tile_f64x8(tile, fast.expr);
+                        continue;
+                    }
                 }
             }
             total += eval_predicated_slice_f64x8(tile, fast.threshold, fast.expr);
@@ -11194,6 +11224,12 @@ fn eval_general_tiles_range(
         })
         .collect();
 
+    let mut prune_scratch = plan
+        .prune_plan
+        .as_ref()
+        .map(|p| vec![false; p.exprs.len()])
+        .unwrap_or_default();
+
     let mut tile_start = range_start;
     while tile_start < range_end {
         let tile_end = (tile_start + L1_TILE_LEN).min(range_end);
@@ -11201,9 +11237,9 @@ fn eval_general_tiles_range(
 
         // Multi-column zone-map tile skip: when every reduction's `SelectZero` guard mask is
         // provably all-false on `[tile_start..tile_end)`, every element reduces as `0.0` without
-        // touching column memory.
+        // touching column memory (matching active-tile `>` / `<` signed-zero semantics exactly).
         if let Some(prune) = plan.prune_plan.as_ref() {
-            if prune.is_tile_all_false(zonemaps, tile_start, tile_end) {
+            if prune.is_tile_all_false(zonemaps, tile_start, tile_end, &mut prune_scratch) {
                 for (acc, spec) in global_accs.iter_mut().zip(plan.reductions.iter()) {
                     *acc = match spec.kind {
                         ReductionKind::Sum => *acc + 0.0,
@@ -11396,16 +11432,12 @@ fn eval_general_tiles_range(
                 }
                 ReductionKind::Max => {
                     for &x in final_tile {
-                        if x > *acc {
-                            *acc = x;
-                        }
+                        *acc = acc.max(x);
                     }
                 }
                 ReductionKind::Min => {
                     for &x in final_tile {
-                        if x < *acc {
-                            *acc = x;
-                        }
+                        *acc = acc.min(x);
                     }
                 }
             }

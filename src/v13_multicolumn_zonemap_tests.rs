@@ -7,6 +7,7 @@
 //! - AC-5: `zonemap_arena_slice_unaligned_and_malformed_zonemap_fail_safe`
 //! - AC-6: `zonemap_verified_program_multicore_and_concurrent_reuse`
 //! - AC-7: `zonemap_deterministic_differential_fuzz_multicolumn_predicates`
+//! - AC-8: `zonemap_signed_zero_corrupted_bounds_hybrid_masks_and_count_star`
 
 use std::sync::Arc;
 
@@ -1274,6 +1275,365 @@ fn zonemap_deterministic_differential_fuzz_multicolumn_predicates() -> Result<()
     assert!(
         total_pruned_tiles > 0,
         "differential fuzz campaign must actually exercise tile pruning"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// AC-8: Signed-Zero ReduceMax, Corrupted/Inverted Bounds, Hybrid Masks & COUNT(*)
+// ============================================================================
+
+#[test]
+fn zonemap_signed_zero_corrupted_bounds_hybrid_masks_and_count_star() -> Result<(), String> {
+    let n = (L1_TILE_LEN * 2) as u32;
+    let sched = ScheduleHint::fused_simd(1);
+
+    // S1: ReduceMax signed-zero bit-exact parity:
+    //     Tile 0 active with SelectZero(true, -0.0) -> acc = -0.0.
+    //     Tile 1 skipped (all-false -> +0.0): active loop tests `0.0 > -0.0` (false), keeping -0.0.
+    let mut b_sz = SymbolicGraphBuilder::new(CAP_NONE);
+    let sza0 = b_sz.add_arena(n, TypeLane::F64X8, false);
+    let sza1 = b_sz.add_arena(n, TypeLane::F64X8, false);
+    let _ = b_sz.emit_arena_input("$k", sza0, 1, sched);
+    let _ = b_sz.emit_arena_input("$v", sza1, 1, sched);
+    let _ = b_sz.emit_const_f64("$thr", 50.0, sched);
+    let _ = b_sz.emit_binary_op("$m", Opcode::CmpGt, TypeLane::MASKX8, "$k", "$thr", sched);
+    let _ = b_sz.emit_binary_op(
+        "$sel",
+        Opcode::SelectZero,
+        TypeLane::F64X8,
+        "$m",
+        "$v",
+        sched,
+    );
+    let _ = b_sz.emit_unary_op(
+        "$out",
+        Opcode::ReduceMax,
+        TypeLane::F64_SCALAR,
+        "$sel",
+        sched,
+    );
+    let prog_sz = b_sz.finish("$out").map_err(|e| e.to_string())?;
+    let vp_sz = VerifiedProgram::verify(prog_sz.clone()).map_err(|e| e.to_string())?;
+
+    let k_sz: Vec<f64> = (0..n as usize)
+        .map(|i| if i < L1_TILE_LEN { 100.0 } else { 1.0 })
+        .collect();
+    let v_sz = vec![-0.0f64; n as usize];
+    let zm_sz = ArenaZoneMap::build(&k_sz);
+    assert_eq!(vp_sz.count_prunable_tiles(&[Some(&zm_sz)]), 1);
+    assert_all_tiers_match(
+        &prog_sz,
+        &vp_sz,
+        &[&k_sz, &v_sz],
+        &[Some(&zm_sz)],
+        "signed_zero_max",
+    )?;
+
+    // S2: Corrupted (NaN) and inverted (min > max, non-all-NaN) external bounds must fail closed
+    //     on BOTH fast_predicated AND general multi-column pruning paths.
+    let mut b_fast = SymbolicGraphBuilder::new(CAP_NONE);
+    let fa0 = b_fast.add_arena(n, TypeLane::F64X8, false);
+    let _ = b_fast.emit_arena_input("$x", fa0, 1, sched);
+    let _ = b_fast.emit_const_f64("$thr", 50.0, sched);
+    let _ = b_fast.emit_binary_op("$m", Opcode::CmpGt, TypeLane::MASKX8, "$x", "$thr", sched);
+    let _ = b_fast.emit_binary_op(
+        "$sel",
+        Opcode::SelectZero,
+        TypeLane::F64X8,
+        "$m",
+        "$x",
+        sched,
+    );
+    let _ = b_fast.emit_unary_op(
+        "$out",
+        Opcode::ReduceSum,
+        TypeLane::F64_SCALAR,
+        "$sel",
+        sched,
+    );
+    let prog_fast = b_fast.finish("$out").map_err(|e| e.to_string())?;
+    let vp_fast = VerifiedProgram::verify(prog_fast.clone()).map_err(|e| e.to_string())?;
+
+    let mut b_eq = SymbolicGraphBuilder::new(CAP_NONE);
+    let ea0 = b_eq.add_arena(n, TypeLane::F64X8, false);
+    let ea1 = b_eq.add_arena(n, TypeLane::F64X8, false);
+    let _ = b_eq.emit_arena_input("$k", ea0, 1, sched);
+    let _ = b_eq.emit_arena_input("$v", ea1, 1, sched);
+    let _ = b_eq.emit_const_f64("$target", 30.0, sched);
+    let _ = b_eq.emit_binary_op(
+        "$m",
+        Opcode::CmpEq,
+        TypeLane::MASKX8,
+        "$k",
+        "$target",
+        sched,
+    );
+    let _ = b_eq.emit_binary_op(
+        "$sel",
+        Opcode::SelectZero,
+        TypeLane::F64X8,
+        "$m",
+        "$v",
+        sched,
+    );
+    let _ = b_eq.emit_unary_op(
+        "$out",
+        Opcode::ReduceSum,
+        TypeLane::F64_SCALAR,
+        "$sel",
+        sched,
+    );
+    let prog_eq = b_eq.finish("$out").map_err(|e| e.to_string())?;
+    let vp_eq = VerifiedProgram::verify(prog_eq.clone()).map_err(|e| e.to_string())?;
+
+    let data_hi = vec![100.0f64; n as usize];
+    let data_30 = vec![30.0f64; n as usize];
+    let nan_bound = ArenaZoneMap::from_tile_bounds(vec![(f64::NAN, 1.0), (1.0, f64::NAN)]);
+    let inverted_bound = ArenaZoneMap::from_tile_bounds(vec![(50.0, 10.0), (80.0, 5.0)]);
+
+    for (tag, bad_zm) in [
+        ("nan_bound", &nan_bound),
+        ("inverted_bound", &inverted_bound),
+    ] {
+        assert_eq!(
+            vp_fast.count_prunable_tiles(&[Some(bad_zm)]),
+            0,
+            "fast {tag}"
+        );
+        assert_all_tiers_match(
+            &prog_fast,
+            &vp_fast,
+            &[&data_hi],
+            &[Some(bad_zm)],
+            &format!("fast_{tag}"),
+        )?;
+        assert_eq!(vp_eq.count_prunable_tiles(&[Some(bad_zm)]), 0, "eq {tag}");
+        assert_all_tiers_match(
+            &prog_eq,
+            &vp_eq,
+            &[&data_30, &data_hi],
+            &[Some(bad_zm)],
+            &format!("eq_{tag}"),
+        )?;
+    }
+
+    // S3: Hybrid MaskAnd(prunable, non-prunable) prunes via the known branch;
+    //     Hybrid MaskOr(prunable, non-prunable) must fail closed (0 pruned tiles).
+    for (name, is_or, expected_skips) in
+        [("hybrid_and", false, 1usize), ("hybrid_or", true, 0usize)]
+    {
+        let mut bh = SymbolicGraphBuilder::new(CAP_NONE);
+        let ha0 = bh.add_arena(n, TypeLane::F64X8, false);
+        let ha1 = bh.add_arena(n, TypeLane::F64X8, false);
+        let _ = bh.emit_arena_input("$a", ha0, 1, sched);
+        let _ = bh.emit_arena_input("$b", ha1, 1, sched);
+        let _ = bh.emit_const_f64("$t0", 50.0, sched);
+        let _ = bh.emit_const_f64("$t1", 100.0, sched);
+        let _ = bh.emit_binary_op(
+            "$m_known",
+            Opcode::CmpGt,
+            TypeLane::MASKX8,
+            "$a",
+            "$t0",
+            sched,
+        );
+        let _ = bh.emit_binary_op("$sum_ab", Opcode::Add, TypeLane::F64X8, "$a", "$b", sched);
+        let _ = bh.emit_binary_op(
+            "$m_unknown",
+            Opcode::CmpGt,
+            TypeLane::MASKX8,
+            "$sum_ab",
+            "$t1",
+            sched,
+        );
+        let op = if is_or {
+            Opcode::MaskOr
+        } else {
+            Opcode::MaskAnd
+        };
+        let _ = bh.emit_binary_op("$m", op, TypeLane::MASKX8, "$m_known", "$m_unknown", sched);
+        let _ = bh.emit_binary_op(
+            "$sel",
+            Opcode::SelectZero,
+            TypeLane::F64X8,
+            "$m",
+            "$b",
+            sched,
+        );
+        let _ = bh.emit_unary_op(
+            "$out",
+            Opcode::ReduceSum,
+            TypeLane::F64_SCALAR,
+            "$sel",
+            sched,
+        );
+        let p = bh.finish("$out").map_err(|e| e.to_string())?;
+        let vp = VerifiedProgram::verify(p.clone()).map_err(|e| e.to_string())?;
+
+        // Tile 0: a=10 (known fails), b=200 (a+b=210 > 100, unknown passes!)
+        // Tile 1: a=80 (known passes), b=50 (a+b=130 > 100)
+        let a_col: Vec<f64> = (0..n as usize)
+            .map(|i| if i < L1_TILE_LEN { 10.0 } else { 80.0 })
+            .collect();
+        let b_col: Vec<f64> = (0..n as usize)
+            .map(|i| if i < L1_TILE_LEN { 200.0 } else { 50.0 })
+            .collect();
+        let zm_a = ArenaZoneMap::build(&a_col);
+        assert_eq!(
+            vp.count_prunable_tiles(&[Some(&zm_a)]),
+            expected_skips,
+            "{name}"
+        );
+        assert_all_tiers_match(&p, &vp, &[&a_col, &b_col], &[Some(&zm_a)], name)?;
+    }
+
+    // S4: SQL COUNT(*) pattern: SelectZero(MaskAnd(CmpGt(c0, 50), CmpLt(c1, 10)), ConstF64(1.0)).
+    let mut bc = SymbolicGraphBuilder::new(CAP_NONE);
+    let ca0 = bc.add_arena(n, TypeLane::F64X8, false);
+    let ca1 = bc.add_arena(n, TypeLane::F64X8, false);
+    let _ = bc.emit_arena_input("$c0", ca0, 1, sched);
+    let _ = bc.emit_arena_input("$c1", ca1, 1, sched);
+    let _ = bc.emit_const_f64("$t0", 50.0, sched);
+    let _ = bc.emit_const_f64("$t1", 10.0, sched);
+    let _ = bc.emit_const_f64("$one", 1.0, sched);
+    let _ = bc.emit_binary_op("$m0", Opcode::CmpGt, TypeLane::MASKX8, "$c0", "$t0", sched);
+    let _ = bc.emit_binary_op("$m1", Opcode::CmpLt, TypeLane::MASKX8, "$c1", "$t1", sched);
+    let _ = bc.emit_binary_op("$m", Opcode::MaskAnd, TypeLane::MASKX8, "$m0", "$m1", sched);
+    let _ = bc.emit_binary_op(
+        "$sel",
+        Opcode::SelectZero,
+        TypeLane::F64X8,
+        "$m",
+        "$one",
+        sched,
+    );
+    let _ = bc.emit_unary_op(
+        "$out",
+        Opcode::ReduceSum,
+        TypeLane::F64_SCALAR,
+        "$sel",
+        sched,
+    );
+    let prog_cnt = bc.finish("$out").map_err(|e| e.to_string())?;
+    let vp_cnt = VerifiedProgram::verify(prog_cnt.clone()).map_err(|e| e.to_string())?;
+
+    let c0_cnt: Vec<f64> = (0..n as usize)
+        .map(|i| if i < L1_TILE_LEN { 10.0 } else { 75.0 })
+        .collect();
+    let c1_cnt: Vec<f64> = (0..n as usize)
+        .map(|i| if i % 2 == 0 { 5.0 } else { 20.0 })
+        .collect();
+    let zm_c0 = ArenaZoneMap::build(&c0_cnt);
+    let zm_c1 = ArenaZoneMap::build(&c1_cnt);
+    assert_eq!(
+        vp_cnt.count_prunable_tiles(&[Some(&zm_c0), Some(&zm_c1)]),
+        1
+    );
+    assert_all_tiers_match(
+        &prog_cnt,
+        &vp_cnt,
+        &[&c0_cnt, &c1_cnt],
+        &[Some(&zm_c0), Some(&zm_c1)],
+        "count_star",
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "Release 1M-row multi-column zone-map speedup measurement; run with cargo test --release zonemap_multicolumn_1m_release_speedup -- --ignored --nocapture"]
+fn zonemap_multicolumn_1m_release_speedup() -> Result<(), String> {
+    let n = 1_000_000u32;
+    let sched = ScheduleHint::fused_simd(1);
+    let mut b = SymbolicGraphBuilder::new(CAP_NONE);
+    let a0 = b.add_arena(n, TypeLane::F64X8, false);
+    let a1 = b.add_arena(n, TypeLane::F64X8, false);
+    let a2 = b.add_arena(n, TypeLane::F64X8, false);
+    let _ = b.emit_arena_input("$c0", a0, 1, sched);
+    let _ = b.emit_arena_input("$c1", a1, 1, sched);
+    let _ = b.emit_arena_input("$v", a2, 1, sched);
+    let _ = b.emit_const_f64("$t0", 50.0, sched);
+    let _ = b.emit_const_f64("$t1", 10.0, sched);
+    let _ = b.emit_binary_op("$m0", Opcode::CmpGt, TypeLane::MASKX8, "$c0", "$t0", sched);
+    let _ = b.emit_binary_op("$m1", Opcode::CmpLt, TypeLane::MASKX8, "$c1", "$t1", sched);
+    let _ = b.emit_binary_op("$m", Opcode::MaskAnd, TypeLane::MASKX8, "$m0", "$m1", sched);
+    let _ = b.emit_binary_op(
+        "$sel",
+        Opcode::SelectZero,
+        TypeLane::F64X8,
+        "$m",
+        "$v",
+        sched,
+    );
+    let _ = b.emit_unary_op(
+        "$out",
+        Opcode::ReduceSum,
+        TypeLane::F64_SCALAR,
+        "$sel",
+        sched,
+    );
+    let prog = b.finish("$out").map_err(|e| e.to_string())?;
+    let vp = VerifiedProgram::verify(prog).map_err(|e| e.to_string())?;
+
+    // ~95% tiles skipped (only 1 of every 20 tiles matches both predicates).
+    let c0: Vec<f64> = (0..n as usize)
+        .map(|i| {
+            if (i / L1_TILE_LEN).is_multiple_of(20) {
+                80.0
+            } else {
+                10.0
+            }
+        })
+        .collect();
+    let c1: Vec<f64> = (0..n as usize)
+        .map(|i| {
+            if (i / L1_TILE_LEN).is_multiple_of(20) {
+                5.0
+            } else {
+                25.0
+            }
+        })
+        .collect();
+    let v: Vec<f64> = (0..n as usize).map(|i| (i % 17) as f64 + 1.0).collect();
+    let zm0 = ArenaZoneMap::build(&c0);
+    let zm1 = ArenaZoneMap::build(&c1);
+    let zms = [Some(&zm0), Some(&zm1)];
+    let pruned = vp.count_prunable_tiles(&zms);
+    let total_tiles = (n as usize).div_ceil(L1_TILE_LEN);
+
+    // Warmup + median over 21 iterations.
+    let ref_rep = vp
+        .execute_tier2(&[&c0, &c1, &v])
+        .map_err(|e| e.to_string())?;
+    let act_rep = vp
+        .execute_tier2_with_zonemaps(&[&c0, &c1, &v], &zms)
+        .map_err(|e| e.to_string())?;
+    assert_runtime_value_bit_exact(&act_rep.output, &ref_rep.output, "1m_bench");
+
+    let mut no_zm_ns = Vec::with_capacity(21);
+    let mut with_zm_ns = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let r0 = vp
+            .execute_tier2(&[&c0, &c1, &v])
+            .map_err(|e| e.to_string())?;
+        let r1 = vp
+            .execute_tier2_with_zonemaps(&[&c0, &c1, &v], &zms)
+            .map_err(|e| e.to_string())?;
+        no_zm_ns.push(r0.telemetry.exec_ns);
+        with_zm_ns.push(r1.telemetry.exec_ns);
+    }
+    no_zm_ns.sort_unstable();
+    with_zm_ns.sort_unstable();
+    let med_no = no_zm_ns.get(10).copied().unwrap_or(1);
+    let med_zm = with_zm_ns.get(10).copied().unwrap_or(1).max(1);
+    let speedup = (med_no as f64) / (med_zm as f64);
+    eprintln!(
+        "1M-row MaskAnd ({pruned}/{total_tiles} tiles pruned): no_zm={med_no}ns, with_zm={med_zm}ns, speedup={speedup:.2}x"
+    );
+    assert!(pruned >= 900, "expected >= 900 pruned tiles, got {pruned}");
+    assert!(
+        med_zm < med_no,
+        "expected zone-map execution ({med_zm}ns) faster than full scan ({med_no}ns)"
     );
     Ok(())
 }
