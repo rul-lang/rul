@@ -144,6 +144,9 @@ proof 48 rule=func_region_effect func=15 slot=0 pre=owned post=owned
 proof 49 rule=func_region_effect func=15 slot=2 pre=owned post=owned
 proof 50 rule=func_region_effect func=16 slot=0 pre=owned post=owned
 proof 51 rule=func_region_effect func=17 slot=0 pre=owned post=owned
+proof 52 rule=loop_bound target=0 lo=0 hi=64 witness=0
+proof 53 rule=func_sig target=18 lo=0 hi=0 witness=i64
+proof 54 rule=func_region_effect func=18 slot=none pre=owned post=owned
 
 # func 0: internal sext32(v) -> sign-extended 32-bit C int
 node $fn_0 = Func i64x1 a=0 b=0
@@ -987,6 +990,7 @@ node $f13_if_23 = If i64x1 a=$f13_eq_22 b=0
 node $f13_c_24 = ConstI64 i64x1 const_i64=-1
 node $f13_ret_25 = Return i64x1 a=$f13_c_24 b=0
 node $f13_end_26 = End i64x1 a=0 b=0
+node $f13_drain_pre = Call i64x1 a=18 b=none c=none
 node $f13_fcall_27 = FfiCall i64x1 a=25 b=$f13_ld64_20 c=none d=none
 node $f13_call_28 = Call i64x1 a=0 b=$f13_fcall_27 c=none
 node $f13_c_29 = ConstI64 i64x1 const_i64=1
@@ -1019,6 +1023,7 @@ node $f13_c_55 = ConstI64 i64x1 const_i64=SLOT_LAST_ERR
 node $f13_st64_56 = RegionStore i64x1 a=0 b=$f13_c_55 c=$f13_call_43
 node $f13_c_57 = ConstI64 i64x1 const_i64=SLOT_VERIFY_RES
 node $f13_st64_58 = RegionStore i64x1 a=0 b=$f13_c_57 c=$f13_call_54
+node $f13_drain_err = Call i64x1 a=18 b=none c=none
 node $f13_c_59 = ConstI64 i64x1 const_i64=-10
 node $f13_sub_60 = Sub i64x1 a=$f13_c_59 b=$f13_call_43
 node $f13_fnend_61 = End i64x1 a=$f13_sub_60 b=1
@@ -1075,6 +1080,7 @@ node $f14_end_47 = End i64x1 a=0 b=0
 node $f14_c_48 = ConstI64 i64x1 const_i64=SLOT_SIZE_OUT
 node $f14_c_49 = ConstI64 i64x1 const_i64=0
 node $f14_st64_50 = RegionStore i64x1 a=0 b=$f14_c_48 c=$f14_c_49
+node $f14_drain_pre = Call i64x1 a=18 b=none c=none
 node $f14_lease_51 = RegionLease u8x1 a=2 b=0
 node $f14_fbuf_52 = FfiBuf i64x1 a=2 b=ptr_ro c=$f14_off_2 d=$f14_ln_3
 node $f14_c_53 = ConstI64 i64x1 const_i64=SLOT_SIZE_OUT
@@ -1105,6 +1111,7 @@ node $f14_ret_77 = Return i64x1 a=$f14_c_76 b=0
 node $f14_end_78 = End i64x1 a=0 b=0
 node $f14_c_79 = ConstI64 i64x1 const_i64=SLOT_LAST_ERR
 node $f14_st64_80 = RegionStore i64x1 a=0 b=$f14_c_79 c=$f14_call_69
+node $f14_drain_err = Call i64x1 a=18 b=none c=none
 node $f14_c_81 = ConstI64 i64x1 const_i64=-10
 node $f14_sub_82 = Sub i64x1 a=$f14_c_81 b=$f14_call_69
 node $f14_fnend_83 = End i64x1 a=$f14_sub_82 b=1
@@ -1189,6 +1196,7 @@ node $f15_end_75 = End i64x1 a=0 b=0
 node $f15_c_76 = ConstI64 i64x1 const_i64=SLOT_SIZE_OUT
 node $f15_c_77 = ConstI64 i64x1 const_i64=0
 node $f15_st64_78 = RegionStore i64x1 a=0 b=$f15_c_76 c=$f15_c_77
+node $f15_drain_pre = Call i64x1 a=18 b=none c=none
 node $f15_fbuf_79 = FfiBuf i64x1 a=2 b=ptr_mut c=$f15_doff_2 d=$f15_mlen_3
 node $f15_c_80 = ConstI64 i64x1 const_i64=SLOT_SIZE_OUT
 node $f15_c_81 = ConstI64 i64x1 const_i64=1
@@ -1223,6 +1231,7 @@ node $f15_ret_109 = Return i64x1 a=$f15_c_108 b=0
 node $f15_end_110 = End i64x1 a=0 b=0
 node $f15_c_111 = ConstI64 i64x1 const_i64=SLOT_LAST_ERR
 node $f15_st64_112 = RegionStore i64x1 a=0 b=$f15_c_111 c=$f15_call_95
+node $f15_drain_err = Call i64x1 a=18 b=none c=none
 node $f15_c_113 = ConstI64 i64x1 const_i64=-10
 node $f15_sub_114 = Sub i64x1 a=$f15_c_113 b=$f15_call_95
 node $f15_fnend_115 = End i64x1 a=$f15_sub_114 b=1
@@ -1255,6 +1264,7 @@ node $f16_if_23 = If i64x1 a=$f16_eq_22 b=0
 node $f16_c_24 = ConstI64 i64x1 const_i64=-1
 node $f16_ret_25 = Return i64x1 a=$f16_c_24 b=0
 node $f16_end_26 = End i64x1 a=0 b=0
+node $f16_drain_pre = Call i64x1 a=18 b=none c=none
 node $f16_fcall_27 = FfiCall i64x1 a=28 b=$f16_ld64_20 c=none d=none
 node $f16_call_28 = Call i64x1 a=0 b=$f16_fcall_27 c=none
 node $f16_c_29 = ConstI64 i64x1 const_i64=0
@@ -1274,6 +1284,7 @@ node $f16_if_42 = If i64x1 a=$f16_mor_41 b=0
 node $f16_c_43 = ConstI64 i64x1 const_i64=0
 node $f16_ret_44 = Return i64x1 a=$f16_c_43 b=0
 node $f16_end_45 = End i64x1 a=0 b=0
+node $f16_drain_err = Call i64x1 a=18 b=none c=none
 node $f16_c_46 = ConstI64 i64x1 const_i64=-10
 node $f16_sub_47 = Sub i64x1 a=$f16_c_46 b=$f16_call_36
 node $f16_fnend_48 = End i64x1 a=$f16_sub_47 b=1
@@ -1318,5 +1329,29 @@ node $f17_st64_35 = RegionStore i64x1 a=0 b=$f17_add_33 c=$f17_c_34
 node $f17_end_36 = End i64x1 a=0 b=0
 node $f17_c_37 = ConstI64 i64x1 const_i64=0
 node $f17_fnend_38 = End i64x1 a=$f17_c_37 b=1
+
+# func 18: internal drain_err_queue() -> 0 (drains OpenSSL thread error queue, bounded to 64 entries)
+node $fn_18 = Func i64x1 a=18 b=0
+node $f18_c_1 = ConstI64 i64x1 const_i64=0
+node $f18_ls_2 = LocalSet i64x1 a=0 b=$f18_c_1
+node $f18_blk_3 = Block i64x1 a=0 b=0
+node $f18_lp_4 = Loop i64x1 proof=52 a=0 b=0
+node $f18_lg_5 = LocalGet i64x1 a=0 b=0
+node $f18_c_6 = ConstI64 i64x1 const_i64=64
+node $f18_lt_7 = CmpLt maskx1 a=$f18_lg_5 b=$f18_c_6
+node $f18_not_8 = MaskNot maskx1 a=$f18_lt_7 b=0
+node $f18_brif_9 = BrIf i64x1 a=$f18_not_8 b=1
+node $f18_fcall_10 = FfiCall i64x1 a=6 b=none c=none d=none
+node $f18_c_11 = ConstI64 i64x1 const_i64=0
+node $f18_eq_12 = CmpEq maskx1 a=$f18_fcall_10 b=$f18_c_11
+node $f18_brif_13 = BrIf i64x1 a=$f18_eq_12 b=1
+node $f18_c_14 = ConstI64 i64x1 const_i64=1
+node $f18_add_15 = Add i64x1 a=$f18_lg_5 b=$f18_c_14
+node $f18_ls_16 = LocalSet i64x1 a=0 b=$f18_add_15
+node $f18_br_17 = Br i64x1 a=0 b=0
+node $f18_end_18 = End i64x1 a=0 b=0
+node $f18_end_19 = End i64x1 a=0 b=0
+node $f18_c_20 = ConstI64 i64x1 const_i64=0
+node $f18_fnend_21 = End i64x1 a=$f18_c_20 b=1
 
 output $fn_4
