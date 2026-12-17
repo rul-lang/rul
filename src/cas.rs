@@ -403,7 +403,7 @@ pub fn exec_group_by_segmented_i64(
             mx = v;
             started = true;
         } else {
-            cnt += 1;
+            cnt = cnt.wrapping_add(1);
             sum = sum.wrapping_add(v);
             if v < mn {
                 mn = v;
@@ -438,9 +438,12 @@ pub fn exec_group_by_segmented_i64(
 /// within-segment summation is pinned to **strictly ascending index order**
 /// (sequential accumulation, no tree/lane folding), so grouped `f64` sums are
 /// bit-exact against a sequential reference on every tier (Discussion #78,
-/// Q5). `-0.0` and `0.0` keys compare equal and form one group. `NaN`
-/// *values* are not rejected: they poison their group's sum (IEEE) and are
-/// ignored by `min` / `max` unless one seeds the group.
+/// Q5). `-0.0` and `0.0` keys compare equal and form one group; the emitted
+/// group key is canonicalized as `k + 0.0`, so a group whose first key is
+/// `-0.0` emits `+0.0` (matching the `stdlib/group_by.rul` twin, and the
+/// `-0.0 -> +0.0` canonicalization downstream hash consumers apply).
+/// `NaN` *values* are not rejected: they poison their group's sum (IEEE)
+/// and are ignored by `min` / `max` unless one seeds the group.
 ///
 /// Time $O(N)$, extra space $O(1)$ beyond the caller's output slices.
 #[must_use]
@@ -496,14 +499,16 @@ pub fn exec_group_by_segmented_f64(
             if g >= cap {
                 return GROUP_BY_ERR_OVERFLOW;
             }
-            cur = k;
+            // Canonicalize the emitted key: -0.0 + 0.0 == +0.0, every
+            // other (non-NaN) key is unchanged by + 0.0.
+            cur = k + 0.0;
             cnt = 1;
             sum = v;
             mn = v;
             mx = v;
             started = true;
         } else {
-            cnt += 1;
+            cnt = cnt.wrapping_add(1);
             sum += v;
             if v < mn {
                 mn = v;
@@ -545,7 +550,7 @@ pub fn exec_count_distinct_sorted_i64(keys: &[i64]) -> i64 {
                 return GROUP_BY_ERR_UNSORTED;
             }
             if k != prev {
-                distinct += 1;
+                distinct = distinct.wrapping_add(1);
             }
         } else {
             distinct = 1;
@@ -574,7 +579,7 @@ pub fn exec_count_distinct_sorted_f64(keys: &[f64]) -> i64 {
                 return GROUP_BY_ERR_UNSORTED;
             }
             if k != prev {
-                distinct += 1;
+                distinct = distinct.wrapping_add(1);
             }
         } else {
             distinct = 1;

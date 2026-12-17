@@ -14,6 +14,10 @@
 //! - Differential: compare the module's return code and every output cell
 //!   directly with the cas primitives on Tier 0 and native AOT. Floating-point
 //!   checks preserve fractions and distinguish the two signs of zero.
+//! - PR #101 review polish: a group whose first key is `-0.0` must emit
+//!   `+0.0` in `out_keys` on every surface (`k + 0.0` canonicalization),
+//!   and `NaN` / `±Inf` *values* are covered differentially (NaN poisons
+//!   its group's sum, is ignored by min/max unless it seeds the group).
 
 use std::fmt::Write as _;
 
@@ -76,6 +80,8 @@ fn variant_slots(f64_variant: bool) -> (usize, usize, usize, usize, usize, usize
 
 /// Return a negative diagnostic outside the group-by error range on the
 /// first mismatch. The magnitude encodes the region slot and row.
+// `value != value` below is the deliberate generic NaN test.
+#[allow(clippy::eq_op)]
 fn check_column<T: std::fmt::Debug + Default + PartialEq>(
     src: &mut String,
     slot: usize,
@@ -88,18 +94,27 @@ fn check_column<T: std::fmt::Debug + Default + PartialEq>(
     for (row, value) in expected.iter().take(groups).enumerate() {
         let id = format!("r{slot}_{row}");
         let _ = writeln!(src, "${id}got = RegionLoad {ty} {slot} {row}");
-        let _ = writeln!(src, "${id}want = {op} {value:?}");
-        let _ = writeln!(src, "${id}eq = CmpEq ${id}got ${id}want");
-        let eq = if is_float && *value == T::default() {
-            // IEEE equality merges +/-0. Their reciprocals are opposite infinities.
-            let _ = writeln!(src, "${id}one = ConstF64 1.0");
-            let _ = writeln!(src, "${id}a = Div f64x1 ${id}one ${id}got");
-            let _ = writeln!(src, "${id}b = Div f64x1 ${id}one ${id}want");
-            let _ = writeln!(src, "${id}sign = CmpEq ${id}a ${id}b");
-            let _ = writeln!(src, "${id}both = MaskAnd ${id}eq ${id}sign");
+        let eq = if is_float && *value != *value {
+            // NaN never compares equal, not even to itself: assert the
+            // loaded cell is NaN via self-inequality (payload-agnostic,
+            // so tiers may differ in NaN bit patterns).
+            let _ = writeln!(src, "${id}self = CmpEq ${id}got ${id}got");
+            let _ = writeln!(src, "${id}both = MaskNot ${id}self");
             format!("${id}both")
         } else {
-            format!("${id}eq")
+            let _ = writeln!(src, "${id}want = {op} {value:?}");
+            let _ = writeln!(src, "${id}eq = CmpEq ${id}got ${id}want");
+            if is_float && *value == T::default() {
+                // IEEE equality merges +/-0. Their reciprocals are opposite infinities.
+                let _ = writeln!(src, "${id}one = ConstF64 1.0");
+                let _ = writeln!(src, "${id}a = Div f64x1 ${id}one ${id}got");
+                let _ = writeln!(src, "${id}b = Div f64x1 ${id}one ${id}want");
+                let _ = writeln!(src, "${id}sign = CmpEq ${id}a ${id}b");
+                let _ = writeln!(src, "${id}both = MaskAnd ${id}eq ${id}sign");
+                format!("${id}both")
+            } else {
+                format!("${id}eq")
+            }
         };
         let _ = writeln!(src, "${id}bad = MaskNot {eq}");
         let _ = writeln!(src, "If ${id}bad\nReturn -{}\nEnd", slot * 1_000_000 + row);
@@ -425,6 +440,13 @@ fn test_group_by_cas_primitives_hand_cases() {
     assert_eq!(ret, 1);
     assert_eq!(fc.first(), Some(&3));
     assert_eq!(fs.first(), Some(&6.0));
+    // Signed-zero canonicalization (PR #101 polish): the group's first key
+    // is -0.0, but the emitted out_keys entry must be +0.0 bit-for-bit.
+    assert_eq!(
+        fk.first().map(|v| v.to_bits()),
+        Some(0.0_f64.to_bits()),
+        "-0.0 first key must canonicalize to +0.0 in out_keys"
+    );
     assert_eq!(exec_count_distinct_sorted_f64(&[-0.0, 0.0]), 1);
 }
 
@@ -516,6 +538,16 @@ fn test_group_by_differential_tier0_aot_cas() -> Result<(), String> {
         (vec![-0.0, 0.0, 0.0], vec![1.0, 2.0, 3.0], 1),
         (vec![1.0, 2.0, 3.0], vec![1.0, 1.0, 1.0], 2), // overflow -> -2
         (vec![1.0, 2.0], vec![1.0], 4),                // mismatch -> -3
+        // NaN / ±Inf in VALUES (keys stay finite; PR #101 polish): NaN
+        // poisons its group's sum and is ignored by min/max unless it
+        // seeds the group; Inf + -Inf sums to NaN, min/max keep ±Inf.
+        (
+            vec![1.0, 1.0, 1.0, 2.0, 2.0, 3.0],
+            vec![1.0, f64::NAN, 2.0, f64::INFINITY, 1.0, f64::NEG_INFINITY],
+            3,
+        ),
+        (vec![4.0, 4.0], vec![f64::NAN, 1.0], 1), // NaN seeds the group
+        (vec![5.0, 5.0], vec![f64::INFINITY, f64::NEG_INFINITY], 1),
     ];
     // Sequential-order case: one group, sum must cancel to exactly 0.
     let ord_keys = vec![7.0_f64; 22];
@@ -736,6 +768,34 @@ fn test_group_by_rlfx_shared_lib_tier0_export_calls() -> Result<(), String> {
     assert_eq!(bytes_to_i64(&hc), vec![2, 1]);
     assert_eq!(bytes_to_f64(&hs), vec![0.75, 4.0]);
 
+    // f64 signed-zero canonicalization through the ABI (PR #101 polish):
+    // keys [-0.0, 0.0] form one group whose emitted key must be +0.0
+    // bit-for-bit, not the first key's -0.0.
+    let zkeys = f64_bytes(&[-0.0, 0.0]);
+    let zvals = f64_bytes(&[0.5, 0.25]);
+    let (mut zk, mut zc, mut zs) = (vec![0_u8; 16], vec![0_u8; 16], vec![0_u8; 16]);
+    let res = execute_tier0_export_call(
+        &program,
+        "rul_group_by_f64",
+        &mut [
+            Tier0ExportArg::BufRo(&zkeys),
+            Tier0ExportArg::BufRo(&zvals),
+            Tier0ExportArg::BufMut(&mut zk),
+            Tier0ExportArg::BufMut(&mut zc),
+            Tier0ExportArg::BufMut(&mut zs),
+        ],
+    )
+    .map_err(|e| format!("tier0 export rul_group_by_f64 signed-zero: {e}"))?;
+    assert_eq!(res.status, RUL_ABI_OK);
+    assert_eq!(res.bits, 1, "G must be 1");
+    assert_eq!(
+        bytes_to_f64(&zk).first().map(|v| v.to_bits()),
+        Some(0.0_f64.to_bits()),
+        "out_keys[0] must be +0.0, not -0.0"
+    );
+    assert_eq!(bytes_to_i64(&zc), vec![2, 0]);
+    assert_eq!(bytes_to_f64(&zs), vec![0.75, 0.0]);
+
     // f64 unsorted input through the ABI -> -1 in the result bits.
     let fkeys = f64_bytes(&[2.0, 1.0]);
     let fvals = f64_bytes(&[1.0, 2.0]);
@@ -826,7 +886,8 @@ int main(int argc, char **argv) {
     rul_slice_mut_t s_fok = { fok, sizeof(fok) }, s_foc = { foc, sizeof(foc) },
                     s_fos = { fos, sizeof(fos) };
     r = gb_f(&sk, &sv, &s_fok, &s_foc, &s_fos);
-    if (r.status != 0 || r.bits != 1 || memcmp(fok, fk, sizeof(double)) ||
+    double pos_zero = 0.0;
+    if (r.status != 0 || r.bits != 1 || memcmp(fok, &pos_zero, sizeof(double)) ||
         foc[0] != 2 || fos[0] != 0.75) { printf("FAIL f64 values\n"); return 1; }
 
     fk[0] = 2.0;
@@ -849,7 +910,13 @@ int main(int argc, char **argv) {
                     .map(|o| o.status.success())
                     .unwrap_or(false)
             })
-            .ok_or_else(|| "no C compiler found for group_by host".to_owned())?;
+            .copied();
+        let Some(cc) = cc else {
+            // Portability (PR #101 polish): a machine without a C
+            // compiler skips this test instead of failing it.
+            eprintln!("skipping group_by native C-host test: no C compiler (cc/gcc/clang) found");
+            return Ok(());
+        };
         let mut cmd = Command::new(cc);
         cmd.arg(&host_c).arg("-o").arg(&host_bin);
         if cfg!(target_os = "linux") {
