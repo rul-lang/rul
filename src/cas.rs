@@ -61,6 +61,12 @@ pub enum IntrinsicKind {
     /// Group `vals: &[i64]` by `keys: &[i64]` modulo bucket count and sum each bucket
     /// (`std::group_by_bucket_sum_i64`).
     GroupByBucketSumI64,
+    /// Segmented group-by over a sorted `i64` key column (`std::group_by_segmented_i64`),
+    /// the `src/cas.rs` twin of `stdlib/group_by.rul` (Discussion #78).
+    GroupBySegmentedI64,
+    /// Segmented group-by over a sorted `f64` key column (`std::group_by_segmented_f64`),
+    /// the `src/cas.rs` twin of `stdlib/group_by.rul` (Discussion #78).
+    GroupBySegmentedF64,
     /// Scan a raw `u8` byte slice (`&[u8]`) and count occurrences of a target byte
     /// (`std::simd_scan_byte_u8`).
     SimdScanCountByteU8,
@@ -82,7 +88,7 @@ pub struct IntrinsicDescriptor {
     pub kind: IntrinsicKind,
 }
 
-const BUILTIN_INTRINSICS: [IntrinsicDescriptor; 5] = [
+const BUILTIN_INTRINSICS: [IntrinsicDescriptor; 7] = [
     IntrinsicDescriptor {
         hash: CasHash::from_name("std::sort_i64_asc"),
         name: "std::sort_i64_asc",
@@ -100,6 +106,18 @@ const BUILTIN_INTRINSICS: [IntrinsicDescriptor; 5] = [
         name: "std::group_by_bucket_sum_i64",
         signature: "(keys: i64x8, vals: i64x8, buckets: u32) -> i64x8",
         kind: IntrinsicKind::GroupByBucketSumI64,
+    },
+    IntrinsicDescriptor {
+        hash: CasHash::from_name("std::group_by_segmented_i64"),
+        name: "std::group_by_segmented_i64",
+        signature: "(keys: i64x8, vals: i64x8) -> (keys: i64x8, counts: i64x8, sums: i64x8, mins: i64x8, maxs: i64x8)",
+        kind: IntrinsicKind::GroupBySegmentedI64,
+    },
+    IntrinsicDescriptor {
+        hash: CasHash::from_name("std::group_by_segmented_f64"),
+        name: "std::group_by_segmented_f64",
+        signature: "(keys: f64x8, vals: f64x8) -> (keys: f64x8, counts: i64x8, sums: f64x8, mins: f64x8, maxs: f64x8)",
+        kind: IntrinsicKind::GroupBySegmentedF64,
     },
     IntrinsicDescriptor {
         hash: CasHash::from_name("std::simd_scan_byte_u8"),
@@ -217,6 +235,353 @@ pub fn exec_group_by_bucket_sum_i64(keys: &[i64], vals: &[i64], bucket_count: us
         }
     }
     agg
+}
+
+/// Error code returned by the segmented group-by primitives (and by
+/// `stdlib/group_by.rul`) when the key column is not sorted ascending
+/// (Discussion #78, Option A fail-closed in-pass sortedness check).
+pub const GROUP_BY_ERR_UNSORTED: i64 = -1;
+
+/// Error code returned when the number of distinct groups exceeds the
+/// declared output capacity `G_max` (fail-closed, never truncation).
+pub const GROUP_BY_ERR_OVERFLOW: i64 = -2;
+
+/// Error code returned on slice length mismatch, or on a `NaN` key in the
+/// `f64` variant.
+pub const GROUP_BY_ERR_MISMATCH: i64 = -3;
+
+/// The five caller-provided output slices of the segmented group-by
+/// primitives, in canonical order: keys, counts, sums, mins, maxs.
+type GroupByOutsI64<'a> = (
+    &'a mut [i64],
+    &'a mut [i64],
+    &'a mut [i64],
+    &'a mut [i64],
+    &'a mut [i64],
+);
+
+/// F64-keyed twin of [`GroupByOutsI64`] (counts stay `i64`).
+type GroupByOutsF64<'a> = (
+    &'a mut [f64],
+    &'a mut [i64],
+    &'a mut [f64],
+    &'a mut [f64],
+    &'a mut [f64],
+);
+
+/// Writes one completed group at index `g`. Callers guarantee `g < cap`
+/// (the overflow check runs before any flush that could pass `cap`), and
+/// the five output slices were length-validated to a common `cap`, so the
+/// `get_mut` misses cannot occur; they keep the write panic-free under
+/// the crate's `deny(clippy::indexing_slicing)` rule.
+#[inline]
+fn flush_group_i64(
+    (out_keys, out_counts, out_sums, out_mins, out_maxs): GroupByOutsI64<'_>,
+    g: usize,
+    key: i64,
+    cnt: i64,
+    sum: i64,
+    mn: i64,
+    mx: i64,
+) {
+    if let (Some(k), Some(c), Some(s), Some(lo), Some(hi)) = (
+        out_keys.get_mut(g),
+        out_counts.get_mut(g),
+        out_sums.get_mut(g),
+        out_mins.get_mut(g),
+        out_maxs.get_mut(g),
+    ) {
+        *k = key;
+        *c = cnt;
+        *s = sum;
+        *lo = mn;
+        *hi = mx;
+    }
+}
+
+/// F64 twin of [`flush_group_i64`].
+#[inline]
+fn flush_group_f64(
+    (out_keys, out_counts, out_sums, out_mins, out_maxs): GroupByOutsF64<'_>,
+    g: usize,
+    key: f64,
+    cnt: i64,
+    sum: f64,
+    mn: f64,
+    mx: f64,
+) {
+    if let (Some(k), Some(c), Some(s), Some(lo), Some(hi)) = (
+        out_keys.get_mut(g),
+        out_counts.get_mut(g),
+        out_sums.get_mut(g),
+        out_mins.get_mut(g),
+        out_maxs.get_mut(g),
+    ) {
+        *k = key;
+        *c = cnt;
+        *s = sum;
+        *lo = mn;
+        *hi = mx;
+    }
+}
+
+/// Executes `std::group_by_segmented_i64`: single-pass segmented group-by over
+/// a **sorted** `i64` key column (Discussion #78, Option A + C semantics,
+/// twin of `stdlib/group_by.rul`'s `grp::group_by_i64`).
+///
+/// Writes the `G` distinct keys (ascending) and per-group `count` / `sum` /
+/// `min` / `max` into the caller-provided output slices, whose common length
+/// is the declared capacity `G_max`, and returns `G >= 0`. Sortedness is a
+/// caller precondition checked fail-closed in the same single $O(N)$ pass
+/// (one comparison per row): the first out-of-order key aborts with
+/// [`GROUP_BY_ERR_UNSORTED`]. More distinct groups than `G_max` aborts with
+/// [`GROUP_BY_ERR_OVERFLOW`] (never truncation). `vals.len() != keys.len()`,
+/// or output slices of differing lengths, return [`GROUP_BY_ERR_MISMATCH`].
+/// On an error return the output slices may hold a prefix of completed
+/// groups; only the return code is meaningful.
+///
+/// Sums accumulate with wrapping `i64` arithmetic, matching the Rul `Add`
+/// opcode. Composite keys are the caller's job: pack dictionary IDs
+/// most-significant-first into one `i64` (e.g. `(src << 32) | (dst << 16) |
+/// kind`), which preserves lexicographic order under a single comparison.
+///
+/// Time $O(N)$, extra space $O(1)$ beyond the caller's output slices.
+#[must_use]
+pub fn exec_group_by_segmented_i64(
+    keys: &[i64],
+    vals: &[i64],
+    out_keys: &mut [i64],
+    out_counts: &mut [i64],
+    out_sums: &mut [i64],
+    out_mins: &mut [i64],
+    out_maxs: &mut [i64],
+) -> i64 {
+    if vals.len() != keys.len() {
+        return GROUP_BY_ERR_MISMATCH;
+    }
+    let cap = out_keys.len();
+    if out_counts.len() != cap
+        || out_sums.len() != cap
+        || out_mins.len() != cap
+        || out_maxs.len() != cap
+    {
+        return GROUP_BY_ERR_MISMATCH;
+    }
+    let mut g: usize = 0;
+    let mut started = false;
+    let mut cur: i64 = 0;
+    let mut cnt: i64 = 0;
+    let mut sum: i64 = 0;
+    let mut mn: i64 = 0;
+    let mut mx: i64 = 0;
+    let mut prev: i64 = 0;
+    for (i, (&k, &v)) in keys.iter().zip(vals.iter()).enumerate() {
+        if i > 0 && k < prev {
+            return GROUP_BY_ERR_UNSORTED;
+        }
+        prev = k;
+        if !started || k != cur {
+            if started {
+                flush_group_i64(
+                    (out_keys, out_counts, out_sums, out_mins, out_maxs),
+                    g,
+                    cur,
+                    cnt,
+                    sum,
+                    mn,
+                    mx,
+                );
+                g += 1;
+            }
+            if g >= cap {
+                return GROUP_BY_ERR_OVERFLOW;
+            }
+            cur = k;
+            cnt = 1;
+            sum = v;
+            mn = v;
+            mx = v;
+            started = true;
+        } else {
+            cnt += 1;
+            sum = sum.wrapping_add(v);
+            if v < mn {
+                mn = v;
+            }
+            if v > mx {
+                mx = v;
+            }
+        }
+    }
+    if started {
+        flush_group_i64(
+            (out_keys, out_counts, out_sums, out_mins, out_maxs),
+            g,
+            cur,
+            cnt,
+            sum,
+            mn,
+            mx,
+        );
+        g += 1;
+    }
+    i64::try_from(g).unwrap_or(i64::MAX)
+}
+
+/// Executes `std::group_by_segmented_f64`: single-pass segmented group-by over
+/// a **sorted** `f64` key column (Discussion #78, Option A + C semantics,
+/// twin of `stdlib/group_by.rul`'s `grp::group_by_f64`).
+///
+/// Same contract as [`exec_group_by_segmented_i64`], with two `f64`
+/// specifics: a `NaN` key anywhere in the column aborts with
+/// [`GROUP_BY_ERR_MISMATCH`] (checked per row in the same pass), and
+/// within-segment summation is pinned to **strictly ascending index order**
+/// (sequential accumulation, no tree/lane folding), so grouped `f64` sums are
+/// bit-exact against a sequential reference on every tier (Discussion #78,
+/// Q5). `-0.0` and `0.0` keys compare equal and form one group. `NaN`
+/// *values* are not rejected: they poison their group's sum (IEEE) and are
+/// ignored by `min` / `max` unless one seeds the group.
+///
+/// Time $O(N)$, extra space $O(1)$ beyond the caller's output slices.
+#[must_use]
+pub fn exec_group_by_segmented_f64(
+    keys: &[f64],
+    vals: &[f64],
+    out_keys: &mut [f64],
+    out_counts: &mut [i64],
+    out_sums: &mut [f64],
+    out_mins: &mut [f64],
+    out_maxs: &mut [f64],
+) -> i64 {
+    if vals.len() != keys.len() {
+        return GROUP_BY_ERR_MISMATCH;
+    }
+    let cap = out_keys.len();
+    if out_counts.len() != cap
+        || out_sums.len() != cap
+        || out_mins.len() != cap
+        || out_maxs.len() != cap
+    {
+        return GROUP_BY_ERR_MISMATCH;
+    }
+    let mut g: usize = 0;
+    let mut started = false;
+    let mut cur: f64 = 0.0;
+    let mut cnt: i64 = 0;
+    let mut sum: f64 = 0.0;
+    let mut mn: f64 = 0.0;
+    let mut mx: f64 = 0.0;
+    let mut prev: f64 = 0.0;
+    for (i, (&k, &v)) in keys.iter().zip(vals.iter()).enumerate() {
+        if k.is_nan() {
+            return GROUP_BY_ERR_MISMATCH;
+        }
+        if i > 0 && k < prev {
+            return GROUP_BY_ERR_UNSORTED;
+        }
+        prev = k;
+        if !started || k != cur {
+            if started {
+                flush_group_f64(
+                    (out_keys, out_counts, out_sums, out_mins, out_maxs),
+                    g,
+                    cur,
+                    cnt,
+                    sum,
+                    mn,
+                    mx,
+                );
+                g += 1;
+            }
+            if g >= cap {
+                return GROUP_BY_ERR_OVERFLOW;
+            }
+            cur = k;
+            cnt = 1;
+            sum = v;
+            mn = v;
+            mx = v;
+            started = true;
+        } else {
+            cnt += 1;
+            sum += v;
+            if v < mn {
+                mn = v;
+            }
+            if v > mx {
+                mx = v;
+            }
+        }
+    }
+    if started {
+        flush_group_f64(
+            (out_keys, out_counts, out_sums, out_mins, out_maxs),
+            g,
+            cur,
+            cnt,
+            sum,
+            mn,
+            mx,
+        );
+        g += 1;
+    }
+    i64::try_from(g).unwrap_or(i64::MAX)
+}
+
+/// Counts the distinct keys of a **sorted** `i64` key column in one pass —
+/// the `count_distinct` companion of [`exec_group_by_segmented_i64`]: for a
+/// sorted column the distinct count equals the group count `G` that the
+/// segmented scan would return, computed here without materializing groups.
+///
+/// Returns `G >= 0`, or [`GROUP_BY_ERR_UNSORTED`] on the first out-of-order
+/// key. Time $O(N)$, space $O(1)$.
+#[must_use]
+pub fn exec_count_distinct_sorted_i64(keys: &[i64]) -> i64 {
+    let mut distinct: i64 = 0;
+    let mut prev: i64 = 0;
+    for (i, &k) in keys.iter().enumerate() {
+        if i > 0 {
+            if k < prev {
+                return GROUP_BY_ERR_UNSORTED;
+            }
+            if k != prev {
+                distinct += 1;
+            }
+        } else {
+            distinct = 1;
+        }
+        prev = k;
+    }
+    distinct
+}
+
+/// Counts the distinct keys of a **sorted** `f64` key column in one pass —
+/// the `count_distinct` companion of [`exec_group_by_segmented_f64`].
+///
+/// Returns `G >= 0`, [`GROUP_BY_ERR_UNSORTED`] on the first out-of-order
+/// key, or [`GROUP_BY_ERR_MISMATCH`] on a `NaN` key. `-0.0` and `0.0` count
+/// as one distinct key. Time $O(N)$, space $O(1)$.
+#[must_use]
+pub fn exec_count_distinct_sorted_f64(keys: &[f64]) -> i64 {
+    let mut distinct: i64 = 0;
+    let mut prev: f64 = 0.0;
+    for (i, &k) in keys.iter().enumerate() {
+        if k.is_nan() {
+            return GROUP_BY_ERR_MISMATCH;
+        }
+        if i > 0 {
+            if k < prev {
+                return GROUP_BY_ERR_UNSORTED;
+            }
+            if k != prev {
+                distinct += 1;
+            }
+        } else {
+            distinct = 1;
+        }
+        prev = k;
+    }
+    distinct
 }
 
 /// Executes `std::simd_scan_byte_u8` over a `u8` byte slice (`U8x64` 64-byte chunks),

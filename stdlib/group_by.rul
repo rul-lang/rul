@@ -1,0 +1,494 @@
+# Rul v1.3 Standard Library: Segmented Group-By over Sorted Keys (`group_by`)
+# Capability: cap 0x0 (CAP_NONE), zero new opcodes, zero .rl wire-format changes.
+#
+# Canonical single-pass group-by (Discussion #78, Option A + C), twin of the
+# verified `src/cas.rs` intrinsics `std::group_by_segmented_i64` /
+# `std::group_by_segmented_f64` (`exec_group_by_segmented_i64` / `_f64`), which
+# are differential-tested bit-for-bit against this module on Tier 0 and native
+# AOT RLFX.
+#
+# Contract (both exported functions):
+#   - Input slices are this module's exported Plain regions: the caller grows
+#     them to length and fills them before calling (in-process callers use
+#     RegionGrow + RegionStore; RLFX C-ABI callers bind host slices to the
+#     regions through `c_export ... buf_ro/buf_mut` wrappers, exactly like
+#     stdlib/vec consumers). Plain regions start at length 0.
+#   - `keys` MUST be sorted ascending. Sortedness is a caller precondition
+#     that is CHECKED fail-closed inside the same single O(N) forward pass
+#     (one comparison per row, no extra memory pass): the first out-of-order
+#     key aborts with -1. For f64 keys, any NaN key aborts with -3.
+#   - Output slices are pre-allocated by the caller; their common length is
+#     the declared capacity G_max. If the distinct group count exceeds
+#     G_max the scan aborts with -2 (fail-closed, never truncation). On any
+#     error return the output slices may hold a prefix of completed groups;
+#     only the return code is meaningful.
+#   - Return value: G >= 0, the number of groups written (== the distinct
+#     key count, i.e. count_distinct of the sorted key column), or a negative
+#     error code: -1 unsorted input, -2 output capacity overflow,
+#     -3 slice length mismatch / NaN key.
+#   - Within-segment f64 summation is pinned to strictly ascending index
+#     order (sequential accumulation in one scalar register), so grouped
+#     sums are bit-exact against sequential references on every tier
+#     (Discussion #78, Q5). i64 sums wrap, matching the `Add` opcode.
+#   - Keys are a SINGLE I64 or F64 column (v1). Composite keys are the
+#     caller's job via canonical bit-packing of dictionary IDs
+#     most-significant-first into one i64, e.g. (src << 32) | (dst << 16) |
+#     kind, which preserves lexicographic sort order under one 64-bit
+#     comparison (Discussion #78, Q3). The caller sorts (host-side, or
+#     `src/cas.rs` `exec_sort_i64_asc`); there is deliberately no hash
+#     group-by and no general sort in this module.
+#   - -0.0 and 0.0 f64 keys compare equal and form one group. NaN *values*
+#     are not rejected: they poison their group's sum (IEEE) and are ignored
+#     by min/max unless one seeds the group.
+#   - Row capacity: every region is declared 0..=1_000_000 elements and the
+#     scan loop carries a LoopBound of 1_000_000 (MAX_SECTION_ITEMS), so a
+#     single call handles at most 1M rows; callers chunk larger inputs.
+#
+# Region contracts encode the slice discipline: input regions are
+# leased -> leased in the grp functions (read-only borrows; this is what
+# allows an RLFX consumer to bind them as buf_ro), output regions are
+# owned -> owned (bindable as buf_mut). In-process callers lease their
+# input regions before the call and end the lease after it
+# (RegionLease / RegionEndLease).
+#
+# Regions (all Plain, min_len 0):
+#   grp.keys_i / grp.vals_i     i64 inputs  for grp::group_by_i64
+#   grp.keys_f / grp.vals_f     f64 inputs  for grp::group_by_f64
+#   grp.out_keys_i / _f         distinct keys written, ascending
+#   grp.out_counts              per-group row counts (shared, i64)
+#   grp.out_sums_i / _f         per-group sums (index-order accumulation)
+#   grp.out_mins_i / _f         per-group minima
+#   grp.out_maxs_i / _f         per-group maxima
+cap 0x0
+export region grp.keys_i 0
+export region grp.vals_i 1
+export region grp.keys_f 2
+export region grp.vals_f 3
+export region grp.out_keys_i 4
+export region grp.out_keys_f 5
+export region grp.out_counts 6
+export region grp.out_sums_i 7
+export region grp.out_sums_f 8
+export region grp.out_mins_i 9
+export region grp.out_maxs_i 10
+export region grp.out_mins_f 11
+export region grp.out_maxs_f 12
+export func grp::group_by_i64 0
+export func grp::group_by_f64 1
+proof 1 rule=region_decl target=0 lo=0 hi=1000000 witness=i64:plain
+proof 2 rule=region_decl target=1 lo=0 hi=1000000 witness=i64:plain
+proof 3 rule=region_decl target=2 lo=0 hi=1000000 witness=f64:plain
+proof 4 rule=region_decl target=3 lo=0 hi=1000000 witness=f64:plain
+proof 5 rule=region_decl target=4 lo=0 hi=1000000 witness=i64:plain
+proof 6 rule=region_decl target=5 lo=0 hi=1000000 witness=f64:plain
+proof 7 rule=region_decl target=6 lo=0 hi=1000000 witness=i64:plain
+proof 8 rule=region_decl target=7 lo=0 hi=1000000 witness=i64:plain
+proof 9 rule=region_decl target=8 lo=0 hi=1000000 witness=f64:plain
+proof 10 rule=region_decl target=9 lo=0 hi=1000000 witness=i64:plain
+proof 11 rule=region_decl target=10 lo=0 hi=1000000 witness=i64:plain
+proof 12 rule=region_decl target=11 lo=0 hi=1000000 witness=f64:plain
+proof 13 rule=region_decl target=12 lo=0 hi=1000000 witness=f64:plain
+proof 14 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
+proof 15 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 16 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 17 rule=func_region_effect func=0 slot=0 pre=leased post=leased
+proof 18 rule=func_region_effect func=0 slot=1 pre=leased post=leased
+proof 19 rule=func_region_effect func=0 slot=4 pre=owned post=owned
+proof 20 rule=func_region_effect func=0 slot=6 pre=owned post=owned
+proof 21 rule=func_region_effect func=0 slot=7 pre=owned post=owned
+proof 22 rule=func_region_effect func=0 slot=9 pre=owned post=owned
+proof 23 rule=func_region_effect func=0 slot=10 pre=owned post=owned
+proof 24 rule=func_region_effect func=1 slot=2 pre=leased post=leased
+proof 25 rule=func_region_effect func=1 slot=3 pre=leased post=leased
+proof 26 rule=func_region_effect func=1 slot=5 pre=owned post=owned
+proof 27 rule=func_region_effect func=1 slot=6 pre=owned post=owned
+proof 28 rule=func_region_effect func=1 slot=8 pre=owned post=owned
+proof 29 rule=func_region_effect func=1 slot=11 pre=owned post=owned
+proof 30 rule=func_region_effect func=1 slot=12 pre=owned post=owned
+# grp::group_by_i64() -> i64
+node $0_fn = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_c0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=0
+node $0_c1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=1
+node $0_cm1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=-1
+node $0_cm2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=-2
+node $0_cm3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=-3
+node $0_kz = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=0
+node $0_n = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_set_n = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$0_n
+node $0_vlen = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $0_len_eq = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_vlen b=$0_n
+node $0_len_bad = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_len_eq b=0
+node $0_if_len = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_len_bad b=0
+node $0_ret_len = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_cm3 b=0
+node $0_end_len = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_cap = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $0_set_cap = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$0_cap
+node $0_olen0 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $0_oeq0 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_olen0 b=$0_cap
+node $0_obad0 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_oeq0 b=0
+node $0_oif0 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_obad0 b=0
+node $0_oret0 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_cm3 b=0
+node $0_oend0 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_olen1 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $0_oeq1 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_olen1 b=$0_cap
+node $0_obad1 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_oeq1 b=0
+node $0_oif1 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_obad1 b=0
+node $0_oret1 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_cm3 b=0
+node $0_oend1 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_olen2 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $0_oeq2 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_olen2 b=$0_cap
+node $0_obad2 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_oeq2 b=0
+node $0_oif2 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_obad2 b=0
+node $0_oret2 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_cm3 b=0
+node $0_oend2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_olen3 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $0_oeq3 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_olen3 b=$0_cap
+node $0_obad3 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_oeq3 b=0
+node $0_oif3 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_obad3 b=0
+node $0_oret3 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_cm3 b=0
+node $0_oend3 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_n_is0 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_n b=$0_c0
+node $0_if_n0 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_n_is0 b=0
+node $0_ret_n0 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_c0 b=0
+node $0_end_n0 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_i_i = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$0_c0
+node $0_i_g = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$0_c0
+node $0_i_cur = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$0_kz
+node $0_i_cnt = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$0_c0
+node $0_i_sum = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$0_kz
+node $0_i_mn = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$0_kz
+node $0_i_mx = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$0_kz
+node $0_i_prev = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$0_kz
+node $0_i_err = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$0_c0
+node $0_i_started = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$0_c0
+node $0_i_k = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$0_kz
+node $0_i_v = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$0_kz
+node $0_blk = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_lp = Loop i64x1 fg=0 pol=l1 proof=14 tok=pure a=0 b=0
+node $0_g_i = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_g_n = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $0_g_lt = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_i b=$0_g_n
+node $0_g_done = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_lt b=0
+node $0_g_brk = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_done b=1
+node $0_g_i2 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_g_k = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$0_g_i2
+node $0_s_k = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$0_g_k
+node $0_g_i3 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_g_v = RegionLoad i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$0_g_i3
+node $0_s_v = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$0_g_v
+node $0_g_i4 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_g_hp = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_i4 b=$0_c0
+node $0_g_k2 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $0_g_prev = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $0_g_klt = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_k2 b=$0_g_prev
+node $0_g_uns = MaskAnd maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_hp b=$0_g_klt
+node $0_if_uns = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_uns b=0
+node $0_s_uns = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$0_cm1
+node $0_end_uns = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_g_err = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $0_g_eok = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_err b=$0_c0
+node $0_if_eok = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_eok b=0
+node $0_b_st = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $0_b_stz = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_b_st b=$0_c0
+node $0_b_k = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $0_b_cur = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $0_b_keq = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_b_k b=$0_b_cur
+node $0_b_kneq = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_b_keq b=0
+node $0_b_new = MaskOr maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_b_stz b=$0_b_kneq
+node $0_if_new = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_b_new b=0
+node $0_n_st = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $0_n_stnz = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_n_st b=$0_c0
+node $0_if_flush = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_n_stnz b=0
+node $0_n_fg = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $0_n_fcur = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $0_n_sk = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$0_n_fg c=$0_n_fcur
+node $0_n_fcnt = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $0_n_sc = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$0_n_fg c=$0_n_fcnt
+node $0_n_fsum = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $0_n_ss = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$0_n_fg c=$0_n_fsum
+node $0_n_fmn = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $0_n_smn = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$0_n_fg c=$0_n_fmn
+node $0_n_fmx = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $0_n_smx = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$0_n_fg c=$0_n_fmx
+node $0_n_c1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=1
+node $0_n_g1 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_n_fg b=$0_n_c1
+node $0_n_sg = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$0_n_g1
+node $0_end_flush = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_n_g = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $0_n_cap = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $0_n_fits = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_n_g b=$0_n_cap
+node $0_n_ovf = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_n_fits b=0
+node $0_if_ovf = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_n_ovf b=0
+node $0_n_sovf = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$0_cm2
+node $0_end_ovf = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_n_err = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $0_n_eok = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_n_err b=$0_c0
+node $0_if_start = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_n_eok b=0
+node $0_n_k = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $0_n_cur = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$0_n_k
+node $0_n_cnt = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$0_c1
+node $0_n_v = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $0_n_sum = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$0_n_v
+node $0_n_mn = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$0_n_v
+node $0_n_mx = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$0_n_v
+node $0_n_started = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$0_c1
+node $0_end_start = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_else_acc = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_a_cnt = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $0_a_cnt1 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_a_cnt b=$0_c1
+node $0_a_scnt = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$0_a_cnt1
+node $0_a_sum = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $0_a_v = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $0_a_sum2 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_a_sum b=$0_a_v
+node $0_a_ssum = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$0_a_sum2
+node $0_a_mn = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $0_a_vlt = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_a_v b=$0_a_mn
+node $0_if_mn = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_a_vlt b=0
+node $0_a_v6 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $0_a_smn = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$0_a_v6
+node $0_end_mn = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_a_mx = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $0_a_v7 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $0_a_vgt = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_a_v7 b=$0_a_mx
+node $0_if_mx = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_a_vgt b=0
+node $0_a_v8 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $0_a_smx = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$0_a_v8
+node $0_end_mx = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_end_new = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_b_k5 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $0_b_prev = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$0_b_k5
+node $0_b_i = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_b_inx = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_b_i b=$0_c1
+node $0_b_si = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$0_b_inx
+node $0_end_eok = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_g_err3 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $0_g_eok3 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_err3 b=$0_c0
+node $0_g_ebrk = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_eok3 b=0
+node $0_brk_err = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_g_ebrk b=1
+node $0_cont = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_end_lp = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_end_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_e_err = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $0_e_enok = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_e_err b=$0_c0
+node $0_e_ehas = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_e_enok b=0
+node $0_if_err = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_e_ehas b=0
+node $0_e_err5 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $0_ret_err = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_e_err5 b=0
+node $0_end_err = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_e_st = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $0_e_stnz = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$0_e_st b=$0_c0
+node $0_if_fin = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_e_stnz b=0
+node $0_e_fg = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $0_e_fcur = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $0_e_sk = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$0_e_fg c=$0_e_fcur
+node $0_e_fcnt = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $0_e_sc = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$0_e_fg c=$0_e_fcnt
+node $0_e_fsum = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $0_e_ss = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$0_e_fg c=$0_e_fsum
+node $0_e_fmn = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $0_e_smn = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$0_e_fg c=$0_e_fmn
+node $0_e_fmx = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $0_e_smx = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$0_e_fg c=$0_e_fmx
+node $0_e_c1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=1
+node $0_e_g1 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_e_fg b=$0_e_c1
+node $0_e_sg = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$0_e_g1
+node $0_end_fin = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $0_e_g = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $0_fn_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$0_e_g b=1
+# grp::group_by_f64() -> i64
+node $1_fn = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $1_c0 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=0
+node $1_c1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=1
+node $1_cm1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=-1
+node $1_cm2 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=-2
+node $1_cm3 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=-3
+node $1_kz = ConstF64 f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const=0.0
+node $1_n = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $1_set_n = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=$1_n
+node $1_vlen = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $1_len_eq = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_vlen b=$1_n
+node $1_len_bad = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_len_eq b=0
+node $1_if_len = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_len_bad b=0
+node $1_ret_len = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_cm3 b=0
+node $1_end_len = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_cap = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $1_set_cap = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$1_cap
+node $1_olen0 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $1_oeq0 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_olen0 b=$1_cap
+node $1_obad0 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_oeq0 b=0
+node $1_oif0 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_obad0 b=0
+node $1_oret0 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_cm3 b=0
+node $1_oend0 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_olen1 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $1_oeq1 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_olen1 b=$1_cap
+node $1_obad1 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_oeq1 b=0
+node $1_oif1 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_obad1 b=0
+node $1_oret1 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_cm3 b=0
+node $1_oend1 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_olen2 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $1_oeq2 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_olen2 b=$1_cap
+node $1_obad2 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_oeq2 b=0
+node $1_oif2 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_obad2 b=0
+node $1_oret2 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_cm3 b=0
+node $1_oend2 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_olen3 = RegionLen i64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $1_oeq3 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_olen3 b=$1_cap
+node $1_obad3 = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_oeq3 b=0
+node $1_oif3 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_obad3 b=0
+node $1_oret3 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_cm3 b=0
+node $1_oend3 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_n_is0 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_n b=$1_c0
+node $1_if_n0 = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_is0 b=0
+node $1_ret_n0 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_c0 b=0
+node $1_end_n0 = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_i_i = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$1_c0
+node $1_i_g = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$1_c0
+node $1_i_cur = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$1_kz
+node $1_i_cnt = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$1_c0
+node $1_i_sum = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$1_kz
+node $1_i_mn = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$1_kz
+node $1_i_mx = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$1_kz
+node $1_i_prev = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$1_kz
+node $1_i_err = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$1_c0
+node $1_i_started = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$1_c0
+node $1_i_k = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$1_kz
+node $1_i_v = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$1_kz
+node $1_blk = Block i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_lp = Loop i64x1 fg=0 pol=l1 proof=14 tok=pure a=0 b=0
+node $1_g_i = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_g_n = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $1_g_lt = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_i b=$1_g_n
+node $1_g_done = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_lt b=0
+node $1_g_brk = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_done b=1
+node $1_g_i2 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_g_k = RegionLoad f64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=$1_g_i2
+node $1_s_k = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$1_g_k
+node $1_g_i3 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_g_v = RegionLoad f64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$1_g_i3
+node $1_s_v = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=$1_g_v
+node $1_g_kn = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $1_g_seq = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_kn b=$1_g_kn
+node $1_g_nan = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_seq b=0
+node $1_if_nan = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_nan b=0
+node $1_s_nan = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$1_cm3
+node $1_end_nan = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_g_i4 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_g_hp = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_i4 b=$1_c0
+node $1_g_k2 = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $1_g_prev = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=0
+node $1_g_klt = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_k2 b=$1_g_prev
+node $1_g_uns = MaskAnd maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_hp b=$1_g_klt
+node $1_if_uns = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_uns b=0
+node $1_s_uns = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$1_cm1
+node $1_end_uns = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_g_err = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $1_g_eok = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_err b=$1_c0
+node $1_if_eok = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_eok b=0
+node $1_b_st = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $1_b_stz = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_b_st b=$1_c0
+node $1_b_k = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $1_b_cur = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $1_b_keq = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_b_k b=$1_b_cur
+node $1_b_kneq = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_b_keq b=0
+node $1_b_new = MaskOr maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_b_stz b=$1_b_kneq
+node $1_if_new = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_b_new b=0
+node $1_n_st = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $1_n_stnz = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_st b=$1_c0
+node $1_if_flush = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_stnz b=0
+node $1_n_fg = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $1_n_fcur = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $1_n_sk = RegionStore f64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$1_n_fg c=$1_n_fcur
+node $1_n_fcnt = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $1_n_sc = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$1_n_fg c=$1_n_fcnt
+node $1_n_fsum = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $1_n_ss = RegionStore f64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$1_n_fg c=$1_n_fsum
+node $1_n_fmn = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $1_n_smn = RegionStore f64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$1_n_fg c=$1_n_fmn
+node $1_n_fmx = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $1_n_smx = RegionStore f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$1_n_fg c=$1_n_fmx
+node $1_n_c1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=1
+node $1_n_g1 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_fg b=$1_n_c1
+node $1_n_sg = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$1_n_g1
+node $1_end_flush = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_n_g = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $1_n_cap = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=2 b=0
+node $1_n_fits = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_g b=$1_n_cap
+node $1_n_ovf = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_fits b=0
+node $1_if_ovf = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_ovf b=0
+node $1_n_sovf = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=$1_cm2
+node $1_end_ovf = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_n_err = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $1_n_eok = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_err b=$1_c0
+node $1_if_start = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_eok b=0
+node $1_n_k = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $1_n_cur = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$1_n_k
+node $1_n_cnt = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$1_c1
+node $1_n_v = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $1_n_sum = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$1_n_v
+node $1_n_mn = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$1_n_v
+node $1_n_mx = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$1_n_v
+node $1_n_started = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$1_c1
+node $1_end_start = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_else_acc = Else i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_a_cnt = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $1_a_cnt1 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_a_cnt b=$1_c1
+node $1_a_scnt = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$1_a_cnt1
+node $1_a_sum = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $1_a_v = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $1_a_sum2 = Add f64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_a_sum b=$1_a_v
+node $1_a_ssum = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$1_a_sum2
+node $1_a_mn = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $1_a_vlt = CmpLt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_a_v b=$1_a_mn
+node $1_if_mn = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_a_vlt b=0
+node $1_a_v6 = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $1_a_smn = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=$1_a_v6
+node $1_end_mn = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_a_mx = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $1_a_v7 = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $1_a_vgt = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_a_v7 b=$1_a_mx
+node $1_if_mx = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_a_vgt b=0
+node $1_a_v8 = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
+node $1_a_smx = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$1_a_v8
+node $1_end_mx = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_end_new = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_b_k5 = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
+node $1_b_prev = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=9 b=$1_b_k5
+node $1_b_i = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_b_inx = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_b_i b=$1_c1
+node $1_b_si = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=$1_b_inx
+node $1_end_eok = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_g_err3 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $1_g_eok3 = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_err3 b=$1_c0
+node $1_g_ebrk = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_eok3 b=0
+node $1_brk_err = BrIf i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_g_ebrk b=1
+node $1_cont = Br i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_end_lp = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_end_blk = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_e_err = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $1_e_enok = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_e_err b=$1_c0
+node $1_e_ehas = MaskNot maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_e_enok b=0
+node $1_if_err = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_e_ehas b=0
+node $1_e_err5 = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
+node $1_ret_err = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_e_err5 b=0
+node $1_end_err = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_e_st = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=0
+node $1_e_stnz = CmpGt maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_e_st b=$1_c0
+node $1_if_fin = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_e_stnz b=0
+node $1_e_fg = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $1_e_fcur = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=0
+node $1_e_sk = RegionStore f64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$1_e_fg c=$1_e_fcur
+node $1_e_fcnt = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=0
+node $1_e_sc = RegionStore i64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$1_e_fg c=$1_e_fcnt
+node $1_e_fsum = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=0
+node $1_e_ss = RegionStore f64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=$1_e_fg c=$1_e_fsum
+node $1_e_fmn = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=7 b=0
+node $1_e_smn = RegionStore f64x1 fg=0 pol=l1 proof=0 tok=pure a=11 b=$1_e_fg c=$1_e_fmn
+node $1_e_fmx = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=8 b=0
+node $1_e_smx = RegionStore f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=$1_e_fg c=$1_e_fmx
+node $1_e_c1 = ConstI64 i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0 const_i64=1
+node $1_e_g1 = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_e_fg b=$1_e_c1
+node $1_e_sg = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$1_e_g1
+node $1_end_fin = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $1_e_g = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
+node $1_fn_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_e_g b=1
+output $0_fn

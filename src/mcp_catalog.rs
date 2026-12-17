@@ -1,6 +1,6 @@
 //! Embedded Cold-Start Onboarding Catalog, Resources, Prompts, and ISA Lookup for `rul-mcp`.
 //!
-//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all sixteen zero-new-opcode
+//! Embeds [`docs/rul_isa_card_v1.md`](../docs/rul_isa_card_v1.md) and all seventeen zero-new-opcode
 //! Rul standard library modules (`stdlib/*.rul`) at compile time via `include_str!` so a standalone
 //! `rul-mcp` binary installed via `install.sh` in an empty directory can onboard any AI model or
 //! agent with zero repository checkout on disk.
@@ -29,6 +29,8 @@ pub const STDLIB_SQLITE_RUL: &str = include_str!("../stdlib/sqlite.rul");
 
 /// Verbatim embedded `stdlib/sqlite_stmt.rul` module source.
 pub const STDLIB_SQLITE_STMT_RUL: &str = include_str!("../stdlib/sqlite_stmt.rul");
+/// Verbatim embedded `stdlib/group_by.rul` module source.
+pub const STDLIB_GROUP_BY_RUL: &str = include_str!("../stdlib/group_by.rul");
 /// Verbatim embedded `stdlib/slab.rul` module source.
 pub const STDLIB_SLAB_RUL: &str = include_str!("../stdlib/slab.rul");
 /// Verbatim embedded `stdlib/json_tape.rul` module source.
@@ -58,7 +60,7 @@ pub const MCP_INITIALIZE_INSTRUCTIONS: &str = concat!(
     "or prompt `write_verified_rul_program`) before authoring .rul; ",
     "(2) Validate and iteratively repair .rul using `rul_diagnose_and_repair_hint` or `rul_assemble_and_verify` (`rul_path` <= 16 MiB or `rul_source`, `mode`: \"executable\" | \"module\" | \"shared\", optional `output_rl_path` and `perf_hints: true`) ",
     "which return structured `RUL-E001..RUL-E093` diagnostics with compact `line_snippet`, `repair_hint`, and `example_fix`; ",
-    "(3) Link up to 256 multi-module programs and built-in stdlib (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) ",
+    "(3) Link up to 256 multi-module programs and built-in stdlib (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `group_by`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) ",
     "via `rul_link_modules` using file-path inputs (`module_paths`, deterministic order `stdlib -> module_paths -> modules`) and zero-token-copy `.rl` binary handoff (`include_linked_rul: false`, `output_rl_path: \"/tmp/app.rl\"`); ",
     "(4) Audit and peephole-optimize verified programs in < 2 ms via `rul_lint_and_optimize` (`dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, `compact_rul_format`; optional `output_rl_path` / `output_rul_path` with `emit_compact_rul: true`); ",
     "(5) Verify Tier 0 == native ELF64 AOT equivalence by passing `rl_path`, `rul_path`, `rl_hex`, or `rul_source` to `rul_test_differential` ",
@@ -108,7 +110,7 @@ Every static failure across binary decoding, `.rul` assembly, single-pass $O(N)$
 /// Built-in zero-new-opcode standard library catalog served by `rul://stdlib/catalog` and `rul_isa_reference`.
 pub const STDLIB_CATALOG_MD: &str = r#"# Rul v1.3 Embedded Standard Library Catalog
 
-All sixteen standard library modules are written in pure Rul (`.rul`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["hex", "base64", "sha256"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
+All seventeen standard library modules are written in pure Rul (`.rul`) with zero new opcodes and are embedded directly inside `rul-mcp`. Pass their short names in `rul_link_modules`'s `stdlib` array (e.g. `"stdlib": ["vec"]`, `"stdlib": ["hex", "base64", "sha256"]`, `"stdlib": ["slab", "json_tape"]`, or `"stdlib": ["http_client", "ws_frame", "tls"]`), or inspect their verbatim source via MCP resource `rul://stdlib/<name>` or `rul_isa_reference(stdlib_module="<name>", include_source=true)`.
 
 | Module | Cap | Regions (Export / Import) | Key Exported Functions |
 | :--- | :--- | :--- | :--- |
@@ -120,6 +122,7 @@ All sixteen standard library modules are written in pure Rul (`.rul`) with zero 
 | `http` | `NONE` (`0x0`) | exports 16 `Plain` `min_len==0` worker-safe regions: `http.rx`, `http.tx`, `http.req`, `http.env`, `http.env_meta`, `http.kv_*` | `http::parse_req`, `http::fmt_resp_fixed`, `http::fmt_resp_rx_body`, `http::key_shard`, `http::pack_shard_req`, `http::unpack_shard_req`, `http::unpack_shard_resp`, `http::fmt_resp_env`, `http::kv_init`, `http::kv_put`, `http::kv_get`, `http::kv_del`, `http::pack_shard_resp`, `http::kv_put_rx`, `http::kv_get_rx`, `http::kv_del_rx`, `http::fmt_resp_kv`, `http::kv_count`, `http::kv_cap` |
 | `sqlite` | `FFI\|DIVERGE` (`0x408`) | exports `sqlite.handles` (`i64:plain` 0..16), `sqlite.sql` (`u8:plain` 0..512), `sqlite.key` (`u8:plain` 0..512), `sqlite.val` (`u8:plain` 0..65536), `sqlite.hex` (`u8:plain` 0..128), `sqlite.null` (`u8:plain` 0..16) | `sqlite::init()->i64`, `sqlite::open(path_len)->i64`, `sqlite::ledger_init()->i64`, `sqlite::ledger_put(klen,vlen)->i64`, `sqlite::ledger_get(klen)->i64`, `sqlite::ledger_del(klen)->i64`, `sqlite::ledger_stats()->i64`, `sqlite::close()->i64` |
 | `sqlite_stmt` | `FFI\|DIVERGE` (`0x408`) | exports `sqlitx.handles` (`i64:plain` 0..64), `sqlitx.sql` (`u8:plain` 0..1M), `sqlitx.buf` (`u8:plain` 0..64M), `sqlitx.null` (`u8:plain` 0..16) (all imports `RLFF` v2 `worker_safe=true`) | `sqlitx::init()->i64`, `sqlitx::open(path_len)->i64`, `sqlitx::close()->i64`, `sqlitx::exec(sql_len)->i64`, `sqlitx::wal_enable()->i64`, `sqlitx::prepare(sql_len,slot)->i64`, `sqlitx::bind_text/blob(slot,idx,len)->i64`, `sqlitx::bind_int64(slot,idx,v)->i64`, `sqlitx::bind_double(slot,idx,v)->i64`, `sqlitx::bind_null(slot,idx)->i64`, `sqlitx::step/reset/clear_bindings/finalize(slot)->i64`, `sqlitx::column_text/blob(slot,col)->i64`, `sqlitx::column_int64/bytes/type(slot,col)->i64`, `sqlitx::column_double(slot,col)->f64`, `sqlitx::changes()->i64`, `sqlitx::busy_timeout(ms)->i64` |
+| `group_by` | `NONE` (`0x0`) | exports `grp.keys_i`/`grp.vals_i` (`i64:plain` 0..1000000), `grp.keys_f`/`grp.vals_f` (`f64:plain` 0..1000000), `grp.out_keys_i`/`grp.out_keys_f`, `grp.out_counts` (`i64:plain`), `grp.out_sums_i`/`grp.out_sums_f`, `grp.out_mins_i`/`grp.out_maxs_i`, `grp.out_mins_f`/`grp.out_maxs_f` (all 0..1000000) | `grp::group_by_i64()->i64`, `grp::group_by_f64()->i64` (returns `G>=0` or `-1` unsorted / `-2` overflow / `-3` mismatch-or-NaN-key) |
 | `slab` | `NONE` (`0x0`) | exports `slab.meta` (`i64:plain` 0..4194304), `slab.data` (`u8:plain` 0..268435456) (`TaskSpawn` & `ET_DYN` safe, zero loops) | `slab::init(stride,init_slots)->i64`, `slab::alloc()->GenHandle`, `slab::free(h)->i64`, `slab::offset(h)->i64`, `slab::live_count()->i64`, `slab::get_u8(h,off)->u8`, `slab::set_u8(h,off,v)->i64`, `slab::get_i64(h,off)->i64`, `slab::set_i64(h,off,v)->i64` |
 | `json_tape` | `NONE` (`0x0`) | exports `json.src` (`u8:plain` 0..4M), `json.tape` (`i64:plain` 0..4M), `json.stack` (`i64:plain` 0..256), `json.out` (`u8:plain` 0..4M) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `json::init()->i64`, `json::parse(len)->i64`, `json::node_count()->i64`, `json::node_kind/off/len/size/next(idx)->i64`, `json::obj_find_key(obj,ko,kl)->i64`, `json::arr_get(arr,nth)->i64`, `json::read_i64(idx)->i64`, `json::last_status()->i64`, `json::unescape_str(idx,doff)->i64` |
 | `http_client` | `NONE` (`0x0`) | exports `httpc.tx`, `httpc.rx` (`u8:plain` 0..65M), `httpc.body` (`u8:plain` 0..64M), `httpc.scratch` (`u8:plain` 0..64K), `httpc.meta` (`i64:plain` 0..64) (`LoopBound`, `TaskSpawn` & `RLFX` safe) | `httpc::init()->i64`, `httpc::span(off,len)->i64`, `httpc::req_begin(m,pspan,hspan)->i64`, `httpc::req_add_header(no,nl,vo,vl)->i64`, `httpc::req_finish(bo,bl,ka)->i64`, `httpc::req_ws_upgrade(ps,hs,ks)->i64`, `httpc::resp_reset()->i64`, `httpc::resp_parse(rx_len,is_head)->i64`, `httpc::resp_status/body_len/keep_alive()->i64`, `httpc::resp_find_header(no,nl,doff)->i64`, `httpc::set_max_body(limit)->i64` |
@@ -140,7 +143,7 @@ All sixteen standard library modules are written in pure Rul (`.rul`) with zero 
 /// Metadata describing an embedded stdlib module.
 #[derive(Debug, Clone, Copy)]
 pub struct StdlibModuleInfo {
-    /// Short module name (`"vec"`, `"string"`, `"str_buf"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`, `"sqlite_stmt"`, `"slab"`, `"json_tape"`, `"http_client"`, `"ws_frame"`, `"tls"`, `"hex"`, `"base64"`, `"sha256"`).
+    /// Short module name (`"vec"`, `"string"`, `"str_buf"`, `"hashmap"`, `"io"`, `"http"`, `"sqlite"`, `"sqlite_stmt"`, `"group_by"`, `"slab"`, `"json_tape"`, `"http_client"`, `"ws_frame"`, `"tls"`, `"hex"`, `"base64"`, `"sha256"`).
     pub name: &'static str,
     /// MCP resource URI (`"rul://stdlib/<name>"`).
     pub uri: &'static str,
@@ -152,7 +155,7 @@ pub struct StdlibModuleInfo {
     pub source: &'static str,
 }
 
-/// All 16 embedded zero-new-opcode Rul standard library modules.
+/// All 17 embedded zero-new-opcode Rul standard library modules.
 pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
     StdlibModuleInfo {
         name: "vec",
@@ -623,6 +626,68 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
             "```\n"
         ),
         source: STDLIB_SQLITE_STMT_RUL,
+    },
+    StdlibModuleInfo {
+        name: "group_by",
+        uri: "rul://stdlib/group_by",
+        cap: "NONE (0x0)",
+        summary: concat!(
+            "# stdlib/group_by (`cap NONE` / `0x0`)\n",
+            "Canonical single-pass segmented group-by over a SORTED key column (Discussion #78, Option A + C; zero new opcodes, zero wire-format changes), twin of the `src/cas.rs` intrinsics `std::group_by_segmented_i64` / `std::group_by_segmented_f64`. The caller fills the input regions, pre-allocates the output regions (common length = declared capacity `G_max`), and calls one function; it returns `G >= 0` groups written or a negative error code (`-1` unsorted input, `-2` output capacity overflow, `-3` slice length mismatch / `NaN` f64 key). Sortedness is checked fail-closed inside the same single O(N) pass; within-segment f64 sums accumulate in strictly ascending index order (bit-exact vs sequential references). Single I64/F64 key column (v1): pack composite dictionary keys most-significant-first into one i64. Caller sorts; there is no hash group-by. At most 1_000_000 rows per call (LoopBound = MAX_SECTION_ITEMS).\n",
+            "Exported regions (all `plain`, `lo=0 hi=1000000`): `grp.keys_i` / `grp.vals_i` (`i64`), `grp.keys_f` / `grp.vals_f` (`f64`), `grp.out_keys_i` / `grp.out_keys_f`, `grp.out_counts` (`i64`), `grp.out_sums_i` / `grp.out_sums_f`, `grp.out_mins_i` / `grp.out_maxs_i`, `grp.out_mins_f` / `grp.out_maxs_f`.\n",
+            "Exported functions: `grp::group_by_i64() -> i64` (input slots 0,1 `leased->leased` read-only borrows, output slots 4,6,7,9,10 `owned->owned`), `grp::group_by_f64() -> i64` (input slots 2,3 `leased->leased`, output slots 5,6,8,11,12 `owned->owned`). Callers lease their input regions before the call and end the lease after it (`RegionLease` / `RegionEndLease`); the leased input contract is also what lets an RLFX consumer bind the inputs as `buf_ro`.\n\n",
+            "## Caller Import Header Template (`.rul`)\n",
+            "```rul\n",
+            "cap NONE\n",
+            "import region grp.keys_i 0\n",
+            "import region grp.vals_i 1\n",
+            "import region grp.keys_f 2\n",
+            "import region grp.vals_f 3\n",
+            "import region grp.out_keys_i 4\n",
+            "import region grp.out_keys_f 5\n",
+            "import region grp.out_counts 6\n",
+            "import region grp.out_sums_i 7\n",
+            "import region grp.out_sums_f 8\n",
+            "import region grp.out_mins_i 9\n",
+            "import region grp.out_maxs_i 10\n",
+            "import region grp.out_mins_f 11\n",
+            "import region grp.out_maxs_f 12\n",
+            "import func grp::group_by_i64 0\n",
+            "import func grp::group_by_f64 1\n",
+            "export func app::entry 2\n",
+            "proof 1 rule=region_decl target=0 lo=0 hi=1000000 witness=i64:plain\n",
+            "proof 2 rule=region_decl target=1 lo=0 hi=1000000 witness=i64:plain\n",
+            "proof 3 rule=region_decl target=2 lo=0 hi=1000000 witness=f64:plain\n",
+            "proof 4 rule=region_decl target=3 lo=0 hi=1000000 witness=f64:plain\n",
+            "proof 5 rule=region_decl target=4 lo=0 hi=1000000 witness=i64:plain\n",
+            "proof 6 rule=region_decl target=5 lo=0 hi=1000000 witness=f64:plain\n",
+            "proof 7 rule=region_decl target=6 lo=0 hi=1000000 witness=i64:plain\n",
+            "proof 8 rule=region_decl target=7 lo=0 hi=1000000 witness=i64:plain\n",
+            "proof 9 rule=region_decl target=8 lo=0 hi=1000000 witness=f64:plain\n",
+            "proof 10 rule=region_decl target=9 lo=0 hi=1000000 witness=i64:plain\n",
+            "proof 11 rule=region_decl target=10 lo=0 hi=1000000 witness=i64:plain\n",
+            "proof 12 rule=region_decl target=11 lo=0 hi=1000000 witness=f64:plain\n",
+            "proof 13 rule=region_decl target=12 lo=0 hi=1000000 witness=f64:plain\n",
+            "proof 14 rule=func_sig target=0 lo=0 hi=0 witness=i64\n",
+            "proof 15 rule=func_sig target=1 lo=0 hi=0 witness=i64\n",
+            "proof 16 rule=func_sig target=2 lo=0 hi=0 witness=i64\n",
+            "proof 17 rule=func_region_effect func=0 slot=0 pre=leased post=leased\n",
+            "proof 18 rule=func_region_effect func=0 slot=1 pre=leased post=leased\n",
+            "proof 19 rule=func_region_effect func=0 slot=4 pre=owned post=owned\n",
+            "proof 20 rule=func_region_effect func=0 slot=6 pre=owned post=owned\n",
+            "proof 21 rule=func_region_effect func=0 slot=7 pre=owned post=owned\n",
+            "proof 22 rule=func_region_effect func=0 slot=9 pre=owned post=owned\n",
+            "proof 23 rule=func_region_effect func=0 slot=10 pre=owned post=owned\n",
+            "proof 24 rule=func_region_effect func=1 slot=2 pre=leased post=leased\n",
+            "proof 25 rule=func_region_effect func=1 slot=3 pre=leased post=leased\n",
+            "proof 26 rule=func_region_effect func=1 slot=5 pre=owned post=owned\n",
+            "proof 27 rule=func_region_effect func=1 slot=6 pre=owned post=owned\n",
+            "proof 28 rule=func_region_effect func=1 slot=8 pre=owned post=owned\n",
+            "proof 29 rule=func_region_effect func=1 slot=11 pre=owned post=owned\n",
+            "proof 30 rule=func_region_effect func=1 slot=12 pre=owned post=owned\n",
+            "```\n"
+        ),
+        source: STDLIB_GROUP_BY_RUL,
     },
     StdlibModuleInfo {
         name: "slab",
@@ -1146,7 +1211,7 @@ pub const STDLIB_MODULES: &[StdlibModuleInfo] = &[
     },
 ];
 
-/// Looks up an embedded standard library module by short name (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`).
+/// Looks up an embedded standard library module by short name (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `group_by`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`).
 #[must_use]
 pub fn lookup_stdlib_module(name: &str) -> Option<&'static StdlibModuleInfo> {
     STDLIB_MODULES.iter().find(|m| m.name == name)
@@ -1170,7 +1235,7 @@ pub fn resources_list_json() -> String {
         r#"{"uri":"rul://spec/diagnostics","name":"Rul RUL-E001..RUL-E093 Diagnostics Guide","description":"Structured JSON diagnostic code table and single-turn AI repair loop across format, assemble, verify, and link stages.","mimeType":"text/markdown"},"#,
     );
     out.push_str(
-        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 16 embedded zero-new-opcode Rul stdlib modules (vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls, hex, base64, sha256), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
+        r#"{"uri":"rul://stdlib/catalog","name":"Rul Standard Library Catalog","description":"Summary of all 17 embedded zero-new-opcode Rul stdlib modules (vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, group_by, slab, json_tape, http_client, ws_frame, tls, hex, base64, sha256), their capabilities, regions, and exported functions.","mimeType":"text/markdown"}"#,
     );
     for m in STDLIB_MODULES {
         let _ = write!(
@@ -1191,7 +1256,7 @@ pub fn resources_list_json() -> String {
 pub const fn resource_templates_list_json() -> &'static str {
     concat!(
         r#"{"resourceTemplates":["#,
-        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rul source for a built-in stdlib module: vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, slab, json_tape, http_client, ws_frame, tls, hex, base64, or sha256.","mimeType":"text/plain"}"#,
+        r#"{"uriTemplate":"rul://stdlib/{module}","name":"Rul Standard Library Source","description":"Verbatim embedded .rul source for a built-in stdlib module: vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, group_by, slab, json_tape, http_client, ws_frame, tls, hex, base64, or sha256.","mimeType":"text/plain"}"#,
         r#"]}"#
     )
 }
@@ -1242,7 +1307,7 @@ pub fn get_prompt_json(name: &str, goal: Option<&str>) -> Result<String, String>
         "## Required Agent Workflow\n\
 1. Follow the frozen Rul `v1.0` `.rul` ISA Reference Card below strictly (forward SSA order, explicit `cap`, correct `proof` numbering).\n\
 2. Verify your `.rul` with `rul_diagnose_and_repair_hint` or `rul_assemble_and_verify` (`rul_path` or `rul_source`, `mode: \"executable\"`, `\"module\"`, or `\"shared\"`, optional `output_rl_path` and `perf_hints: true`). If an error occurs, apply the returned `RUL-E*` `repair_hint`, `line_snippet`, and `example_fix`.\n\
-3. If using built-in `stdlib` (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) or multiple modules (up to 256), copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link with `rul_link_modules` using `module_paths` and zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rul: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
+3. If using built-in `stdlib` (`vec`, `string`, `str_buf`, `hashmap`, `io`, `http`, `sqlite`, `sqlite_stmt`, `group_by`, `slab`, `json_tape`, `http_client`, `ws_frame`, `tls`, `hex`, `base64`, `sha256`) or multiple modules (up to 256), copy the caller import header template from `rul_isa_reference(stdlib_module=...)` and link with `rul_link_modules` using `module_paths` and zero-token-copy `.rl` binary handoff (`stdlib` prepended automatically, `include_linked_rul: false`, `output_rl_path: \"/tmp/app.rl\"`).\n\
 4. Audit and optimize verified programs in < 2 ms via `rul_lint_and_optimize` (`dup_const_pool`, `broken_branch_fusion`, `register_spill_pressure`, `scalar_byte_loop`, `compact_rul_format`; optional `output_rl_path` / `output_rul_path` with `emit_compact_rul: true`).\n\
 5. Prove semantic equivalence (`Tier 0 == native ELF64 AOT`) by passing `rl_path: \"/tmp/app.rl\"` (or `rul_path` / `rl_hex` / `rul_source`) to `rul_test_differential` with realistic `stdin_utf8`/`stdin_hex`/`args` (or `sample_size` for columnar pipelines).\n\
 6. Emit a standalone native binary (`x86_64`, `aarch64`, `aarch64-macos`, or `x86_64-windows`) directly from `rl_path` (or `rul_path` / `rl_hex` / `rul_source`) using `rul_compile_standalone`, and optionally inspect/trace/autotune `.rl` output with `rul_decompile_and_inspect`, `rul_trace`, or `rul_autotune_schedule`.\n\
@@ -1448,7 +1513,7 @@ pub fn query_isa_reference(
         let trimmed = mod_name.trim();
         let Some(info) = lookup_stdlib_module(trimmed) else {
             return Err(format!(
-                "Unknown stdlib_module '{mod_name}' (valid modules: 'vec', 'string', 'str_buf', 'hashmap', 'io', 'http', 'sqlite', 'sqlite_stmt', 'slab', 'json_tape', 'http_client', 'ws_frame', 'tls', 'hex', 'base64', 'sha256')"
+                "Unknown stdlib_module '{mod_name}' (valid modules: 'vec', 'string', 'str_buf', 'hashmap', 'io', 'http', 'sqlite', 'sqlite_stmt', 'group_by', 'slab', 'json_tape', 'http_client', 'ws_frame', 'tls', 'hex', 'base64', 'sha256')"
             ));
         };
         let mut buf = String::with_capacity(

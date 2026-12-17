@@ -23,6 +23,7 @@ use crate::engine::{
     TypedScalar,
 };
 use crate::linker::{link_modules, LinkOptions};
+use crate::mcp_catalog::STDLIB_MODULES;
 use crate::optimizer::{optimize_program, OptimizeError};
 use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_module, verify_program, verify_shared_library, VerifyErrorKind};
@@ -86,29 +87,11 @@ fn run_aot_scalar(prog: &RulProgram, tag: &str) -> Result<i64, AotError> {
 
 #[test]
 fn optimizer_const_pooling_dce_remap_and_stdlib_equivalence() -> Result<(), String> {
-    // 1. All 16 embedded stdlib/*.rul modules: verify O(N) speed, >= 55% ConstI64 reduction,
+    // 1. All embedded stdlib/*.rul modules: verify O(N) speed, >= 55% ConstI64 reduction,
     //    and clean postcondition verification via `verify_module`.
-    let stdlib_files = [
-        ("base64", include_str!("../stdlib/base64.rul")),
-        ("hashmap", include_str!("../stdlib/hashmap.rul")),
-        ("hex", include_str!("../stdlib/hex.rul")),
-        ("http", include_str!("../stdlib/http.rul")),
-        ("http_client", include_str!("../stdlib/http_client.rul")),
-        ("io", include_str!("../stdlib/io.rul")),
-        ("json_tape", include_str!("../stdlib/json_tape.rul")),
-        ("sha256", include_str!("../stdlib/sha256.rul")),
-        ("slab", include_str!("../stdlib/slab.rul")),
-        ("sqlite", include_str!("../stdlib/sqlite.rul")),
-        ("sqlite_stmt", include_str!("../stdlib/sqlite_stmt.rul")),
-        ("str_buf", include_str!("../stdlib/str_buf.rul")),
-        ("string", include_str!("../stdlib/string.rul")),
-        ("tls", include_str!("../stdlib/tls.rul")),
-        ("vec", include_str!("../stdlib/vec.rul")),
-        ("ws_frame", include_str!("../stdlib/ws_frame.rul")),
-    ];
-
-    let mut assembled_stdlib = Vec::with_capacity(stdlib_files.len());
-    for (name, src) in stdlib_files {
+    let mut assembled_stdlib = Vec::with_capacity(STDLIB_MODULES.len());
+    for module in STDLIB_MODULES {
+        let (name, src) = (module.name, module.source);
         let prog = assemble_rul(src).map_err(|e| format!("assemble stdlib/{name}.rul: {e}"))?;
         assembled_stdlib.push((name, prog));
     }
@@ -140,7 +123,8 @@ fn optimizer_const_pooling_dce_remap_and_stdlib_equivalence() -> Result<(), Stri
     let reduction_pct =
         ((total_orig_ci64.saturating_sub(total_opt_ci64)) as f64 / total_orig_ci64 as f64) * 100.0;
     println!(
-        "[GH-84 AC-1] stdlib(16 modules): nodes {total_orig_nodes} -> {total_opt_nodes}, ConstI64 {total_orig_ci64} -> {total_opt_ci64} (-{reduction_pct:.2}%), time={} us",
+        "[GH-84 AC-1] stdlib({} modules): nodes {total_orig_nodes} -> {total_opt_nodes}, ConstI64 {total_orig_ci64} -> {total_opt_ci64} (-{reduction_pct:.2}%), time={} us",
+        assembled_stdlib.len(),
         total_opt_ns / 1000
     );
     assert!(

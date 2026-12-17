@@ -411,7 +411,7 @@ output $x
 
 #[test]
 fn compact_rul_lossless_roundtrip_and_token_reduction_gate() -> Result<(), String> {
-    // 1. Round-trip ALL 16 embedded stdlib modules byte-for-byte via `program_to_compact_rul` -> `assemble_rul`,
+    // 1. Round-trip all embedded stdlib modules byte-for-byte via `program_to_compact_rul` -> `assemble_rul`,
     //    and enforce >= 55% character & estimated BPE token reduction on ws_frame, http_client, json_tape,
     //    and sqlite_stmt while confirming canonical `program_to_rul` remains untouched.
     let gated_modules = ["ws_frame", "http_client", "json_tape", "sqlite_stmt"];
