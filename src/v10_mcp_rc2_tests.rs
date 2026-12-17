@@ -453,7 +453,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "public MCP schema must not expose git_bin"
     );
 
-    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 16 stdlib modules.
+    // Verify strict JSON Schema `enum`s in `tools/list` advertise all 17 stdlib modules.
     let expected_stdlib_enum = [
         "vec",
         "string",
@@ -463,6 +463,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "http",
         "sqlite",
         "sqlite_stmt",
+        "group_by",
         "slab",
         "json_tape",
         "http_client",
@@ -517,8 +518,8 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
     let resources = rlist.field("result")?.field("resources")?.as_arr()?;
     assert_eq!(
         resources.len(),
-        19,
-        "expected 3 spec/catalog + 16 stdlib resources"
+        20,
+        "expected 3 spec/catalog + 17 stdlib resources"
     );
 
     let rtpl_raw =
@@ -633,7 +634,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         assert!(text.contains(needle), "resource {uri} missing '{needle}'");
     }
 
-    // 6. All 16 embedded `rul://stdlib/*` sources assemble & verify_module!
+    // 6. All 17 embedded `rul://stdlib/*` sources assemble & verify_module!
     for name in [
         "vec",
         "string",
@@ -643,6 +644,7 @@ fn test_v10_mcp_rc2_cold_start_onboarding_resources_prompts_and_isa_ref() -> Res
         "http",
         "sqlite",
         "sqlite_stmt",
+        "group_by",
         "slab",
         "json_tape",
         "http_client",
@@ -1573,7 +1575,7 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
 
     // 2. Stdlib caller import header templates in default (`include_source: false`) summaries
     //    for all caller-template stdlib modules assemble, verify_module, and link cleanly!
-    let template_cases: [(&str, u32, &str); 15] = [
+    let template_cases: [(&str, u32, &str); 16] = [
         ("vec", 4, "NONE"),
         ("string", 3, "NONE"),
         ("str_buf", 3, "NONE"),
@@ -1581,6 +1583,7 @@ fn test_v10_mcp_rc3_rl_path_handoff_aliases_and_caller_templates() -> Result<(),
         ("io", 3, "STDIO|DIVERGE"),
         ("sqlite", 6, "FFI|DIVERGE"),
         ("sqlite_stmt", 23, "FFI|DIVERGE"),
+        ("group_by", 2, "NONE"),
         ("slab", 9, "NONE"),
         ("json_tape", 7, "NONE"),
         ("http_client", 9, "NONE"),
