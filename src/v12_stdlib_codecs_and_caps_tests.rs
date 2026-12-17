@@ -2,7 +2,7 @@
 //! - AC-1: `stdlib/hex.rul`, `stdlib/base64.rul`, and `stdlib/sha256.rul` (`CAP_NONE`, zero new
 //!   opcodes, `Plain` `lo=0` regions, 2-level bounded `LoopBound`), RFC 4648 / FIPS 180-4 /
 //!   RFC 4231 test vectors + adversarial fail-closed cases across `Tier 0 == AOT`.
-//! - AC-2: `rul-mcp` embedding of all 16 stdlib modules, `MAX_MCP_STDLIB_MODULES == 32`,
+//! - AC-2: `rul-mcp` embedding of all stdlib modules, `MAX_MCP_STDLIB_MODULES == 32`,
 //!   `rul_link_modules` (`"stdlib": ["hex", "base64", "sha256"]`) for both standalone executables
 //!   and Section 5d `RLFX` shared libraries.
 //! - AC-3: Lifted buffer ceilings in `stdlib/sqlite_stmt.rul` (`1 MiB` SQL / `64 MiB` auto-growing
@@ -1145,23 +1145,23 @@ output $fn_23
 }
 
 // ============================================================================
-// AC-2: rul-mcp embedding (16 stdlib modules, MAX_MCP_STDLIB_MODULES == 32),
+// AC-2: rul-mcp embedding (MAX_MCP_STDLIB_MODULES == 32),
 //       rul_link_modules(["hex", "base64", "sha256"]) standalone & RLFX .so
 // ============================================================================
 
 #[test]
 fn stdlib_codecs_mcp_and_rlfx_shared_lib() -> Result<(), String> {
     assert_eq!(MAX_MCP_STDLIB_MODULES, 32);
-    assert_eq!(STDLIB_MODULES.len(), 16);
+    assert_eq!(STDLIB_MODULES.len(), 17);
 
     let server = RulMcpServer::new();
     let rlist = server.handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#);
-    for uri in [
-        "rul://stdlib/hex",
-        "rul://stdlib/base64",
-        "rul://stdlib/sha256",
-    ] {
-        assert!(rlist.contains(uri), "resources/list missing {uri}");
+    for module in STDLIB_MODULES {
+        let uri = module.uri;
+        assert!(
+            rlist.contains(&format!(r#""{uri}""#)),
+            "resources/list missing {uri}"
+        );
     }
 
     // Verify `rul_isa_reference` serves hex, base64, sha256

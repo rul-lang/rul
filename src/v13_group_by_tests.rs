@@ -11,13 +11,9 @@
 //!   length mismatch -> -3, `NaN` key -> -3, `-0.0`/`0.0` key grouping, and
 //!   the pinned sequential f64 summation order (a case where the 8-lane
 //!   tree reduction of spec section 4.1 would give a different result).
-//! - Differential: the `.rul` module (Tier 0 and native ELF64 AOT) vs the
-//!   `cas.rs` primitives, compared through an FNV-1a hash over the return
-//!   code and every output element (f64 outputs are mixed through their
-//!   exact `Cast` to i64 — all test values are integer-valued or dyadic
-//!   with exact casts, so the hash is a bit-exact fingerprint here), over
-//!   deterministic pseudo-random cases plus the adversarial cases above.
-//!   `count_distinct` must equal the returned group count `G` on success.
+//! - Differential: compare the module's return code and every output cell
+//!   directly with the cas primitives on Tier 0 and native AOT. Floating-point
+//!   checks preserve fractions and distinguish the two signs of zero.
 
 use std::fmt::Write as _;
 
@@ -32,13 +28,6 @@ use crate::linker::{link_modules, LinkOptions};
 use crate::mcp_catalog::{stdlib_module_source, STDLIB_GROUP_BY_RUL};
 use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_module, verify_program};
-
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-fn fnv_mix(h: u64, v: u64) -> u64 {
-    (h ^ v).wrapping_mul(FNV_PRIME)
-}
 
 fn scalar_bits(rv: &RuntimeValue) -> Result<u64, String> {
     match rv {
@@ -65,74 +54,16 @@ impl SplitMix64 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Caller module generation: fills grp regions, calls one grp function, and
-// returns an FNV-1a hash over (return code, all G output rows).
-// ---------------------------------------------------------------------------
-
-const GRP_HEADER: &str = r#"
-cap 0x0
-import region grp.keys_i 0
-import region grp.vals_i 1
-import region grp.keys_f 2
-import region grp.vals_f 3
-import region grp.out_keys_i 4
-import region grp.out_keys_f 5
-import region grp.out_counts 6
-import region grp.out_sums_i 7
-import region grp.out_sums_f 8
-import region grp.out_mins_i 9
-import region grp.out_maxs_i 10
-import region grp.out_mins_f 11
-import region grp.out_maxs_f 12
-import func grp::group_by_i64 0
-import func grp::group_by_f64 1
-export func app::run 2
-proof 1 rule=region_decl target=0 lo=0 hi=1000000 witness=i64:plain
-proof 2 rule=region_decl target=1 lo=0 hi=1000000 witness=i64:plain
-proof 3 rule=region_decl target=2 lo=0 hi=1000000 witness=f64:plain
-proof 4 rule=region_decl target=3 lo=0 hi=1000000 witness=f64:plain
-proof 5 rule=region_decl target=4 lo=0 hi=1000000 witness=i64:plain
-proof 6 rule=region_decl target=5 lo=0 hi=1000000 witness=f64:plain
-proof 7 rule=region_decl target=6 lo=0 hi=1000000 witness=i64:plain
-proof 8 rule=region_decl target=7 lo=0 hi=1000000 witness=i64:plain
-proof 9 rule=region_decl target=8 lo=0 hi=1000000 witness=f64:plain
-proof 10 rule=region_decl target=9 lo=0 hi=1000000 witness=i64:plain
-proof 11 rule=region_decl target=10 lo=0 hi=1000000 witness=i64:plain
-proof 12 rule=region_decl target=11 lo=0 hi=1000000 witness=f64:plain
-proof 13 rule=region_decl target=12 lo=0 hi=1000000 witness=f64:plain
-proof 14 rule=func_sig target=0 lo=0 hi=0 witness=i64
-proof 15 rule=func_sig target=1 lo=0 hi=0 witness=i64
-proof 16 rule=func_sig target=2 lo=0 hi=0 witness=i64
-proof 17 rule=func_region_effect func=0 slot=0 pre=leased post=leased
-proof 18 rule=func_region_effect func=0 slot=1 pre=leased post=leased
-proof 19 rule=func_region_effect func=0 slot=4 pre=owned post=owned
-proof 20 rule=func_region_effect func=0 slot=6 pre=owned post=owned
-proof 21 rule=func_region_effect func=0 slot=7 pre=owned post=owned
-proof 22 rule=func_region_effect func=0 slot=9 pre=owned post=owned
-proof 23 rule=func_region_effect func=0 slot=10 pre=owned post=owned
-proof 24 rule=func_region_effect func=1 slot=2 pre=leased post=leased
-proof 25 rule=func_region_effect func=1 slot=3 pre=leased post=leased
-proof 26 rule=func_region_effect func=1 slot=5 pre=owned post=owned
-proof 27 rule=func_region_effect func=1 slot=6 pre=owned post=owned
-proof 28 rule=func_region_effect func=1 slot=8 pre=owned post=owned
-proof 29 rule=func_region_effect func=1 slot=11 pre=owned post=owned
-proof 30 rule=func_region_effect func=1 slot=12 pre=owned post=owned
-proof 31 rule=loop_bound target=0 lo=0 hi=1000000 witness=0
-proof 32 rule=func_region_effect func=2 slot=0 pre=owned post=owned
-proof 33 rule=func_region_effect func=2 slot=1 pre=owned post=owned
-proof 34 rule=func_region_effect func=2 slot=2 pre=owned post=owned
-proof 35 rule=func_region_effect func=2 slot=3 pre=owned post=owned
-proof 36 rule=func_region_effect func=2 slot=4 pre=owned post=owned
-proof 37 rule=func_region_effect func=2 slot=5 pre=owned post=owned
-proof 38 rule=func_region_effect func=2 slot=6 pre=owned post=owned
-proof 39 rule=func_region_effect func=2 slot=7 pre=owned post=owned
-proof 40 rule=func_region_effect func=2 slot=8 pre=owned post=owned
-proof 41 rule=func_region_effect func=2 slot=9 pre=owned post=owned
-proof 42 rule=func_region_effect func=2 slot=10 pre=owned post=owned
-proof 43 rule=func_region_effect func=2 slot=11 pre=owned post=owned
-proof 44 rule=func_region_effect func=2 slot=12 pre=owned post=owned
-"#;
+// Exercise the same import header that MCP users receive.
+fn caller_header() -> Result<&'static str, String> {
+    crate::mcp_catalog::STDLIB_MODULES
+        .iter()
+        .find(|m| m.name == "group_by")
+        .and_then(|m| m.summary.split_once("```rul\n"))
+        .and_then(|(_, body)| body.split_once("\n```"))
+        .map(|(header, _)| header)
+        .ok_or_else(|| "missing group_by caller template".to_owned())
+}
 
 /// Region slots per variant: (keys, vals, out_keys, out_sums, out_mins, out_maxs).
 fn variant_slots(f64_variant: bool) -> (usize, usize, usize, usize, usize, usize) {
@@ -143,21 +74,56 @@ fn variant_slots(f64_variant: bool) -> (usize, usize, usize, usize, usize, usize
     }
 }
 
-fn build_caller(
+/// Return a negative diagnostic outside the group-by error range on the
+/// first mismatch. The magnitude encodes the region slot and row.
+fn check_column<T: std::fmt::Debug + Default + PartialEq>(
+    src: &mut String,
+    slot: usize,
+    expected: &[T],
+    groups: usize,
+    is_float: bool,
+) {
+    let ty = if is_float { "f64x1" } else { "i64x1" };
+    let op = if is_float { "ConstF64" } else { "ConstI64" };
+    for (row, value) in expected.iter().take(groups).enumerate() {
+        let id = format!("r{slot}_{row}");
+        let _ = writeln!(src, "${id}got = RegionLoad {ty} {slot} {row}");
+        let _ = writeln!(src, "${id}want = {op} {value:?}");
+        let _ = writeln!(src, "${id}eq = CmpEq ${id}got ${id}want");
+        let eq = if is_float && *value == T::default() {
+            // IEEE equality merges +/-0. Their reciprocals are opposite infinities.
+            let _ = writeln!(src, "${id}one = ConstF64 1.0");
+            let _ = writeln!(src, "${id}a = Div f64x1 ${id}one ${id}got");
+            let _ = writeln!(src, "${id}b = Div f64x1 ${id}one ${id}want");
+            let _ = writeln!(src, "${id}sign = CmpEq ${id}a ${id}b");
+            let _ = writeln!(src, "${id}both = MaskAnd ${id}eq ${id}sign");
+            format!("${id}both")
+        } else {
+            format!("${id}eq")
+        };
+        let _ = writeln!(src, "${id}bad = MaskNot {eq}");
+        let _ = writeln!(src, "If ${id}bad\nReturn -{}\nEnd", slot * 1_000_000 + row);
+    }
+}
+
+type GroupBy<T> = fn(&[T], &[T], &mut [T], &mut [i64], &mut [T], &mut [T], &mut [T]) -> i64;
+
+fn check_case<T: std::fmt::Debug + Default + PartialEq + Copy>(
     f64_variant: bool,
-    keys: &[String],
-    vals: &[String],
-    vals_len_override: Option<usize>,
+    keys: &[T],
+    vals: &[T],
     cap: usize,
-) -> String {
+    group_by: GroupBy<T>,
+    idx: usize,
+    native: bool,
+) -> Result<(), String> {
     let (keys_reg, vals_reg, ok_reg, os_reg, omn_reg, omx_reg) = variant_slots(f64_variant);
     let ty = if f64_variant { "f64x1" } else { "i64x1" };
     let const_op = if f64_variant { "ConstF64" } else { "ConstI64" };
     let const_key = if f64_variant { "const" } else { "const_i64" };
     let n = keys.len();
-    let vals_len = vals_len_override.unwrap_or(vals.len());
-    let mut s = String::new();
-    s.push_str(GRP_HEADER);
+    let vals_len = vals.len();
+    let mut s = format!("{}\n", caller_header()?);
     s.push_str("node $run = Func i64x1 a=2 b=0\n");
     let _ = writeln!(s, "node $cn = ConstI64 i64x1 const_i64={n}");
     let _ = writeln!(s, "node $cv = ConstI64 i64x1 const_i64={vals_len}");
@@ -165,15 +131,15 @@ fn build_caller(
     let _ = writeln!(s, "node $gv = RegionGrow i64x1 a={vals_reg} b=$cv");
     for (i, k) in keys.iter().enumerate() {
         let _ = writeln!(s, "node $ki{i} = ConstI64 i64x1 const_i64={i}");
-        let _ = writeln!(s, "node $kv{i} = {const_op} {ty} {const_key}={k}");
+        let _ = writeln!(s, "node $kv{i} = {const_op} {ty} {const_key}={k:?}");
         let _ = writeln!(
             s,
             "node $ks{i} = RegionStore {ty} a={keys_reg} b=$ki{i} c=$kv{i}"
         );
     }
-    for (i, v) in vals.iter().take(vals_len.min(vals.len())).enumerate() {
+    for (i, v) in vals.iter().enumerate() {
         let _ = writeln!(s, "node $vi{i} = ConstI64 i64x1 const_i64={i}");
-        let _ = writeln!(s, "node $vv{i} = {const_op} {ty} {const_key}={v}");
+        let _ = writeln!(s, "node $vv{i} = {const_op} {ty} {const_key}={v:?}");
         let _ = writeln!(
             s,
             "node $vs{i} = RegionStore {ty} a={vals_reg} b=$vi{i} c=$vv{i}"
@@ -191,56 +157,45 @@ fn build_caller(
     let _ = writeln!(s, "node $ret = Call i64x1 a={call_target} b=none c=none");
     let _ = writeln!(s, "node $ek = RegionEndLease {ty} a={keys_reg} b=0");
     let _ = writeln!(s, "node $ev = RegionEndLease {ty} a={vals_reg} b=0");
-    // hash = fnv_mix(fnv_mix(FNV_OFFSET, ret), then per-row outputs)
-    let _ = writeln!(
-        s,
-        "node $hoff = ConstI64 i64x1 const_i64={}",
-        FNV_OFFSET as i64
+
+    let mut out_keys = vec![T::default(); cap];
+    let mut counts = vec![0; cap];
+    let mut sums = vec![T::default(); cap];
+    let mut mins = vec![T::default(); cap];
+    let mut maxs = vec![T::default(); cap];
+    let ret = group_by(
+        keys,
+        vals,
+        &mut out_keys,
+        &mut counts,
+        &mut sums,
+        &mut mins,
+        &mut maxs,
     );
-    let _ = writeln!(s, "node $hprime = ConstI64 i64x1 const_i64={FNV_PRIME}");
-    let _ = writeln!(s, "node $hx0 = BitXor i64x1 a=$hoff b=$ret");
-    let _ = writeln!(s, "node $h0 = Mul i64x1 a=$hx0 b=$hprime");
-    let _ = writeln!(s, "node $z = ConstI64 i64x1 const_i64=0");
-    let _ = writeln!(s, "node $one = ConstI64 i64x1 const_i64=1");
-    let _ = writeln!(s, "node $sj = LocalSet i64x1 a=0 b=$z");
-    let _ = writeln!(s, "node $sh = LocalSet i64x1 a=1 b=$h0");
-    s.push_str("node $blk = Block i64x1 a=0 b=0\n");
-    s.push_str("node $lp = Loop i64x1 proof=31 a=0 b=0\n");
-    let _ = writeln!(s, "node $lj = LocalGet i64x1 a=0 b=0");
-    let _ = writeln!(s, "node $lcond = CmpLt maskx1 a=$lj b=$ret");
-    let _ = writeln!(s, "node $ldone = MaskNot maskx1 a=$lcond b=0");
-    let _ = writeln!(s, "node $lbrk = BrIf i64x1 a=$ldone b=1");
-    // mix one element: hash = (hash ^ val) * prime, stored back to local 1.
-    let mix = |s: &mut String, tag: &str, reg: usize, rty: &str, cast: bool| {
-        let _ = writeln!(s, "node ${tag}j = LocalGet i64x1 a=0 b=0");
-        let _ = writeln!(s, "node ${tag}ld = RegionLoad {rty} a={reg} b=${tag}j");
-        let val_node = if cast {
-            let _ = writeln!(s, "node ${tag}cv = Cast i64x1 a=${tag}ld b=0");
-            format!("${tag}cv")
-        } else {
-            format!("${tag}ld")
-        };
-        let _ = writeln!(s, "node ${tag}h = LocalGet i64x1 a=1 b=0");
-        let _ = writeln!(s, "node ${tag}x = BitXor i64x1 a=${tag}h b={val_node}");
-        let _ = writeln!(s, "node ${tag}m = Mul i64x1 a=${tag}x b=$hprime");
-        let _ = writeln!(s, "node ${tag}s = LocalSet i64x1 a=1 b=${tag}m");
-    };
-    mix(&mut s, "mk", ok_reg, ty, f64_variant);
-    mix(&mut s, "mc", 6, "i64x1", false);
-    mix(&mut s, "ms", os_reg, ty, f64_variant);
-    mix(&mut s, "mn", omn_reg, ty, f64_variant);
-    mix(&mut s, "mx", omx_reg, ty, f64_variant);
-    let _ = writeln!(s, "node $ij = LocalGet i64x1 a=0 b=0");
-    let _ = writeln!(s, "node $ijn = Add i64x1 a=$ij b=$one");
-    let _ = writeln!(s, "node $ijs = LocalSet i64x1 a=0 b=$ijn");
-    s.push_str("node $cont = Br i64x1 a=0 b=0\n");
-    s.push_str("node $el = End i64x1 a=0 b=0\n");
-    s.push_str("node $eb = End i64x1 a=0 b=0\n");
-    let _ = writeln!(s, "node $hfin = LocalGet i64x1 a=1 b=0");
-    let _ = writeln!(s, "node $retf = Return i64x1 a=$hfin b=0");
-    s.push_str("node $end = End i64x1 a=0 b=0\n");
-    s.push_str("output $run\n");
-    s
+    // Only inspect outputs on success, and only after the group count agrees.
+    if ret > 0 {
+        let groups = usize::try_from(ret).map_err(|e| e.to_string())?;
+        assert!(groups <= cap);
+        let _ = writeln!(
+            s,
+            "$same = CmpEq $ret {ret}\n$wrong = MaskNot $same\nIf $wrong\nReturn $ret\nEnd"
+        );
+        check_column(&mut s, ok_reg, &out_keys, groups, f64_variant);
+        check_column(&mut s, 6, &counts, groups, false);
+        check_column(&mut s, os_reg, &sums, groups, f64_variant);
+        check_column(&mut s, omn_reg, &mins, groups, f64_variant);
+        check_column(&mut s, omx_reg, &maxs, groups, f64_variant);
+    }
+    s.push_str("End $ret\noutput $run\n");
+    let program = link_caller(&s)?;
+    let tag = if f64_variant { "gb_f64" } else { "gb_i64" };
+    let t0 = run_tier0(&program, tag)?;
+    assert_eq!(t0 as i64, ret, "{tag} case {idx}: Tier 0 != cas");
+    if native {
+        let aot = run_aot(&program, tag)?;
+        assert_eq!(aot as i64, ret, "{tag} case {idx}: AOT != cas");
+    }
+    Ok(())
 }
 
 fn link_caller(caller_src: &str) -> Result<crate::bytecode::RulProgram, String> {
@@ -296,84 +251,6 @@ fn run_aot(program: &crate::bytecode::RulProgram, tag: &str) -> Result<u64, Stri
 }
 
 // ---------------------------------------------------------------------------
-// cas.rs reference hashes (must match the .rul caller's FNV-1a fingerprint)
-// ---------------------------------------------------------------------------
-
-fn cas_hash_i64(keys: &[i64], vals: &[i64], vals_len: usize, cap: usize) -> u64 {
-    let mut ok = vec![0_i64; cap];
-    let mut oc = vec![0_i64; cap];
-    let mut os = vec![0_i64; cap];
-    let mut omn = vec![0_i64; cap];
-    let mut omx = vec![0_i64; cap];
-    let ret = if vals_len == vals.len() {
-        exec_group_by_segmented_i64(keys, vals, &mut ok, &mut oc, &mut os, &mut omn, &mut omx)
-    } else {
-        // Mirror the module: length mismatch is detected from region lengths.
-        GROUP_BY_ERR_MISMATCH
-    };
-    let mut h = fnv_mix(FNV_OFFSET, ret as u64);
-    if ret > 0 {
-        let g = usize::try_from(ret).unwrap_or(0);
-        for (k, c, s, lo, hi) in ok
-            .iter()
-            .zip(oc.iter())
-            .zip(os.iter())
-            .zip(omn.iter())
-            .zip(omx.iter())
-            .take(g)
-            .map(|((((k, c), s), lo), hi)| (k, c, s, lo, hi))
-        {
-            h = fnv_mix(h, *k as u64);
-            h = fnv_mix(h, *c as u64);
-            h = fnv_mix(h, *s as u64);
-            h = fnv_mix(h, *lo as u64);
-            h = fnv_mix(h, *hi as u64);
-        }
-    }
-    h
-}
-
-fn cas_hash_f64(keys: &[f64], vals: &[f64], vals_len: usize, cap: usize) -> u64 {
-    let mut ok = vec![0.0_f64; cap];
-    let mut oc = vec![0_i64; cap];
-    let mut os = vec![0.0_f64; cap];
-    let mut omn = vec![0.0_f64; cap];
-    let mut omx = vec![0.0_f64; cap];
-    let ret = if vals_len == vals.len() {
-        exec_group_by_segmented_f64(keys, vals, &mut ok, &mut oc, &mut os, &mut omn, &mut omx)
-    } else {
-        GROUP_BY_ERR_MISMATCH
-    };
-    let mut h = fnv_mix(FNV_OFFSET, ret as u64);
-    if ret > 0 {
-        let g = usize::try_from(ret).unwrap_or(0);
-        for (k, c, s, lo, hi) in ok
-            .iter()
-            .zip(oc.iter())
-            .zip(os.iter())
-            .zip(omn.iter())
-            .zip(omx.iter())
-            .take(g)
-            .map(|((((k, c), s), lo), hi)| (k, c, s, lo, hi))
-        {
-            h = fnv_mix(h, *k as i64 as u64);
-            h = fnv_mix(h, *c as u64);
-            h = fnv_mix(h, *s as i64 as u64);
-            h = fnv_mix(h, *lo as i64 as u64);
-            h = fnv_mix(h, *hi as i64 as u64);
-        }
-    }
-    h
-}
-
-fn f64_lit(v: f64) -> String {
-    if v.is_nan() {
-        return "NaN".to_owned();
-    }
-    format!("{v:?}")
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -386,31 +263,24 @@ fn test_group_by_stdlib_module_static_invariants() -> Result<(), String> {
     assert_eq!(module.capability_mask, 0, "group_by must stay CAP_NONE");
     let _summary = verify_module(&module).map_err(|e| format!("verify_module: {e}"))?;
     // Both scan loops must carry the 1_000_000 LoopBound proof.
-    let loop_bounds: Vec<u32> = module
-        .proofs
+    let loop_bounds: Vec<_> = module
+        .nodes
         .iter()
-        .filter(|p| p.rule_kind == crate::bytecode::ProofRuleKind::LoopBound)
-        .map(|p| p.bound_hi)
+        .filter(|node| node.opcode == crate::bytecode::Opcode::Loop)
+        .map(|node| {
+            module
+                .proofs
+                .get(usize::from(node.proof_idx).checked_sub(1)?)
+                .filter(|p| p.rule_kind == crate::bytecode::ProofRuleKind::LoopBound)
+                .map(|p| p.bound_hi)
+        })
         .collect();
-    assert_eq!(loop_bounds, vec![1_000_000]);
+    assert_eq!(loop_bounds, [Some(1_000_000), Some(1_000_000)]);
 
     // The caller import header template published in the MCP catalog must
     // assemble, link against the module, and verify — it is the contract
     // downstream callers copy.
-    let info = crate::mcp_catalog::STDLIB_MODULES
-        .iter()
-        .find(|m| m.name == "group_by")
-        .ok_or_else(|| "group_by missing from STDLIB_MODULES".to_owned())?;
-    let tpl_start = info
-        .summary
-        .find("```rul\n")
-        .ok_or_else(|| "catalog template block missing".to_owned())?
-        + "```rul\n".len();
-    let tpl_end = info.summary[tpl_start..]
-        .find("\n```")
-        .ok_or_else(|| "catalog template block unterminated".to_owned())?
-        + tpl_start;
-    let mut caller = String::from(&info.summary[tpl_start..tpl_end]);
+    let mut caller = String::from(caller_header()?);
     caller.push_str(
         "\nnode $run = Func i64x1 a=2 b=0\n\
          node $cn = ConstI64 i64x1 const_i64=4\n\
@@ -428,6 +298,7 @@ fn test_group_by_stdlib_module_static_invariants() -> Result<(), String> {
          node $ev = RegionEndLease i64x1 a=1 b=0\n\
          node $end = End i64x1 a=$ret b=1\n",
     );
+    caller.push_str("output $run\n");
     let caller_mod =
         assemble_rul(&caller).map_err(|e| format!("assemble catalog template caller: {e}"))?;
     let linked = link_modules(&[module, caller_mod], &LinkOptions::default())
@@ -590,24 +461,25 @@ fn test_group_by_f64_sum_order_is_sequential() {
     );
 }
 
-/// One differential case: (keys, vals, vals_len override, output capacity).
-type I64Case = (Vec<i64>, Vec<i64>, Option<usize>, usize);
-/// F64 twin of [`I64Case`].
-type F64Case = (Vec<f64>, Vec<f64>, Option<usize>, usize);
+/// Keys, values and declared output capacity.
+type Case<T> = (Vec<T>, Vec<T>, usize);
 
 #[test]
 fn test_group_by_differential_tier0_aot_cas() -> Result<(), String> {
     // ---- i64 sweep (Tier 0 + cas on all, AOT on a subset) ----------------
     let mut rng = SplitMix64(0xDEAD_BEEF_1234_5678);
-    let mut i64_cases: Vec<I64Case> = vec![
-        (vec![], vec![], None, 0),
-        (vec![42], vec![-7], None, 1),
-        (vec![1, 1, 2, 2, 2, 5], vec![10, 20, 1, 2, 3, 7], None, 3),
-        (vec![1, 3, 2], vec![1, 1, 1], None, 4), // unsorted -> -1
-        (vec![1, 2, 3], vec![1, 1, 1], None, 2), // overflow -> -2
-        (vec![1, 2], vec![1, 2], Some(1), 4),    // vals len mismatch -> -3
-        (vec![-5, -5, -5], vec![9, 9, 9], None, 1),
+    let mut i64_cases: Vec<Case<i64>> = vec![
+        (vec![], vec![], 0),
+        (vec![42], vec![-7], 1),
+        (vec![1, 1, 2, 2, 2, 5], vec![10, 20, 1, 2, 3, 7], 3),
+        (vec![1, 3, 2], vec![1, 1, 1], 4), // unsorted -> -1
+        (vec![1, 2, 3], vec![1, 1, 1], 2), // overflow -> -2
+        (vec![1, 2], vec![1], 4),          // vals len mismatch -> -3
+        (vec![-5, -5, -5], vec![9, 9, 9], 1),
+        (vec![1, 1], vec![i64::MAX, 1], 1),
+        (vec![1], vec![1], 0),
     ];
+    let fixed_i64 = i64_cases.len();
     for _ in 0..24 {
         let n = usize::try_from(rng.below(33)).unwrap_or(0);
         let mut keys = Vec::with_capacity(n);
@@ -621,36 +493,29 @@ fn test_group_by_differential_tier0_aot_cas() -> Result<(), String> {
             .collect();
         let distinct = usize::try_from(exec_count_distinct_sorted_i64(&keys).max(0)).unwrap_or(0);
         let cap = distinct + usize::try_from(rng.below(3)).unwrap_or(0);
-        i64_cases.push((keys, vals, None, cap));
+        i64_cases.push((keys, vals, cap));
     }
-    for (idx, (keys, vals, vlen, cap)) in i64_cases.iter().enumerate() {
-        let eff_vlen = vlen.unwrap_or(vals.len());
-        let expected = cas_hash_i64(keys, vals, eff_vlen, *cap);
-        let caller = build_caller(
+    for (idx, (keys, vals, cap)) in i64_cases.iter().enumerate() {
+        check_case(
             false,
-            &keys.iter().map(i64::to_string).collect::<Vec<_>>(),
-            &vals.iter().map(i64::to_string).collect::<Vec<_>>(),
-            *vlen,
+            keys,
+            vals,
             *cap,
-        );
-        let program = link_caller(&caller)?;
-        let t0 = run_tier0(&program, "gb_i64")?;
-        assert_eq!(t0, expected, "i64 case {idx}: Tier 0 != cas hash");
-        if idx % 3 == 0 {
-            let aot = run_aot(&program, "gb_i64")?;
-            assert_eq!(aot, expected, "i64 case {idx}: AOT != cas hash");
-        }
+            exec_group_by_segmented_i64,
+            idx,
+            idx < fixed_i64 || idx % 3 == 0,
+        )?;
     }
 
     // ---- f64 sweep ---------------------------------------------------------
-    let mut f64_cases: Vec<F64Case> = vec![
-        (vec![], vec![], None, 0),
-        (vec![1.0, 1.0, 2.0], vec![0.5, 0.25, 4.0], None, 2),
-        (vec![1.0, f64::NAN], vec![1.0, 2.0], None, 4), // NaN key -> -3
-        (vec![2.0, 1.0], vec![1.0, 2.0], None, 4),      // unsorted -> -1
-        (vec![-0.0, 0.0, 0.0], vec![1.0, 2.0, 3.0], None, 1),
-        (vec![1.0, 2.0, 3.0], vec![1.0, 1.0, 1.0], None, 2), // overflow -> -2
-        (vec![1.0, 2.0], vec![1.0, 2.0], Some(1), 4),        // mismatch -> -3
+    let mut f64_cases: Vec<Case<f64>> = vec![
+        (vec![], vec![], 0),
+        (vec![1.0, 1.0, 2.0], vec![0.5, 0.25, 4.0], 2),
+        (vec![1.0, f64::NAN], vec![1.0, 2.0], 4), // NaN key -> -3
+        (vec![2.0, 1.0], vec![1.0, 2.0], 4),      // unsorted -> -1
+        (vec![-0.0, 0.0, 0.0], vec![1.0, 2.0, 3.0], 1),
+        (vec![1.0, 2.0, 3.0], vec![1.0, 1.0, 1.0], 2), // overflow -> -2
+        (vec![1.0, 2.0], vec![1.0], 4),                // mismatch -> -3
     ];
     // Sequential-order case: one group, sum must cancel to exactly 0.
     let ord_keys = vec![7.0_f64; 22];
@@ -661,39 +526,35 @@ fn test_group_by_differential_tier0_aot_cas() -> Result<(), String> {
     if let Some(last) = ord_vals.last_mut() {
         *last = -1e15;
     }
-    f64_cases.push((ord_keys, ord_vals, None, 1));
+    f64_cases.push((ord_keys, ord_vals, 1));
+    f64_cases.push((vec![0.25, 0.25, 0.5], vec![0.1, 0.2, -0.0], 2));
+    f64_cases.push((vec![1.0], vec![1.0], 0));
+    let fixed_f64 = f64_cases.len();
     for _ in 0..16 {
         let n = usize::try_from(rng.below(25)).unwrap_or(0);
         let mut keys = Vec::with_capacity(n);
         let mut cur: i64 = i64::try_from(rng.below(5)).unwrap_or(0) - 2;
         for _ in 0..n {
             cur += i64::try_from(rng.below(3)).unwrap_or(0);
-            keys.push(cur as f64);
+            keys.push(cur as f64 / 4.0);
         }
         let vals: Vec<f64> = (0..n)
-            .map(|_| (i64::try_from(rng.below(81)).unwrap_or(0) - 40) as f64)
+            .map(|_| (i64::try_from(rng.below(81)).unwrap_or(0) - 40) as f64 / 10.0)
             .collect();
         let distinct = usize::try_from(exec_count_distinct_sorted_f64(&keys).max(0)).unwrap_or(0);
         let cap = distinct + usize::try_from(rng.below(3)).unwrap_or(0);
-        f64_cases.push((keys, vals, None, cap));
+        f64_cases.push((keys, vals, cap));
     }
-    for (idx, (keys, vals, vlen, cap)) in f64_cases.iter().enumerate() {
-        let eff_vlen = vlen.unwrap_or(vals.len());
-        let expected = cas_hash_f64(keys, vals, eff_vlen, *cap);
-        let caller = build_caller(
+    for (idx, (keys, vals, cap)) in f64_cases.iter().enumerate() {
+        check_case(
             true,
-            &keys.iter().map(|v| f64_lit(*v)).collect::<Vec<_>>(),
-            &vals.iter().map(|v| f64_lit(*v)).collect::<Vec<_>>(),
-            *vlen,
+            keys,
+            vals,
             *cap,
-        );
-        let program = link_caller(&caller)?;
-        let t0 = run_tier0(&program, "gb_f64")?;
-        assert_eq!(t0, expected, "f64 case {idx}: Tier 0 != cas hash");
-        if idx % 3 == 0 {
-            let aot = run_aot(&program, "gb_f64")?;
-            assert_eq!(aot, expected, "f64 case {idx}: AOT != cas hash");
-        }
+            exec_group_by_segmented_f64,
+            idx,
+            idx < fixed_f64 || idx % 3 == 0,
+        )?;
     }
     Ok(())
 }
@@ -899,7 +760,7 @@ fn test_group_by_rlfx_shared_lib_tier0_export_calls() -> Result<(), String> {
 #[test]
 fn test_group_by_rlfx_native_c_host() -> Result<(), String> {
     // Native AOT RLFX: compile the shared library for the host target and
-    // drive it from a small C host via dlopen (mirrors the v11 harness).
+    // drive it from a small C host via dlopen or LoadLibraryA.
     use crate::aot::{compile_shared_lib_elf64_for_target, AotTarget};
     use std::process::Command;
     let program = build_shared_lib()?;
@@ -912,12 +773,22 @@ fn test_group_by_rlfx_native_c_host() -> Result<(), String> {
         compile_shared_lib_elf64_for_target(&program, &so_path, AotTarget::host())
             .map_err(|e| format!("compile shared lib: {e}"))?;
         let host_c = dir.join("host.c");
-        let host_bin = dir.join("host");
+        let host_bin = dir
+            .join("host")
+            .with_extension(AotTarget::host().executable_extension());
         let src = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#define dlopen(p, f) ((void *)LoadLibraryA(p))
+#define dlsym(h, s) ((void *)GetProcAddress((HMODULE)(h), (s)))
+#define dlclose(h) FreeLibrary((HMODULE)(h))
+#define dlerror() "LoadLibraryA/GetProcAddress failed"
+#else
 #include <dlfcn.h>
+#endif
 
 typedef struct { int32_t status; int32_t reserved; uint64_t bits; } rul_abi_result_t;
 typedef struct { const void *ptr; uint64_t byte_len; } rul_slice_t;
@@ -930,6 +801,7 @@ typedef rul_abi_result_t (*gb_f64_t)(const rul_slice_t *, const rul_slice_t *,
                                      rul_slice_mut_t *);
 
 int main(int argc, char **argv) {
+    if (argc != 2) return 2;
     void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!h) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 2; }
     gb_i64_t gb_i = (gb_i64_t)dlsym(h, "rul_group_by_i64");
@@ -947,15 +819,22 @@ int main(int argc, char **argv) {
     if (ok[0] != 1 || ok[1] != 2 || ok[2] != 5 || oc[0] != 2 || oc[1] != 3 || oc[2] != 1 ||
         os[0] != 30 || os[1] != 6 || os[2] != 7) { printf("FAIL i64 values\n"); return 1; }
 
-    double fk[2] = {2.0, 1.0}, fv[2] = {1.0, 2.0};
+    double fk[2] = {-0.0, 0.0}, fv[2] = {0.5, 0.25};
     double fok[4] = {0}, fos[4] = {0};
     int64_t foc[4] = {0};
     rul_slice_t sk = { fk, sizeof(fk) }, sv = { fv, sizeof(fv) };
     rul_slice_mut_t s_fok = { fok, sizeof(fok) }, s_foc = { foc, sizeof(foc) },
                     s_fos = { fos, sizeof(fos) };
     r = gb_f(&sk, &sv, &s_fok, &s_foc, &s_fos);
+    if (r.status != 0 || r.bits != 1 || memcmp(fok, fk, sizeof(double)) ||
+        foc[0] != 2 || fos[0] != 0.75) { printf("FAIL f64 values\n"); return 1; }
+
+    fk[0] = 2.0;
+    fk[1] = 1.0;
+    r = gb_f(&sk, &sv, &s_fok, &s_foc, &s_fos);
     if (r.status != 0 || r.bits != (uint64_t)-1) { printf("FAIL f64 unsorted status=%d bits=%llu\n", r.status, (unsigned long long)r.bits); return 1; }
 
+    dlclose(h);
     printf("HOST_OK\n");
     return 0;
 }
@@ -971,13 +850,12 @@ int main(int argc, char **argv) {
                     .unwrap_or(false)
             })
             .ok_or_else(|| "no C compiler found for group_by host".to_owned())?;
-        let build = Command::new(cc)
-            .arg(&host_c)
-            .arg("-o")
-            .arg(&host_bin)
-            .arg("-ldl")
-            .output()
-            .map_err(|e| format!("cc spawn: {e}"))?;
+        let mut cmd = Command::new(cc);
+        cmd.arg(&host_c).arg("-o").arg(&host_bin);
+        if cfg!(target_os = "linux") {
+            cmd.arg("-ldl");
+        }
+        let build = cmd.output().map_err(|e| format!("cc spawn: {e}"))?;
         if !build.status.success() {
             return Err(format!(
                 "cc failed: {}",

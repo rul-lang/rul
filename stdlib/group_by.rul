@@ -491,3 +491,4 @@ node $1_e_sg = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=$1_e_g1
 node $1_end_fin = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 node $1_e_g = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=3 b=0
 node $1_fn_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_e_g b=1
+output $0_fn
