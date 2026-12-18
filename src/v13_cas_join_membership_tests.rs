@@ -438,3 +438,50 @@ fn cas_join_membership_differential_randomized() {
         assert_eq!(idx, expected);
     }
 }
+
+/// Regression for the PR #107 review: the old low-bit Fibonacci mask put
+/// every exact-integer f64 (and shifted i64) key into bucket 0. A genuine
+/// 64-bit avalanche must spread them across the table.
+#[test]
+fn cas_table_index_avalanche_spreads_f64_and_shifted_i64_keys() {
+    const MASK: usize = 65_535;
+    let f64_buckets: std::collections::BTreeSet<usize> = (0..10_000_u32)
+        .map(|i| crate::cas::cas_table_index(f64::from(i).to_bits(), MASK))
+        .collect();
+    assert!(
+        f64_buckets.len() >= 9_000,
+        "f64 integer keys only filled {} / 65536 buckets",
+        f64_buckets.len()
+    );
+
+    let packed_buckets: std::collections::BTreeSet<usize> = (0..1_024_u64)
+        .map(|i| crate::cas::cas_table_index((i << 32) | (i << 16), MASK))
+        .collect();
+    assert!(
+        packed_buckets.len() >= 950,
+        "shifted i64 keys only filled {} / 65536 buckets",
+        packed_buckets.len()
+    );
+}
+
+/// Large all-distinct f64 key domain: catches the pathological O(R^2) bucket-0
+/// probing path functionally as well as the direct bucket-distribution test.
+#[test]
+fn cas_large_distinct_integer_f64_join_and_membership() {
+    let n = 5_000_usize;
+    let keys: Vec<f64> = (0..n).map(|i| i as f64).collect();
+    let mut out_l = vec![-1_i64; n];
+    let mut out_r = vec![-1_i64; n];
+    let code = exec_hash_join_pairs_f64(&keys, &keys, &mut out_l, &mut out_r);
+    assert_eq!(code, i64::try_from(n).unwrap_or(-1));
+    for (i, (&l, &r)) in out_l.iter().zip(out_r.iter()).enumerate() {
+        assert_eq!((l, r), (i as i64, i as i64));
+    }
+
+    let mut out_idx = vec![-1_i64; n];
+    let code = exec_set_membership_f64(&keys, &keys, &mut out_idx);
+    assert_eq!(code, i64::try_from(n).unwrap_or(-1));
+    for (i, &slot) in out_idx.iter().enumerate() {
+        assert_eq!(slot, i as i64);
+    }
+}

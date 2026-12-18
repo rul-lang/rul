@@ -643,16 +643,25 @@ pub const HASH_JOIN_ERR_MISMATCH: i64 = -3;
 /// (fail-closed, never truncation).
 pub const SET_MEMBERSHIP_ERR_OVERFLOW: i64 = -2;
 
-/// Fibonacci-hashing multiplier shared by the `cas.rs` open-addressed tables
-/// (the same constant `exec_hash_join_sum_i64` uses inline). Hashing is a
-/// fixed multiply on every platform and run — no `RandomState`, ever — so
-/// join and membership results are bit-exact reproducible.
-const CAS_FIBONACCI_MULT: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// Table slot for a canonical key-bit pattern under Fibonacci hashing.
+/// Deterministic SplitMix64 finalizer for canonical key-bit patterns.
+///
+/// A raw `bits * FIB & mask` only depends on the low `log2(cap)` bits of
+/// the input. IEEE-754 `f64` patterns keep sign/exponent/mantissa in the
+/// high bits, so exact integers, dyadic fractions, `±0.0` and `±Inf` all
+/// have zero low bits and collided in bucket 0. The finalizer avalanche-mixes
+/// every input bit across the low bits (same on every platform and run —
+/// no `RandomState`), so join/membership results stay bit-exact reproducible.
 #[inline]
-fn cas_table_index(bits: u64, mask: usize) -> usize {
-    bits.wrapping_mul(CAS_FIBONACCI_MULT) as usize & mask
+fn cas_mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Table slot for a canonical key-bit pattern (avalanche-mixed before masking).
+#[inline]
+pub(crate) fn cas_table_index(bits: u64, mask: usize) -> usize {
+    cas_mix64(bits) as usize & mask
 }
 
 /// Canonical hash/equality bits of an `f64` join/set key. `-0.0 + 0.0 ==
@@ -882,6 +891,9 @@ pub fn exec_hash_join_pairs_i64(
     if out_left_idx.len() != out_right_idx.len() {
         return HASH_JOIN_ERR_MISMATCH;
     }
+    if keys_left.is_empty() || keys_right.is_empty() {
+        return 0;
+    }
     let row_idx: Vec<usize> = (0..keys_right.len()).collect();
     let row_bits: Vec<u64> = keys_right.iter().map(|&k| k as u64).collect();
     let index = CasKeyIndex::build(&row_idx, &row_bits, keys_right.len());
@@ -917,6 +929,9 @@ pub fn exec_hash_join_pairs_f64(
     if out_left_idx.len() != out_right_idx.len() {
         return HASH_JOIN_ERR_MISMATCH;
     }
+    if keys_left.is_empty() || keys_right.is_empty() {
+        return 0;
+    }
     let mut row_idx: Vec<usize> = Vec::with_capacity(keys_right.len());
     let mut row_bits: Vec<u64> = Vec::with_capacity(keys_right.len());
     for (j, &k) in keys_right.iter().enumerate() {
@@ -924,6 +939,9 @@ pub fn exec_hash_join_pairs_f64(
             row_idx.push(j);
             row_bits.push(cas_f64_key_bits(k));
         }
+    }
+    if row_bits.is_empty() {
+        return 0;
     }
     let index = CasKeyIndex::build(&row_idx, &row_bits, keys_right.len());
     let mut written: usize = 0;
@@ -955,6 +973,9 @@ pub fn exec_hash_join_pairs_f64(
 /// Time $O(N + S)$ expected, extra space $O(S)$ for the hash set.
 #[must_use]
 pub fn exec_set_membership_i64(values: &[i64], set: &[i64], out_idx: &mut [i64]) -> i64 {
+    if values.is_empty() || set.is_empty() {
+        return 0;
+    }
     let set_bits: Vec<u64> = set.iter().map(|&k| k as u64).collect();
     let table = CasKeySet::build(&set_bits);
     let mut written: usize = 0;
@@ -984,11 +1005,17 @@ pub fn exec_set_membership_i64(values: &[i64], set: &[i64], out_idx: &mut [i64])
 /// Time $O(N + S)$ expected, extra space $O(S)$ for the hash set.
 #[must_use]
 pub fn exec_set_membership_f64(values: &[f64], set: &[f64], out_idx: &mut [i64]) -> i64 {
+    if values.is_empty() || set.is_empty() {
+        return 0;
+    }
     let set_bits: Vec<u64> = set
         .iter()
         .filter(|k| !k.is_nan())
         .map(|&k| cas_f64_key_bits(k))
         .collect();
+    if set_bits.is_empty() {
+        return 0;
+    }
     let table = CasKeySet::build(&set_bits);
     let mut written: usize = 0;
     for (i, &v) in values.iter().enumerate() {
