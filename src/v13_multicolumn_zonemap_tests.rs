@@ -1270,6 +1270,19 @@ fn zonemap_deterministic_differential_fuzz_multicolumn_predicates() -> Result<()
             &zms,
             &format!("fuzz case={case} n={n} or={use_or} cross={use_cross_col}"),
         )?;
+        let bloom0 = ArenaZoneMap::build_with_bloom(&c0);
+        let bloom1 = ArenaZoneMap::build_with_bloom(&c1);
+        let maps = [
+            (mask_mode != 2).then_some(&bloom0),
+            (mask_mode != 1).then_some(&bloom1),
+        ];
+        assert_all_tiers_match(
+            &prog,
+            &vp,
+            &[&c0, &c1, &v],
+            &maps,
+            &format!("Bloom case={case}"),
+        )?;
     }
 
     assert!(
@@ -1635,5 +1648,267 @@ fn zonemap_multicolumn_1m_release_speedup() -> Result<(), String> {
         med_zm < med_no,
         "expected zone-map execution ({med_zm}ns) faster than full scan ({med_no}ns)"
     );
+    Ok(())
+}
+
+// Count matching rows so an erroneous skip is observable even for signed zero.
+fn count_eq_program(
+    n: u32,
+    key: f64,
+    const_lhs: bool,
+    window: Option<(u32, u32)>,
+    sched: ScheduleHint,
+) -> Result<RulProgram, crate::transpiler::TranspileError> {
+    let mut b = SymbolicGraphBuilder::new(CAP_NONE);
+    let arena = b.add_arena(n, TypeLane::F64X8, false);
+    b.emit_arena_input("$raw", arena, 1, sched)?;
+    let col = if let Some((bound_lo, bound_hi)) = window {
+        let proof = b.add_proof(ProofEntry {
+            rule_kind: ProofRuleKind::SliceBounds,
+            target_arena: 0,
+            bound_lo,
+            bound_hi,
+            witness_node: 0,
+        });
+        b.emit_slice("$slice", "$raw", proof, sched)?;
+        "$slice"
+    } else {
+        "$raw"
+    };
+    b.emit_const_f64("$key", key, sched)?;
+    b.emit_const_f64("$one", 1.0, sched)?;
+    let (lhs, rhs) = if const_lhs {
+        ("$key", col)
+    } else {
+        (col, "$key")
+    };
+    b.emit_binary_op("$mask", Opcode::CmpEq, TypeLane::MASKX8, lhs, rhs, sched)?;
+    b.emit_binary_op(
+        "$sel",
+        Opcode::SelectZero,
+        TypeLane::F64X8,
+        "$mask",
+        "$one",
+        sched,
+    )?;
+    b.emit_unary_op(
+        "$out",
+        Opcode::ReduceSum,
+        TypeLane::F64_SCALAR,
+        "$sel",
+        sched,
+    )?;
+    b.finish("$out")
+}
+
+#[test]
+fn zonemap_bloom_ieee_equality_and_both_operand_orders() -> Result<(), String> {
+    let mut keys = Vec::new();
+    for pair in [
+        [-4.0, 4.0],
+        [-0.0, f64::NAN],
+        [f64::NAN; 2],
+        [f64::NEG_INFINITY, f64::INFINITY],
+    ] {
+        keys.extend(pair.into_iter().cycle().take(L1_TILE_LEN));
+    }
+    keys.extend([0.0; 7]);
+    let plain = ArenaZoneMap::build(&keys);
+    let bloom = ArenaZoneMap::build_with_bloom(&keys);
+    assert_eq!(plain.tile_bounds, bloom.tile_bounds);
+    assert_eq!(bloom, ArenaZoneMap::build_with_bloom(&keys));
+    for i in 0..5 {
+        assert_eq!(plain.tile_has_nan(i), bloom.tile_has_nan(i));
+    }
+    for (key, bounds_skips, bloom_skips) in [
+        (0.0, 1, 3),
+        (-0.0, 1, 3),
+        (f64::NAN, 5, 5),
+        (f64::NEG_INFINITY, 4, 4),
+        (f64::INFINITY, 4, 4),
+    ] {
+        for lhs in [false, true] {
+            let prog = count_eq_program(
+                keys.len() as u32,
+                key,
+                lhs,
+                None,
+                ScheduleHint::fused_simd(1),
+            )
+            .map_err(|e| e.to_string())?;
+            let vp = VerifiedProgram::verify(prog.clone()).map_err(|e| e.to_string())?;
+            let ctx = format!("key={key:?} const_lhs={lhs}");
+            assert_eq!(
+                vp.count_prunable_tiles(&[Some(&plain)]),
+                bounds_skips,
+                "{ctx}"
+            );
+            assert_eq!(
+                vp.count_prunable_tiles(&[Some(&bloom)]),
+                bloom_skips,
+                "{ctx}"
+            );
+            assert_all_tiers_match(&prog, &vp, &[&keys], &[Some(&bloom)], &ctx)?;
+            let rep = vp
+                .execute_tier2_with_zonemap(&[&keys], Some(&bloom))
+                .map_err(|e| e.to_string())?;
+            let expected = keys.iter().filter(|&&x| x == key).count() as f64;
+            assert_runtime_value_bit_exact(&rep.output, &RuntimeValue::Scalar(expected), &ctx);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn zonemap_bloom_unaligned_slice_needs_every_block() -> Result<(), String> {
+    // Execution tiles span blocks (0,1), (1,2), (2,3). Only the middle can skip.
+    let keys: Vec<_> = (0..4096)
+        .map(|i| match i {
+            700 | 3456 => 0.0,
+            _ if i % 2 == 0 => -4.0,
+            _ => 4.0,
+        })
+        .collect();
+    let prog = count_eq_program(
+        4096,
+        0.0,
+        false,
+        Some((500, 3520)),
+        ScheduleHint::fused_simd(1),
+    )
+    .map_err(|e| e.to_string())?;
+    let vp = VerifiedProgram::verify(prog.clone()).map_err(|e| e.to_string())?;
+    let bloom = ArenaZoneMap::build_with_bloom(&keys);
+    // The partial last block is missing the second hit, even though it has bounds.
+    let partial = ArenaZoneMap::build_with_bloom(keys.get(..3456).ok_or("short fixture")?);
+    let mut truncated = bloom.clone();
+    truncated.tile_bounds.truncate(2);
+    let mut invalid = bloom.clone();
+    *invalid.tile_bounds.get_mut(1).ok_or("missing block")? = (2.0, -2.0);
+    for (zm, skips, ctx) in [
+        (&bloom, 1, "both sides"),
+        (&partial, 1, "short final block"),
+        (&truncated, 0, "missing bounds"),
+        (&invalid, 0, "corrupt bounds"),
+        (
+            &ArenaZoneMap::from_tile_bounds(bloom.tile_bounds.clone()),
+            0,
+            "external bounds",
+        ),
+        (
+            &ArenaZoneMap::from_tile_bounds_no_nan(bloom.tile_bounds.clone()),
+            0,
+            "external clean bounds",
+        ),
+    ] {
+        assert_eq!(vp.count_prunable_tiles(&[Some(zm)]), skips, "{ctx}");
+        assert_all_tiers_match(&prog, &vp, &[&keys], &[Some(zm)], ctx)?;
+    }
+    Ok(())
+}
+
+// Every block spans [0, 2048]. Only every twentieth block contains the odd key 63.
+fn sparse_point_keys(n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|i| {
+            let tile = i / L1_TILE_LEN;
+            match i % L1_TILE_LEN {
+                0 => 0.0,
+                1 => 2048.0,
+                2 if tile.is_multiple_of(20) => 63.0,
+                _ => (2 * ((i % 32 * 17 + tile) % 1024)) as f64,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn zonemap_bloom_multicore_and_saturated_blocks() -> Result<(), String> {
+    let mut keys = sparse_point_keys(40 * L1_TILE_LEN);
+    // A dense block without the key can pass both bit tests. The exact
+    // comparison must still execute on every possible match.
+    keys.extend((0..1024).map(|i| f64::from(i) + 0.5));
+    let sched = ScheduleHint {
+        fusion_group: 1,
+        policy: ExecPolicy::MultiCore,
+    };
+    let prog =
+        count_eq_program(keys.len() as u32, 63.0, false, None, sched).map_err(|e| e.to_string())?;
+    let vp = VerifiedProgram::verify(prog.clone()).map_err(|e| e.to_string())?;
+    let plain = ArenaZoneMap::build(&keys);
+    let bloom = ArenaZoneMap::build_with_bloom(&keys);
+    assert_eq!(vp.count_prunable_tiles(&[Some(&plain)]), 0);
+    let skips = vp.count_prunable_tiles(&[Some(&bloom)]);
+    assert!((30..=38).contains(&skips), "unexpected skips: {skips}");
+    assert_all_tiers_match(&prog, &vp, &[&keys], &[Some(&bloom)], "multicore")?;
+    let rep = vp
+        .execute_tier2_with_zonemap(&[&keys], Some(&bloom))
+        .map_err(|e| e.to_string())?;
+    assert_runtime_value_bit_exact(&rep.output, &RuntimeValue::Scalar(2.0), "two hits");
+
+    // Standalone AOT has no zone maps and provides an independent exact scan.
+    let base = std::env::temp_dir().join(format!("rul_bloom_{}", std::process::id()));
+    let exe = base.with_extension(crate::aot::AotTarget::host().executable_extension());
+    let data = base.with_extension("bin");
+    crate::aot::compile_rl_to_executable(&prog, &exe).map_err(|e| e.to_string())?;
+    crate::aot::write_arena_data_file(&data, &[&keys]).map_err(|e| e.to_string())?;
+    let aot = crate::aot::run_compiled_executable(&exe, &data);
+    let _ = std::fs::remove_file(exe);
+    let _ = std::fs::remove_file(data);
+    assert_eq!(aot.map_err(|e| e.to_string())?, 2.0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual release measurement of build cost and repeated point lookups"]
+fn zonemap_bloom_1m() -> Result<(), String> {
+    use std::time::Instant;
+    let keys = sparse_point_keys(1_000_000);
+    let prog = count_eq_program(
+        keys.len() as u32,
+        63.0,
+        false,
+        None,
+        ScheduleHint::fused_simd(1),
+    )
+    .map_err(|e| e.to_string())?;
+    let vp = VerifiedProgram::verify(prog).map_err(|e| e.to_string())?;
+    let total = keys.len().div_ceil(L1_TILE_LEN);
+    let measure = |name: &str, build: fn(&[f64]) -> ArenaZoneMap| -> Result<usize, String> {
+        let zm = build(&keys);
+        let skips = vp.count_prunable_tiles(&[Some(&zm)]);
+        let query = || {
+            vp.execute_tier2_with_zonemap(&[&keys], Some(&zm))
+                .map_err(|e| e.to_string())
+        };
+        let warm = query()?;
+        assert_runtime_value_bit_exact(
+            &warm.output,
+            &RuntimeValue::Scalar(49.0),
+            "1m point lookup",
+        );
+        let mut build_ns = [0; 21];
+        let mut query_ns = [0; 21];
+        for ns in &mut build_ns {
+            let start = Instant::now();
+            let map = std::hint::black_box(build(&keys));
+            *ns = start.elapsed().as_nanos();
+            drop(map);
+        }
+        for ns in &mut query_ns {
+            let rep = query()?;
+            assert_runtime_value_bit_exact(&rep.output, &warm.output, "repeat lookup");
+            *ns = rep.telemetry.exec_ns;
+        }
+        build_ns.sort_unstable();
+        query_ns.sort_unstable();
+        let build_med = build_ns.get(10).ok_or("missing build median")?;
+        let query_med = query_ns.get(10).ok_or("missing query median")?;
+        eprintln!("1M CmpEq {name}, median of 21: build={build_med}ns query={query_med}ns skipped={skips}/{total}");
+        Ok(skips)
+    };
+    assert_eq!(measure("min/max", ArenaZoneMap::build)?, 0);
+    let skips = measure("Bloom", ArenaZoneMap::build_with_bloom)?;
+    assert!((800..=total - 49).contains(&skips));
     Ok(())
 }
