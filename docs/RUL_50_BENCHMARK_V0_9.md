@@ -2,6 +2,11 @@
 
 This report records the offline corpus/oracle integrity audit and live LLM synthesis evaluation (`pass@1` and 1-turn verifier-guided repair `pass@2`) for **Rul-50** — a 50-task stratified benchmark spanning all five Rul capability tiers (`v0.4` Columnar SIMD through `v0.9` `CAP_FFI` `SQLite`/`libcrypto`).
 
+> **Provenance & Archival Disclosure**:
+> - **Offline corpus & oracle integrity (`v09_rul50_tests::test_v09_rul50_corpus_and_oracle_integrity`)** is **`CI-measured`** — it runs automatically on every PR and push in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+> - **Aggregate live-LLM results below (`pass@1 = 96.0%` / `48/50`, `pass@2 = 98.0%` / `49/50`, and the independent reproducibility run `49/50`)** are classified as **`External live-LLM without archived raw transcripts`**.
+> - This summary report does **not** archive raw LLM prompt/response transcripts or exact provider model-snapshot IDs (only the per-task summary table below is stored in-repo), and the live-LLM gate (`v09_rul50_tests::test_v09_rul50_live_llm_pass_at_1_gate`) does **not** run in secretless GitHub Actions CI. See [`docs/BENCHMARKS.md`](./BENCHMARKS.md) for the full benchmark provenance policy.
+
 ## 1. Benchmark Architecture & Methodology
 
 - **Corpus**: 50 self-contained English synthesis tasks (`RUL50-01`..`RUL50-50`) stratified evenly across 5 tiers (`10` tasks per tier), paired with 50 ground-truth reference `.rul` solutions in [`bench/rul50/ref/`](../bench/rul50/ref/) and a single compact ISA reference card in [`bench/rul50/isa_card.md`](../bench/rul50/isa_card.md).
@@ -16,6 +21,8 @@ This report records the offline corpus/oracle integrity audit and live LLM synth
   - **Release Gates**: `pass@1 >= 70.0%` (`>= 35/50`), `pass@2 >= 86.0%` (`>= 43/50`), and `pass@2 >= pass@1`.
 
 ## 2. Measured Live Results Summary
+
+*Provenance: `External live-LLM without archived raw transcripts` (local host `claude` CLI runs; raw transcripts and exact provider model-snapshot IDs are not archived in-repo — see [`docs/BENCHMARKS.md`](./BENCHMARKS.md)).*
 
 - **Model**: `claude` (`sonnet`), `8` worker threads, total wall time **`365.3s`**.
 - **Zero-Shot `pass@1`**: **`48 / 50` (`96.0%`)** — exceeds `>= 70.0%` (`>= 35/50`) gate by **`+26.0` percentage points**.
