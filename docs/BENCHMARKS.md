@@ -140,6 +140,12 @@ cargo test --release --lib v10_conformance_tests::test_v10_linear_verify_link_co
 cargo test --release --lib v13_multicolumn_zonemap_tests::zonemap_multicolumn_1m_release_speedup -- --exact --ignored --nocapture --test-threads=1
 ```
 
+For an optional local measurement, compare min/max alone with `ArenaZoneMap::build_with_bloom` on one million rows. Every block spans the key `63`, but only 49 of 977 blocks contain it. The test reports median build and Tier 2 query times separately over 21 samples. It checks the exact result and the number of skipped blocks without a timing threshold. Blocks with many distinct values can saturate the Bloom filter.
+
+```bash
+cargo test --release --lib v13_multicolumn_zonemap_tests::zonemap_bloom_1m -- --exact --ignored --nocapture --test-threads=1
+```
+
 **3. `v0.8` HTTP/1.1 KV head-to-head vs. Go `net/http` and Rust `axum` (extra prerequisites):**
 
 `perf/v0_8_bench/go_net_http/go.mod` targets **Go `1.27`** and `test_v08_http_kv_vs_go_and_axum_gate` compiles the isolated `rust_axum` crate with `cargo build --release --offline`, so you must pre-fetch its locked dependencies once before running the test:
