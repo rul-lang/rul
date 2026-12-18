@@ -37,9 +37,12 @@
 #     comparison (Discussion #78, Q3). The caller sorts (host-side, or
 #     `src/cas.rs` `exec_sort_i64_asc`); there is deliberately no hash
 #     group-by and no general sort in this module.
-#   - -0.0 and 0.0 f64 keys compare equal and form one group. NaN *values*
-#     are not rejected: they poison their group's sum (IEEE) and are ignored
-#     by min/max unless one seeds the group.
+#   - -0.0 and 0.0 f64 keys compare equal and form one group. The emitted
+#     out_keys entry is canonicalized as k + 0.0 when the group starts, so
+#     a group whose first key is -0.0 emits +0.0 (aligning with downstream
+#     -0.0 -> +0.0 hash canonicalization; PR #101 review polish). NaN
+#     *values* are not rejected: they poison their group's sum (IEEE) and
+#     are ignored by min/max unless one seeds the group.
 #   - Row capacity: every region is declared 0..=1_000_000 elements and the
 #     scan loop carries a LoopBound of 1_000_000 (MAX_SECTION_ITEMS), so a
 #     single call handles at most 1M rows; callers chunk larger inputs.
@@ -421,7 +424,8 @@ node $1_n_err = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=10 b=0
 node $1_n_eok = CmpEq maskx1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_err b=$1_c0
 node $1_if_start = If i64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_eok b=0
 node $1_n_k = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=12 b=0
-node $1_n_cur = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$1_n_k
+node $1_n_canon = Add f64x1 fg=0 pol=l1 proof=0 tok=pure a=$1_n_k b=$1_kz
+node $1_n_cur = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=4 b=$1_n_canon
 node $1_n_cnt = LocalSet i64x1 fg=0 pol=l1 proof=0 tok=pure a=5 b=$1_c1
 node $1_n_v = LocalGet f64x1 fg=0 pol=l1 proof=0 tok=pure a=13 b=0
 node $1_n_sum = LocalSet f64x1 fg=0 pol=l1 proof=0 tok=pure a=6 b=$1_n_v
