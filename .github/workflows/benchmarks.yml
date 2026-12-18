@@ -1,0 +1,121 @@
+name: Benchmarks
+
+# Weekly and on-demand non-gating benchmark runner (Refs #104).
+# Runs outside PR/push CI, never commits back to the repository, and publishes
+# results via job summaries and workflow artifacts.
+
+on:
+  schedule:
+    # Weekly on Mondays at 03:00 UTC.
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Benchmark suite to run"
+        required: false
+        type: choice
+        default: "all"
+        options:
+          - "all"
+          - "rul-bench"
+          - "linearity"
+          - "perf"
+
+permissions: {}
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  benchmarks:
+    name: Benchmark Suite (Non-Gating)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Setup Go 1.27
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - name: Pre-fetch crate cache for v0.8 Rust Axum HTTP KV benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --manifest-path perf/v0_8_bench/rust_axum/Cargo.toml
+
+      - name: Inspect runner hardware and AVX2 support
+        shell: bash
+        run: |
+          set -euo pipefail
+          lscpu || true
+          if [ -r /proc/cpuinfo ] && grep -qw avx2 /proc/cpuinfo; then
+            echo "AVX2 support: enabled (v0.7 AVX2 SIMD gates eligible)"
+          else
+            echo "AVX2 support: unavailable (collector will safely skip v0.7 AVX2 SIMD gates)"
+          fi
+
+      - name: Pre-build release binary and library test harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --bin rul-bench
+          cargo test --release --lib --no-run
+
+      - name: Run benchmark collector (non-gating)
+        id: collect
+        continue-on-error: true
+        shell: bash
+        env:
+          BENCH_SUITE: ${{ inputs.suite || 'all' }}
+        run: |
+          set -euo pipefail
+          case "${BENCH_SUITE}" in
+            all|rul-bench|linearity|perf) ;;
+            *)
+              echo "Invalid suite: ${BENCH_SUITE}" >&2
+              exit 1
+              ;;
+          esac
+          python3 scripts/collect_benchmarks.py \
+            --suite "${BENCH_SUITE}" \
+            --out-dir benchmark-artifacts \
+            --non-gating
+
+      - name: Publish benchmark summary to job summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f benchmark-artifacts/summary.md ]; then
+            cat benchmark-artifacts/summary.md >> "${GITHUB_STEP_SUMMARY}"
+          else
+            {
+              echo "## Benchmarks"
+              echo ""
+              echo "No \`benchmark-artifacts/summary.md\` file was produced during this run."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rul-benchmarks-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-artifacts/
+          retention-days: 90
+          if-no-files-found: warn
