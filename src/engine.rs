@@ -111,15 +111,60 @@ use crate::verifier::{verify_program, verify_shared_library, VerifiedSummary, Ve
 /// L1-Cache Tile width (`1,024` `f64` elements = `8 KB`, fitting comfortably inside 32–48 KB L1d).
 pub const L1_TILE_LEN: usize = 1024;
 
+/// Two 128-bit partitions, one bit per partition for each non-NaN value.
+type TileBloom = [u64; 4];
+
+#[derive(Debug, Clone, PartialEq)]
+struct BloomIndex {
+    // A partial final block only describes the elements present at build time.
+    len: usize,
+    tiles: Vec<TileBloom>,
+}
+
+/// Compute the two bit positions once per constant in the pruning plan.
+#[derive(Debug, Clone, Copy)]
+struct BloomProbe([u8; 2]);
+
+impl BloomProbe {
+    fn new(key: f64) -> Self {
+        // IEEE equality treats both signs of zero as the same key. Mix the full
+        // representation (SplitMix64 finalizer), including the exponent and sign.
+        let mut x = if key == 0.0 { 0 } else { key.to_bits() };
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let [a, b, ..] = (x ^ (x >> 31)).to_le_bytes();
+        Self([a & 127, b | 128])
+    }
+
+    fn masks(self) -> impl Iterator<Item = (usize, u64)> {
+        self.0
+            .into_iter()
+            .map(|bit| (usize::from(bit / 64), 1_u64 << (bit % 64)))
+    }
+
+    fn insert(self, tile: &mut TileBloom) {
+        for (word, mask) in self.masks() {
+            if let Some(bits) = tile.get_mut(word) {
+                *bits |= mask;
+            }
+        }
+    }
+
+    fn excludes(self, tile: &TileBloom) -> bool {
+        self.masks()
+            .any(|(word, mask)| tile.get(word).is_some_and(|bits| bits & mask == 0))
+    }
+}
+
 /// Precomputed `(min, max)` zone-map summary per [`L1_TILE_LEN`] block of an `Arena` column.
 ///
 /// Allows the Rul engine to skip entire 1,024-element blocks in $O(1)$ when a filter
 /// threshold cannot be satisfied, beating sequential C loops that must scan 100% of RAM.
 ///
-/// Prefer constructing via [`Self::build`], [`Self::from_tile_bounds`], or
-/// [`Self::from_tile_bounds_no_nan`]; mutating [`Self::tile_bounds`] directly out of sync
-/// with the underlying column invalidates pruning soundness. Note that `PartialEq` also
-/// compares the internal per-tile `NaN` presence flags.
+/// Use [`Self::build_with_bloom`] for equality lookups on low-cardinality tiles.
+/// Keep the map in sync with the entire underlying column, including when querying
+/// a slice. Rebuild it after changes. Editing [`Self::tile_bounds`] alone cannot
+/// update the internal NaN flags or optional Bloom filters, both compared by `PartialEq`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArenaZoneMap {
     /// `(min, max)` pair for each `1,024`-element tile.
@@ -130,16 +175,37 @@ pub struct ArenaZoneMap {
     /// IEEE-754, so tile **skip** (all-false) remains sound when `has_nan` is `true`, whereas
     /// unconditional **all-pass** fast paths must be disabled when a tile may contain `NaN`.
     tile_has_nan: Vec<bool>,
+    bloom: Option<BloomIndex>,
 }
 
 impl ArenaZoneMap {
     /// Builds a zone map for a columnar `f64` slice in one streaming scan.
     #[must_use]
     pub fn build(slice: &[f64]) -> Self {
+        Self::build_impl::<false>(slice)
+    }
+
+    /// Builds bounds and a deterministic 256-bit Bloom filter per block in one pass.
+    ///
+    /// Costs 32 additional bytes per block. Tier 2 checks both bit positions only
+    /// after min/max admits a `CmpEq` constant. A possible match still runs the
+    /// exact comparison. High-cardinality blocks may saturate, reducing the benefit.
+    /// Use [`Self::build`] to avoid hashing and filter storage.
+    #[must_use]
+    pub fn build_with_bloom(slice: &[f64]) -> Self {
+        Self::build_impl::<true>(slice)
+    }
+
+    fn build_impl<const WITH_BLOOM: bool>(slice: &[f64]) -> Self {
         let tile_count = slice.len().div_ceil(L1_TILE_LEN);
         let mut tile_bounds = Vec::with_capacity(tile_count);
         let mut tile_has_nan = Vec::with_capacity(tile_count);
+        let mut bloom = WITH_BLOOM.then(|| BloomIndex {
+            len: slice.len(),
+            tiles: Vec::with_capacity(tile_count),
+        });
         for tile in slice.chunks(L1_TILE_LEN) {
+            let mut bits = TileBloom::default();
             let mut min_v = f64::INFINITY;
             let mut max_v = f64::NEG_INFINITY;
             let mut has_nan = false;
@@ -153,14 +219,21 @@ impl ArenaZoneMap {
                     if x > max_v {
                         max_v = x;
                     }
+                    if WITH_BLOOM {
+                        BloomProbe::new(x).insert(&mut bits);
+                    }
                 }
             }
             tile_bounds.push((min_v, max_v));
             tile_has_nan.push(has_nan);
+            if let Some(index) = &mut bloom {
+                index.tiles.push(bits);
+            }
         }
         Self {
             tile_bounds,
             tile_has_nan,
+            bloom,
         }
     }
 
@@ -174,6 +247,7 @@ impl ArenaZoneMap {
         Self {
             tile_bounds,
             tile_has_nan,
+            bloom: None,
         }
     }
 
@@ -185,6 +259,7 @@ impl ArenaZoneMap {
         Self {
             tile_bounds,
             tile_has_nan,
+            bloom: None,
         }
     }
 
@@ -230,6 +305,27 @@ impl ArenaZoneMap {
             }
         }
         Some((min_v, max_v))
+    }
+
+    fn excludes_key(&self, start: usize, end: usize, key: f64, probe: BloomProbe) -> bool {
+        if self.bloom.as_ref().is_some_and(|index| end > index.len) {
+            return false;
+        }
+        let Some((min, max)) = self.bounds_for_range(start, end) else {
+            return false;
+        };
+        if key.is_nan() || key < min || key > max {
+            return true;
+        }
+        // An unaligned ArenaSlice can straddle two physical blocks. Every
+        // covered block must rule out the key before we can skip the tile.
+        let Some(index) = &self.bloom else {
+            return false;
+        };
+        index
+            .tiles
+            .get(start / L1_TILE_LEN..=(end - 1) / L1_TILE_LEN)
+            .is_some_and(|tiles| tiles.iter().all(|tile| probe.excludes(tile)))
     }
 }
 
@@ -10172,6 +10268,11 @@ enum ZoneMaskExpr {
     CmpGt(ZoneBoundOperand, ZoneBoundOperand),
     CmpLt(ZoneBoundOperand, ZoneBoundOperand),
     CmpEq(ZoneBoundOperand, ZoneBoundOperand),
+    EqPoint {
+        arena_id: usize,
+        key: f64,
+        probe: BloomProbe,
+    },
     And(usize, usize),
     Or(usize, usize),
 }
@@ -10256,6 +10357,15 @@ impl TilePrunePlan {
                         _ => false,
                     }
                 }
+                ZoneMaskExpr::EqPoint {
+                    arena_id,
+                    key,
+                    probe,
+                } => zonemaps
+                    .get(arena_id)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|zm| zm.excludes_key(tile_start, tile_end, key, probe)),
                 ZoneMaskExpr::CmpEq(lhs, rhs) => {
                     match (
                         Self::resolve_bounds(lhs, zonemaps, tile_start, tile_end),
@@ -10376,9 +10486,16 @@ fn build_tile_prune_plan(
                 let lhs = node_operand.get(frame.in_a as usize).copied().flatten();
                 let rhs = node_operand.get(frame.in_b as usize).copied().flatten();
                 if let (Some(l), Some(r)) = (lhs, rhs) {
-                    let expr = match frame.opcode {
-                        Opcode::CmpGt => ZoneMaskExpr::CmpGt(l, r),
-                        Opcode::CmpLt => ZoneMaskExpr::CmpLt(l, r),
+                    use ZoneBoundOperand::{Arena, Const};
+                    let expr = match (frame.opcode, l, r) {
+                        (Opcode::CmpGt, _, _) => ZoneMaskExpr::CmpGt(l, r),
+                        (Opcode::CmpLt, _, _) => ZoneMaskExpr::CmpLt(l, r),
+                        (Opcode::CmpEq, Arena(arena_id), Const(key))
+                        | (Opcode::CmpEq, Const(key), Arena(arena_id)) => ZoneMaskExpr::EqPoint {
+                            arena_id,
+                            key,
+                            probe: BloomProbe::new(key),
+                        },
                         _ => ZoneMaskExpr::CmpEq(l, r),
                     };
                     let expr_idx = exprs.len();
