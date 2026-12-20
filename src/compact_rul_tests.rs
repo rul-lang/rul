@@ -1345,3 +1345,160 @@ output $entry
 
     Ok(())
 }
+
+/// Issue #109: decompilers print symbolic function names from `link_meta` and still round-trip
+/// byte-for-byte; unnamed functions keep their numbers.
+#[test]
+fn test_issue_109_decompile_prints_func_names_and_round_trips() -> Result<(), String> {
+    let src = "\
+cap NONE
+export func app::helper 0
+export func app::main 2
+proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 3 rule=func_sig target=2 lo=0 hi=0 witness=i64
+func_region_effect func=app::helper slot=none pre=owned post=owned
+func_region_effect func=1 slot=none pre=owned post=owned
+func_region_effect func=app::main slot=none pre=owned post=owned
+call_table 0 funcs=app::helper,1
+$f0 = Func app::helper
+$c = ConstI64 7
+Return $c
+$z = ConstI64 0
+End $z
+
+$f1 = Func 1
+$d = ConstI64 9
+End $d
+
+$f2 = Func app::main
+$r = Call app::helper()
+$q = Call 1()
+End $r
+output $f2
+";
+    let program = assemble_rul(src).map_err(|e| format!("assemble: {e}"))?;
+    let original = program.to_rl_bytes();
+
+    let canonical = program_to_rul(&program);
+    let compact = program_to_compact_rul(&program);
+
+    for (label, text) in [("canonical", &canonical), ("compact", &compact)] {
+        assert!(
+            text.contains("Call app::helper(") || text.contains("a=app::helper"),
+            "{label}: Call must print the symbolic name:\n{text}"
+        );
+        assert!(
+            text.contains("app::main"),
+            "{label}: Func must print the symbolic name:\n{text}"
+        );
+        assert!(
+            text.contains("target=app::helper"),
+            "{label}: func_sig target must print the name:\n{text}"
+        );
+        assert!(
+            text.contains("func=app::helper"),
+            "{label}: func_region_effect must print the name:\n{text}"
+        );
+        assert!(
+            text.contains("funcs=app::helper,1"),
+            "{label}: call_table must print names and keep unnamed numbers:\n{text}"
+        );
+        assert!(
+            text.contains("func=1 "),
+            "{label}: an unnamed function keeps its number:\n{text}"
+        );
+        let reassembled =
+            assemble_rul(text).map_err(|e| format!("{label} reassemble: {e}\n{text}"))?;
+        assert_eq!(
+            reassembled.to_rl_bytes(),
+            original,
+            "{label}: `.rl` must be byte-identical after decompile -> assemble"
+        );
+    }
+    Ok(())
+}
+
+/// Issue #109: names that could not parse back as a function operand stay numeric.
+#[test]
+fn test_issue_109_unsafe_func_names_stay_numeric() -> Result<(), String> {
+    for name in ["w/x-y", "i64x1", "none", "9lives"] {
+        let src = format!(
+            "\
+cap NONE
+export func {name} 0
+export func app::main 1
+proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=0 witness=i64
+$f0 = Func 0
+$c = ConstI64 7
+Return $c
+$z = ConstI64 0
+End $z
+
+$f1 = Func app::main
+$r = Call 0()
+End $r
+output $f1
+"
+        );
+        let program = assemble_rul(&src).map_err(|e| format!("{name}: assemble: {e}"))?;
+        let original = program.to_rl_bytes();
+        for (label, text) in [
+            ("canonical", program_to_rul(&program)),
+            ("compact", program_to_compact_rul(&program)),
+        ] {
+            assert!(
+                text.contains(&format!("export func {name} 0")),
+                "{name} {label}: link_meta line must be kept:\n{text}"
+            );
+            assert!(
+                !text.contains(&format!("Call {name}("))
+                    && !text.contains(&format!("a={name} "))
+                    && !text.contains(&format!("Func {name}\n")),
+                "{name} {label}: unsafe name must not be used as an operand:\n{text}"
+            );
+            let reassembled = assemble_rul(&text)
+                .map_err(|e| format!("{name} {label} reassemble: {e}\n{text}"))?;
+            assert_eq!(reassembled.to_rl_bytes(), original, "{name} {label}");
+        }
+    }
+    Ok(())
+}
+
+/// Issue #109: one func name bound to two different ids by an export and an import is rejected
+/// instead of silently keeping the last binding.
+#[test]
+fn test_issue_109_conflicting_func_symbol_ids_are_rejected() -> Result<(), String> {
+    let conflicting = "\
+cap NONE
+export func dup 0
+import func dup 1
+$f0 = Func 0
+$z = ConstI64 0
+End $z
+output $f0
+";
+    match assemble_rul(conflicting) {
+        Err(crate::transpiler::RulError::LineParse { line, message }) => {
+            assert_eq!(line, 3, "error must point at the second declaration");
+            assert!(
+                message.contains("duplicate func symbol 'dup'"),
+                "unexpected message: {message}"
+            );
+        }
+        other => return Err(format!("expected LineParse, got {other:?}")),
+    }
+
+    let same_id = "\
+cap NONE
+export func dup 0
+import func dup 0
+$f0 = Func 0
+$z = ConstI64 0
+End $z
+output $f0
+";
+    assemble_rul(same_id).map_err(|e| format!("same-id declarations must assemble: {e}"))?;
+    Ok(())
+}

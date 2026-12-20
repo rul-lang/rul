@@ -2,6 +2,17 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and cross-OS native AOT compilers (`ELF64`, `Mach-O 64`, `PE32+`) are documented in this file.
 
+## Unreleased (patch after 1.3.1)
+
+### Fixed
+- **Decompilers print symbolic function names ([`src/transpiler.rs`](src/transpiler.rs), [`src/compact_rul_tests.rs`](src/compact_rul_tests.rs); `#109`)**:
+  - `program_to_rul` and `program_to_compact_rul` now build a `local_id -> name` table from structured `link_meta` once and print the name (instead of a bare number) at `Func` / `Call` / `TaskSpawn` operands, `c_export func=`, `call_table funcs=`, `func_region_effect func=`, and `func_sig` / `func_region_effect` / `func_proof_base` proof targets.
+  - A name is used only when the assembler parses it back to the same id: it must start with a letter or `_`, use `[A-Za-z0-9_.:]`, not be `none` or a type-lane word, and map to a single id. Every other function keeps its number, so `.rul -> .rl -> decompile -> .rl` stays byte-identical.
+  - The assembler now rejects an `export func` and an `import func` that bind the same name to different local ids with `RulError::LineParse` instead of silently keeping the last binding.
+  - No `.rl` format, opcode, verifier, backend, or linker change.
+
+---
+
 ## [1.3.1] — 2026-12-15
 
 Stabilization, `.rul` source-extension consolidation, and verify-once execution handle release on top of `v1.3.0` — standardizing the symbolic assembly source format and public Rust/MCP surfaces exclusively on `.rul` alongside frozen binary `.rl`, and adding the immutable `VerifiedProgram` verify-once / execute-many handle in `src/engine.rs` (`telemetry.verify_ns == 0` with pinned columnar backward liveness and `L1TilePlan`) with **zero `.rl` binary format changes** (`v1.0` `minor = 0` and `v1.1` `minor = 1` unchanged), `#![forbid(unsafe_code)]`, and zero external crates in root `Cargo.toml`.
