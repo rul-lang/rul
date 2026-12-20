@@ -5,6 +5,10 @@ All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Ti
 ## Unreleased (patch after 1.3.1)
 
 ### Fixed
+- **`rul-bench` compares like with like ([`src/bin/rul_bench.rs`](src/bin/rul_bench.rs), [`src/suite10.rs`](src/suite10.rs), [`scripts/collect_benchmarks.py`](scripts/collect_benchmarks.py))**:
+  - The hand-written 8-accumulator baseline `[C]` now uses the same plain select as the Tier 2 kernel instead of multiplying by a `bool -> u8 -> f64` mask, which made it slower than it should be.
+  - Added `[G]`, the same loop on as many threads as `ExecPolicy::MultiCore` uses, and a summary line comparing Rul with it at equal thread counts. The collector records `[G]` too.
+  - `NaN` results now fail. A failed AOT run was turned into `NaN`, which passed the `rel_diff > tol` check.
 - **Decompilers print symbolic function names ([`src/transpiler.rs`](src/transpiler.rs), [`src/compact_rul_tests.rs`](src/compact_rul_tests.rs); `#109`)**:
   - `program_to_rul` and `program_to_compact_rul` now build a `local_id -> name` table from structured `link_meta` once and print the name (instead of a bare number) at `Func` / `Call` / `TaskSpawn` operands, `c_export func=`, `call_table funcs=`, `func_region_effect func=`, and `func_sig` / `func_region_effect` / `func_proof_base` proof targets.
   - A name is used only when the assembler parses it back to the same id: it must start with a letter or `_`, use `[A-Za-z0-9_.:]`, not be `none` or a type-lane word, and map to a single id. Every other function keeps its number, so `.rul -> .rl -> decompile -> .rl` stays byte-identical.

@@ -7,6 +7,9 @@
 //! - `[D]` Rul (`.rl`) Tier 2 Single-Core Fused SIMD (`ExecPolicy::SimdStream`)
 //! - `[E]` Rul (`.rl`) Tier 2 Auto-MultiCore (`ExecPolicy::MultiCore`)
 //! - `[F]` Rul (`.rl`) Tier 2 + `ArenaZoneMap` Block Skipping (Clustered Column)
+//! - `[G]` `[C]` split across the same number of threads as `[E]`
+//!
+//! Like-for-like pairs are `[C]` vs. `[D]` (one thread) and `[G]` vs. `[E]` (all threads).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
@@ -83,8 +86,9 @@ fn run_handwritten_c_8acc_soa(amounts: &[f64], threshold: f64) -> f64 {
     let (chunks, remainder) = amounts.as_chunks::<8>();
     for chunk in chunks {
         for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-            let mask = f64::from(u8::from(x > threshold));
-            *lane += (x * x) * mask;
+            // Plain select, as in the Tier 2 kernel. Multiplying by a bool -> u8 -> f64 mask
+            // costs an extra conversion per element and understates this baseline.
+            *lane += if x > threshold { x * x } else { 0.0 };
         }
     }
     let mut tail = 0.0_f64;
@@ -94,6 +98,22 @@ fn run_handwritten_c_8acc_soa(amounts: &[f64], threshold: f64) -> f64 {
         }
     }
     (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]) + tail
+}
+
+/// [`run_handwritten_c_8acc_soa`] split evenly across `threads` OS threads.
+#[inline(never)]
+fn run_handwritten_c_8acc_soa_threads(amounts: &[f64], threshold: f64, threads: usize) -> f64 {
+    let chunk = amounts.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = amounts
+            .chunks(chunk)
+            .map(|part| s.spawn(move || run_handwritten_c_8acc_soa(part, threshold)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(f64::NAN))
+            .sum()
+    })
 }
 
 fn build_rl_pipeline(
@@ -359,6 +379,17 @@ where
             gbps,
         },
     )
+}
+
+/// Fails if `observed` differs from `expected` by more than `tol` (relative), or is NaN.
+fn check_close(label: &str, expected: f64, observed: f64, tol: f64) -> Result<(), String> {
+    let rel_diff = (observed - expected).abs() / expected.abs().max(1.0);
+    if rel_diff.is_nan() || rel_diff > tol {
+        return Err(format!(
+            "result mismatch on {label}: expected={expected}, observed={observed}"
+        ));
+    }
+    Ok(())
 }
 
 fn read_bounded_utf8(path: &str) -> Result<String, String> {
@@ -698,6 +729,11 @@ fn main() -> Result<(), String> {
     let (c8_sum, stats_c8) = bench_runs(3, 15, soa_bytes, || {
         run_handwritten_c_8acc_soa(black_box(&soa_amounts), black_box(threshold))
     });
+    // Same thread count as `ExecPolicy::MultiCore` in src/engine.rs.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+    let (c8_mt_sum, stats_c8_mt) = bench_runs(3, 15, soa_bytes, || {
+        run_handwritten_c_8acc_soa_threads(black_box(&soa_amounts), black_box(threshold), threads)
+    });
     let (rl_simd_sum, stats_rl_simd) = bench_runs(3, 15, soa_bytes, || {
         let rep = execute_tier2_fused(black_box(&simd_prog), &[black_box(&soa_amounts)]);
         match rep.map(|r| r.output) {
@@ -727,16 +763,12 @@ fn main() -> Result<(), String> {
     for (label, obs) in [
         ("idiomatic_rust", idiom_sum),
         ("c_8acc", c8_sum),
+        ("c_8acc_threads", c8_mt_sum),
         ("rl_simd", rl_simd_sum),
         ("rl_multicore", rl_mc_sum),
         ("rl_zonemap", rl_zm_sum),
     ] {
-        let rel_diff = (obs - aos_sum).abs() / aos_sum.max(1.0);
-        if rel_diff > 1e-9 {
-            return Err(format!(
-                "result mismatch on {label}: expected={aos_sum}, observed={obs}"
-            ));
-        }
+        check_close(label, aos_sum, obs, 1e-9)?;
     }
 
     println!(
@@ -752,6 +784,7 @@ fn main() -> Result<(), String> {
         ("[D] Rul (.rl) Tier 2 Fused SIMD (1-Core)", stats_rl_simd),
         ("[E] Rul (.rl) Tier 2 Auto-MultiCore (All)", stats_rl_mc),
         ("[F] Rul (.rl) Tier 2 MultiCore + ZoneMap", stats_rl_zm),
+        ("[G] Hand-Written C/Rust 8-Acc SoA (All)", stats_c8_mt),
     ] {
         println!(
             "  {name:<47} | {:>8.2} ms | {:>6.2}..{:<6.2} ms | {:>6.2} GB/s | {:>16.2}x | {:>13.2}x",
@@ -763,6 +796,12 @@ fn main() -> Result<(), String> {
             stats_aos.median_ms / st.median_ms.max(1e-6),
         );
     }
+    println!(
+        "  Rul vs hand-written, equal threads : 1 thread [D]/[C] = {:.2}x | {threads} threads [E]/[G] = {:.2}x",
+        stats_c8.median_ms / stats_rl_simd.median_ms.max(1e-6),
+        stats_c8_mt.median_ms / stats_rl_mc.median_ms.max(1e-6),
+    );
+    println!("  [F] reads a sorted copy of the column; the other rows read it unsorted.");
     println!("  Verified Output Sum : {rl_mc_sum:.6e}\n");
 
     // 4. Print AI Agent Hardware Telemetry Reward Vector
@@ -829,12 +868,7 @@ fn main() -> Result<(), String> {
         ("horner_fma_tier2", h_fma_t2_val),
         ("horner_fma_aot", h_fma_aot_val),
     ] {
-        let rel_diff = (obs - h_c_val).abs() / h_c_val.abs().max(1.0);
-        if rel_diff > 1e-9 {
-            return Err(format!(
-                "BM-HORNER-50 mismatch on {label}: expected={h_c_val}, observed={obs}"
-            ));
-        }
+        check_close(label, h_c_val, obs, 1e-9)?;
     }
     println!(
         "\n=== 5. BM-HORNER-50 (50-STEP HORNER POLYNOMIAL, {horner_elems} ELEMS = 80 MB SoA) ==="
@@ -888,6 +922,7 @@ fn main() -> Result<(), String> {
     println!(
         "  Verified Horner-50 Output Sum : FMA_AOT={h_fma_aot_val:.6e} (MulAdd_AOT={h_aot_val:.6e}, C8={h_c_val:.6e})"
     );
+    println!("  AOT rows include process startup and reading the data file; other rows do not.");
 
     // 7. Run BM-TRANSCENDENTAL-LN-EXP (Vectorized 256-Bit AVX2 Ln + Exp, 1,000,000 Elements = 8 MB SoA)
     let trans_elems: u32 = 1_000_000;
@@ -932,12 +967,7 @@ fn main() -> Result<(), String> {
         run_compiled_executable(trans_exe, trans_data).unwrap_or(f64::NAN)
     });
     for (label, obs) in [("trans_tier2", tr_t2_val), ("trans_aot", tr_aot_val)] {
-        let rel_diff = (obs - tr_c_val).abs() / tr_c_val.abs().max(1.0);
-        if rel_diff > 1e-11 {
-            return Err(format!(
-                "BM-TRANSCENDENTAL-LN-EXP mismatch on {label}: expected={tr_c_val}, observed={obs}"
-            ));
-        }
+        check_close(label, tr_c_val, obs, 1e-11)?;
     }
     println!(
         "\n=== 6. BM-TRANSCENDENTAL-LN-EXP (VECTORIZED AVX2 LN + EXP, {trans_elems} ELEMS = 8 MB SoA) ==="
@@ -972,6 +1002,7 @@ fn main() -> Result<(), String> {
     println!(
         "  Verified Transcendental Sum : AOT={tr_aot_val:.9e} (Tier2={tr_t2_val:.9e}, libm={tr_c_val:.9e})"
     );
+    println!("  AOT rows include process startup and reading the data file; other rows do not.");
 
     Ok(())
 }

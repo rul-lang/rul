@@ -170,7 +170,7 @@ def parse_metrics(bench_id: str, output: str) -> dict[str, Any]:
                 metrics["verify_gbps"] = float(m.group(1))
             rows: dict[str, dict[str, float]] = {}
             for m in re.finditer(
-                r"^\s*\[([A-F])\]\s+[^|]+\|\s*([0-9.]+)\s*ms\s*\|[^|]*\|\s*([0-9.]+)\s*GB/s\s*\|\s*([0-9.]+)x",
+                r"^\s*\[([A-G])\]\s+[^|]+\|\s*([0-9.]+)\s*ms\s*\|[^|]*\|\s*([0-9.]+)\s*GB/s\s*\|\s*([0-9.]+)x",
                 output,
                 re.MULTILINE,
             ):
