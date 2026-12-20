@@ -214,7 +214,7 @@ pub fn exec_hash_join_sum_i64(keys_left: &[i64], vals_left: &[i64], keys_right: 
     let mut slot_sums = vec![0_i64; cap];
 
     for (&k, &v) in keys_left.iter().zip(vals_left.iter()).take(n) {
-        let mut idx = (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize & mask;
+        let mut idx = cas_table_index(k as u64, mask);
         for _ in 0..cap {
             let is_occ = occupied.get(idx).copied().unwrap_or(false);
             if !is_occ {
@@ -240,7 +240,7 @@ pub fn exec_hash_join_sum_i64(keys_left: &[i64], vals_left: &[i64], keys_right: 
 
     let mut total_joined_sum: i64 = 0;
     for &probe_key in keys_right {
-        let mut idx = (probe_key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) as usize & mask;
+        let mut idx = cas_table_index(probe_key as u64, mask);
         for _ in 0..cap {
             let is_occ = occupied.get(idx).copied().unwrap_or(false);
             if !is_occ {
