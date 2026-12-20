@@ -108,6 +108,8 @@ mod v12_stdlib_codecs_and_caps_tests;
 #[cfg(test)]
 mod v12_windows_pe64_wsapoll_tests;
 #[cfg(test)]
+mod v13_cas_join_membership_tests;
+#[cfg(test)]
 mod v13_group_by_tests;
 #[cfg(test)]
 mod v13_multicolumn_zonemap_tests;
@@ -983,7 +985,7 @@ mod tests {
             lookup_intrinsic_by_name, CasHash, IntrinsicKind, RulCasStore,
         };
 
-        assert_eq!(builtin_intrinsics().len(), 7);
+        assert_eq!(builtin_intrinsics().len(), 11);
         let join_desc = lookup_intrinsic_by_name("std::hash_join_sum_i64");
         assert!(join_desc.is_some());
         if let Some(d) = join_desc {
