@@ -18,7 +18,7 @@
 //!   order is part of the contract).
 
 use crate::cas::{
-    builtin_intrinsics, exec_hash_join_pairs_f64, exec_hash_join_pairs_i64,
+    builtin_intrinsics, exec_hash_join_pairs_f64, exec_hash_join_pairs_i64, exec_hash_join_sum_i64,
     exec_set_membership_f64, exec_set_membership_i64, lookup_intrinsic_by_hash,
     lookup_intrinsic_by_name, IntrinsicKind, HASH_JOIN_ERR_MISMATCH, HASH_JOIN_ERR_OVERFLOW,
     SET_MEMBERSHIP_ERR_OVERFLOW,
@@ -484,4 +484,30 @@ fn cas_large_distinct_integer_f64_join_and_membership() {
     for (i, &slot) in out_idx.iter().enumerate() {
         assert_eq!(slot, i as i64);
     }
+}
+
+/// Regression for issue #112: the legacy hash_join_sum_i64 slot function used
+/// only the low bits of `key * FIB`, so keys shifted left (or round numbers)
+/// collapsed into a single probing chain. Both loops now use the avalanche helper.
+#[test]
+fn cas_hash_join_sum_i64_shifted_keys_spread_and_sum_correctly() {
+    const MASK: usize = 65_535;
+    let shifted_buckets: std::collections::BTreeSet<usize> = (0..10_000_u64)
+        .map(|i| crate::cas::cas_table_index(i << 32, MASK))
+        .collect();
+    assert!(
+        shifted_buckets.len() >= 9_000,
+        "i<<32 keys only filled {} / 65536 buckets",
+        shifted_buckets.len()
+    );
+
+    // Results must be unchanged after routing build and probe through cas_table_index.
+    let n = 5_000_i64;
+    let keys_left: Vec<i64> = (0..n).map(|i| i << 32).collect();
+    let vals_left: Vec<i64> = (1..=n).collect();
+    let keys_right: Vec<i64> = keys_left.iter().rev().copied().collect();
+    assert_eq!(
+        exec_hash_join_sum_i64(&keys_left, &vals_left, &keys_right),
+        n * (n + 1) / 2
+    );
 }
