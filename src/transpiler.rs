@@ -696,6 +696,100 @@ impl fmt::Display for RulError {
 
 impl std::error::Error for RulError {}
 
+/// Parses `link_meta` bytes into structured entries when the decompiler can print them as
+/// `export` / `import` lines and reassemble the exact original bytes.
+fn structured_link_meta(link_meta: &[u8]) -> Option<LinkMetadata> {
+    LinkMetadata::from_bytes(link_meta).ok().filter(|meta| {
+        !meta.entries.is_empty() && meta.to_bytes().ok().as_deref() == Some(link_meta)
+    })
+}
+
+/// `local_id -> symbolic name` table for function references in decompiled `.rul` text.
+///
+/// Built once per decompile from structured `link_meta`. Only names that the assembler parses
+/// back to the same `func_id` are kept; every other function stays numeric.
+struct FuncNames {
+    by_id: HashMap<u32, String>,
+}
+
+impl FuncNames {
+    fn from_program(program: &RulProgram) -> Self {
+        let mut by_id: HashMap<u32, String> = HashMap::new();
+        let Some(meta) = structured_link_meta(&program.link_meta) else {
+            return Self { by_id };
+        };
+        let funcs: Vec<&LinkSymbol> = meta
+            .entries
+            .iter()
+            .filter(|sym| sym.kind == LinkSymbolKind::Func)
+            .collect();
+        for sym in &funcs {
+            if !is_decompile_safe_func_name(&sym.name) {
+                continue;
+            }
+            // Two ids sharing one name would be rejected by the assembler: keep numbers.
+            let ambiguous = funcs
+                .iter()
+                .any(|other| other.name == sym.name && other.local_id != sym.local_id);
+            if ambiguous {
+                continue;
+            }
+            by_id
+                .entry(u32::from(sym.local_id))
+                .or_insert_with(|| sym.name.clone());
+        }
+        Self { by_id }
+    }
+
+    /// Returns a value that displays as the symbolic name, or the number when none is known.
+    fn show(&self, func_id: u32) -> FuncRef<'_> {
+        FuncRef {
+            name: self.by_id.get(&func_id).map(String::as_str),
+            id: func_id,
+        }
+    }
+}
+
+/// Display adapter for [`FuncNames::show`].
+struct FuncRef<'a> {
+    name: Option<&'a str>,
+    id: u32,
+}
+
+impl fmt::Display for FuncRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.name {
+            Some(name) => f.write_str(name),
+            None => write!(f, "{}", self.id),
+        }
+    }
+}
+
+/// Renders a proof `target=` value; function-keyed rules print the symbolic name when known.
+fn proof_target_text(proof: &ProofEntry, func_names: &FuncNames) -> String {
+    match proof.rule_kind {
+        ProofRuleKind::FuncSig | ProofRuleKind::FuncRegionEffect | ProofRuleKind::FuncProofBase => {
+            func_names.show(u32::from(proof.target_arena)).to_string()
+        }
+        _ => proof.target_arena.to_string(),
+    }
+}
+
+/// Whether `name` is guaranteed to parse back as a function reference in every operand position.
+fn is_decompile_safe_func_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let starts_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    starts_ok
+        && is_valid_link_symbol_name(name)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':'))
+        && name != "none"
+        && try_parse_type_lane(name).is_none()
+}
+
 /// Decompiles a binary [`RulProgram`] into the canonical flat `.rul` text representation.
 ///
 /// The emitted `.rul` text is 100% lossless and round-trips through [`assemble_rul`].
@@ -726,13 +820,9 @@ pub fn program_to_rul(program: &RulProgram) -> String {
             encode_hex(&program.const_data)
         );
     }
+    let func_names = FuncNames::from_program(program);
     if !program.link_meta.is_empty() {
-        let emitted_structured = LinkMetadata::from_bytes(&program.link_meta)
-            .ok()
-            .filter(|meta| {
-                !meta.entries.is_empty()
-                    && meta.to_bytes().ok().as_deref() == Some(program.link_meta.as_slice())
-            })
+        let emitted_structured = structured_link_meta(&program.link_meta)
             .map(|meta| {
                 for sym in &meta.entries {
                     let dir_s = match sym.direction {
@@ -798,7 +888,8 @@ pub fn program_to_rul(program: &RulProgram) -> String {
                     let _ = writeln!(
                         out,
                         "c_export {id} func={} sym=\"{}\" params={params_s} ret={ret_s}",
-                        exp.func_id, exp.sym
+                        func_names.show(u32::from(exp.func_id)),
+                        exp.sym
                     );
                 }
             })
@@ -867,7 +958,7 @@ pub fn program_to_rul(program: &RulProgram) -> String {
                                 funcs.push(',');
                             }
                             let fid = u32::from_le_bytes(*chunk);
-                            let _ = write!(funcs, "{fid}");
+                            let _ = write!(funcs, "{}", func_names.show(fid));
                         }
                         let _ = writeln!(out, "call_table {} funcs={funcs}", proof.target_arena);
                         continue;
@@ -887,7 +978,7 @@ pub fn program_to_rul(program: &RulProgram) -> String {
                     out,
                     "proof {} rule=func_region_effect func={} slot={slot_s} pre={pre_s} post={post_s}",
                     idx + 1,
-                    eff.func_id,
+                    func_names.show(u32::from(eff.func_id)),
                 );
             } else {
                 let _ = writeln!(
@@ -994,12 +1085,12 @@ pub fn program_to_rul(program: &RulProgram) -> String {
         } else {
             (proof.bound_hi.to_string(), proof.witness_node.to_string())
         };
+        let target_s = proof_target_text(proof, &func_names);
         let _ = writeln!(
             out,
-            "proof {} rule={} target={} lo={} hi={hi_str} witness={witness_str}",
+            "proof {} rule={} target={target_s} lo={} hi={hi_str} witness={witness_str}",
             idx + 1,
             rule_str,
-            proof.target_arena,
             proof.bound_lo,
         );
     }
@@ -1139,7 +1230,9 @@ pub fn program_to_rul(program: &RulProgram) -> String {
             let _ = writeln!(
                 out,
                 "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={} b={b_ref} c={c_ref}",
-                frame.schedule.fusion_group, frame.proof_idx, frame.in_a
+                frame.schedule.fusion_group,
+                frame.proof_idx,
+                func_names.show(frame.in_a)
             );
         } else if frame.opcode == Opcode::CallIndirect {
             let (table_id, idx_node) = frame.decode_in_a_u16_pair();
@@ -1610,10 +1703,15 @@ pub fn program_to_rul(program: &RulProgram) -> String {
                 | Opcode::TaskSelf
                 | Opcode::SysCpuCount
         ) {
+            let a_s = if frame.opcode == Opcode::Func {
+                func_names.show(frame.in_a).to_string()
+            } else {
+                frame.in_a.to_string()
+            };
             let _ = writeln!(
                 out,
-                "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={} b={}",
-                frame.schedule.fusion_group, frame.proof_idx, frame.in_a, frame.in_b
+                "node $n{idx} = {op_str} {lane_str} fg={} pol={pol_str} proof={} tok={tok_str} a={a_s} b={}",
+                frame.schedule.fusion_group, frame.proof_idx, frame.in_b
             );
         } else if matches!(
             frame.opcode,
@@ -2089,6 +2187,7 @@ struct CompactDecompileCtx<'a> {
     chan_is_scalar: &'a [bool; MAX_CHAN_SLOTS],
     use_count: &'a [u32],
     pinned: &'a [bool],
+    func_names: &'a FuncNames,
 }
 
 fn check_inlineable_operand(
@@ -2815,7 +2914,6 @@ fn write_compact_expr_rhs(
     let program = ctx.program;
     let default_schedule = ctx.default_schedule;
     let node_func_start = ctx.node_func_start;
-    let chan_is_scalar = ctx.chan_is_scalar;
     let Some(frame) = program.nodes.get(idx) else {
         return;
     };
@@ -2838,7 +2936,11 @@ fn write_compact_expr_rhs(
         CompactExprPlan::OneImm(a) => {
             out.push_str(op_str);
             write_compact_node_attrs(out, frame, default_schedule, true);
-            let _ = write!(out, " {a}");
+            if frame.opcode == Opcode::Func {
+                let _ = write!(out, " {}", ctx.func_names.show(*a));
+            } else {
+                let _ = write!(out, " {a}");
+            }
         }
         CompactExprPlan::TwoImm(a, b) => {
             out.push_str(op_str);
@@ -2848,7 +2950,7 @@ fn write_compact_expr_rhs(
         CompactExprPlan::CallParens { func_id, args } => {
             out.push_str(op_str);
             write_compact_node_attrs(out, frame, default_schedule, true);
-            let _ = write!(out, " {func_id}(");
+            let _ = write!(out, " {}(", ctx.func_names.show(*func_id));
             for (i, &arg) in args.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
@@ -2925,11 +3027,9 @@ fn write_compact_expr_rhs(
         CompactExprPlan::Canonical => {
             write_compact_canonical_fallback(
                 out,
-                program,
+                ctx,
                 idx,
-                default_schedule,
                 node_func_start.get(idx).copied().flatten(),
-                chan_is_scalar,
                 labels,
             );
         }
@@ -2962,13 +3062,15 @@ fn format_compact_ref_or_raw(
 
 fn write_compact_canonical_fallback(
     out: &mut String,
-    program: &RulProgram,
+    ctx: &CompactDecompileCtx<'_>,
     idx: usize,
-    default_schedule: ScheduleHint,
     fn_start: Option<u32>,
-    chan_is_scalar: &[bool; MAX_CHAN_SLOTS],
     labels: &[Option<String>],
 ) {
+    let program = ctx.program;
+    let default_schedule = ctx.default_schedule;
+    let chan_is_scalar = ctx.chan_is_scalar;
+    let func_names = ctx.func_names;
     let Some(frame) = program.nodes.get(idx) else {
         return;
     };
@@ -3022,7 +3124,7 @@ fn write_compact_canonical_fallback(
         let _ = write!(
             out,
             " a={} b={} c={}",
-            frame.in_a,
+            func_names.show(frame.in_a),
             ref_or_none(arg0),
             ref_or_none(arg1),
         );
@@ -3258,7 +3360,11 @@ fn write_compact_canonical_fallback(
             | Opcode::TaskSelf
             | Opcode::SysCpuCount
     ) {
-        let _ = write!(out, " a={} b={}", frame.in_a, frame.in_b);
+        if frame.opcode == Opcode::Func {
+            let _ = write!(out, " a={} b={}", func_names.show(frame.in_a), frame.in_b);
+        } else {
+            let _ = write!(out, " a={} b={}", frame.in_a, frame.in_b);
+        }
     } else if matches!(
         frame.opcode,
         Opcode::ArenaSlice
@@ -3357,13 +3463,9 @@ pub fn program_to_compact_rul(program: &RulProgram) -> String {
             encode_hex(&program.const_data)
         );
     }
+    let func_names = FuncNames::from_program(program);
     if !program.link_meta.is_empty() {
-        let emitted_structured = LinkMetadata::from_bytes(&program.link_meta)
-            .ok()
-            .filter(|meta| {
-                !meta.entries.is_empty()
-                    && meta.to_bytes().ok().as_deref() == Some(program.link_meta.as_slice())
-            })
+        let emitted_structured = structured_link_meta(&program.link_meta)
             .map(|meta| {
                 for sym in &meta.entries {
                     let dir_s = match sym.direction {
@@ -3429,7 +3531,8 @@ pub fn program_to_compact_rul(program: &RulProgram) -> String {
                     let _ = writeln!(
                         out,
                         "c_export {id} func={} sym=\"{}\" params={params_s} ret={ret_s}",
-                        exp.func_id, exp.sym
+                        func_names.show(u32::from(exp.func_id)),
+                        exp.sym
                     );
                 }
             })
@@ -3523,7 +3626,7 @@ pub fn program_to_compact_rul(program: &RulProgram) -> String {
                                 funcs.push(',');
                             }
                             let fid = u32::from_le_bytes(*chunk);
-                            let _ = write!(funcs, "{fid}");
+                            let _ = write!(funcs, "{}", func_names.show(fid));
                         }
                         let _ = writeln!(out, "call_table {} funcs={funcs}", proof.target_arena);
                         p_idx += 1;
@@ -3565,14 +3668,14 @@ pub fn program_to_compact_rul(program: &RulProgram) -> String {
                         let _ = writeln!(
                             out,
                             "func_region_effect func={} slot={first_slot} pre={pre_s} post={post_s}",
-                            eff.func_id
+                            func_names.show(u32::from(eff.func_id))
                         );
                     } else {
                         let slots_s = format_compact_slot_list(&slots);
                         let _ = writeln!(
                             out,
                             "func_region_effect func={} slots={slots_s} pre={pre_s} post={post_s}",
-                            eff.func_id
+                            func_names.show(u32::from(eff.func_id))
                         );
                     }
                     p_idx = next_idx;
@@ -3581,7 +3684,7 @@ pub fn program_to_compact_rul(program: &RulProgram) -> String {
                 let _ = writeln!(
                     out,
                     "func_region_effect func={} slot=none pre={pre_s} post={post_s}",
-                    eff.func_id
+                    func_names.show(u32::from(eff.func_id))
                 );
                 p_idx += 1;
                 continue;
@@ -3695,12 +3798,12 @@ pub fn program_to_compact_rul(program: &RulProgram) -> String {
         } else {
             (proof.bound_hi.to_string(), proof.witness_node.to_string())
         };
+        let target_s = proof_target_text(proof, &func_names);
         let _ = writeln!(
             out,
-            "proof {} rule={} target={} lo={} hi={hi_str} witness={witness_str}",
+            "proof {} rule={} target={target_s} lo={} hi={hi_str} witness={witness_str}",
             p_idx + 1,
             rule_str,
-            proof.target_arena,
             proof.bound_lo,
         );
         p_idx += 1;
@@ -3791,6 +3894,7 @@ pub fn program_to_compact_rul(program: &RulProgram) -> String {
         chan_is_scalar: &chan_is_scalar,
         use_count: &use_count,
         pinned: &pinned,
+        func_names: &func_names,
     };
     let mut consumed: Vec<bool> = vec![false; total_nodes];
     let mut expr_plans: Vec<Option<CompactExprPlan>> = (0..total_nodes).map(|_| None).collect();
@@ -4158,6 +4262,7 @@ fn assemble_rul_inner(
     let mut const_data: Vec<u8> = Vec::new();
     let mut link_meta: Vec<u8> = Vec::new();
     let mut link_entries: Vec<LinkSymbol> = Vec::new();
+    let mut func_sym_ids: HashMap<(String, LinkDirection), u16> = HashMap::new();
     let mut has_raw_link_meta = false;
     let mut ffi_meta: Vec<u8> = Vec::new();
     let mut ffi_libs: Vec<String> = Vec::new();
@@ -4324,6 +4429,26 @@ fn assemble_rul_inner(
                 };
                 let sym = parse_link_symbol_line(line_no, direction, rest.split_whitespace())?;
                 if sym.kind == LinkSymbolKind::Func {
+                    // A name bound to different ids by an export and an import would make
+                    // name -> id resolution depend on line order. Same-direction duplicates are
+                    // left to the verifier, which reports them with a dedicated diagnostic.
+                    let key = (sym.name.clone(), sym.direction);
+                    let opposite = match sym.direction {
+                        LinkDirection::Export => LinkDirection::Import,
+                        LinkDirection::Import => LinkDirection::Export,
+                    };
+                    if let Some(&other_id) = func_sym_ids.get(&(sym.name.clone(), opposite)) {
+                        if other_id != sym.local_id {
+                            return Err(RulError::LineParse {
+                                line: line_no,
+                                message: format!(
+                                    "duplicate func symbol '{}' with conflicting local ids {} and {}",
+                                    sym.name, other_id, sym.local_id
+                                ),
+                            });
+                        }
+                    }
+                    func_sym_ids.entry(key).or_insert(sym.local_id);
                     state.func_name_to_id.insert(sym.name.clone(), sym.local_id);
                 }
                 link_entries.push(sym);
