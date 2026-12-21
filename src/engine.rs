@@ -329,6 +329,73 @@ impl ArenaZoneMap {
     }
 }
 
+/// Failure reported by a [`TileDecodeProvider`] when a tile cannot be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileDecodeError {
+    /// Human-readable failure description supplied by the provider.
+    pub message: String,
+}
+
+impl TileDecodeError {
+    /// Constructs a [`TileDecodeError`] from a provider-supplied failure description.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+/// Caller-supplied per-tile decode provider for compressed arena columns
+/// (Discussion #68, Gap E).
+///
+/// Tier 2 kernels read raw `f64` slices; a column store that keeps tiles compressed
+/// (Delta/Gorilla/LZ4, …) registers one provider per encoded arena via
+/// [`execute_tier2_with_tile_providers`] or [`VerifiedProgram::execute_tier2_with_tile_providers`]
+/// instead of materializing a fully decoded column in RAM. Codec implementations stay
+/// entirely outside the `.rl` format and the Tier 2 inner loops: the engine only ever
+/// calls [`Self::decode_tile`] at an [`L1_TILE_LEN`] tile boundary.
+///
+/// # Invocation invariant
+///
+/// The callback fires **strictly after** the tile has survived every pruning tier that
+/// applies to the running plan — the `(min, max)` zone-map bounds and the per-tile Bloom
+/// filter, both evaluated by the tile prune plan (and, for the exact-edge predicated
+/// kernel, the zone-map bound check) — so a pruned tile incurs **zero** decode work.
+/// Each `(arena_id, tile_start)` pair is decoded at most once per execution, in
+/// ascending `tile_start` order on any single thread.
+///
+/// # Input slices
+///
+/// For a provider-backed arena, the matching `inputs` slice is used only for its
+/// length (arena count / length validation is unchanged); its element values are
+/// never read. Arenas without a provider are read from `inputs` exactly as before,
+/// and executions without any provider are bit-identical to the pre-existing paths.
+///
+/// # Thread safety
+///
+/// The `Sync` supertrait lets one provider be shared across the Tier 2 multicore
+/// tile workers and across concurrent executions of a shared [`VerifiedProgram`];
+/// implementations must therefore be safe to call from multiple threads at once
+/// (e.g. stateless decoders, or counters behind atomics).
+pub trait TileDecodeProvider: Sync {
+    /// Decodes elements `[tile_start..tile_start + out.len())` of arena `arena_id`
+    /// into `out`, filling every element of `out`.
+    ///
+    /// `out.len()` is the surviving tile's length (`<= L1_TILE_LEN`; smaller only for
+    /// a trailing partial tile or an [`Opcode::ArenaSlice`](crate::bytecode::Opcode)
+    /// window edge). Returning `Err` aborts execution fail-closed with
+    /// [`ExecError::TileDecodeFailed`]; no partial result is produced.
+    ///
+    /// # Errors
+    /// Returns [`TileDecodeError`] if the tile cannot be decoded.
+    fn decode_tile(
+        &self,
+        arena_id: usize,
+        tile_start: usize,
+        out: &mut [f64],
+    ) -> Result<(), TileDecodeError>;
+}
+
 /// Typed scalar output pairing its static [`ElemType`] with its exact 64-bit little-endian bit pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypedScalar {
@@ -542,6 +609,16 @@ pub enum ExecError {
         /// Actual slice length provided.
         actual: usize,
     },
+    /// A caller-supplied [`TileDecodeProvider`] failed to decode a tile; execution aborted
+    /// fail-closed without producing a (partial) result.
+    TileDecodeFailed {
+        /// Arena whose tile failed to decode.
+        arena_id: u32,
+        /// Element offset of the failing tile within its arena.
+        tile_start: usize,
+        /// Provider-supplied failure description.
+        message: String,
+    },
     /// Invalid operand value type at node index.
     InvalidOperandState(u32),
     /// Indirect `Gather` index violated the proven `[0..bound_hi)` refinement range.
@@ -642,6 +719,14 @@ impl fmt::Display for ExecError {
             } => write!(
                 f,
                 "arena #{arena_id} length mismatch: expected {expected}, got {actual}"
+            ),
+            Self::TileDecodeFailed {
+                arena_id,
+                tile_start,
+                message,
+            } => write!(
+                f,
+                "tile decode failed for arena #{arena_id} at element {tile_start}: {message}"
             ),
             Self::InvalidOperandState(idx) => write!(f, "invalid operand state at node #{idx}"),
             Self::GatherIndexOutOfBounds {
@@ -9986,13 +10071,63 @@ pub fn execute_tier2_with_zonemaps(
 
     let live = compute_live_nodes(program);
     let plan = build_l1_tile_plan(program, &live);
-    execute_tier2_verified_with_plan(program, inputs, zonemaps, &live, plan.as_ref(), verify_ns)
+    execute_tier2_verified_with_plan(
+        program,
+        inputs,
+        zonemaps,
+        &[],
+        &live,
+        plan.as_ref(),
+        verify_ns,
+    )
+}
+
+/// Executes **Tier 2** like [`execute_tier2_with_zonemaps`], additionally consulting
+/// per-arena [`TileDecodeProvider`]s (indexed by `arena_id`, `providers.get(arena_id)`)
+/// for compressed columns (Discussion #68, Gap E).
+///
+/// A provider is invoked only for tiles that survive zone-map / Bloom pruning, at most
+/// once per `(arena, tile)`; for provider-backed arenas the `inputs` slice contributes
+/// only its length and its values are never read. Providers apply to the Tier 2 L1 tile
+/// path only: programs that fall back to Tier 1 (`FilterCompact` / `Gather`) read
+/// `inputs` directly. Passing an empty `providers` slice (or all-`None` entries) is
+/// bit-identical to [`execute_tier2_with_zonemaps`].
+///
+/// # Errors
+/// Returns [`ExecError::TileDecodeFailed`] if a provider rejects a surviving tile, or
+/// another [`ExecError`] if static verification or execution fails.
+pub fn execute_tier2_with_tile_providers(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+    zonemaps: &[Option<&ArenaZoneMap>],
+    providers: &[Option<&dyn TileDecodeProvider>],
+) -> Result<ExecutionReport, ExecError> {
+    let t_verify = monotonic_now();
+    verify_program(program).map_err(ExecError::VerificationFailed)?;
+    let verify_ns = u64::try_from(t_verify.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+    if program.uses_structured_control_or_locals() {
+        return Err(ExecError::UnsupportedInColumnarTier);
+    }
+
+    let live = compute_live_nodes(program);
+    let plan = build_l1_tile_plan(program, &live);
+    execute_tier2_verified_with_plan(
+        program,
+        inputs,
+        zonemaps,
+        providers,
+        &live,
+        plan.as_ref(),
+        verify_ns,
+    )
 }
 
 fn execute_tier2_verified_with_plan(
     program: &RulProgram,
     inputs: &[&[f64]],
     zonemaps: &[Option<&ArenaZoneMap>],
+    providers: &[Option<&dyn TileDecodeProvider>],
     live: &[bool],
     plan: Option<&L1TilePlan>,
     verify_ns: u64,
@@ -10000,7 +10135,7 @@ fn execute_tier2_verified_with_plan(
     if let Some(plan) = plan {
         let elements_processed = validate_inputs(program, inputs)?;
         let t_exec = monotonic_now();
-        let scalar_out = execute_l1_tile_plan(program, inputs, plan, zonemaps)?;
+        let scalar_out = execute_l1_tile_plan(program, inputs, plan, zonemaps, providers)?;
         let exec_ns = u64::try_from(t_exec.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         return Ok(ExecutionReport {
@@ -10197,6 +10332,45 @@ impl VerifiedProgram {
             &self.program,
             inputs,
             zonemaps,
+            &[],
+            live,
+            self.tile_plan.as_ref(),
+            0,
+        )
+    }
+
+    /// Executes the pre-verified program on **Tier 2** like
+    /// [`Self::execute_tier2_with_zonemaps`], additionally consulting per-arena
+    /// [`TileDecodeProvider`]s (indexed by `arena_id`) for compressed columns
+    /// (Discussion #68, Gap E).
+    ///
+    /// A provider is invoked only for tiles that survive zone-map / Bloom pruning, at
+    /// most once per `(arena, tile)`; for provider-backed arenas the `inputs` slice
+    /// contributes only its length and its values are never read. Providers apply to
+    /// the Tier 2 L1 tile path only: programs that fall back to Tier 1 read `inputs`
+    /// directly. Passing an empty `providers` slice (or all-`None` entries) is
+    /// bit-identical to [`Self::execute_tier2_with_zonemaps`].
+    ///
+    /// Enforces runtime input arena count and slice bounds on every call.
+    ///
+    /// # Errors
+    /// Returns [`ExecError::TileDecodeFailed`] if a provider rejects a surviving tile,
+    /// [`ExecError::UnsupportedInColumnarTier`] if the program uses structured control
+    /// or locals, or another [`ExecError`] if input validation or execution fails.
+    pub fn execute_tier2_with_tile_providers(
+        &self,
+        inputs: &[&[f64]],
+        zonemaps: &[Option<&ArenaZoneMap>],
+        providers: &[Option<&dyn TileDecodeProvider>],
+    ) -> Result<ExecutionReport, ExecError> {
+        let Some(live) = self.live_nodes.as_deref() else {
+            return Err(ExecError::UnsupportedInColumnarTier);
+        };
+        execute_tier2_verified_with_plan(
+            &self.program,
+            inputs,
+            zonemaps,
+            providers,
             live,
             self.tile_plan.as_ref(),
             0,
@@ -10964,6 +11138,7 @@ fn execute_l1_tile_plan(
     inputs: &[&[f64]],
     plan: &L1TilePlan,
     zonemaps: &[Option<&ArenaZoneMap>],
+    providers: &[Option<&dyn TileDecodeProvider>],
 ) -> Result<f64, ExecError> {
     // 1. If exact-edge predicated kernel matches, run the specialized 8-lane SIMD kernel
     //    (with optional Zone-Map skipping for any `fast.arena_id` and MultiCore parallel dispatch).
@@ -10975,7 +11150,13 @@ fn execute_l1_tile_plan(
                 u32::try_from(fast.arena_id).unwrap_or(0),
             ))?;
         let zm = zonemaps.get(fast.arena_id).copied().flatten();
-        let val = if plan.multicore && slice.len() >= L1_TILE_LEN * 16 {
+        let val = if let Some(provider) = providers.get(fast.arena_id).copied().flatten() {
+            // Provider-backed fast-path arena: decode tile-by-tile on the calling
+            // thread (deterministic invocation order), checking the zone-map bound
+            // tier before every decode so pruned tiles cost zero decode work. The
+            // input slice contributes only its length; its values are never read.
+            run_fast_predicated_with_provider(slice.len(), fast, zm, provider)?
+        } else if plan.multicore && slice.len() >= L1_TILE_LEN * 16 {
             run_fast_predicated_multicore(slice, fast, zm)
         } else {
             run_fast_predicated_range(slice, 0, fast, zm)
@@ -10983,19 +11164,78 @@ fn execute_l1_tile_plan(
         vec![val]
     } else if plan.multicore && plan.domain_len >= L1_TILE_LEN * 16 {
         // 2. General L1-Cache Tile Evaluator (`[f64; 1024]` stack/L1 buffers, 0 intermediate column bytes)
-        eval_general_tiles_multicore(program, inputs, plan, zonemaps)?
+        eval_general_tiles_multicore(program, inputs, plan, zonemaps, providers)?
     } else {
         eval_general_tiles_range(
             program,
             inputs,
             plan,
             zonemaps,
+            providers,
             plan.domain_start,
             plan.domain_start + plan.domain_len,
         )?
     };
 
     eval_post_reduce_scalars(program, plan, &reduced_vals)
+}
+
+/// Fast-predicated kernel over a [`TileDecodeProvider`]-backed arena (Gap E).
+///
+/// Mirrors the zone-map branch of [`run_fast_predicated_range`] tile-for-tile: the
+/// `(min, max)` bound check runs first and skipped tiles are never decoded; surviving
+/// tiles are decoded once into an [`L1_TILE_LEN`] stack scratch buffer and reduced
+/// with the same per-tile kernels, so results are bit-identical to the plain-slice
+/// zone-map path over the same data.
+fn run_fast_predicated_with_provider(
+    len: usize,
+    fast: ExactPredicatedKernel,
+    zonemap: Option<&ArenaZoneMap>,
+    provider: &dyn TileDecodeProvider,
+) -> Result<f64, ExecError> {
+    let arena_id = fast.arena_id;
+    let mut total = 0.0f64;
+    let mut scratch = [0.0f64; L1_TILE_LEN];
+    let mut tile_start = 0usize;
+    while tile_start < len {
+        let tile_end = (tile_start + L1_TILE_LEN).min(len);
+        let tile_len = tile_end - tile_start;
+        let mut all_pass = false;
+        if let Some(zm) = zonemap {
+            if let Some(&(min_v, max_v)) = zm.tile_bounds.get(tile_start / L1_TILE_LEN) {
+                if ArenaZoneMap::is_valid_tile_bounds(min_v, max_v) {
+                    // Zone-Map Skip: entire block is <= threshold (or threshold is NaN).
+                    // The tile is pruned before any decode work happens.
+                    if fast.threshold.is_nan() || max_v <= fast.threshold {
+                        tile_start = tile_end;
+                        continue;
+                    }
+                    // Zone-Map All-Pass: entire block is > threshold and contains no NaN.
+                    all_pass = !zm.tile_has_nan(tile_start / L1_TILE_LEN) && min_v > fast.threshold;
+                }
+            }
+        }
+        let tile = scratch
+            .get_mut(0..tile_len)
+            .ok_or(ExecError::InvalidOperandState(0))?;
+        provider
+            .decode_tile(arena_id, tile_start, tile)
+            .map_err(|e| ExecError::TileDecodeFailed {
+                arena_id: u32::try_from(arena_id).unwrap_or(0),
+                tile_start,
+                message: e.message,
+            })?;
+        let tile = scratch
+            .get(0..tile_len)
+            .ok_or(ExecError::InvalidOperandState(0))?;
+        total += if all_pass {
+            eval_unconditional_tile_f64x8(tile, fast.expr)
+        } else {
+            eval_predicated_slice_f64x8(tile, fast.threshold, fast.expr)
+        };
+        tile_start = tile_end;
+    }
+    Ok(total)
 }
 
 fn eval_post_reduce_scalars(
@@ -11256,6 +11496,7 @@ fn eval_general_tiles_multicore(
     inputs: &[&[f64]],
     plan: &L1TilePlan,
     zonemaps: &[Option<&ArenaZoneMap>],
+    providers: &[Option<&dyn TileDecodeProvider>],
 ) -> Result<Vec<f64>, ExecError> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
@@ -11271,7 +11512,7 @@ fn eval_general_tiles_multicore(
         while start < domain_end {
             let end = (start + chunk_elems).min(domain_end);
             handles.push(s.spawn(move || {
-                eval_general_tiles_range(program, inputs, plan, zonemaps, start, end)
+                eval_general_tiles_range(program, inputs, plan, zonemaps, providers, start, end)
             }));
             start = end;
         }
@@ -11311,6 +11552,7 @@ fn eval_general_tiles_range(
     inputs: &[&[f64]],
     plan: &L1TilePlan,
     zonemaps: &[Option<&ArenaZoneMap>],
+    providers: &[Option<&dyn TileDecodeProvider>],
     range_start: usize,
     range_end: usize,
 ) -> Result<Vec<f64>, ExecError> {
@@ -11347,6 +11589,20 @@ fn eval_general_tiles_range(
         .map(|p| vec![false; p.exprs.len()])
         .unwrap_or_default();
 
+    // Gap E decode scratch: one `[f64; L1_TILE_LEN]` buffer per input arena, allocated
+    // once per execution (never per tile) and only when at least one decode provider is
+    // registered, so provider-free executions keep the exact pre-existing data path.
+    // `decoded_flags` / `decoded_list` track which arenas were already decoded for the
+    // current tile, guaranteeing at most one `decode_tile` call per `(arena, tile)`.
+    let has_providers = providers.iter().any(Option::is_some);
+    let mut decoded_tiles: Vec<[f64; L1_TILE_LEN]> = if has_providers {
+        vec![[0.0; L1_TILE_LEN]; inputs.len()]
+    } else {
+        Vec::new()
+    };
+    let mut decoded_flags: Vec<bool> = vec![false; decoded_tiles.len()];
+    let mut decoded_list: Vec<usize> = Vec::new();
+
     let mut tile_start = range_start;
     while tile_start < range_end {
         let tile_end = (tile_start + L1_TILE_LEN).min(range_end);
@@ -11369,6 +11625,16 @@ fn eval_general_tiles_range(
             }
         }
 
+        // The tile survived every pruning tier: reset the per-tile decode markers so
+        // each provider-backed arena is decoded exactly once for this tile, at the
+        // first `ArenaInput` that reads it (Gap E post-pruning invocation invariant).
+        for &arena_id in &decoded_list {
+            if let Some(flag) = decoded_flags.get_mut(arena_id) {
+                *flag = false;
+            }
+        }
+        decoded_list.clear();
+
         for (idx, frame) in program.nodes.iter().enumerate() {
             if plan.phases.get(idx).copied() != Some(TileNodePhase::Column) {
                 continue;
@@ -11377,18 +11643,47 @@ fn eval_general_tiles_range(
             match frame.opcode {
                 Opcode::ConstF64 => {}
                 Opcode::ArenaInput => {
-                    let col = inputs
-                        .get(frame.in_a as usize)
-                        .copied()
-                        .ok_or(ExecError::MissingArenaInput(frame.in_a))?;
-                    let sub = col
-                        .get(tile_start..tile_end)
-                        .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                    let arena_id = frame.in_a as usize;
                     let dst = f64_regs
                         .get_mut(idx)
                         .and_then(|r| r.get_mut(0..tile_len))
                         .ok_or(ExecError::InvalidOperandState(node_idx))?;
-                    dst.copy_from_slice(sub);
+                    if let Some(provider) = providers.get(arena_id).copied().flatten() {
+                        // Provider-backed arena: decode this tile once into the
+                        // scratch buffer (post-pruning), then copy from scratch. The
+                        // `inputs` slice for this arena is never read.
+                        if !decoded_flags.get(arena_id).copied().unwrap_or(false) {
+                            let buf = decoded_tiles
+                                .get_mut(arena_id)
+                                .and_then(|r| r.get_mut(0..tile_len))
+                                .ok_or(ExecError::MissingArenaInput(frame.in_a))?;
+                            provider
+                                .decode_tile(arena_id, tile_start, buf)
+                                .map_err(|e| ExecError::TileDecodeFailed {
+                                    arena_id: frame.in_a,
+                                    tile_start,
+                                    message: e.message,
+                                })?;
+                            if let Some(flag) = decoded_flags.get_mut(arena_id) {
+                                *flag = true;
+                            }
+                            decoded_list.push(arena_id);
+                        }
+                        let src = decoded_tiles
+                            .get(arena_id)
+                            .and_then(|r| r.get(0..tile_len))
+                            .ok_or(ExecError::MissingArenaInput(frame.in_a))?;
+                        dst.copy_from_slice(src);
+                    } else {
+                        let col = inputs
+                            .get(arena_id)
+                            .copied()
+                            .ok_or(ExecError::MissingArenaInput(frame.in_a))?;
+                        let sub = col
+                            .get(tile_start..tile_end)
+                            .ok_or(ExecError::InvalidOperandState(node_idx))?;
+                        dst.copy_from_slice(sub);
+                    }
                 }
                 Opcode::ArenaSlice => {
                     let src_idx = frame.in_a as usize;
