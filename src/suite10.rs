@@ -619,7 +619,11 @@ fn eval_case(
     let err_aot = (obs_aot - expected).abs() / denom;
     let err_t0_t2 = (obs0 - obs2).abs() / denom;
 
-    if err0 > 1e-9 || err1 > 1e-9 || err2 > 1e-9 || err_aot > 1e-9 || err_t0_t2 > 1e-9 {
+    // NaN compares false against any bound, so it has to be rejected explicitly.
+    if [err0, err1, err2, err_aot, err_t0_t2]
+        .iter()
+        .any(|e| e.is_nan() || *e > 1e-9)
+    {
         return Err(SuiteError::OracleMismatch {
             pipeline: name,
             expected,

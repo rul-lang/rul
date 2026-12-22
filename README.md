@@ -115,6 +115,8 @@ Workload: Filter elements `> 1000.0`, square matching values, and sum to a scala
 | **`[E]` Rul (`.rl`) Tier 2 MultiCore** | **All Cores (`MultiCore` 1-Byte Hint)** | **`3.19 ms`** | **`25.04 GB/s`** | **`2.29x` (Schedule Mutation)** | **`22.12x`** |
 | **`[F]` Rul (`.rl`) Tier 2 MultiCore + ZoneMap** | **All Cores + `O(1)` Tile Skipping** | **`1.55 ms`** | **`51.53 GB/s`** | **`4.72x` (With Block Min/Max)** | **`45.51x`** |
 
+> **These numbers need re-measuring.** They predate a fix to `[C]`, which built its mask through a `bool -> u8 -> f64` conversion that the Rul kernel does not perform, so the `vs. C 8-Acc` ratios may overstate Rul. On an Apple M1 the fix moved single-core `[D]` from `2.4x`-`2.9x` to `0.96x`-`1.03x` of `[C]`. `rul-bench` now also reports `[G]`, the same hand-written loop on all threads (`[E]` ran at `0.99x`-`1.06x` of it on the M1). The `x86_64` table has not been re-run yet.
+
 Notes on the numbers above:
 - **`[C]` vs. `[D]` (`1.24x`)** is the strict single-core comparison on the exact same `80 MB` array.
 - **`[E]` (`2.29x`)** changes only the 1-byte `ScheduleHint` from `pol=simd` (`0x11`) to `pol=multicore` (`0x12`), parallelizing 1,024-element L1 tiles across cores.
