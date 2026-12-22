@@ -100,10 +100,15 @@ fn run_handwritten_c_8acc_soa(amounts: &[f64], threshold: f64) -> f64 {
     (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]) + tail
 }
 
-/// [`run_handwritten_c_8acc_soa`] split evenly across `threads` OS threads.
+/// [`run_handwritten_c_8acc_soa`] split across up to `threads` OS threads, in chunks of a
+/// multiple of 8 elements so that only the last chunk can have a scalar tail.
 #[inline(never)]
 fn run_handwritten_c_8acc_soa_threads(amounts: &[f64], threshold: f64, threads: usize) -> f64 {
-    let chunk = amounts.len().div_ceil(threads.max(1)).max(1);
+    let chunk = amounts
+        .len()
+        .div_ceil(threads.max(1))
+        .max(1)
+        .next_multiple_of(8);
     std::thread::scope(|s| {
         let handles: Vec<_> = amounts
             .chunks(chunk)
