@@ -2,7 +2,9 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and cross-OS native AOT compilers (`ELF64`, `Mach-O 64`, `PE32+`) are documented in this file.
 
-## Unreleased (patch after 1.3.1)
+## [1.3.2] — 2026-12-23
+
+Patch release on top of `v1.3.1`: `SysConnect` on a `SOCK_NONBLOCK` socket now returns `-EINPROGRESS` instead of blocking on every backend (`#119`), `rul-mcp` negotiates MCP protocol versions and adds `server/discover`, tool annotations, and cache hints (`#116`), and wall-clock benchmark assertions move into release gates (`#104`). **Zero `.rl` binary format changes** (`v1.0` `minor = 0` and `v1.1` `minor = 1` unchanged), no new opcode, `#![forbid(unsafe_code)]`, and zero external crates in root `Cargo.toml`.
 
 ### Added
 - **`rul-mcp` protocol negotiation, `server/discover`, tool annotations, and cache metadata ([`src/mcp.rs`](src/mcp.rs); `#116`, Discussion `#100`)**:
