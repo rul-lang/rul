@@ -288,7 +288,7 @@ jobs:
 
   build-macos-aarch64:
     name: Build & Smoke-Test macOS AArch64 Release Tarball
-    runs-on: macos-latest
+    runs-on: macos-15
     permissions:
       contents: read
     steps:
