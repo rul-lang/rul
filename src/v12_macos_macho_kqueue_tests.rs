@@ -2232,6 +2232,15 @@ fn v12_macos_connect_non_listening_tcp_bound_and_reuseport() -> Result<(), Strin
                 .any(|(_, sym)| sym == "_getsockname"),
             "{tag}: expected `_getsockname` import in LC_DYLD_INFO_ONLY for Darwin SysConnect guard"
         );
+        // #119: SysConnect on SOCK_NONBLOCK sockets returns -EINPROGRESS directly; the old
+        // blocking wait (poll + getsockopt(SO_ERROR)) is gone, so `_getsockopt` is not imported.
+        assert!(
+            !info
+                .bound_symbols
+                .iter()
+                .any(|(_, sym)| sym == "_getsockopt"),
+            "{tag}: SysConnect must not import `_getsockopt` (non-blocking connect returns -115)"
+        );
         if check_listen_bit {
             let text = macho
                 .get(info.text_fileoff..info.text_fileoff.saturating_add(info.text_size))

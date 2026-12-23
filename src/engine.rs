@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr};
 #[cfg(any(unix, windows))]
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_family = "wasm"))]
 use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -1205,6 +1205,22 @@ enum Tier0Socket {
         stream: Arc<TcpStream>,
         domain: i64,
         nonblocking: bool,
+        /// Set when a non-blocking connect finished: the first `SysConnect` afterwards reports
+        /// success (`0`) like Linux `SS_CONNECTING -> SS_CONNECTED`; later calls get `-EISCONN`.
+        connect_unreported: bool,
+    },
+    /// Non-blocking TCP `connect(2)` in flight (`SOCK_NONBLOCK` + `SysConnect`).
+    ///
+    /// A bounded worker thread performs the blocking handshake and reports the result over
+    /// `rx`; `SysEpollWait` / `SysConnect` poll it without ever blocking the interpreter.
+    TcpConnecting {
+        domain: i64,
+        reuseaddr: bool,
+        reuseport: bool,
+        nodelay: bool,
+        rx: std::sync::mpsc::Receiver<std::io::Result<TcpStream>>,
+        /// Negative errno once the handshake failed (kept until the caller observes it).
+        failed: Option<i64>,
     },
     Udp {
         socket: Arc<UdpSocket>,
@@ -1217,14 +1233,118 @@ enum Tier0Socket {
     },
 }
 
+/// Progress of a [`Tier0Socket::TcpConnecting`] handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectProgress {
+    /// The socket is not (or no longer) in the connecting state.
+    NotConnecting,
+    /// The handshake is still in flight.
+    Pending,
+    /// The handshake finished; the socket was promoted to [`Tier0Socket::TcpStream`].
+    Established,
+    /// The handshake failed with this negative errno.
+    Failed(i64),
+}
+
+/// Upper bound for one background non-blocking `connect` attempt (keeps worker threads finite).
+const TIER0_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum number of simultaneously running background connect workers per process.
+const TIER0_MAX_CONNECT_WORKERS: usize = 256;
+static TIER0_CONNECT_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Decrements the live worker counter when the worker thread ends (also on unwind).
+struct ConnectWorkerGuard;
+
+impl Drop for ConnectWorkerGuard {
+    fn drop(&mut self) {
+        TIER0_CONNECT_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Starts a background TCP connect; `Err` carries a negative errno (`-EAGAIN` when saturated).
+fn spawn_tier0_connect(
+    target: SocketAddr,
+) -> Result<std::sync::mpsc::Receiver<std::io::Result<TcpStream>>, i64> {
+    let prev = TIER0_CONNECT_WORKERS.fetch_add(1, Ordering::AcqRel);
+    if prev >= TIER0_MAX_CONNECT_WORKERS {
+        TIER0_CONNECT_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        return Err(-11); // -EAGAIN
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("rul-tier0-connect".into())
+        .spawn(move || {
+            let _guard = ConnectWorkerGuard;
+            let res = TcpStream::connect_timeout(&target, TIER0_CONNECT_TIMEOUT);
+            // The receiver is gone when the socket was closed meanwhile; drop the stream then.
+            let _ = tx.send(res);
+        });
+    match spawned {
+        Ok(_) => Ok(rx),
+        Err(_) => {
+            TIER0_CONNECT_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            Err(-11) // -EAGAIN
+        }
+    }
+}
+
 impl Tier0Socket {
     const fn domain(&self) -> i64 {
         match self {
             Self::Unbound { domain, .. }
             | Self::TcpListener { domain, .. }
             | Self::TcpStream { domain, .. }
+            | Self::TcpConnecting { domain, .. }
             | Self::Udp { domain, .. } => *domain,
         }
+    }
+
+    /// Polls an in-flight non-blocking connect and promotes it to a stream when it finished.
+    fn advance_connect(&mut self) -> ConnectProgress {
+        let (stream, domain, nodelay) = match self {
+            Self::TcpConnecting {
+                rx,
+                failed,
+                domain,
+                nodelay,
+                ..
+            } => {
+                if let Some(errno) = *failed {
+                    return ConnectProgress::Failed(errno);
+                }
+                match rx.try_recv() {
+                    Ok(Ok(stream)) => (stream, *domain, *nodelay),
+                    Ok(Err(e)) => {
+                        let errno = io_err_to_neg_errno(&e);
+                        *failed = Some(errno);
+                        return ConnectProgress::Failed(errno);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return ConnectProgress::Pending,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        *failed = Some(-103); // -ECONNABORTED
+                        return ConnectProgress::Failed(-103);
+                    }
+                }
+            }
+            _ => return ConnectProgress::NotConnecting,
+        };
+        if let Err(e) = stream.set_nonblocking(true) {
+            let errno = io_err_to_neg_errno(&e);
+            if let Self::TcpConnecting { failed, .. } = self {
+                *failed = Some(errno);
+            }
+            return ConnectProgress::Failed(errno);
+        }
+        if nodelay {
+            let _ = stream.set_nodelay(true);
+        }
+        *self = Self::TcpStream {
+            stream: Arc::new(stream),
+            domain,
+            nonblocking: true,
+            connect_unreported: true,
+        };
+        ConnectProgress::Established
     }
 
     const fn expected_addr_len(&self) -> usize {
@@ -1834,7 +1954,16 @@ fn encode_sockaddr(addr: SocketAddr, dst: &mut [u8], zero_pad_28: bool) -> usize
 fn probe_tier0_socket_readiness(sock: &mut Tier0Socket, interested: u32) -> u32 {
     let want_in = (interested & 1) != 0;
     let want_out = (interested & 4) != 0;
+    match sock.advance_connect() {
+        // In-flight connect: not writable yet (Linux `tcp_poll` in SYN_SENT reports nothing).
+        ConnectProgress::Pending => return 0,
+        // Failed connect: EPOLLERR | EPOLLHUP (plus EPOLLOUT when requested, like Linux).
+        ConnectProgress::Failed(_) => return 8 | 16 | if want_out { 4 } else { 0 },
+        // Established promotes to `TcpStream`: fall through to the regular probe (EPOLLOUT).
+        ConnectProgress::Established | ConnectProgress::NotConnecting => {}
+    }
     match sock {
+        Tier0Socket::TcpConnecting { .. } => 0,
         // Linux `tcp_poll` asserts EPOLLHUP (16) for TCP sockets in TCP_CLOSE
         // (fresh, bound-not-listening, or after failed connect), while `datagram_poll` returns 0
         // (and EPOLLOUT if requested on UDP).
@@ -2554,13 +2683,15 @@ fn eval_sys_op_tier0<'a>(
                         Err(i64),
                     }
                     let target = {
-                        let sock = sock_arc
+                        let mut sock = sock_arc
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let _ = sock.advance_connect();
                         match &*sock {
                             Tier0Socket::TcpStream { stream, .. } => {
                                 ReadTarget::Tcp(Arc::clone(stream))
                             }
+                            Tier0Socket::TcpConnecting { .. } => ReadTarget::Err(-107), // -ENOTCONN
                             Tier0Socket::Udp {
                                 socket,
                                 probe_lock,
@@ -2728,13 +2859,18 @@ fn eval_sys_op_tier0<'a>(
                         Err(i64),
                     }
                     let target = {
-                        let sock = sock_arc
+                        let mut sock = sock_arc
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let _ = sock.advance_connect();
                         match &*sock {
                             Tier0Socket::TcpStream { stream, .. } => {
                                 WriteTarget::Tcp(Arc::clone(stream))
                             }
+                            Tier0Socket::TcpConnecting {
+                                failed: Some(_), ..
+                            } => WriteTarget::Err(-32), // -EPIPE
+                            Tier0Socket::TcpConnecting { .. } => WriteTarget::Err(-11), // -EAGAIN
                             Tier0Socket::Udp {
                                 socket,
                                 probe_lock,
@@ -3039,6 +3175,7 @@ fn eval_sys_op_tier0<'a>(
                         Ok(SysEvalOutcome::Value(-95)) // -EOPNOTSUPP
                     }
                     Tier0Socket::Unbound { nodelay, .. }
+                    | Tier0Socket::TcpConnecting { nodelay, .. }
                     | Tier0Socket::TcpListener { nodelay, .. } => {
                         *nodelay = enable;
                         Ok(SysEvalOutcome::Value(0))
@@ -3286,7 +3423,9 @@ fn eval_sys_op_tier0<'a>(
                 Tier0Socket::Unbound { is_dgram: true, .. } | Tier0Socket::Udp { .. } => {
                     Ok(SysEvalOutcome::Value(-95)) // -EOPNOTSUPP
                 }
-                Tier0Socket::TcpStream { .. } => Ok(SysEvalOutcome::Value(-22)), // -EINVAL
+                Tier0Socket::TcpStream { .. } | Tier0Socket::TcpConnecting { .. } => {
+                    Ok(SysEvalOutcome::Value(-22)) // -EINVAL
+                }
             }
         }
         Opcode::SysAccept => {
@@ -3373,6 +3512,7 @@ fn eval_sys_op_tier0<'a>(
                             listening: false, ..
                         }
                         | Tier0Socket::Unbound { .. }
+                        | Tier0Socket::TcpConnecting { .. }
                         | Tier0Socket::TcpStream { .. } => AcceptAction::Err(-22), // -EINVAL
                     }
                 };
@@ -3445,6 +3585,7 @@ fn eval_sys_op_tier0<'a>(
                     stream: Arc::new(accepted_stream),
                     domain,
                     nonblocking: child_nonblocking,
+                    connect_unreported: false,
                 },
             )))) else {
                 return Ok(SysEvalOutcome::Value(-24)); // -EMFILE
@@ -3482,6 +3623,48 @@ fn eval_sys_op_tier0<'a>(
                 Ok(s) => s,
                 Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
             };
+            // A previously started non-blocking connect reports its state on the next call
+            // (Linux `__inet_stream_connect`): -EALREADY while pending, the saved -errno once
+            // after a failure (the socket is then reusable), -EISCONN once established.
+            {
+                let mut sock = sock_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match sock.advance_connect() {
+                    ConnectProgress::NotConnecting => {}
+                    ConnectProgress::Pending => return Ok(SysEvalOutcome::Value(-114)), // -EALREADY
+                    ConnectProgress::Established => {
+                        if let Tier0Socket::TcpStream {
+                            connect_unreported, ..
+                        } = &mut *sock
+                        {
+                            *connect_unreported = false;
+                        }
+                        return Ok(SysEvalOutcome::Value(0));
+                    }
+                    ConnectProgress::Failed(errno) => {
+                        if let Tier0Socket::TcpConnecting {
+                            domain,
+                            reuseaddr,
+                            reuseport,
+                            nodelay,
+                            ..
+                        } = &*sock
+                        {
+                            let restored = Tier0Socket::Unbound {
+                                domain: *domain,
+                                is_dgram: false,
+                                nonblocking: true,
+                                reuseaddr: *reuseaddr,
+                                reuseport: *reuseport,
+                                nodelay: *nodelay,
+                            };
+                            *sock = restored;
+                        }
+                        return Ok(SysEvalOutcome::Value(errno));
+                    }
+                }
+            }
             let (domain, is_tcp_connect) = {
                 let sock = sock_arc
                     .lock()
@@ -3511,12 +3694,30 @@ fn eval_sys_op_tier0<'a>(
                     domain,
                     is_dgram: false,
                     nonblocking,
+                    reuseaddr,
+                    reuseport,
                     nodelay,
-                    ..
                 } => {
                     let dom = *domain;
                     let nb = *nonblocking;
                     let nd = *nodelay;
+                    if nb {
+                        // POSIX: connect(2) on `SOCK_NONBLOCK` returns -EINPROGRESS immediately;
+                        // the handshake completes in a bounded background worker.
+                        let rx = match spawn_tier0_connect(target_addr) {
+                            Ok(rx) => rx,
+                            Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
+                        };
+                        *sock = Tier0Socket::TcpConnecting {
+                            domain: dom,
+                            reuseaddr: *reuseaddr,
+                            reuseport: *reuseport,
+                            nodelay: nd,
+                            rx,
+                            failed: None,
+                        };
+                        return Ok(SysEvalOutcome::Value(-115)); // -EINPROGRESS
+                    }
                     drop(sock);
                     let stream = match TcpStream::connect(target_addr) {
                         Ok(s) => s,
@@ -3535,6 +3736,7 @@ fn eval_sys_op_tier0<'a>(
                         stream: Arc::new(stream),
                         domain: dom,
                         nonblocking: nb,
+                        connect_unreported: false,
                     };
                     Ok(SysEvalOutcome::Value(0))
                 }
@@ -3597,8 +3799,18 @@ fn eval_sys_op_tier0<'a>(
                         Err(e) => Ok(SysEvalOutcome::Value(io_err_to_neg_errno(&e))),
                     }
                 }
-                Tier0Socket::TcpStream { .. } => Ok(SysEvalOutcome::Value(-106)), // -EISCONN
-                Tier0Socket::TcpListener { .. } => Ok(SysEvalOutcome::Value(-22)), // -EINVAL
+                Tier0Socket::TcpStream {
+                    connect_unreported, ..
+                } => {
+                    if std::mem::take(connect_unreported) {
+                        Ok(SysEvalOutcome::Value(0))
+                    } else {
+                        Ok(SysEvalOutcome::Value(-106)) // -EISCONN
+                    }
+                }
+                Tier0Socket::TcpListener { .. } | Tier0Socket::TcpConnecting { .. } => {
+                    Ok(SysEvalOutcome::Value(-22)) // -EINVAL
+                }
             }
         }
         Opcode::SysGetsockname => {
@@ -3624,15 +3836,17 @@ fn eval_sys_op_tier0<'a>(
                     Ok(s) => s,
                     Err(errno) => return Ok(SysEvalOutcome::Value(errno)),
                 };
-                let sock = sock_arc
+                let mut sock = sock_arc
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = sock.advance_connect();
                 let exp = sock.expected_addr_len();
                 if end - start < exp {
                     return Ok(SysEvalOutcome::Value(-22)); // -EINVAL
                 }
                 let addr = match &*sock {
-                    Tier0Socket::Unbound { domain, .. } => {
+                    Tier0Socket::Unbound { domain, .. }
+                    | Tier0Socket::TcpConnecting { domain, .. } => {
                         if *domain == SYS_AF_INET6 {
                             SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0))
                         } else {
@@ -3753,6 +3967,7 @@ fn eval_sys_op_tier0<'a>(
                 } else {
                     None
                 };
+                let _ = sock.advance_connect();
 
                 match (&mut *sock, target_opt) {
                     (sock_ref @ Tier0Socket::Unbound { is_dgram: true, .. }, Some(target)) => {
@@ -3840,6 +4055,10 @@ fn eval_sys_op_tier0<'a>(
                     (Tier0Socket::TcpStream { stream, .. }, _) => {
                         SendAction::Tcp(Arc::clone(stream))
                     }
+                    (Tier0Socket::TcpConnecting { failed: None, .. }, _) => {
+                        SendAction::Err(-11) // -EAGAIN
+                    }
+                    (Tier0Socket::TcpConnecting { .. }, _) => SendAction::Err(-32), // -EPIPE
                     (Tier0Socket::Unbound { .. } | Tier0Socket::TcpListener { .. }, _) => {
                         SendAction::Err(-107) // -ENOTCONN
                     }
@@ -3961,9 +4180,10 @@ fn eval_sys_op_tier0<'a>(
                     Err(i64),
                 }
                 let action = {
-                    let sock = sock_arc
+                    let mut sock = sock_arc
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = sock.advance_connect();
                     let exp_len = sock.expected_addr_len();
                     if let Some((_, _, cap)) = addr_dest {
                         if cap < exp_len {
@@ -3995,9 +4215,9 @@ fn eval_sys_op_tier0<'a>(
                             nonblocking: true,
                             ..
                         } => RecvAction::Err(-11),
-                        Tier0Socket::Unbound { .. } | Tier0Socket::TcpListener { .. } => {
-                            RecvAction::Err(-107)
-                        }
+                        Tier0Socket::Unbound { .. }
+                        | Tier0Socket::TcpConnecting { .. }
+                        | Tier0Socket::TcpListener { .. } => RecvAction::Err(-107),
                     }
                 };
                 match action {

@@ -97,7 +97,6 @@ pub(crate) const WIN_SOL_SOCKET: u32 = 0xFFFF;
 pub(crate) const WIN_SO_REUSEADDR: u32 = 0x0004;
 pub(crate) const WIN_SO_EXCLUSIVEADDRUSE: u32 = !WIN_SO_REUSEADDR; // -5i32 (0xFFFF_FFFB)
 pub(crate) const WIN_SO_RCVTIMEO: u32 = 0x1006;
-pub(crate) const WIN_SO_ERROR: u32 = 0x1007;
 pub(crate) const WIN_IPPROTO_TCP: u32 = 6;
 pub(crate) const WIN_TCP_NODELAY: u32 = 0x0001;
 pub(crate) const WIN_FIONBIO: u32 = 0x8004_667E;
@@ -134,6 +133,9 @@ pub(crate) const WIN_VFD_TCP_CONNECTED: u32 = 0x0400;
 pub(crate) const WIN_VFD_TCP_LISTENING: u32 = 0x0800;
 pub(crate) const WIN_VFD_TCP_BOUND: u32 = 0x1000;
 pub(crate) const WIN_VFD_TCP_CONNECTING: u32 = 0x2000;
+/// TCP sockets that may carry data: connected, or a non-blocking connect in flight / finished but
+/// not yet collected by a re-issued `SysConnect` (`CONNECTING`).
+pub(crate) const WIN_VFD_TCP_ACTIVE: u32 = WIN_VFD_TCP_CONNECTED | WIN_VFD_TCP_CONNECTING;
 pub(crate) const WIN_VFD_REUSEPORT: u32 = 0x4000;
 
 /// Per-epoll-VFD registration table capacity (`512` entries * `24` bytes + `16` header = `12304 <= 16384`).
@@ -182,7 +184,6 @@ pub(crate) enum WinImportKind {
     Socket,
     Closesocket,
     Setsockopt,
-    Getsockopt,
     Ioctlsocket,
     Bind,
     Listen,
@@ -235,7 +236,6 @@ impl WinImportKind {
             | Self::Socket
             | Self::Closesocket
             | Self::Setsockopt
-            | Self::Getsockopt
             | Self::Ioctlsocket
             | Self::Bind
             | Self::Listen
@@ -288,7 +288,6 @@ impl WinImportKind {
             Self::Socket => "socket",
             Self::Closesocket => "closesocket",
             Self::Setsockopt => "setsockopt",
-            Self::Getsockopt => "getsockopt",
             Self::Ioctlsocket => "ioctlsocket",
             Self::Bind => "bind",
             Self::Listen => "listen",

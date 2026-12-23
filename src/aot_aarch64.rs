@@ -47,11 +47,11 @@ use crate::aot_macos::{
     DARWIN_FD_CLOEXEC, DARWIN_F_DUPFD_CLOEXEC, DARWIN_F_SETFD, DARWIN_F_SETFL, DARWIN_IPPROTO_TCP,
     DARWIN_KEVENT64_SIZE, DARWIN_MAP_PRIVATE_ANON, DARWIN_O_APPEND, DARWIN_O_CLOEXEC,
     DARWIN_O_CREAT, DARWIN_O_DIRECTORY, DARWIN_O_EXCL, DARWIN_O_NONBLOCK, DARWIN_O_TRUNC,
-    DARWIN_SC_NPROCESSORS_ONLN, DARWIN_SOL_SOCKET, DARWIN_SO_ERROR, DARWIN_SO_NOSIGPIPE,
-    DARWIN_SO_REUSEADDR, DARWIN_SO_REUSEPORT, DARWIN_STAT_ST_DEV_OFF, DARWIN_STAT_ST_GID_OFF,
-    DARWIN_STAT_ST_INO_OFF, DARWIN_STAT_ST_MODE_OFF, DARWIN_STAT_ST_MTIME_NSEC_OFF,
-    DARWIN_STAT_ST_MTIME_SEC_OFF, DARWIN_STAT_ST_NLINK_OFF, DARWIN_STAT_ST_SIZE_OFF,
-    DARWIN_STAT_ST_UID_OFF, DARWIN_TCP_NODELAY, MACOS_VM_PAGE_SIZE,
+    DARWIN_SC_NPROCESSORS_ONLN, DARWIN_SOL_SOCKET, DARWIN_SO_NOSIGPIPE, DARWIN_SO_REUSEADDR,
+    DARWIN_SO_REUSEPORT, DARWIN_STAT_ST_DEV_OFF, DARWIN_STAT_ST_GID_OFF, DARWIN_STAT_ST_INO_OFF,
+    DARWIN_STAT_ST_MODE_OFF, DARWIN_STAT_ST_MTIME_NSEC_OFF, DARWIN_STAT_ST_MTIME_SEC_OFF,
+    DARWIN_STAT_ST_NLINK_OFF, DARWIN_STAT_ST_SIZE_OFF, DARWIN_STAT_ST_UID_OFF, DARWIN_TCP_NODELAY,
+    MACOS_VM_PAGE_SIZE,
 };
 use crate::bytecode::{
     chan_block_bytes, columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
@@ -79,7 +79,6 @@ const SYS_OPENAT: u64 = 56;
 const SYS_CLOSE: u64 = 57;
 const SYS_READ: u64 = 63;
 const SYS_WRITE: u64 = 64;
-const SYS_PPOLL: u64 = 73;
 const SYS_NEWFSTATAT: u64 = 79;
 const SYS_FSTAT: u64 = 80;
 const SYS_EXIT: u64 = 93;
@@ -95,7 +94,6 @@ const SYS_GETSOCKNAME: u64 = 204;
 const SYS_SENDTO: u64 = 206;
 const SYS_RECVFROM: u64 = 207;
 const SYS_SETSOCKOPT: u64 = 208;
-const SYS_GETSOCKOPT: u64 = 209;
 const SYS_MUNMAP: u64 = 215;
 const SYS_MREMAP: u64 = 216;
 const SYS_CLONE: u64 = 220;
@@ -1888,14 +1886,6 @@ impl Arm64Asm {
     fn darwin_call_errno_neg(&mut self) {
         let bl_pos = self.bl_placeholder();
         self.darwin_errno_calls.push((bl_pos, true));
-    }
-
-    /// Calls shared `darwin_translate_neg_errno_w0` stub: maps positive Darwin errno in `W0` ->
-    /// `-portable_errno` in `X0` (`0 -> 0`), preserving `X19..=X28`.
-    #[inline]
-    fn darwin_call_translate_errno_w0(&mut self) {
-        let bl_pos = self.bl_placeholder();
-        self.darwin_errno_calls.push((bl_pos, false));
     }
 
     /// Invokes Darwin variadic `_fcntl(fd, cmd, arg)` passing `arg` on the 16-byte-aligned stack
@@ -7566,8 +7556,8 @@ fn emit_a64_sys_setsockopt_body(asm: &mut Arm64Asm, has_vfd_table: bool) -> Resu
     Ok(())
 }
 
-/// Emits `SysBind` (`SYS_bind = 200`) or `SysConnect` (`SYS_connect = 203` + `SYS_ppoll = 73` +
-/// `SYS_getsockopt = 209` on `-EINPROGRESS`) with region bounds check and sockaddr validation.
+/// Emits `SysBind` (`SYS_bind = 200`) or `SysConnect` (`SYS_connect = 203`; `-EINPROGRESS` on
+/// `SOCK_NONBLOCK` sockets is returned to the caller) with region bounds check and sockaddr validation.
 #[expect(
     clippy::too_many_arguments,
     reason = "complete self-contained AArch64 SysBind/SysConnect emitter"
@@ -7644,50 +7634,13 @@ fn emit_a64_sys_bind_or_connect(
                 asm.cmn_imm(X0, 4); // -EINTR
                 asm.b_cond_to(CC_EQ, retry_pos)?;
 
-                // On -EINPROGRESS (-115) for non-blocking TCP sockets, wait via `_poll(fds, 1, -1)`
-                // and fetch `SO_ERROR` via `_getsockopt(os_fd, DARWIN_SOL_SOCKET, DARWIN_SO_ERROR, ...)`.
+                // `SOCK_NONBLOCK` TCP sockets surface -EINPROGRESS (-115) to the caller
+                // (docs/rul_spec_v1.md `SysConnect`); it waits via `SysEpollWait` and re-issues
+                // `SysConnect`. The connect is under way, so the socket leaves `TCP_CLOSE`.
                 asm.cmn_imm(X0, 115);
                 done_patches.push((asm.b_cond_placeholder(CC_NE), true));
-
-                asm.addr_uoff(X24, X28_META, A64_NET_SCRATCH_OFF);
-                asm.str_w_uoff(X23, X24, 0); // pollfd.fd
-                asm.movz(X9, 4, 0); // events = POLLOUT(4), revents = 0
-                asm.str_w_uoff(X9, X24, 4);
-                let poll_retry = asm.pos();
-                asm.mov_x(X0, X24);
-                asm.movz(X1, 1, 0); // nfds = 1
-                asm.movn(X2, 0, 0); // timeout = -1
-                asm.darwin_call(DarwinSym::Poll);
-                asm.sxtw(X0, X0);
-                asm.cmp_imm(X0, 0);
-                let poll_ok = asm.b_cond_placeholder(CC_GE);
-                asm.darwin_call_errno_neg();
-                asm.cmn_imm(X0, 4);
-                asm.b_cond_to(CC_EQ, poll_retry)?;
+                emit_a64_darwin_mark_tcp_active(asm, X22, false)?;
                 done_patches.push((asm.b_placeholder(), false));
-                let poll_ok_pos = asm.pos();
-                asm.patch_b_cond(poll_ok, poll_ok_pos)?;
-
-                asm.mov_x(X0, X23);
-                asm.movz(X1, DARWIN_SOL_SOCKET, 0);
-                asm.movz(X2, DARWIN_SO_ERROR, 0);
-                asm.add_imm(X3, X24, 8); // &optval
-                asm.add_imm(X4, X24, 12); // &optlen
-                asm.str_w_uoff(XZR, X3, 0);
-                asm.movz(X9, 4, 0);
-                asm.str_w_uoff(X9, X4, 0);
-                asm.darwin_call(DarwinSym::Getsockopt);
-                asm.sxtw(X0, X0);
-                asm.cmp_imm(X0, 0);
-                let gso_ok = asm.b_cond_placeholder(CC_GE);
-                asm.darwin_call_errno_neg();
-                done_patches.push((asm.b_placeholder(), false));
-                let gso_ok_pos = asm.pos();
-                asm.patch_b_cond(gso_ok, gso_ok_pos)?;
-                asm.ldr_w_uoff(X0, X24, 8);
-                asm.darwin_call_translate_errno_w0();
-                asm.cmp_imm(X0, 0);
-                done_patches.push((asm.b_cond_placeholder(CC_LT), true));
             } else {
                 done_patches.push((asm.b_placeholder(), false));
             }
@@ -7707,42 +7660,8 @@ fn emit_a64_sys_bind_or_connect(
                 asm.cmn_imm(X0, 4); // -EINTR
                 asm.b_cond_to(CC_EQ, retry_pos)?;
 
-                // On -EINPROGRESS (-115) for non-blocking TCP sockets, wait via SYS_ppoll(fds, 1, NULL, NULL, 8)
-                // and fetch SO_ERROR via SYS_getsockopt(os_fd, SOL_SOCKET=1, SO_ERROR=4, ...).
-                asm.cmn_imm(X0, 115);
-                done_patches.push((asm.b_cond_placeholder(CC_NE), true));
-
-                asm.addr_uoff(X24, X28_META, A64_NET_SCRATCH_OFF);
-                asm.str_w_uoff(X23, X24, 0); // pollfd.fd
-                asm.movz(X9, 4, 0); // events = POLLOUT(4), revents = 0
-                asm.str_w_uoff(X9, X24, 4);
-                let poll_retry = asm.pos();
-                asm.mov_x(X0, X24);
-                asm.movz(X1, 1, 0); // nfds = 1
-                asm.movz(X2, 0, 0); // timeout = NULL (infinite)
-                asm.movz(X3, 0, 0); // sigmask = NULL
-                asm.movz(X4, 8, 0); // sigsetsize = 8
-                asm.movz(X8, SYS_PPOLL as u16, 0);
-                asm.svc0();
-                asm.cmn_imm(X0, 4);
-                asm.b_cond_to(CC_EQ, poll_retry)?;
-                asm.cmp_imm(X0, 0);
-                done_patches.push((asm.b_cond_placeholder(CC_LT), true));
-
-                asm.mov_x(X0, X23);
-                asm.movz(X1, 1, 0); // SOL_SOCKET
-                asm.movz(X2, 4, 0); // SO_ERROR
-                asm.add_imm(X3, X24, 8); // &optval
-                asm.add_imm(X4, X24, 12); // &optlen
-                asm.str_w_uoff(XZR, X3, 0);
-                asm.movz(X9, 4, 0);
-                asm.str_w_uoff(X9, X4, 0);
-                asm.movz(X8, SYS_GETSOCKOPT as u16, 0);
-                asm.svc0();
-                asm.cmp_imm(X0, 0);
-                done_patches.push((asm.b_cond_placeholder(CC_LT), true));
-                asm.ldrsw_uoff(X0, X24, 8);
-                asm.neg_x(X0, X0);
+                // `SOCK_NONBLOCK` TCP sockets return -EINPROGRESS (-115) straight from the kernel
+                // (docs/rul_spec_v1.md `SysConnect`); blocking sockets block in-kernel.
             }
         }
         done_patches.push((asm.b_placeholder(), false));

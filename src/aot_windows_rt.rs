@@ -21,11 +21,10 @@ use crate::aot_windows::{
     WIN_IPPROTO_TCP, WIN_MB_ERR_INVALID_CHARS, WIN_MEM_COMMIT_RESERVE, WIN_MEM_RELEASE,
     WIN_PAGE_NOACCESS, WIN_PAGE_READWRITE, WIN_POLLERR, WIN_POLLHUP, WIN_POLLNVAL, WIN_POLLRDBAND,
     WIN_POLLRDNORM, WIN_POLLWRNORM, WIN_REUSEPORT_GROUPS_OFF, WIN_REUSEPORT_GROUP_BYTES,
-    WIN_REUSEPORT_MAX_GROUPS, WIN_RP_GRP_LISTENING, WIN_RP_GRP_NONBLOCK, WIN_SOL_SOCKET,
-    WIN_SO_ERROR, WIN_STD_ERROR_HANDLE, WIN_STD_INPUT_HANDLE, WIN_STD_OUTPUT_HANDLE,
-    WIN_SYNCHRONIZE, WIN_TCP_NODELAY, WIN_VFD_IS_DIR, WIN_VFD_NONBLOCK, WIN_VFD_REUSEPORT,
-    WIN_VFD_SLOT_BYTES, WIN_VFD_TCP_BOUND, WIN_VFD_TCP_CONNECTED, WIN_VFD_TCP_CONNECTING,
-    WIN_VFD_TCP_LISTENING, WIN_WPATH_SCRATCH_OFF,
+    WIN_REUSEPORT_MAX_GROUPS, WIN_RP_GRP_LISTENING, WIN_RP_GRP_NONBLOCK, WIN_STD_ERROR_HANDLE,
+    WIN_STD_INPUT_HANDLE, WIN_STD_OUTPUT_HANDLE, WIN_SYNCHRONIZE, WIN_TCP_NODELAY, WIN_VFD_IS_DIR,
+    WIN_VFD_NONBLOCK, WIN_VFD_REUSEPORT, WIN_VFD_SLOT_BYTES, WIN_VFD_TCP_ACTIVE, WIN_VFD_TCP_BOUND,
+    WIN_VFD_TCP_CONNECTED, WIN_VFD_TCP_CONNECTING, WIN_VFD_TCP_LISTENING, WIN_WPATH_SCRATCH_OFF,
 };
 use crate::bytecode::{
     ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_SOCK_FLAGS,
@@ -370,6 +369,27 @@ fn emit_win_vfd_or_flag_rbx(code: &mut Vec<u8>, flag: u32) -> Result<(), AotErro
     code.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
     code.extend_from_slice(&[0x81, 0xCA]); // or edx, flag
     code.extend_from_slice(&flag.to_le_bytes());
+    code.extend_from_slice(&[0xF0, 0x0F, 0xB1, 0x53, 0x08]); // lock cmpxchg dword ptr [rbx + 8], edx
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne cas_lp
+    let cas_back = code.len() - 4;
+    patch_rel32(code, cas_back, cas_lp)?;
+    let cas_done_pos = code.len();
+    patch_rel32(code, cas_done_p, cas_done_pos)?;
+    Ok(())
+}
+
+/// Atomically replaces `dword ptr [rbx + 8]` (`tag_flags`) with `(old & !clear) | set` ONLY while
+/// `old_tag > 0` (same abort rule as [`emit_win_vfd_or_flag_rbx`]). Clobbers `rax`, `rdx`.
+fn emit_win_vfd_update_flags_rbx(code: &mut Vec<u8>, set: u32, clear: u32) -> Result<(), AotError> {
+    code.extend_from_slice(&[0x8B, 0x43, 0x08]); // mov eax, dword ptr [rbx + 8]
+    let cas_lp = code.len();
+    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // test eax, eax; jle cas_done
+    let cas_done_p = code.len() - 4;
+    code.extend_from_slice(&[0x89, 0xC2]); // mov edx, eax
+    code.extend_from_slice(&[0x81, 0xE2]); // and edx, !clear
+    code.extend_from_slice(&(!clear).to_le_bytes());
+    code.extend_from_slice(&[0x81, 0xCA]); // or edx, set
+    code.extend_from_slice(&set.to_le_bytes());
     code.extend_from_slice(&[0xF0, 0x0F, 0xB1, 0x53, 0x08]); // lock cmpxchg dword ptr [rbx + 8], edx
     code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne cas_lp
     let cas_back = code.len() - 4;
@@ -1575,7 +1595,9 @@ fn emit_stub_sys_read(code: &mut Vec<u8>, sink: &mut WinStubPatchSink<'_>) -> Re
     // Check unbound/non-connected TCP -> -107 (-ENOTCONN)
     code.extend_from_slice(&[0xF7, 0xC6, VFD_SOCK_DGRAM, 0, 0, 0, 0x75, 0x16]); // if DGRAM skip 22B
     code.extend_from_slice(&[0xF7, 0xC6]); // 6B
-    code.extend_from_slice(&WIN_VFD_TCP_CONNECTED.to_le_bytes());
+                                           // A `SOCK_NONBLOCK` connect that returned -EINPROGRESS leaves `CONNECTING` set until the
+                                           // caller re-issues `SysConnect`; the socket is already usable once the handshake finished.
+    code.extend_from_slice(&WIN_VFD_TCP_ACTIVE.to_le_bytes());
     code.extend_from_slice(&[0x75, 0x0E]); // 2B -> skip 14B
     mov_r64_sext32(code, RAX, -107); // 7B
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // 5B
@@ -1925,8 +1947,9 @@ fn emit_stub_sys_write(
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
     eperm_p.push(code.len() - 4);
     // Unconnected TCP -> -32 (-EPIPE); unconnected UDP -> -89 (-EDESTADDRREQ).
+    // `CONNECTING` (non-blocking connect in flight or finished but not yet collected) is active.
     code.extend_from_slice(&[0xF7, 0xC6]);
-    code.extend_from_slice(&WIN_VFD_TCP_CONNECTED.to_le_bytes());
+    code.extend_from_slice(&WIN_VFD_TCP_ACTIVE.to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // connected -> do send
     let sock_connected = code.len() - 4;
     mov_r64_sext32(code, RAX, -32);
@@ -3505,7 +3528,9 @@ fn emit_stub_sys_connect(
     // and AArch64Macos `emit_a64_darwin_check_non_listening_tcp_bound`):
     // Only run when `self` is an unconnected, non-listening TCP socket AND target port != 0.
     let mut skip_nolisten_patches = Vec::new();
-    let self_skip_mask = u32::from(VFD_SOCK_DGRAM) | WIN_VFD_TCP_CONNECTED | WIN_VFD_TCP_LISTENING;
+    // A socket with a non-blocking connect in flight (`CONNECTING`) is re-issuing `SysConnect`: it
+    // must reach Winsock `connect()` (`WSAEALREADY` / `WSAEISCONN`) instead of the sibling pre-scan.
+    let self_skip_mask = u32::from(VFD_SOCK_DGRAM) | WIN_VFD_TCP_ACTIVE | WIN_VFD_TCP_LISTENING;
     code.extend_from_slice(&[0xF7, 0xC5]); // test ebp, self_skip_mask
     code.extend_from_slice(&self_skip_mask.to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz skip_nolisten_scan
@@ -3749,63 +3774,63 @@ fn emit_stub_sys_connect(
     let connected_ok_1 = code.len() - 4;
 
     sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
-    // If WSAEWOULDBLOCK (10035) or WSAEINPROGRESS (10036): wait via WSAPoll(POLLWRNORM, -1) + getsockopt(SO_ERROR)
+    store_rsp_d(code, 96, RAX); // keep the Winsock error across the flag update below
+                                // `SOCK_NONBLOCK` sockets: WSAEWOULDBLOCK (10035) / WSAEINPROGRESS (10036) mean the handshake is
+                                // under way. Return -EINPROGRESS (-115) immediately (docs/rul_spec_v1.md `SysConnect`); the
+                                // caller waits via a bounded `SysEpollWait` (WSAPoll) and re-issues `SysConnect`.
+                                // Blocking sockets block inside Winsock `connect()` and never reach this branch.
     code.extend_from_slice(&[0x3D]);
     code.extend_from_slice(&10035u32.to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
-    let wait_nb_1 = code.len() - 4;
+    let in_progress_1 = code.len() - 4;
     code.extend_from_slice(&[0x3D]);
     code.extend_from_slice(&10036u32.to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
-    let wait_nb_2 = code.len() - 4;
+    let in_progress_2 = code.len() - 4;
+    // Re-issued `SysConnect` on a socket with `CONNECTING` set:
+    //   WSAEISCONN (10056): the handshake finished -> report success once (like Linux and Tier 0).
+    //   WSAEALREADY (10037): still pending -> -EALREADY, flags unchanged.
+    //   any other error: the attempt failed -> report it once and leave the socket reusable.
+    code.extend_from_slice(&[0x3D]);
+    code.extend_from_slice(&10037u32.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // WSAEALREADY -> plain_err
+    let plain_err_1 = code.len() - 4;
+    code.extend_from_slice(&[0x3D]);
+    code.extend_from_slice(&10056u32.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // not WSAEISCONN -> clear_err
+    let clear_err = code.len() - 4;
+    code.extend_from_slice(&[0xF7, 0x43, 0x08]); // test dword ptr [rbx + 8], CONNECTING
+    code.extend_from_slice(&WIN_VFD_TCP_CONNECTING.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // not CONNECTING -> plain_err (-EISCONN)
+    let plain_err_2 = code.len() - 4;
+    emit_win_vfd_update_flags_rbx(code, WIN_VFD_TCP_CONNECTED, WIN_VFD_TCP_CONNECTING)?;
+    mov_r32_imm32(code, RAX, 0);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+    done_p.push(code.len() - 4);
+
+    let clear_err_pos = code.len();
+    patch_rel32(code, clear_err, clear_err_pos)?;
+    emit_win_vfd_update_flags_rbx(code, 0, WIN_VFD_TCP_CONNECTING)?;
+    let plain_err_pos = code.len();
+    patch_rel32(code, plain_err_1, plain_err_pos)?;
+    patch_rel32(code, plain_err_2, plain_err_pos)?;
+    load_rsp_d(code, RAX, 96);
     sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
 
-    let wait_nb_pos = code.len();
-    patch_rel32(code, wait_nb_1, wait_nb_pos)?;
-    patch_rel32(code, wait_nb_2, wait_nb_pos)?;
-    code.extend_from_slice(&[0x48, 0x8B, 0x03]);
-    store_rsp_q(code, 80, RAX);
-    mov_r32_imm32(code, RAX, u32::from(WIN_POLLWRNORM));
-    store_rsp_d(code, 88, RAX);
-    lea_rsp(code, RCX, 80);
-    mov_r32_imm32(code, RDX, 1);
-    mov_r32_imm32(code, R8, (-1_i32).cast_unsigned());
-    sink.call_iat_raw(code, WinImportKind::WsaPoll);
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]); // WSAPoll < 0 -> wsa_err
-    let wsa_err_1 = code.len() - 4;
-    // getsockopt(sock, SOL_SOCKET, SO_ERROR, &[rsp+96], &[rsp+100]=4)
-    code.extend_from_slice(&[0xC7, 0x44, 0x24, 96, 0, 0, 0, 0]);
-    code.extend_from_slice(&[0xC7, 0x44, 0x24, 100, 4, 0, 0, 0]);
-    code.extend_from_slice(&[0x48, 0x8B, 0x0B]);
-    mov_r32_imm32(code, RDX, WIN_SOL_SOCKET);
-    mov_r32_imm32(code, R8, WIN_SO_ERROR);
-    lea_rsp(code, R9, 96);
-    lea_rsp(code, RAX, 100);
-    store_rsp_q(code, 32, RAX);
-    sink.call_iat_raw(code, WinImportKind::Getsockopt);
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // getsockopt != 0 (< 0) -> wsa_err
-    let wsa_err_2 = code.len() - 4;
-    code.extend_from_slice(&[0x8B, 0x44, 0x24, 96]); // eax = so_error
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // 0 -> connected_ok
-    let connected_ok_2 = code.len() - 4;
-    sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    done_p.push(code.len() - 4);
-
-    let wsa_err_pos = code.len();
-    patch_rel32(code, wsa_err_1, wsa_err_pos)?;
-    patch_rel32(code, wsa_err_2, wsa_err_pos)?;
-    sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
-    sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
+    let in_progress_pos = code.len();
+    patch_rel32(code, in_progress_1, in_progress_pos)?;
+    patch_rel32(code, in_progress_2, in_progress_pos)?;
+    // Mark the socket as connecting so `SysEpollWait` does not synthesize EPOLLHUP for it.
+    emit_win_vfd_or_flag_rbx(code, WIN_VFD_TCP_CONNECTING)?;
+    mov_r64_sext32(code, RAX, -115); // -EINPROGRESS
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
 
     let conn_ok_pos = code.len();
     patch_rel32(code, connected_ok_1, conn_ok_pos)?;
-    patch_rel32(code, connected_ok_2, conn_ok_pos)?;
-    emit_win_vfd_or_flag_rbx(code, WIN_VFD_TCP_CONNECTED)?;
+    emit_win_vfd_update_flags_rbx(code, WIN_VFD_TCP_CONNECTED, WIN_VFD_TCP_CONNECTING)?;
     mov_r32_imm32(code, RAX, 0);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
@@ -4293,7 +4318,7 @@ fn emit_stub_sys_sendto(
     emit_win_copy_translate_sockaddr(code, 48, &mut einval_p)?;
     // Unconnected TCP with explicit destination address -> -107 (-ENOTCONN), matching Tier 0.
     code.extend_from_slice(&[0xF7, 0xC5]);
-    code.extend_from_slice(&(u32::from(VFD_SOCK_DGRAM) | WIN_VFD_TCP_CONNECTED).to_le_bytes());
+    code.extend_from_slice(&(u32::from(VFD_SOCK_DGRAM) | WIN_VFD_TCP_ACTIVE).to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
     enotconn_p.push(code.len() - 4);
 
@@ -4321,7 +4346,7 @@ fn emit_stub_sys_sendto(
     let no_addr_pos = code.len();
     patch_rel32(code, no_addr_p, no_addr_pos)?;
     code.extend_from_slice(&[0xF7, 0xC5]);
-    code.extend_from_slice(&WIN_VFD_TCP_CONNECTED.to_le_bytes());
+    code.extend_from_slice(&WIN_VFD_TCP_ACTIVE.to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // connected -> do_send
     let do_send_p = code.len() - 4;
     code.extend_from_slice(&[0xF7, 0xC5, VFD_SOCK_DGRAM, 0, 0, 0, 0x0F, 0x85, 0, 0, 0, 0]);
@@ -4452,7 +4477,7 @@ fn emit_stub_sys_recvfrom(
 
     // Reject unconnected TCP sockets with -107 (-ENOTCONN) matching Tier 0.
     code.extend_from_slice(&[0xF7, 0xC5]);
-    code.extend_from_slice(&(u32::from(VFD_SOCK_DGRAM) | WIN_VFD_TCP_CONNECTED).to_le_bytes());
+    code.extend_from_slice(&(u32::from(VFD_SOCK_DGRAM) | WIN_VFD_TCP_ACTIVE).to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
     enotconn_p.push(code.len() - 4);
 
