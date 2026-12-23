@@ -2203,8 +2203,8 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(release_yml.contains("rul-windows-x86_64.zip"));
     assert!(release_yml.contains(".sha256"));
     assert!(release_yml.contains("gh release"));
-    assert!(release_yml.contains(r#"rul --version | grep -Fq "1.3.1""#));
-    assert!(release_yml.contains(r#"rul-bench --version | grep -Fq "1.3.1""#));
+    assert!(release_yml.contains(r#"rul --version | grep -Fq "1.3.2""#));
+    assert!(release_yml.contains(r#"rul-bench --version | grep -Fq "1.3.2""#));
     assert!(release_yml.contains("rul build --shared --header"));
     assert!(release_yml.contains("rul optimize "));
     assert!(release_yml.contains("rul decompile --compact "));
@@ -2214,7 +2214,7 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(release_yml.contains("rul://stdlib/sha256"));
     assert!(release_yml.contains("rul://stdlib/sqlite_stmt"));
     assert!(release_yml.contains("rul_lint_and_optimize"));
-    assert!(release_yml.contains(r#""version":"1.3.1""#));
+    assert!(release_yml.contains(r#""version":"1.3.2""#));
     for line in release_yml.lines() {
         let trimmed = line.trim();
         if let Some(after_uses) = trimmed.strip_prefix("uses:") {
@@ -2237,7 +2237,7 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     assert!(install_sh.contains("rul-linux-aarch64.tar.gz"));
     assert!(install_sh.contains("rul-macos-aarch64.tar.gz"));
     assert!(install_sh.contains("aarch64") && install_sh.contains("arm64"));
-    assert!(install_sh.contains("RUL_VERSION=v1.3.1"));
+    assert!(install_sh.contains("RUL_VERSION=v1.3.2"));
     assert!(install_sh.contains("sha256sum"));
 
     // 5. Repo metadata (`ROADMAP.md`, `CHANGELOG.md`, `CITATION.cff`, `README.md`, `Cargo.toml`)
@@ -2266,13 +2266,14 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
             && changelog.contains("## [1.2.0] — 2026-12-09")
             && changelog.contains("## [1.3.0] — 2026-12-15")
             && changelog.contains("## [1.3.1] — 2026-12-15")
+            && changelog.contains("## [1.3.2] — 2026-12-23")
             && !changelog.contains("## [Unreleased")
     );
 
     let citation = fs::read_to_string(repo_root().join("CITATION.cff"))
         .map_err(|e| format!("read CITATION.cff: {e}"))?;
     assert!(citation.contains("cff-version: 1.2.0"));
-    assert!(citation.contains("version: \"1.3.1\""));
+    assert!(citation.contains("version: \"1.3.2\""));
     assert!(citation.contains("date-released: \"2026-12-15\""));
     assert!(citation.contains("AArch64"));
 
@@ -2288,16 +2289,16 @@ fn test_v10_spec_v1_freeze_and_catalog_consistency() -> Result<(), String> {
     let cargo_toml = fs::read_to_string(repo_root().join("Cargo.toml"))
         .map_err(|e| format!("read Cargo.toml: {e}"))?;
     assert!(
-        cargo_toml.contains("version = \"1.3.1\""),
-        "Cargo.toml must report release version 1.3.1"
+        cargo_toml.contains("version = \"1.3.2\""),
+        "Cargo.toml must report release version 1.3.2"
     );
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.3.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.3.2");
 
     let cargo_lock = fs::read_to_string(repo_root().join("Cargo.lock"))
         .map_err(|e| format!("read Cargo.lock: {e}"))?;
     assert!(
-        cargo_lock.contains("version = \"1.3.1\""),
-        "Cargo.lock must report release version 1.3.1"
+        cargo_lock.contains("version = \"1.3.2\""),
+        "Cargo.lock must report release version 1.3.2"
     );
 
     Ok(())
