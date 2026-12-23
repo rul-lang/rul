@@ -4,6 +4,15 @@ All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Ti
 
 ## Unreleased (patch after 1.3.1)
 
+### Added
+- **`rul-mcp` protocol negotiation, `server/discover`, tool annotations, and cache metadata ([`src/mcp.rs`](src/mcp.rs); `#116`, Discussion `#100`)**:
+  - `initialize` answers the client's `protocolVersion` when it is `2024-11-05`, `2025-03-26`, `2025-06-18`, or `2025-11-25`, answers `2025-11-25` for any other version string, and still answers `2024-11-05` when no version is sent. It never returns `2026-07-28`.
+  - New `server/discover` returns `supportedVersions`, `capabilities`, `instructions`, `resultType: "complete"`, and `serverInfo` under `_meta["io.modelcontextprotocol/serverInfo"]`.
+  - A request whose `params._meta["io.modelcontextprotocol/protocolVersion"]` is not a supported version fails with JSON-RPC error `-32022` (`data.supported`, `data.requested`). `initialize`, `ping`, and notifications ignore it.
+  - Every tool in `tools/list` carries `annotations.readOnlyHint`: `true` for the 7 read-only tools, `false` for `rul_assemble_and_verify`, `rul_link_modules`, `rul_lint_and_optimize`, `rul_compile_standalone`, and `rul_report_issue`. A tool not on the read-only list is advertised as `false`.
+  - `server/discover`, `tools/list`, `resources/list`, `resources/templates/list`, `resources/read`, and `prompts/list` now include `ttlMs` (`3600000`) and `cacheScope` (`"public"`). Requests that carry `_meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28"` also get `resultType: "complete"`.
+  - `structuredContent` is not added. No new crate, no `.rl` format, verifier, or backend change.
+
 ### Fixed
 - **`rul-bench` compares like with like ([`src/bin/rul_bench.rs`](src/bin/rul_bench.rs), [`src/suite10.rs`](src/suite10.rs), [`scripts/collect_benchmarks.py`](scripts/collect_benchmarks.py))**:
   - The hand-written 8-accumulator baseline `[C]` now uses the same plain select as the Tier 2 kernel instead of multiplying by a `bool -> u8 -> f64` mask, which made it slower than it should be.
