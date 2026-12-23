@@ -1331,18 +1331,20 @@ fn test_v07_performance_gate() -> Result<(), String> {
     let grep_rs = compile_rust_ref("perf/v0_7_exit/grep.rs", "perf_grep")?;
     let csv_rs = compile_rust_ref("perf/v0_7_exit/csv_agg.rs", "perf_csv")?;
 
-    // Runtime-opaque inputs sized so every `rustc -O` minimum across 5 alternating runs is >= 100 ms.
+    // Runtime-opaque inputs sized so every `rustc -O` minimum across 5 alternating runs is >= 100 ms
+    // even on fast CI CPUs (e.g., AMD EPYC 9V45).
     let text_file = tmp_dir.join("bench_text.txt");
-    let text_bytes = write_large_text_file(&text_file, 3_200_000)?; // ~205 MB
+    let text_bytes = write_large_text_file(&text_file, 6_400_000)?; // ~397 MiB (6.4M lines)
     let cat_file = tmp_dir.join("bench_cat.bin");
     {
-        // 320 MiB deterministic file for `cat` so kernel read+write to /tmp output file is >= 100 ms
+        // 512 MiB deterministic file for `cat` so kernel read+write to /tmp output file is >= 100 ms
+        // even on fast tmpfs / CI runners.
         let f = File::create(&cat_file).map_err(|e| e.to_string())?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
         let chunk: Vec<u8> = (0usize..65536)
             .map(|i| u8::try_from((i * 131 + 17) & 0xFF).unwrap_or(0))
             .collect();
-        for _ in 0..5120 {
+        for _ in 0..8192 {
             w.write_all(&chunk).map_err(|e| e.to_string())?;
         }
         w.flush().map_err(|e| e.to_string())?;

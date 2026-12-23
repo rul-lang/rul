@@ -1211,7 +1211,8 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
         ));
     }
 
-    // 7. Wall-clock 1 MiB copy speedup benchmark (64 x 1 MiB = 64 MiB): bulk vs forced scalar.
+    // 7. 1 MiB bulk vs. forced scalar output parity + cross-target compilation parity
+    //    (the wall-clock >= 4.0x speedup gate runs in `aot_bulk_u8_region_copy_speedup_gate`).
     {
         let bulk_prog =
             assemble_rul(&build_1mib_bench_rul(64, false)).map_err(|e| e.to_string())?;
@@ -1222,62 +1223,13 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
         compile_rl_to_executable(&bulk_prog, &bulk_exe).map_err(|e| e.to_string())?;
         compile_rl_to_executable(&scalar_prog, &scalar_exe).map_err(|e| e.to_string())?;
 
-        assert_eq!(
-            run_compiled_scalar_executable(&bulk_exe)
-                .map_err(|e| e.to_string())?
-                .to_bits(),
-            77
-        );
-        assert_eq!(
-            run_compiled_scalar_executable(&scalar_exe)
-                .map_err(|e| e.to_string())?
-                .to_bits(),
-            77
-        );
-
-        let mut bulk_ns = [0u128; 3];
-        let mut scalar_ns = [0u128; 3];
-        for i in 0..3 {
-            let t0 = Instant::now();
-            assert_eq!(
-                run_compiled_scalar_executable(&bulk_exe)
-                    .map_err(|e| e.to_string())?
-                    .to_bits(),
-                77
-            );
-            if let Some(slot) = bulk_ns.get_mut(i) {
-                *slot = t0.elapsed().as_nanos();
-            }
-            let t1 = Instant::now();
-            assert_eq!(
-                run_compiled_scalar_executable(&scalar_exe)
-                    .map_err(|e| e.to_string())?
-                    .to_bits(),
-                77
-            );
-            if let Some(slot) = scalar_ns.get_mut(i) {
-                *slot = t1.elapsed().as_nanos();
-            }
-        }
-        bulk_ns.sort_unstable();
-        scalar_ns.sort_unstable();
+        let bulk_res = run_compiled_scalar_executable(&bulk_exe);
+        let scalar_res = run_compiled_scalar_executable(&scalar_exe);
         let _ = std::fs::remove_file(&bulk_exe);
         let _ = std::fs::remove_file(&scalar_exe);
 
-        let med_bulk = bulk_ns.get(1).copied().unwrap_or(1).max(1);
-        let med_scalar = scalar_ns.get(1).copied().unwrap_or(1).max(1);
-        let speedup = (med_scalar as f64) / (med_bulk as f64);
-        println!(
-            "[GH-84 AC-3] 64x1MiB copy: bulk={} us vs scalar={} us -> {speedup:.2}x speedup",
-            med_bulk / 1000,
-            med_scalar / 1000
-        );
-        assert!(
-            speedup >= 4.0,
-            "1 MiB bulk copy speedup was {speedup:.2}x (bulk={} us vs scalar={} us), expected >= 4.0x",
-            med_bulk / 1000,
-            med_scalar / 1000
-        );
+        assert_eq!(bulk_res.map_err(|e| e.to_string())?.to_bits(), 77);
+        assert_eq!(scalar_res.map_err(|e| e.to_string())?.to_bits(), 77);
 
         // Cross-target AArch64 Linux/macOS + Windows x64 compilation parity for bulk copy & eq.
         let eq_prog = assemble_rul(&build_byte_eq_rul(0, 64, 32)).map_err(|e| e.to_string())?;
@@ -1297,6 +1249,78 @@ fn aot_bulk_u8_region_copy_fastpath_and_trap_parity() -> Result<(), String> {
             res_eq.map_err(|e| format!("bulk eq failed on {label}: {e}"))?;
         }
     }
+    Ok(())
+}
+
+/// Release wall-clock speedup benchmark gate for the `64 x 1 MiB` (`64 MiB`) bulk `u8x1` region
+/// copy fast path vs. forced scalar loop (split out of the default suite so shared-host jitter
+/// never flakes `cargo test`).
+#[test]
+#[ignore = "release bulk-copy speedup benchmark gate (run with --release -- --ignored --nocapture --test-threads=1)"]
+fn aot_bulk_u8_region_copy_speedup_gate() -> Result<(), String> {
+    const RUNS: usize = 3;
+    let bulk_prog = assemble_rul(&build_1mib_bench_rul(64, false)).map_err(|e| e.to_string())?;
+    let scalar_prog = assemble_rul(&build_1mib_bench_rul(64, true)).map_err(|e| e.to_string())?;
+    let bulk_exe = temp_bin_path("bench_1mib_bulk_gate");
+    let scalar_exe = temp_bin_path("bench_1mib_scalar_gate");
+    compile_rl_to_executable(&bulk_prog, &bulk_exe).map_err(|e| e.to_string())?;
+    compile_rl_to_executable(&scalar_prog, &scalar_exe).map_err(|e| e.to_string())?;
+
+    let warm_bulk = run_compiled_scalar_executable(&bulk_exe);
+    let warm_scalar = run_compiled_scalar_executable(&scalar_exe);
+    if warm_bulk.is_err() || warm_scalar.is_err() {
+        let _ = std::fs::remove_file(&bulk_exe);
+        let _ = std::fs::remove_file(&scalar_exe);
+    }
+    assert_eq!(warm_bulk.map_err(|e| e.to_string())?.to_bits(), 77);
+    assert_eq!(warm_scalar.map_err(|e| e.to_string())?.to_bits(), 77);
+
+    let mut bulk_ns = [0u128; RUNS];
+    let mut scalar_ns = [0u128; RUNS];
+    for i in 0..RUNS {
+        let t0 = Instant::now();
+        let b_res = run_compiled_scalar_executable(&bulk_exe);
+        let elapsed_b = t0.elapsed().as_nanos();
+        if b_res.is_err() {
+            let _ = std::fs::remove_file(&bulk_exe);
+            let _ = std::fs::remove_file(&scalar_exe);
+        }
+        assert_eq!(b_res.map_err(|e| e.to_string())?.to_bits(), 77);
+        if let Some(slot) = bulk_ns.get_mut(i) {
+            *slot = elapsed_b;
+        }
+
+        let t1 = Instant::now();
+        let s_res = run_compiled_scalar_executable(&scalar_exe);
+        let elapsed_s = t1.elapsed().as_nanos();
+        if s_res.is_err() {
+            let _ = std::fs::remove_file(&bulk_exe);
+            let _ = std::fs::remove_file(&scalar_exe);
+        }
+        assert_eq!(s_res.map_err(|e| e.to_string())?.to_bits(), 77);
+        if let Some(slot) = scalar_ns.get_mut(i) {
+            *slot = elapsed_s;
+        }
+    }
+    bulk_ns.sort_unstable();
+    scalar_ns.sort_unstable();
+    let _ = std::fs::remove_file(&bulk_exe);
+    let _ = std::fs::remove_file(&scalar_exe);
+
+    let med_bulk = bulk_ns.get(RUNS / 2).copied().unwrap_or(1).max(1);
+    let med_scalar = scalar_ns.get(RUNS / 2).copied().unwrap_or(1).max(1);
+    let speedup = (med_scalar as f64) / (med_bulk as f64);
+    println!(
+        "[GH-84 AC-3] 64x1MiB copy: bulk={} us vs scalar={} us -> {speedup:.2}x speedup",
+        med_bulk / 1000,
+        med_scalar / 1000
+    );
+    assert!(
+        speedup >= 4.0,
+        "1 MiB bulk copy speedup was {speedup:.2}x (bulk={} us vs scalar={} us), expected >= 4.0x",
+        med_bulk / 1000,
+        med_scalar / 1000
+    );
     Ok(())
 }
 

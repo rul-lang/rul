@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline benchmark collector for rul-lang/rul (Issue #104).
 
-Runs the 13 offline benchmarks (the `rul-bench` binary plus 12 `#[ignore]`
+Runs the 18 offline benchmarks (the `rul-bench` binary plus 17 `#[ignore]`
 release gates under `cargo test --release --lib`) without external Python
 dependencies, writing structured provenance JSON (`results.json`), raw logs
 (`logs/<id>.log`), and a GitHub Step Summary table (`summary.md`).
@@ -43,6 +43,9 @@ class BenchmarkSpec:
 
 CATALOG: tuple[BenchmarkSpec, ...] = (
     BenchmarkSpec("rul-bench", "rul-bench"),
+    BenchmarkSpec("aot_standalone_elf64_compile_latency_gate", "perf", "tests::test_aot_standalone_elf64_compile_latency_gate"),
+    BenchmarkSpec("tc_core1_verifier_20k_linear_latency_gate", "linearity", "tests::test_tc_core1_control_stack_verifier_linear_latency_gate"),
+    BenchmarkSpec("tc_core3_brainfuck_compile_latency_gate", "perf", "tc_core3_tests::test_tc_core3_brainfuck_compile_latency_gate"),
     BenchmarkSpec("tc_core4_performance_gate", "perf", "tc_core4_tests::test_tc_core4_performance_gate"),
     BenchmarkSpec("tc_core4_codegen_time_is_linear", "linearity", "tc_core4_tests::test_tc_core4_codegen_time_is_linear"),
     BenchmarkSpec("v06_performance_gate", "perf", "v06_stdlib_tests::test_v06_performance_gate"),
@@ -54,6 +57,8 @@ CATALOG: tuple[BenchmarkSpec, ...] = (
     BenchmarkSpec("v08_linear_verify_link_codegen", "linearity", "v08_exit_tests::test_v08_linear_verify_link_codegen"),
     BenchmarkSpec("v09_linear_verify_link_codegen", "linearity", "v09_exit_tests::test_v09_linear_verify_link_codegen"),
     BenchmarkSpec("v10_linear_verify_link_codegen_both_archs", "linearity", "v10_conformance_tests::test_v10_linear_verify_link_codegen_both_archs"),
+    BenchmarkSpec("compact_rul_assemble_overhead_gate", "perf", "compact_rul_tests::compact_rul_assemble_overhead_gate"),
+    BenchmarkSpec("aot_bulk_u8_region_copy_speedup_gate", "perf", "v12_optimizer_bulk_tests::aot_bulk_u8_region_copy_speedup_gate"),
     BenchmarkSpec("zonemap_multicolumn_1m_release_speedup", "perf", "v13_multicolumn_zonemap_tests::zonemap_multicolumn_1m_release_speedup"),
 )
 CATALOG_BY_ID: dict[str, BenchmarkSpec] = {spec.id: spec for spec in CATALOG}
@@ -218,6 +223,44 @@ def parse_metrics(bench_id: str, output: str) -> dict[str, Any]:
             if m := re.search(r"Rul vs Axum\s*:\s*RPS=([0-9.]+)x.*p99=([0-9.]+)x", output):
                 metrics["rps_vs_axum"] = float(m.group(1))
                 metrics["p99_vs_axum"] = float(m.group(2))
+        elif bench_id in (
+            "aot_standalone_elf64_compile_latency_gate",
+            "tc_core3_brainfuck_compile_latency_gate",
+        ):
+            if m := re.search(
+                r"median=(\d+)\s*ns\s*\(([0-9.]+)\s*us\),\s*min=(\d+)\s*ns,\s*elf_bytes=(\d+)",
+                output,
+            ):
+                metrics["compile_median_ns"] = int(m.group(1))
+                metrics["compile_median_us"] = float(m.group(2))
+                metrics["compile_min_ns"] = int(m.group(3))
+                metrics["elf_bytes"] = int(m.group(4))
+        elif bench_id == "tc_core1_verifier_20k_linear_latency_gate":
+            if m := re.search(
+                r"arenas=(\d+),\s*nodes=(\d+),\s*runs=\d+:\s*median=([0-9.]+)\s*ms,\s*min=([0-9.]+)\s*ms",
+                output,
+            ):
+                metrics["arenas"] = int(m.group(1))
+                metrics["nodes"] = int(m.group(2))
+                metrics["verify_median_ms"] = float(m.group(3))
+                metrics["verify_min_ms"] = float(m.group(4))
+        elif bench_id == "compact_rul_assemble_overhead_gate":
+            if m := re.search(
+                r"modules=(\d+),\s*max_extra_ns=(\d+),\s*max_canon_med_ns=(\d+),\s*max_compact_med_ns=(\d+)",
+                output,
+            ):
+                metrics["modules"] = int(m.group(1))
+                metrics["max_extra_ns"] = int(m.group(2))
+                metrics["max_canon_med_ns"] = int(m.group(3))
+                metrics["max_compact_med_ns"] = int(m.group(4))
+        elif bench_id == "aot_bulk_u8_region_copy_speedup_gate":
+            if m := re.search(
+                r"64x1MiB copy:\s*bulk=(\d+)\s*us\s*vs\s*scalar=(\d+)\s*us\s*->\s*([0-9.]+)x\s*speedup",
+                output,
+            ):
+                metrics["bulk_us"] = int(m.group(1))
+                metrics["scalar_us"] = int(m.group(2))
+                metrics["speedup"] = float(m.group(3))
         elif bench_id == "zonemap_multicolumn_1m_release_speedup":
             if m := re.search(
                 r"\((\d+)/(\d+)\s+tiles pruned\):\s*no_zm=(\d+)ns,\s*with_zm=(\d+)ns,\s*speedup=([0-9.]+)x",
@@ -401,12 +444,12 @@ def _positive_int(value: str) -> int:
 
 
 def print_catalog() -> None:
-    print(f"{'ID':<42} {'CATEGORY':<10} {'AVX2':<5} {'GO':<4} {'AXUM':<5} TARGET")
-    print("-" * 110)
+    print(f"{'ID':<44} {'CATEGORY':<10} {'AVX2':<5} {'GO':<4} {'AXUM':<5} TARGET")
+    print("-" * 116)
     for spec in CATALOG:
         target = spec.lib_test or "./target/release/rul-bench"
         print(
-            f"{spec.id:<42} {spec.category:<10} "
+            f"{spec.id:<44} {spec.category:<10} "
             f"{'yes' if spec.requires_avx2 else 'no':<5} "
             f"{'yes' if spec.requires_go else 'no':<4} "
             f"{'yes' if spec.requires_axum_cache else 'no':<5} {target}"
@@ -421,7 +464,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--timeout-secs", type=_positive_int, default=600, help="Per-benchmark timeout in seconds.")
     parser.add_argument("--dry-run", action="store_true", help="Emit metadata and commands without executing benchmarks.")
     parser.add_argument("--non-gating", action="store_true", help="Exit 0 even if executed benchmarks fail or time out.")
-    parser.add_argument("--list", action="store_true", help="List all 13 catalog benchmarks and exit 0.")
+    parser.add_argument("--list", action="store_true", help=f"List all {len(CATALOG)} catalog benchmarks and exit 0.")
     args = parser.parse_args(argv)
     if args.only is not None:
         raw_ids = [part.strip() for part in args.only.split(",")]

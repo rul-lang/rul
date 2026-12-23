@@ -1266,17 +1266,17 @@ output $f1
 }
 
 /// AC-3 release AVX2 bridge throughput gate:
-/// Measures steady-state kernel execution over `8,000,000` `F64` elements (`128 MiB` across two
-/// regions), confirming `avx2_vectorized == true` and running within `<= 1.15x` of the equivalent
-/// standalone `.rl` AVX2 columnar binary.
+/// Measures steady-state kernel execution over `32,000,000` `F64` elements (`488.3 MiB` across two
+/// regions, well within `MAX_REGION_BYTES = 256 MiB` per region), confirming `avx2_vectorized == true`
+/// and running within `<= 1.15x` of the equivalent standalone `.rl` AVX2 columnar binary.
 #[test]
 #[ignore = "release performance benchmark gate (run with --release -- --ignored --nocapture --test-threads=1)"]
 fn test_v07_columnar_bridge_avx2_perf_gate() -> Result<(), String> {
-    const N: usize = 8_000_000;
-    const ITERS: usize = 20;
+    const N: usize = 32_000_000;
+    const ITERS: usize = 10;
     const RUNS: usize = 7;
 
-    // 1. Build equivalent standalone `.rl` AVX2 columnar binary over 2 arenas x 8,000,000 F64 (128 MiB).
+    // 1. Build equivalent standalone `.rl` AVX2 columnar binary over 2 arenas x 32,000,000 F64 (488.3 MiB).
     //    Pipeline: y = fma(a, 1.25, b); z = sqrt(abs(y) + 0.5); w = fma(z, a, b); sum = ReduceSum(w).
     let standalone_rul = format!(
         "\
@@ -1299,10 +1299,10 @@ output $sum
     let standalone_prog =
         assemble_rul(&standalone_rul).map_err(|e| format!("assemble standalone_rul: {e}"))?;
 
-    // 2. Build equivalent bridged Columnar Kernel `Func` binary over 2 regions x 8,000,000 F64 (128 MiB),
-    //    initializing both regions once via an AVX2 `RegionColumnStore` kernel and running `ITERS = 20`
+    // 2. Build equivalent bridged Columnar Kernel `Func` binary over 2 regions x 32,000,000 F64 (488.3 MiB),
+    //    initializing both regions once via an AVX2 `RegionColumnStore` kernel and running `ITERS = 10`
     //    back-to-back invocations of the identical compute kernel inside a bounded `Loop`, timing the
-    //    exact 20-invocation loop with `CLOCK_MONOTONIC` (`SysClockGettime`) AND also tracking outer wall time!
+    //    exact 10-invocation loop with `CLOCK_MONOTONIC` (`SysClockGettime`) AND also tracking outer wall time!
     let bridged_rul = format!(
         "\
 cap CLOCK
@@ -1407,10 +1407,12 @@ output $f2
     let exe_bridged = test_tmp_path("perf_bridged", "");
     let arena_file = test_tmp_path("perf_arenas", ".bin");
 
-    let col_a = vec![1.5_f64; N];
-    let col_b = vec![2.25_f64; N];
-    write_arena_data_file(&arena_file, &[&col_a, &col_b])
-        .map_err(|e| format!("write arena file: {e}"))?;
+    {
+        let col_a = vec![1.5_f64; N];
+        let col_b = vec![2.25_f64; N];
+        write_arena_data_file(&arena_file, &[&col_a, &col_b])
+            .map_err(|e| format!("write arena file: {e}"))?;
+    }
     compile_rl_to_executable(&standalone_prog, &exe_standalone)
         .map_err(|e| format!("compile standalone exe: {e}"))?;
     compile_rl_to_executable(&bridged_prog, &exe_bridged)
@@ -1457,8 +1459,9 @@ output $f2
     let ratio_loop = (min_bridged_loop_per_call_ns as f64) / (min_standalone_ns as f64);
     let ratio_wall = (min_bridged_wall_per_call_ns as f64) / (min_standalone_ns as f64);
 
+    let total_mib = ((N as f64) * 16.0) / (1024.0 * 1024.0);
     println!(
-        "[AC-3 AVX2 Bridge Perf Gate] N={N} (128 MiB), iters={ITERS}, runs={RUNS}: \
+        "[AC-3 AVX2 Bridge Perf Gate] N={N} ({total_mib:.1} MiB), iters={ITERS}, runs={RUNS}: \
          standalone_min={standalone_ms:.3} ms, bridged_steady_min={bridged_loop_ms:.3} ms (ratio={ratio_loop:.4}x), \
          bridged_wall_per_call={bridged_wall_ms:.3} ms (ratio={ratio_wall:.4}x), avx2_vectorized={}",
         rep_b.avx2_vectorized

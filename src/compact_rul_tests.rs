@@ -429,17 +429,13 @@ fn compact_rul_lossless_roundtrip_and_token_reduction_gate() -> Result<(), Strin
             canon.starts_with("# Rul Flat Symbolic IR (.rul)\n"),
             "canonical program_to_rul header must remain unchanged"
         );
-        let t_canon = Instant::now();
         let re_canon = assemble_rul(&canon)
             .map_err(|e| format!("re-assemble canonical stdlib/{}: {e}", info.name))?;
-        let canon_asm_ns = t_canon.elapsed().as_nanos();
         assert_eq!(re_canon.to_rl_bytes(), orig_bytes);
 
         let compact = program_to_compact_rul(&prog);
-        let t_compact = Instant::now();
         let re_compact = assemble_rul(&compact)
             .map_err(|e| format!("re-assemble compact stdlib/{}: {e}", info.name))?;
-        let compact_asm_ns = t_compact.elapsed().as_nanos();
 
         assert_eq!(
             re_compact.proofs, prog.proofs,
@@ -481,7 +477,7 @@ fn compact_rul_lossless_roundtrip_and_token_reduction_gate() -> Result<(), Strin
 
         if gated_modules.contains(&info.name) {
             println!(
-                "stdlib/{}: chars {canon_chars} -> {compact_chars} (-{char_red_pct:.1}%), est_bpe_tokens {canon_toks} -> {compact_toks} (-{tok_red_pct:.1}%), asm_ns canon={canon_asm_ns} compact={compact_asm_ns}",
+                "stdlib/{}: chars {canon_chars} -> {compact_chars} (-{char_red_pct:.1}%), est_bpe_tokens {canon_toks} -> {compact_toks} (-{tok_red_pct:.1}%)",
                 info.name
             );
             assert!(
@@ -492,13 +488,6 @@ fn compact_rul_lossless_roundtrip_and_token_reduction_gate() -> Result<(), Strin
             assert!(
                 tok_red_pct >= 55.0,
                 "stdlib/{}: expected >= 55% estimated BPE token reduction, got {tok_red_pct:.1}% ({canon_toks} -> {compact_toks})",
-                info.name
-            );
-            // Extra assemble overhead over canonical must be < 2 ms (compact is typically faster!).
-            let extra_ns = compact_asm_ns.saturating_sub(canon_asm_ns);
-            assert!(
-                extra_ns < 2_000_000,
-                "stdlib/{}: extra assemble time {extra_ns} ns exceeded 2 ms budget (canon={canon_asm_ns} ns, compact={compact_asm_ns} ns)",
                 info.name
             );
         }
@@ -615,6 +604,90 @@ output $f0
         );
     }
 
+    Ok(())
+}
+
+/// Release assemble-latency gate comparing Compact `.rul` vs. canonical `.rul` assembly across
+/// gated stdlib modules (split out of the default suite to avoid shared-host wall-clock flakes).
+#[test]
+#[ignore = "release assemble-latency benchmark gate (run with --release -- --ignored --nocapture --test-threads=1)"]
+fn compact_rul_assemble_overhead_gate() -> Result<(), String> {
+    const RUNS: usize = 5;
+    let gated_modules = ["ws_frame", "http_client", "json_tape", "sqlite_stmt"];
+    let mut checked = 0usize;
+    let mut max_extra_ns: u128 = 0;
+    let mut max_canon_med_ns: u128 = 0;
+    let mut max_compact_med_ns: u128 = 0;
+
+    for info in STDLIB_MODULES {
+        if !gated_modules.contains(&info.name) {
+            continue;
+        }
+        let prog = assemble_rul(info.source)
+            .map_err(|e| format!("assemble stdlib/{}.rul: {e}", info.name))?;
+        verify_module(&prog).map_err(|e| format!("verify_module stdlib/{}: {e}", info.name))?;
+        let orig_bytes = prog.to_rl_bytes();
+
+        let canon = program_to_rul(&prog);
+        let compact = program_to_compact_rul(&prog);
+
+        // Warm up both paths once before timing.
+        let warm_canon = assemble_rul(&canon)
+            .map_err(|e| format!("warmup canonical stdlib/{}: {e}", info.name))?;
+        let warm_compact = assemble_rul(&compact)
+            .map_err(|e| format!("warmup compact stdlib/{}: {e}", info.name))?;
+        assert_eq!(warm_canon.to_rl_bytes(), orig_bytes);
+        assert_eq!(warm_compact.to_rl_bytes(), orig_bytes);
+
+        let mut canon_ns = [0u128; RUNS];
+        let mut compact_ns = [0u128; RUNS];
+        for i in 0..RUNS {
+            let t_canon = Instant::now();
+            let re_canon = assemble_rul(&canon)
+                .map_err(|e| format!("re-assemble canonical stdlib/{}: {e}", info.name))?;
+            if let Some(slot) = canon_ns.get_mut(i) {
+                *slot = t_canon.elapsed().as_nanos();
+            }
+            assert_eq!(re_canon.to_rl_bytes(), orig_bytes);
+
+            let t_compact = Instant::now();
+            let re_compact = assemble_rul(&compact)
+                .map_err(|e| format!("re-assemble compact stdlib/{}: {e}", info.name))?;
+            if let Some(slot) = compact_ns.get_mut(i) {
+                *slot = t_compact.elapsed().as_nanos();
+            }
+            assert_eq!(re_compact.to_rl_bytes(), orig_bytes);
+        }
+
+        canon_ns.sort_unstable();
+        compact_ns.sort_unstable();
+        let med_canon = canon_ns.get(RUNS / 2).copied().unwrap_or(u128::MAX);
+        let med_compact = compact_ns.get(RUNS / 2).copied().unwrap_or(u128::MAX);
+        let extra_ns = med_compact.saturating_sub(med_canon);
+
+        println!(
+            "[compact_rul Assemble Overhead Gate] stdlib/{}: canon_med={med_canon} ns, compact_med={med_compact} ns, extra={extra_ns} ns",
+            info.name
+        );
+        assert!(
+            extra_ns < 2_000_000,
+            "stdlib/{}: extra assemble time {extra_ns} ns exceeded 2 ms budget (canon_med={med_canon} ns, compact_med={med_compact} ns)",
+            info.name
+        );
+        max_extra_ns = max_extra_ns.max(extra_ns);
+        max_canon_med_ns = max_canon_med_ns.max(med_canon);
+        max_compact_med_ns = max_compact_med_ns.max(med_compact);
+        checked += 1;
+    }
+
+    assert_eq!(
+        checked,
+        gated_modules.len(),
+        "all gated stdlib modules must be present"
+    );
+    println!(
+        "[compact_rul Assemble Overhead Gate] modules={checked}, max_extra_ns={max_extra_ns}, max_canon_med_ns={max_canon_med_ns}, max_compact_med_ns={max_compact_med_ns} (budget=2000000 ns)"
+    );
     Ok(())
 }
 

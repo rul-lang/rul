@@ -800,21 +800,6 @@ mod tests {
             } else {
                 assert!(rep.elf_bytes > 120 && rep.elf_bytes < 2048);
             }
-            // Sub-millisecond compile latency (< 5 ms; allow 50 ms for unoptimized debug builds
-            // on shared macOS/Windows CI runners to absorb transient VM scheduling jitter).
-            let max_compile_ns: u64 = if cfg!(debug_assertions)
-                && cfg!(any(target_os = "macos", target_os = "windows"))
-            {
-                50_000_000
-            } else {
-                5_000_000
-            };
-            assert!(
-                rep.total_compile_ns < max_compile_ns,
-                "compile latency {} ns exceeded {} ns ceiling",
-                rep.total_compile_ns,
-                max_compile_ns
-            );
         }
 
         assert!(crate::aot::write_arena_data_file(&data_path, &[&data]).is_ok());
@@ -844,6 +829,47 @@ mod tests {
 
         let _ = std::fs::remove_file(&exe_path);
         let _ = std::fs::remove_file(&data_path);
+    }
+
+    /// Release compile-latency gate for the standalone columnar ELF64 pipeline (split out of the
+    /// default suite so shared-host load spikes never cause wall-clock flakes in `cargo test`).
+    #[test]
+    #[ignore = "release compile-latency benchmark gate (run with --release -- --ignored --nocapture --test-threads=1)"]
+    fn test_aot_standalone_elf64_compile_latency_gate() -> Result<(), String> {
+        const RUNS: usize = 5;
+        let prog = build_canonical_risk_pipeline(1024, 1000.0);
+        let exe_path = std::env::temp_dir().join(format!(
+            "rul_test_aot_risk_bin_latency_gate_{}",
+            std::process::id()
+        ));
+
+        // Warm up once before timing.
+        let warm_res = crate::aot::compile_rl_to_executable(&prog, &exe_path);
+        let _ = std::fs::remove_file(&exe_path);
+        warm_res.map_err(|e| format!("warmup compile failed: {e}"))?;
+
+        let mut samples_ns = [0u64; RUNS];
+        let mut elf_bytes = 0usize;
+        for slot in &mut samples_ns {
+            let res = crate::aot::compile_rl_to_executable(&prog, &exe_path);
+            let _ = std::fs::remove_file(&exe_path);
+            let rep = res.map_err(|e| format!("compile failed: {e}"))?;
+            *slot = rep.total_compile_ns;
+            elf_bytes = rep.elf_bytes;
+        }
+        samples_ns.sort_unstable();
+        let min_ns = samples_ns.first().copied().unwrap_or(u64::MAX);
+        let med_ns = samples_ns.get(RUNS / 2).copied().unwrap_or(u64::MAX);
+
+        println!(
+            "[AOT Standalone ELF64 Compile Latency Gate] runs={RUNS}: median={med_ns} ns ({:.2} us), min={min_ns} ns, elf_bytes={elf_bytes}",
+            (med_ns as f64) / 1000.0
+        );
+        assert!(
+            med_ns < 5_000_000,
+            "standalone ELF64 median compile latency {med_ns} ns (min={min_ns} ns) exceeded 5 ms ceiling"
+        );
+        Ok(())
     }
 
     #[test]
@@ -3556,9 +3582,21 @@ output $c
             );
         }
 
-        // 7. Strict O(A + N) time & memory regression check:
-        //    20,000 arenas + 10,000 nested Block..End frames (with inner If/Else arena mutation)
-        //    + 10,000 sequential Block..End pairs must verify in < 100 ms without O(A * N) cloning.
+        // 7. Strict O(A + N) structural correctness check on 20,000 arenas x 40,000+ control nodes
+        //    (the < 100 ms wall-clock timing gate runs in `test_tc_core1_control_stack_verifier_linear_latency_gate`).
+        let large_prog = build_20k_arena_40k_control_program();
+        let expected_nodes = large_prog.nodes.len();
+        let large_sum = verify_program(&large_prog).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(large_sum.node_count, expected_nodes);
+        assert_eq!(large_sum.output_elem, crate::bytecode::ElemType::I64);
+
+        Ok(())
+    }
+
+    /// Builds a 20,000-arena, 40,000+ control-node program with nested `Block..End` frames, an
+    /// inner `If/Else` mutating arena 0, and sequential `Block..End` pairs to exercise `O(A + N)`
+    /// verifier behavior without `O(A * N)` arena-state cloning.
+    fn build_20k_arena_40k_control_program() -> RulProgram {
         let arena_count = 20_000_u32;
         let arenas: Vec<crate::bytecode::ArenaDescriptor> = (0..arena_count)
             .map(|arena_id| crate::bytecode::ArenaDescriptor {
@@ -3716,8 +3754,7 @@ output $c
                 in_b: 0,
             });
         }
-        let expected_nodes = nodes.len();
-        let large_prog = RulProgram {
+        RulProgram {
             capability_mask: CAP_NONE,
             arenas,
             proofs,
@@ -3727,18 +3764,45 @@ output $c
             link_meta: Vec::new(),
             ffi_meta: Vec::new(),
             export_meta: Vec::new(),
-        };
-        let t_linear = std::time::Instant::now();
-        let large_sum = verify_program(&large_prog).map_err(|e| format!("{e:?}"))?;
-        let linear_elapsed = t_linear.elapsed();
-        assert_eq!(large_sum.node_count, expected_nodes);
-        assert_eq!(large_sum.output_elem, crate::bytecode::ElemType::I64);
-        assert!(
-            linear_elapsed.as_millis() < 100,
-            "verify_program took {} ms on 20k arenas x 40k control nodes (expected < 100 ms)",
-            linear_elapsed.as_millis()
-        );
+        }
+    }
 
+    /// Release latency gate enforcing `verify_program < 100 ms` on 20,000 arenas x 40,000+ control
+    /// nodes (split out of the default suite to avoid shared-host wall-clock flakes in `cargo test`).
+    #[test]
+    #[ignore = "release verifier linearity benchmark gate (run with --release -- --ignored --nocapture --test-threads=1)"]
+    fn test_tc_core1_control_stack_verifier_linear_latency_gate() -> Result<(), String> {
+        const RUNS: usize = 5;
+        let large_prog = build_20k_arena_40k_control_program();
+        let expected_nodes = large_prog.nodes.len();
+
+        // Warm up once before timing.
+        let warm_sum = verify_program(&large_prog).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(warm_sum.node_count, expected_nodes);
+        assert_eq!(warm_sum.output_elem, crate::bytecode::ElemType::I64);
+
+        let mut samples_ns = [0u128; RUNS];
+        for slot in &mut samples_ns {
+            let t0 = std::time::Instant::now();
+            let sum = verify_program(&large_prog).map_err(|e| format!("{e:?}"))?;
+            *slot = t0.elapsed().as_nanos();
+            assert_eq!(sum.node_count, expected_nodes);
+            assert_eq!(sum.output_elem, crate::bytecode::ElemType::I64);
+        }
+        samples_ns.sort_unstable();
+        let min_ns = samples_ns.first().copied().unwrap_or(u128::MAX);
+        let med_ns = samples_ns.get(RUNS / 2).copied().unwrap_or(u128::MAX);
+        let min_ms = (min_ns as f64) / 1e6;
+        let med_ms = (med_ns as f64) / 1e6;
+
+        println!(
+            "[tc_core1 Verifier 20k-Arena x 40k-Control Latency Gate] arenas={}, nodes={expected_nodes}, runs={RUNS}: median={med_ms:.3} ms, min={min_ms:.3} ms (budget=<100 ms)",
+            large_prog.arenas.len()
+        );
+        assert!(
+            med_ns < 100_000_000,
+            "verify_program median took {med_ms:.3} ms (min={min_ms:.3} ms) on 20k arenas x 40k control nodes (expected < 100 ms)"
+        );
         Ok(())
     }
 
