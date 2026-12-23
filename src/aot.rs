@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -1737,6 +1737,25 @@ pub fn run_compiled_executable_with_io(
     stdin_bytes: &[u8],
     cwd: Option<&Path>,
 ) -> Result<AotProcessOutput, AotError> {
+    run_compiled_executable_with_io_timeout(exe_path, args, stdin_bytes, cwd, None)
+}
+
+/// Like [`run_compiled_executable_with_io`], but kills the child and fails with
+/// [`AotError::ExecutionFailed`] when it is still running after `timeout` (`None` waits forever).
+///
+/// Tests use this so a program that blocks forever (for example on a missing socket event) fails
+/// fast instead of hanging the whole test run.
+///
+/// # Errors
+/// Returns [`AotError`] on fail-closed ISA trap codes `70..=76`, signal termination, I/O errors,
+/// or when `timeout` expires.
+pub fn run_compiled_executable_with_io_timeout(
+    exe_path: impl AsRef<Path>,
+    args: &[Vec<u8>],
+    stdin_bytes: &[u8],
+    cwd: Option<&Path>,
+    timeout: Option<std::time::Duration>,
+) -> Result<AotProcessOutput, AotError> {
     let exe_ref = exe_path.as_ref();
     let mut attempt = 0u32;
     let mut child = loop {
@@ -1769,6 +1788,8 @@ pub fn run_compiled_executable_with_io(
     };
 
     let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
     let (write_res, wait_res) = std::thread::scope(|s| {
         let writer = child_stdin.map(|mut stdin| {
             s.spawn(move || -> Result<(), std::io::Error> {
@@ -1780,7 +1801,35 @@ pub fn run_compiled_executable_with_io(
                 Ok(())
             })
         });
-        let wait_out = child.wait_with_output();
+        let out_reader = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = child_stdout {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_reader = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = child_stderr {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) => {}
+                Err(e) => break Err(e),
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                // Killing closes the pipes, which lets the reader threads finish.
+                let _ = child.kill();
+                let _ = child.wait();
+                break Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
         let write_out = match writer {
             Some(handle) => match handle.join() {
                 Ok(res) => res,
@@ -1788,10 +1837,25 @@ pub fn run_compiled_executable_with_io(
             },
             None => Ok(()),
         };
-        (write_out, wait_out)
+        let stdout = out_reader.join().unwrap_or_default();
+        let stderr = err_reader.join().unwrap_or_default();
+        (
+            write_out,
+            status.map(|st| st.map(|st| (st, stdout, stderr))),
+        )
     });
     write_res.map_err(AotError::Io)?;
-    let output = wait_res.map_err(AotError::Io)?;
+    let Some((status, stdout, stderr)) = wait_res.map_err(AotError::Io)? else {
+        return Err(AotError::ExecutionFailed(format!(
+            "standalone binary still running after {:?}; killed (blocked on an I/O event that never arrived?)",
+            timeout.unwrap_or_default()
+        )));
+    };
+    let output = std::process::Output {
+        status,
+        stdout,
+        stderr,
+    };
 
     match output.status.code() {
         Some(code) if (0..=63).contains(&code) => Ok(AotProcessOutput {

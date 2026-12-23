@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::aot::{
-    compile_rl_to_executable, compile_to_elf64_bytes, run_compiled_executable_with_io,
+    compile_rl_to_executable, compile_to_elf64_bytes, run_compiled_executable_with_io_timeout,
 };
 use crate::bytecode::{
     ElemType, NodeFrame, Opcode, ProofEntry, RegionRole, RulProgram, ScheduleHint, TokenOp,
@@ -58,6 +58,9 @@ fn scalar_i64_of(rv: &RuntimeValue) -> Result<i64, String> {
 
 type IoDiffOutcome = (i32, Vec<u8>, Vec<u8>, Option<i64>);
 
+/// Upper bound for one compiled test program (they finish in well under a second).
+const AOT_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 pub(crate) fn assert_tier0_eq_aot_io(
     program: &RulProgram,
     tag: &str,
@@ -80,7 +83,14 @@ pub(crate) fn assert_tier0_eq_aot_io(
     let exe_path = test_exe_path(tag);
     compile_rl_to_executable(program, &exe_path)
         .map_err(|e| format!("{tag}: AOT compile failed: {e}"))?;
-    let aot_res = run_compiled_executable_with_io(&exe_path, args, stdin, cwd_aot);
+    // A blocked syscall (a socket event that never arrives) must fail the test, not hang the run.
+    let aot_res = run_compiled_executable_with_io_timeout(
+        &exe_path,
+        args,
+        stdin,
+        cwd_aot,
+        Some(AOT_RUN_TIMEOUT),
+    );
     let _ = std::fs::remove_file(&exe_path);
     let aot = aot_res.map_err(|e| format!("{tag}: AOT exec failed: {e}"))?;
 
@@ -1723,8 +1733,8 @@ output $k4
 
 /// Builds a Tier 0 program around one non-blocking client connect (#119).
 ///
-/// `target` is either a live listener (`"live"`) or a loopback port that was bound and closed
-/// again (`"dead"`, connection refused). `tail` runs after the client was registered for
+/// `target` is either a live listener (`"live"`) or loopback TCP port 1 where nothing listens
+/// (`"dead"`, connection refused). `tail` runs after the client was registered for
 /// `EPOLLOUT` with a bounded `SysEpollWait`; it may use `$cn` (first connect result), `$ep_n`
 /// (number of ready events), `$ep_ev` (first event mask) and `$cli`, and must define `$res`.
 fn nb_connect_tier0_program(target: &str, tail: &str, wait: bool) -> String {
@@ -1736,11 +1746,16 @@ node $sg = SysGetsockname i64x1 a=$srv b=0 c=$z d=$sixteen
 node $sl = SysListen i64x1 a=$srv b=$eight
 "
     } else {
+        // TCP port 1 (tcpmux): nothing listens there, and it is below every ephemeral range, so a
+        // parallel test cannot bind it between "close" and "connect" (a closed ephemeral port can
+        // be reused by another test's listener, which turned the refusal into a success).
         "\
-node $srv = SysSocket i64x1 a=$af4 b=$tcp c=$z
-node $sb = SysBind i64x1 a=$srv b=0 c=$z d=$sixteen
-node $sg = SysGetsockname i64x1 a=$srv b=0 c=$z d=$sixteen
-node $sc = SysClose i64x1 a=$srv b=0
+node $dp2 = ConstI64 i64x1 const_i64=2
+node $dp3 = ConstI64 i64x1 const_i64=3
+node $dz8 = Cast u8x1 a=$z
+node $do8 = Cast u8x1 a=$one
+node $dport_hi = RegionStore u8x1 a=0 b=$dp2 c=$dz8
+node $dport_lo = RegionStore u8x1 a=0 b=$dp3 c=$do8
 "
     };
     let wait_nodes = if wait {
@@ -2548,8 +2563,14 @@ output $out
     };
     #[cfg(not(unix))]
     let aot_stdout = {
-        let io_out = run_compiled_executable_with_io(&exe_path, &[], &[], None)
-            .map_err(|e| format!("run iso aot: {e}"))?;
+        let io_out = run_compiled_executable_with_io_timeout(
+            &exe_path,
+            &[],
+            &[],
+            None,
+            Some(AOT_RUN_TIMEOUT),
+        )
+        .map_err(|e| format!("run iso aot: {e}"))?;
         assert_eq!(io_out.exit_code, 0, "stderr: {:?}", io_out.stderr);
         io_out.stdout
     };
