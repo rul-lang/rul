@@ -149,29 +149,56 @@ fn handle_mcp_request_with_root(json_line: &str, workspace_root: Option<&Path>) 
         return json_rpc_error(&req_id, -32600, "Missing JSON-RPC 'method' field");
     };
 
+    let meta_version = request_meta_protocol_version(trimmed);
+    if !matches!(
+        method.as_str(),
+        "notifications/initialized" | "initialized" | "ping" | "initialize"
+    ) {
+        if let Some(rejected) = reject_unsupported_meta_version(&req_id, meta_version.as_ref()) {
+            return rejected;
+        }
+    }
+    let modern = matches!(
+        meta_version.as_ref(),
+        Some(Some(v)) if v == MODERN_PROTOCOL_VERSION
+    );
+
     match method.as_str() {
         "notifications/initialized" | "initialized" => String::new(),
         "ping" => json_rpc_result(&req_id, "{}"),
         "initialize" => {
-            let instructions_esc = escape_json_string(MCP_INITIALIZE_INSTRUCTIONS);
+            let negotiated = negotiate_legacy_protocol_version(
+                extract_params_slice(trimmed)
+                    .and_then(|p| extract_json_string_field(p, "protocolVersion"))
+                    .as_deref(),
+            );
             let result = format!(
-                concat!(
-                    r#"{{"protocolVersion":"2024-11-05","#,
-                    r#""capabilities":{{"tools":{{"listChanged":false}},"resources":{{"subscribe":false,"listChanged":false}},"prompts":{{"listChanged":false}}}},"#,
-                    r#""serverInfo":{{"name":"rul-mcp","version":""#,
-                    env!("CARGO_PKG_VERSION"),
-                    r#""}},"instructions":"{}"}}"#
-                ),
-                instructions_esc
+                r#"{{"protocolVersion":"{negotiated}","capabilities":{MCP_CAPABILITIES_JSON},"serverInfo":{},"instructions":"{}"}}"#,
+                server_info_json(),
+                escape_json_string(MCP_INITIALIZE_INSTRUCTIONS)
             );
             json_rpc_result(&req_id, &result)
         }
-        "resources/list" => json_rpc_result(&req_id, &resources_list_json()),
-        "resources/templates/list" => json_rpc_result(&req_id, resource_templates_list_json()),
-        "resources/read" => handle_resources_read(&req_id, trimmed),
-        "prompts/list" => json_rpc_result(&req_id, prompts_list_json()),
+        "server/discover" => {
+            let result = format!(
+                r#"{{"supportedVersions":{},"capabilities":{MCP_CAPABILITIES_JSON},"instructions":"{}","_meta":{{"{SERVER_INFO_META_KEY}":{}}}}}"#,
+                supported_versions_json(),
+                escape_json_string(MCP_INITIALIZE_INSTRUCTIONS),
+                server_info_json()
+            );
+            json_rpc_result(&req_id, &with_cache_fields(&result, true))
+        }
+        "resources/list" => {
+            json_rpc_result(&req_id, &with_cache_fields(&resources_list_json(), modern))
+        }
+        "resources/templates/list" => json_rpc_result(
+            &req_id,
+            &with_cache_fields(resource_templates_list_json(), modern),
+        ),
+        "resources/read" => handle_resources_read(&req_id, trimmed, modern),
+        "prompts/list" => json_rpc_result(&req_id, &with_cache_fields(prompts_list_json(), modern)),
         "prompts/get" => handle_prompts_get(&req_id, trimmed),
-        "tools/list" => json_rpc_result(&req_id, tools_list_json()),
+        "tools/list" => json_rpc_result(&req_id, &with_cache_fields(&tools_list_json(), modern)),
         "tools/call" => {
             let Some(tool_name) = extract_tool_call_name(trimmed) else {
                 return json_rpc_error(&req_id, -32602, "Missing tool 'name' in tools/call");
@@ -185,7 +212,116 @@ fn handle_mcp_request_with_root(json_line: &str, workspace_root: Option<&Path>) 
     }
 }
 
-fn handle_resources_read(req_id: &str, raw_json: &str) -> String {
+/// Protocol versions negotiable through the legacy `initialize` handshake, oldest first.
+const LEGACY_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+/// Version answered when the client names none (the historical `initialize` behavior).
+const DEFAULT_LEGACY_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Newest legacy version, answered when the client names an unsupported one.
+const LATEST_LEGACY_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Stateless protocol version announced by `server/discover`; never returned from `initialize`.
+const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// `_meta` key carrying the per-request protocol version in Modern (stateless) mode.
+const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+
+/// `_meta` key carrying `serverInfo` in `server/discover` results.
+const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
+
+/// Longest client-supplied version string echoed back in a `-32022` error.
+const MAX_ECHOED_VERSION_CHARS: usize = 64;
+
+/// Cache lifetime advertised for the compile-time static catalogs (1 hour).
+const CATALOG_TTL_MS: u64 = 3_600_000;
+
+/// Capabilities advertised by `initialize` and `server/discover`.
+const MCP_CAPABILITIES_JSON: &str = r#"{"tools":{"listChanged":false},"resources":{"subscribe":false,"listChanged":false},"prompts":{"listChanged":false}}"#;
+
+/// Picks the legacy `initialize` version: the client's own when supported, the newest legacy
+/// version when it names an unsupported one, and `2024-11-05` (the historical behavior) when
+/// it names none. Never yields [`MODERN_PROTOCOL_VERSION`].
+fn negotiate_legacy_protocol_version(requested: Option<&str>) -> &'static str {
+    let Some(requested) = requested else {
+        return DEFAULT_LEGACY_PROTOCOL_VERSION;
+    };
+    LEGACY_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|v| *v == requested)
+        .unwrap_or(LATEST_LEGACY_PROTOCOL_VERSION)
+}
+
+fn is_supported_protocol_version(version: &str) -> bool {
+    version == MODERN_PROTOCOL_VERSION || LEGACY_PROTOCOL_VERSIONS.contains(&version)
+}
+
+fn supported_versions_json() -> String {
+    let mut out = String::from("[");
+    for version in LEGACY_PROTOCOL_VERSIONS {
+        let _ = write!(out, "\"{version}\",");
+    }
+    let _ = write!(out, "\"{MODERN_PROTOCOL_VERSION}\"]");
+    out
+}
+
+fn server_info_json() -> String {
+    format!(
+        r#"{{"name":"rul-mcp","version":"{}"}}"#,
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Reads `params._meta["io.modelcontextprotocol/protocolVersion"]`.
+///
+/// Returns `None` when absent, `Some(None)` when present but not a string, and
+/// `Some(Some(version))` otherwise.
+fn request_meta_protocol_version(raw_json: &str) -> Option<Option<String>> {
+    let params = extract_params_slice(raw_json)?;
+    let meta_start = find_json_field_value_start(params, "_meta")?;
+    let meta = slice_json_object(meta_start)?;
+    find_json_field_value_start(meta, PROTOCOL_VERSION_META_KEY)?;
+    Some(extract_json_string_field(meta, PROTOCOL_VERSION_META_KEY))
+}
+
+/// Builds the JSON-RPC `-32022` error when the request names an unsupported protocol version.
+fn reject_unsupported_meta_version(
+    req_id: &str,
+    meta_version: Option<&Option<String>>,
+) -> Option<String> {
+    let requested = match meta_version? {
+        Some(version) if is_supported_protocol_version(version) => return None,
+        Some(version) => version.as_str(),
+        None => "",
+    };
+    let requested: String = requested.chars().take(MAX_ECHOED_VERSION_CHARS).collect();
+    let requested_esc = escape_json_string(&requested);
+    let message = escape_json_string(&format!("Unsupported protocol version '{requested}'"));
+    Some(format!(
+        r#"{{"jsonrpc":"2.0","id":{req_id},"error":{{"code":-32022,"message":"{message}","data":{{"supported":{},"requested":"{requested_esc}"}}}}}}"#,
+        supported_versions_json()
+    ))
+}
+
+/// Appends `ttlMs` and `cacheScope` (and `resultType` in Modern mode) to a JSON object result.
+fn with_cache_fields(result_json: &str, modern: bool) -> String {
+    let body = result_json.strip_suffix('}').unwrap_or(result_json);
+    let sep = if body.trim_end().ends_with('{') {
+        ""
+    } else {
+        ","
+    };
+    let result_type = if modern {
+        r#","resultType":"complete""#
+    } else {
+        ""
+    };
+    format!(r#"{body}{sep}"ttlMs":{CATALOG_TTL_MS},"cacheScope":"public"{result_type}}}"#)
+}
+
+fn handle_resources_read(req_id: &str, raw_json: &str, modern: bool) -> String {
     let params_slice = extract_params_slice(raw_json).unwrap_or("{}");
     let Some(uri) = extract_json_string_field(params_slice, "uri") else {
         return json_rpc_error(req_id, -32602, "Missing required 'uri' in resources/read");
@@ -202,7 +338,7 @@ fn handle_resources_read(req_id: &str, raw_json: &str) -> String {
     let result = format!(
         r#"{{"contents":[{{"uri":"{uri_esc}","mimeType":"{mime_type}","text":"{text_esc}"}}]}}"#
     );
-    json_rpc_result(req_id, &result)
+    json_rpc_result(req_id, &with_cache_fields(&result, modern))
 }
 
 fn handle_prompts_get(req_id: &str, raw_json: &str) -> String {
@@ -2845,7 +2981,8 @@ fn tool_report_issue(args_slice: &str, workspace_root: Option<&Path>) -> Result<
         .map_err(|err| err.to_json())
 }
 
-fn tools_list_json() -> &'static str {
+/// Static `tools/list` payload before per-tool `annotations` are attached.
+const TOOLS_CATALOG_JSON: &str = {
     concat!(
         r#"{"tools":["#,
         r#"{"name":"rul_isa_reference","description":"Read the embedded Rul v1.0 105-opcode ISA Reference Card, filter by topic (including aliases overview/quickstart/intro/summary/all -> isa_card) or case-insensitive opcode name, or inspect any built-in stdlib module (vec, string, str_buf, hashmap, io, http, sqlite, sqlite_stmt, group_by, slab, json_tape, http_client, ws_frame, tls, hex, base64, sha256) with ready-to-paste caller import templates and optional verbatim .rul source.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["isa_card","headers","columnar","structured","ownership_dispatch","syscalls_net","tasks_ffi","linking","diagnostics","stdlib_catalog","examples","overview","quickstart","intro","summary","all"],"description":"Optional reference section (defaults to 'isa_card'; aliases 'overview', 'quickstart', 'intro', 'summary', 'all' resolve to 'isa_card')"},"opcode":{"type":"string","description":"Optional case-insensitive Rul opcode filter (e.g. 'ArenaMutate', 'FfiCall', 'ChanBindEventfd')"},"stdlib_module":{"type":"string","enum":["vec","string","str_buf","hashmap","io","http","sqlite","sqlite_stmt","group_by","slab","json_tape","http_client","ws_frame","tls","hex","base64","sha256"],"description":"Optional built-in stdlib module to inspect"},"include_source":{"type":"boolean","description":"When true with stdlib_module, includes the full verbatim embedded .rul source (default false)"}}}},"#,
@@ -2862,6 +2999,47 @@ fn tools_list_json() -> &'static str {
         r#"{"name":"rul_report_issue","description":"Confirmation-gated dual-target GitHub issue reporter routing Rul toolchain/stdlib bugs to 'rul-lang/rul' and application bugs to 'current_project'. Defaults to action='preview' (redacts secrets and home paths, computes deterministic rul-fp:<16-hex> fingerprint, checks duplicates via gh issue list, and returns a payload-bound confirm_token without writing to GitHub); action='submit' fails closed unless user_confirmed=true and confirm_token matches exactly.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["preview","submit"],"description":"Workflow step: 'preview' (default; never writes to GitHub) or 'submit' (requires user_confirmed=true and matching confirm_token from preview)"},"target":{"type":"string","enum":["auto","rul_upstream","current_project"],"description":"Issue destination: 'auto' (default; routes toolchain categories to rul-lang/rul and project categories to current_project), 'rul_upstream', or 'current_project'"},"repo":{"type":"string","description":"Optional explicit GitHub 'owner/name' repository override when targeting current_project"},"project_dir":{"type":"string","description":"Optional path to the active git checkout used to resolve the origin remote for current_project (defaults to '.')"},"category":{"type":"string","enum":["differential_mismatch","aot_codegen_error","linker_internal_error","roundtrip_mismatch","stdlib_bug","project_runtime_error","project_test_failure","project_logic_bug"],"description":"Issue category controlling auto-routing and upstream unverified-program triage"},"title":{"type":"string","description":"Concise issue title (<= 200 characters)"},"summary":{"type":"string","description":"Problem description and context (<= 8192 bytes)"},"expected":{"type":"string","description":"Optional expected behavior (<= 8192 bytes)"},"actual":{"type":"string","description":"Optional observed behavior (<= 8192 bytes)"},"diagnostic_or_log":{"type":"string","description":"Optional diagnostic, stdout/stderr, or log excerpt (<= 8192 bytes)"},"rul_path":{"type":"string","description":"Optional filesystem path to a .rul reproducer (<= 32768 bytes; mutually exclusive with rul_source, rl_path, and rl_hex)"},"rul_source":{"type":"string","description":"Optional flat symbolic .rul reproducer (<= 32768 bytes; mutually exclusive with rul_path, rl_path, and rl_hex)"},"rl_path":{"type":"string","description":"Optional filesystem path to a .rl binary reproducer (mutually exclusive with rul_path, rul_source, and rl_hex)"},"rl_hex":{"type":"string","description":"Optional even-length hexadecimal .rl binary reproducer (decoded <= 512 KiB; mutually exclusive with rul_path, rul_source, and rl_path)"},"confirm_token":{"type":"string","description":"Payload-bound confirmation token returned by action='preview' (required when action='submit')"},"user_confirmed":{"type":"boolean","description":"Must be true when action='submit' after the user explicitly reviewed and approved the preview"},"allow_duplicate":{"type":"boolean","description":"Optional override allowing action='submit' when an issue with the same fingerprint already exists (default false)"}},"required":["category","title","summary"]}}"#,
         r#"]}"#
     )
+};
+
+/// Tools that never write files, spawn processes, or reach the network. Fail-closed: any tool
+/// name not listed here is advertised with `readOnlyHint: false`. `rul_trace`,
+/// `rul_autotune_schedule`, and `rul_test_differential` are deliberately absent: they run the
+/// program (Tier 0 with real file descriptors, temporary ELF files, spawned processes), so a
+/// program that holds file-write capabilities can have real side effects.
+fn tool_read_only_hint(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "rul_isa_reference"
+            | "rul_diagnose_and_repair_hint"
+            | "rul_decompile_and_inspect"
+            | "rul_cas_intrinsics"
+    )
+}
+
+/// Builds the `tools/list` result with an `annotations.readOnlyHint` entry on every tool.
+fn tools_list_json() -> String {
+    let mut out = String::with_capacity(TOOLS_CATALOG_JSON.len() + 1024);
+    out.push_str(r#"{"tools":["#);
+    let mut rest = TOOLS_CATALOG_JSON
+        .strip_prefix(r#"{"tools":["#)
+        .unwrap_or_default();
+    let mut first = true;
+    while let Some(start) = rest.find('{') {
+        let Some(tool_obj) = rest.get(start..).and_then(slice_json_object) else {
+            break;
+        };
+        let name = extract_json_string_field(tool_obj, "name").unwrap_or_default();
+        let hint = tool_read_only_hint(&name);
+        let body = tool_obj.strip_suffix('}').unwrap_or(tool_obj);
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let _ = write!(out, r#"{body},"annotations":{{"readOnlyHint":{hint}}}}}"#);
+        rest = rest.get(start + tool_obj.len()..).unwrap_or_default();
+    }
+    out.push_str("]}");
+    out
 }
 
 fn build_tool_call_response(req_id: &str, text: &str, is_error: bool) -> String {
@@ -3229,5 +3407,390 @@ fn extract_json_u64_field(json: &str, key: &str) -> Option<u64> {
         None
     } else {
         digits.parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+
+    const TOOL_NAMES_READ_ONLY: [&str; 4] = [
+        "rul_isa_reference",
+        "rul_diagnose_and_repair_hint",
+        "rul_decompile_and_inspect",
+        "rul_cas_intrinsics",
+    ];
+    const TOOL_NAMES_SIDE_EFFECT: [&str; 8] = [
+        "rul_assemble_and_verify",
+        "rul_link_modules",
+        "rul_lint_and_optimize",
+        "rul_compile_standalone",
+        "rul_report_issue",
+        "rul_trace",
+        "rul_test_differential",
+        "rul_autotune_schedule",
+    ];
+
+    fn call(line: &str) -> String {
+        handle_mcp_request(line)
+    }
+
+    fn request(id: u32, method: &str, params: &str) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#)
+    }
+
+    fn modern_meta() -> String {
+        format!(r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":"{MODERN_PROTOCOL_VERSION}"}}}}"#)
+    }
+
+    fn result_of(resp: &str) -> &str {
+        find_json_field_value_start(resp, "result")
+            .and_then(slice_json_object)
+            .unwrap_or_default()
+    }
+
+    fn error_of(resp: &str) -> &str {
+        find_json_field_value_start(resp, "error")
+            .and_then(slice_json_object)
+            .unwrap_or_default()
+    }
+
+    fn negotiated(version_param: &str) -> String {
+        let resp = call(&request(1, "initialize", version_param));
+        extract_json_string_field(result_of(&resp), "protocolVersion").unwrap_or_default()
+    }
+
+    #[test]
+    fn initialize_echoes_every_supported_legacy_version() {
+        for version in LEGACY_PROTOCOL_VERSIONS {
+            let got = negotiated(&format!(r#"{{"protocolVersion":"{version}"}}"#));
+            assert_eq!(got, version);
+        }
+    }
+
+    #[test]
+    fn initialize_falls_back_to_newest_legacy_and_never_returns_modern() {
+        for params in [
+            r#"{"protocolVersion":"2026-07-28"}"#,
+            r#"{"protocolVersion":"1999-01-01"}"#,
+            r#"{"protocolVersion":""}"#,
+        ] {
+            let resp = call(&request(1, "initialize", params));
+            assert_eq!(
+                extract_json_string_field(result_of(&resp), "protocolVersion").as_deref(),
+                Some("2025-11-25"),
+                "params {params}"
+            );
+            assert!(!resp.contains(r#""protocolVersion":"2026-07-28""#));
+        }
+    }
+
+    #[test]
+    fn initialize_without_a_version_keeps_historical_2024_11_05() {
+        for params in [r#"{}"#, r#"{"protocolVersion":7}"#] {
+            assert_eq!(negotiated(params), "2024-11-05", "params {params}");
+        }
+        let no_params = call(r#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#);
+        assert!(no_params.contains(r#""protocolVersion":"2024-11-05""#));
+    }
+
+    #[test]
+    fn initialize_keeps_2024_11_05_payload_shape() {
+        let resp = call(&request(
+            3,
+            "initialize",
+            r#"{"protocolVersion":"2024-11-05"}"#,
+        ));
+        let result = result_of(&resp);
+        assert!(result.contains(r#""protocolVersion":"2024-11-05""#));
+        assert!(result.contains(r#""capabilities":{"tools":{"listChanged":false}"#));
+        assert!(result.contains(r#""serverInfo":{"name":"rul-mcp""#));
+        assert!(result.contains(r#""instructions":""#));
+        assert!(!result.contains("resultType"));
+        assert!(!result.contains("supportedVersions"));
+    }
+
+    #[test]
+    fn server_discover_returns_modern_shape() {
+        for params in ["{}", r#"{"_meta":{}}"#, &modern_meta()] {
+            let resp = call(&request(4, "server/discover", params));
+            let result = result_of(&resp);
+            let versions =
+                find_json_field_value_start(result, "supportedVersions").unwrap_or_default();
+            assert!(
+                versions.starts_with(
+                    r#"["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"]"#
+                ),
+                "params {params}: {versions}"
+            );
+            assert_eq!(
+                extract_json_string_field(result, "resultType").as_deref(),
+                Some("complete")
+            );
+            assert_eq!(
+                extract_json_string_field(result, "cacheScope").as_deref(),
+                Some("public")
+            );
+            assert!(result.contains(&format!(r#""ttlMs":{CATALOG_TTL_MS}"#)));
+            let meta = find_json_field_value_start(result, "_meta")
+                .and_then(slice_json_object)
+                .unwrap_or_default();
+            let info = find_json_field_value_start(meta, SERVER_INFO_META_KEY)
+                .and_then(slice_json_object)
+                .unwrap_or_default();
+            assert_eq!(
+                extract_json_string_field(info, "name").as_deref(),
+                Some("rul-mcp")
+            );
+            assert_eq!(
+                extract_json_string_field(info, "version").as_deref(),
+                Some(env!("CARGO_PKG_VERSION"))
+            );
+            assert!(find_json_field_value_start(result, "serverInfo").is_none());
+            assert!(find_json_field_value_start(result, "capabilities").is_some());
+        }
+        let no_params = call(r#"{"jsonrpc":"2.0","id":5,"method":"server/discover"}"#);
+        assert!(no_params.contains(r#""resultType":"complete""#));
+    }
+
+    #[test]
+    fn unsupported_meta_protocol_version_returns_32022() {
+        let methods = [
+            "server/discover",
+            "tools/list",
+            "resources/list",
+            "resources/templates/list",
+            "prompts/list",
+            "resources/read",
+            "tools/call",
+        ];
+        for method in methods {
+            for bad in [r#""2099-01-01""#, r#""""#, "42", "null"] {
+                let params = format!(
+                    r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":{bad}}},"uri":"rul://spec/isa-card","name":"rul_cas_intrinsics"}}"#
+                );
+                let resp = call(&request(6, method, &params));
+                let err = error_of(&resp);
+                assert!(err.contains(r#""code":-32022"#), "{method} {bad}: {resp}");
+                assert!(resp.contains(r#""id":6"#));
+                assert!(!resp.contains(r#""result""#));
+                assert!(err.contains(r#""supported":["2024-11-05""#));
+            }
+        }
+        let resp = call(&request(
+            7,
+            "server/discover",
+            &format!(r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":"2099-01-01"}}}}"#),
+        ));
+        assert!(resp.contains(r#""requested":"2099-01-01""#));
+    }
+
+    #[test]
+    fn unsupported_version_echo_is_truncated() {
+        let long = "x".repeat(5000);
+        let params = format!(r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":"{long}"}}}}"#);
+        let resp = call(&request(18, "server/discover", &params));
+        assert!(resp.contains(r#""code":-32022"#));
+        assert!(resp.contains(&format!(r#""requested":"{}""#, "x".repeat(64))));
+        assert!(!resp.contains(&"x".repeat(65)));
+        let multibyte = "é".repeat(100);
+        let params = format!(r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":"{multibyte}"}}}}"#);
+        let resp = call(&request(19, "server/discover", &params));
+        assert!(resp.contains(&"é".repeat(64)));
+        assert!(!resp.contains(&"é".repeat(65)));
+    }
+
+    #[test]
+    fn meta_protocol_version_ignored_by_handshake_methods() {
+        let params = format!(r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":"2099-01-01"}}}}"#);
+        assert!(call(&request(8, "ping", &params)).contains(r#""result":{}"#));
+        assert!(call(&request(9, "initialize", &params)).contains(r#""result""#));
+        assert!(call(&format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/initialized","params":{params}}}"#
+        ))
+        .is_empty());
+    }
+
+    #[test]
+    fn legacy_meta_version_and_modern_meta_version_are_accepted() {
+        for version in LEGACY_PROTOCOL_VERSIONS {
+            let params = format!(r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":"{version}"}}}}"#);
+            let resp = call(&request(10, "tools/list", &params));
+            assert!(resp.contains(r#""tools":["#), "{version}");
+            assert!(
+                !resp.contains("resultType"),
+                "legacy {version} stays legacy"
+            );
+        }
+        let resp = call(&request(11, "tools/list", &modern_meta()));
+        assert!(resp.contains(r#""resultType":"complete""#));
+    }
+
+    fn tool_objects(tools_json: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = tools_json.strip_prefix(r#"{"tools":["#).unwrap_or_default();
+        while let Some(start) = rest.find('{') {
+            let Some(obj) = rest.get(start..).and_then(slice_json_object) else {
+                break;
+            };
+            out.push(obj);
+            rest = rest.get(start + obj.len()..).unwrap_or_default();
+        }
+        out
+    }
+
+    fn annotation_of(tool_obj: &str) -> Option<bool> {
+        let annotations =
+            find_json_field_value_start(tool_obj, "annotations").and_then(slice_json_object)?;
+        extract_json_bool_field(annotations, "readOnlyHint").ok()?
+    }
+
+    #[test]
+    fn tools_list_annotates_all_twelve_tools_fail_closed() {
+        let resp = call(&request(12, "tools/list", "{}"));
+        let tools = tool_objects(result_of(&resp));
+        assert_eq!(tools.len(), 12);
+        let mut seen_true = Vec::new();
+        let mut seen_false = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        for tool in &tools {
+            let name = extract_json_string_field(tool, "name").unwrap_or_default();
+            assert!(find_json_field_value_start(tool, "inputSchema").is_some());
+            match annotation_of(tool) {
+                Some(true) => seen_true.push(name),
+                Some(false) => seen_false.push(name),
+                None => missing.push(name),
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "tools without readOnlyHint: {missing:?}"
+        );
+        seen_true.sort();
+        seen_false.sort();
+        let mut want_true: Vec<String> = TOOL_NAMES_READ_ONLY
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let mut want_false: Vec<String> = TOOL_NAMES_SIDE_EFFECT
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        want_true.sort();
+        want_false.sort();
+        assert_eq!(seen_true, want_true);
+        assert_eq!(seen_false, want_false);
+    }
+
+    #[test]
+    fn unknown_tool_defaults_to_not_read_only() {
+        assert!(!tool_read_only_hint("rul_future_tool"));
+        assert!(!tool_read_only_hint(""));
+        assert!(!tool_read_only_hint("RUL_TRACE"));
+        for name in TOOL_NAMES_READ_ONLY {
+            assert!(tool_read_only_hint(name), "{name}");
+        }
+        for name in TOOL_NAMES_SIDE_EFFECT {
+            assert!(!tool_read_only_hint(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn cacheable_methods_carry_ttl_and_scope_in_both_modes() {
+        let cases = [
+            ("tools/list", "{}".to_string()),
+            ("resources/list", "{}".to_string()),
+            ("resources/templates/list", "{}".to_string()),
+            ("prompts/list", "{}".to_string()),
+            (
+                "resources/read",
+                r#"{"uri":"rul://spec/isa-card"}"#.to_string(),
+            ),
+            ("server/discover", "{}".to_string()),
+        ];
+        for (method, legacy_params) in cases {
+            let resp = call(&request(13, method, &legacy_params));
+            let result = result_of(&resp);
+            assert!(
+                result.contains(&format!(r#""ttlMs":{CATALOG_TTL_MS}"#)),
+                "{method}"
+            );
+            let scope = extract_json_string_field(result, "cacheScope");
+            assert!(
+                matches!(scope.as_deref(), Some("public" | "private")),
+                "{method}"
+            );
+            let has_result_type = find_json_field_value_start(result, "resultType").is_some();
+            assert_eq!(
+                has_result_type,
+                method == "server/discover",
+                "legacy {method}"
+            );
+
+            let modern_params = if method == "resources/read" {
+                format!(
+                    r#"{{"uri":"rul://spec/isa-card","_meta":{{"{PROTOCOL_VERSION_META_KEY}":"{MODERN_PROTOCOL_VERSION}"}}}}"#
+                )
+            } else {
+                modern_meta()
+            };
+            let resp = call(&request(14, method, &modern_params));
+            let result = result_of(&resp);
+            assert_eq!(
+                extract_json_string_field(result, "resultType").as_deref(),
+                Some("complete"),
+                "modern {method}"
+            );
+            assert!(
+                result.contains(&format!(r#""ttlMs":{CATALOG_TTL_MS}"#)),
+                "modern {method}"
+            );
+            assert!(find_json_field_value_start(result, "cacheScope").is_some());
+        }
+    }
+
+    #[test]
+    fn cache_fields_only_on_successful_results() {
+        let missing = call(&request(15, "resources/read", r#"{"uri":"rul://nope"}"#));
+        assert!(error_of(&missing).contains("-32002"));
+        assert!(!missing.contains("ttlMs"));
+        let tool_call = call(&request(
+            16,
+            "tools/call",
+            r#"{"name":"rul_cas_intrinsics","arguments":{}}"#,
+        ));
+        assert!(!tool_call.contains("ttlMs"));
+        let prompt = call(&request(
+            17,
+            "prompts/get",
+            r#"{"name":"write_verified_rul_program"}"#,
+        ));
+        assert!(!prompt.contains("ttlMs"));
+    }
+
+    #[test]
+    fn with_cache_fields_handles_empty_and_nonempty_objects() {
+        assert_eq!(
+            with_cache_fields("{}", false),
+            format!(r#"{{"ttlMs":{CATALOG_TTL_MS},"cacheScope":"public"}}"#)
+        );
+        assert_eq!(
+            with_cache_fields(r#"{"a":1}"#, true),
+            format!(
+                r#"{{"a":1,"ttlMs":{CATALOG_TTL_MS},"cacheScope":"public","resultType":"complete"}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn negotiation_helpers_cover_every_version() {
+        assert_eq!(negotiate_legacy_protocol_version(None), "2024-11-05");
+        assert_eq!(
+            negotiate_legacy_protocol_version(Some("2026-07-28")),
+            "2025-11-25"
+        );
+        assert!(is_supported_protocol_version("2026-07-28"));
+        assert!(is_supported_protocol_version("2024-11-05"));
+        assert!(!is_supported_protocol_version("2024-11-06"));
     }
 }
