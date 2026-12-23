@@ -1107,6 +1107,7 @@ pub fn program_to_rul(program: &RulProgram) -> String {
     let total_nodes = program.nodes.len();
     let mut current_func_start: Option<u32> = None;
     let mut ctrl_depth: usize = 0;
+    let mut output_in_global_symbols = false;
 
     for (idx, frame) in program.nodes.iter().enumerate() {
         let op_str = format_opcode(frame.opcode);
@@ -1114,10 +1115,22 @@ pub fn program_to_rul(program: &RulProgram) -> String {
         let pol_str = format_policy(frame.schedule.policy);
         let tok_str = format_token_op(frame.token_op);
 
+        // Mirror `push_node_and_register`: only top-level nodes and top-level `Func`
+        // headers (when `current_func_start` is `None` prior to registering the node)
+        // are inserted into `global_symbols` and thus resolvable by `output $n<idx>`.
+        if u32::try_from(idx).ok() == Some(program.output_node) && current_func_start.is_none() {
+            output_in_global_symbols = true;
+        }
+
         if frame.opcode == Opcode::Func && ctrl_depth == 0 {
             current_func_start = Some(u32::try_from(idx).unwrap_or(0));
             ctrl_depth = 1;
-        } else if matches!(frame.opcode, Opcode::Block | Opcode::Loop | Opcode::If) {
+        } else if current_func_start.is_some()
+            && matches!(
+                frame.opcode,
+                Opcode::Func | Opcode::Block | Opcode::Loop | Opcode::If
+            )
+        {
             ctrl_depth = ctrl_depth.saturating_add(1);
         }
 
@@ -1776,7 +1789,7 @@ pub fn program_to_rul(program: &RulProgram) -> String {
             );
         }
 
-        if frame.opcode == Opcode::End {
+        if frame.opcode == Opcode::End && current_func_start.is_some() {
             ctrl_depth = ctrl_depth.saturating_sub(1);
             if ctrl_depth == 0 {
                 current_func_start = None;
@@ -1784,7 +1797,11 @@ pub fn program_to_rul(program: &RulProgram) -> String {
         }
     }
 
-    let _ = writeln!(out, "output $n{}", program.output_node);
+    if output_in_global_symbols {
+        let _ = writeln!(out, "output $n{}", program.output_node);
+    } else {
+        let _ = writeln!(out, "output {}", program.output_node);
+    }
     out
 }
 
@@ -9591,7 +9608,9 @@ fn parse_c_export_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verifier::verify_program;
+    use crate::mcp_catalog::STDLIB_MODULES;
+    use crate::optimizer::optimize_program;
+    use crate::verifier::{verify_module, verify_program};
 
     fn build_const_data_program(segments: &[&[u8]]) -> Result<RulProgram, String> {
         let mut const_data = Vec::new();
@@ -9753,6 +9772,271 @@ mod tests {
             assert_eq!(parsed, raw);
         }
 
+        Ok(())
+    }
+
+    fn assert_canonical_module_roundtrip(
+        label: &str,
+        prog: &RulProgram,
+        expect_symbolic_output: bool,
+    ) -> Result<(), String> {
+        verify_module(prog).map_err(|e| format!("{label}: verify_module original failed: {e}"))?;
+        let orig_bytes = prog.to_rl_bytes();
+        let orig_hash = prog.compute_graph_hash();
+        let decoded = RulProgram::from_rl_bytes(&orig_bytes)
+            .map_err(|e| format!("{label}: from_rl_bytes failed: {e}"))?;
+
+        let decompiled = program_to_rul(&decoded);
+        let last_line = decompiled
+            .lines()
+            .last()
+            .ok_or_else(|| format!("{label}: empty decompiled output"))?;
+        let expected_output_line = if expect_symbolic_output {
+            format!("output $n{}", decoded.output_node)
+        } else {
+            format!("output {}", decoded.output_node)
+        };
+        assert_eq!(
+            last_line, expected_output_line,
+            "{label}: unexpected canonical output line:\n{decompiled}"
+        );
+
+        let reassembled = assemble_rul(&decompiled)
+            .map_err(|e| format!("{label}: reassemble canonical failed: {e}\n{decompiled}"))?;
+        verify_module(&reassembled)
+            .map_err(|e| format!("{label}: verify_module reassembled failed: {e}"))?;
+        assert_eq!(reassembled, decoded, "{label}: program struct mismatch");
+        assert_eq!(
+            reassembled.to_rl_bytes(),
+            orig_bytes,
+            "{label}: .rl bytes mismatch"
+        );
+        assert_eq!(
+            reassembled.compute_graph_hash(),
+            orig_hash,
+            "{label}: graph hash mismatch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_decompile_module_without_output_roundtrips() -> Result<(), String> {
+        let src = "\
+cap NONE
+export func m::f 0
+proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
+Func m::f
+Return 0
+End 0
+";
+        let prog = assemble_rul(src).map_err(|e| format!("assemble minimal repro: {e}"))?;
+        assert_canonical_module_roundtrip("minimal-unopt", &prog, false)?;
+
+        let (opt_prog, _report) =
+            optimize_program(&prog).map_err(|e| format!("optimize minimal repro: {e}"))?;
+        assert_canonical_module_roundtrip("minimal-opt", &opt_prog, false)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_decompile_multifunc_nested_ctrl_without_output_roundtrips() -> Result<(), String> {
+        let src = "\
+cap NONE
+export func math::clamp_sum 0
+export func math::run 1
+proof 1 rule=loop_bound target=0 lo=0 hi=16 witness=0
+proof 2 rule=func_sig target=0 lo=2 hi=i64,i64 witness=i64
+proof 3 rule=func_sig target=1 lo=1 hi=i64 witness=i64
+
+node $fn0 = Func i64x1 a=0 b=0
+node $p0 = LocalGet i64x1 a=0 b=0
+node $p1 = LocalGet i64x1 a=1 b=0
+node $c0 = ConstI64 i64x1 const_i64=0
+node $c1 = ConstI64 i64x1 const_i64=1
+node $set_acc = LocalSet i64x1 a=2 b=$c0
+node $set_i = LocalSet i64x1 a=3 b=$c0
+node $blk = Block i64x1 a=0 b=0
+node $lp = Loop i64x1 proof=1 a=0 b=0
+node $gi = LocalGet i64x1 a=3 b=0
+node $lt = CmpLt maskx1 a=$gi b=$p0
+node $done = MaskNot maskx1 a=$lt b=0
+node $brk = BrIf i64x1 a=$done b=1
+node $gacc = LocalGet i64x1 a=2 b=0
+node $sum = Add i64x1 a=$gacc b=$p1
+node $neg = CmpLt maskx1 a=$sum b=$c0
+node $if = If i64x1 a=$neg b=0
+node $zset = LocalSet i64x1 a=2 b=$c0
+node $else = Else i64x1 a=0 b=0
+node $sset = LocalSet i64x1 a=2 b=$sum
+node $endif = End i64x1 a=0 b=0
+node $ni = Add i64x1 a=$gi b=$c1
+node $set_ni = LocalSet i64x1 a=3 b=$ni
+node $cont = Br i64x1 a=0 b=0
+node $endlp = End i64x1 a=0 b=0
+node $endblk = End i64x1 a=0 b=0
+node $res = LocalGet i64x1 a=2 b=0
+node $ret0 = Return i64x1 a=$res b=0
+node $endfn0 = End i64x1 a=$res b=1
+
+node $fn1 = Func i64x1 a=1 b=0
+node $x = LocalGet i64x1 a=0 b=0
+node $c3 = ConstI64 i64x1 const_i64=3
+node $call = Call i64x1 a=0 b=$c3 c=$x
+node $ret1 = Return i64x1 a=$call b=0
+node $endfn1 = End i64x1 a=$call b=1
+";
+        let prog = assemble_rul(src).map_err(|e| format!("assemble multifunc: {e}"))?;
+        assert_canonical_module_roundtrip("multifunc-unopt", &prog, false)?;
+
+        let (opt_prog, _report) =
+            optimize_program(&prog).map_err(|e| format!("optimize multifunc: {e}"))?;
+        assert_canonical_module_roundtrip("multifunc-opt", &opt_prog, false)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_decompile_preserves_top_level_output_labels() -> Result<(), String> {
+        // 1. Module whose explicit output targets a top-level Func header.
+        let func_header_src = "\
+cap NONE
+export func m::f 0
+proof 1 rule=func_sig target=0 lo=0 hi=0 witness=i64
+node $f = Func i64x1 a=0 b=0
+node $c = ConstI64 i64x1 const_i64=7
+node $r = Return i64x1 a=$c b=0
+node $e = End i64x1 a=$c b=1
+output $f
+";
+        let func_header_prog =
+            assemble_rul(func_header_src).map_err(|e| format!("assemble func header: {e}"))?;
+        assert_eq!(func_header_prog.output_node, 0);
+        assert_canonical_module_roundtrip("top-level-func-header", &func_header_prog, true)?;
+
+        // 2. Program whose output targets a regular top-level node.
+        let top_node_src = "\
+cap NONE
+node $a = ConstI64 i64x1 const_i64=19
+node $b = ConstI64 i64x1 const_i64=23
+node $sum = Add i64x1 a=$a b=$b
+output $sum
+";
+        let top_node_prog =
+            assemble_rul(top_node_src).map_err(|e| format!("assemble top node: {e}"))?;
+        verify_program(&top_node_prog).map_err(|e| format!("verify top node: {e}"))?;
+        let top_decompiled = program_to_rul(&top_node_prog);
+        assert_eq!(
+            top_decompiled.lines().last(),
+            Some(format!("output $n{}", top_node_prog.output_node).as_str()),
+            "top-level non-Func output must stay symbolic:\n{top_decompiled}"
+        );
+        let top_reassembled = assemble_rul(&top_decompiled)
+            .map_err(|e| format!("reassemble top node: {e}\n{top_decompiled}"))?;
+        verify_program(&top_reassembled)
+            .map_err(|e| format!("verify reassembled top node: {e}"))?;
+        assert_eq!(top_reassembled.to_rl_bytes(), top_node_prog.to_rl_bytes());
+        assert_eq!(
+            top_reassembled.compute_graph_hash(),
+            top_node_prog.compute_graph_hash()
+        );
+
+        // 3. Out-of-bounds output_node emits numeric output instead of an undefined `$nK`.
+        let mut oob_prog = top_node_prog.clone();
+        oob_prog.output_node = u32::try_from(oob_prog.nodes.len()).unwrap_or(u32::MAX);
+        let oob_decompiled = program_to_rul(&oob_prog);
+        assert_eq!(
+            oob_decompiled.lines().last(),
+            Some(format!("output {}", oob_prog.output_node).as_str()),
+            "out-of-bounds output_node must emit numeric form:\n{oob_decompiled}"
+        );
+        let oob_reassembled = assemble_rul(&oob_decompiled)
+            .map_err(|e| format!("reassemble oob output_node: {e}\n{oob_decompiled}"))?;
+        assert_eq!(oob_reassembled.to_rl_bytes(), oob_prog.to_rl_bytes());
+
+        // 4. Nested Func inside a Func body keeps outer ctrl_depth balanced so nodes after the
+        //    inner End remain in function scope (matching push_node_and_register).
+        let nested_func_src = "\
+cap NONE
+node $outer = Func i64x1 a=0 b=0
+node $inner = Func i64x1 a=1 b=0
+node $inner_end = End i64x1 a=0 b=0
+node $after_inner = ConstI64 i64x1 const_i64=9
+node $ret = Return i64x1 a=$after_inner b=0
+node $outer_end = End i64x1 a=$after_inner b=1
+";
+        let nested_prog =
+            assemble_rul(nested_func_src).map_err(|e| format!("assemble nested func: {e}"))?;
+        let nested_decompiled = program_to_rul(&nested_prog);
+        assert_eq!(
+            nested_decompiled.lines().last(),
+            Some(format!("output {}", nested_prog.output_node).as_str()),
+            "outer End of nested Func must emit numeric output:\n{nested_decompiled}"
+        );
+        let nested_reassembled = assemble_rul(&nested_decompiled)
+            .map_err(|e| format!("reassemble nested func: {e}\n{nested_decompiled}"))?;
+        assert_eq!(nested_reassembled.to_rl_bytes(), nested_prog.to_rl_bytes());
+
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_decompile_stdlib_unoptimized_and_optimized_roundtrips() -> Result<(), String> {
+        for info in STDLIB_MODULES {
+            let prog = assemble_rul(info.source)
+                .map_err(|e| format!("assemble stdlib/{}.rul: {e}", info.name))?;
+            verify_module(&prog)
+                .map_err(|e| format!("verify_module stdlib/{} (unopt): {e}", info.name))?;
+
+            let orig_bytes = prog.to_rl_bytes();
+            let orig_hash = prog.compute_graph_hash();
+            let canon = program_to_rul(&prog);
+            let re = assemble_rul(&canon)
+                .map_err(|e| format!("reassemble stdlib/{} (unopt): {e}", info.name))?;
+            verify_module(&re).map_err(|e| {
+                format!(
+                    "verify_module reassembled stdlib/{} (unopt): {e}",
+                    info.name
+                )
+            })?;
+            assert_eq!(
+                re.to_rl_bytes(),
+                orig_bytes,
+                "stdlib/{} unopt bytes",
+                info.name
+            );
+            assert_eq!(
+                re.compute_graph_hash(),
+                orig_hash,
+                "stdlib/{} unopt hash",
+                info.name
+            );
+
+            let (opt_prog, _report) = optimize_program(&prog)
+                .map_err(|e| format!("optimize stdlib/{}: {e}", info.name))?;
+            verify_module(&opt_prog)
+                .map_err(|e| format!("verify_module stdlib/{} (opt): {e}", info.name))?;
+            let opt_bytes = opt_prog.to_rl_bytes();
+            let opt_hash = opt_prog.compute_graph_hash();
+            let opt_canon = program_to_rul(&opt_prog);
+            let opt_re = assemble_rul(&opt_canon)
+                .map_err(|e| format!("reassemble stdlib/{} (opt): {e}", info.name))?;
+            verify_module(&opt_re).map_err(|e| {
+                format!("verify_module reassembled stdlib/{} (opt): {e}", info.name)
+            })?;
+            assert_eq!(
+                opt_re.to_rl_bytes(),
+                opt_bytes,
+                "stdlib/{} opt bytes",
+                info.name
+            );
+            assert_eq!(
+                opt_re.compute_graph_hash(),
+                opt_hash,
+                "stdlib/{} opt hash",
+                info.name
+            );
+        }
         Ok(())
     }
 }
