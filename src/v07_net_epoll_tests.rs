@@ -1527,14 +1527,17 @@ output $out
         );
     }
 
-    // 8. Regression (Fix 2): SOCK_NONBLOCK TCP SysConnect matches Tier 0 == ELF64 AOT
-    // (returns 0 on listening loopback, preserves O_NONBLOCK for subsequent SysRead -> -11,
-    // and returns -111 on bound-but-not-listening TCP target).
+    // 8. Regression (Fix 2 + #119): SOCK_NONBLOCK TCP SysConnect matches Tier 0 == ELF64 AOT
+    // (returns 0 or -EINPROGRESS (-115) on listening loopback depending on how fast the kernel
+    // completes the handshake; after `SysEpollWait(EPOLLOUT)` the connection is established,
+    // O_NONBLOCK is preserved for subsequent SysRead -> -11, and a bound-but-not-listening TCP
+    // target returns -111).
     let nb_connect_rul = format!(
         "\
 cap NET|STDIO
 proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
 proof 2 rule=region_decl target=1 lo=64 hi=64 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=16 hi=16 witness=i64:plain
 node $af4 = ConstI64 i64x1 const_i64=2
 node $tcp = ConstI64 i64x1 const_i64=1
 node $nb = ConstI64 i64x1 const_i64=2048
@@ -1546,6 +1549,9 @@ node $four = ConstI64 i64x1 const_i64=4
 node $eight = ConstI64 i64x1 const_i64=8
 node $sixteen = ConstI64 i64x1 const_i64=16
 node $off32 = ConstI64 i64x1 const_i64=32
+node $m115 = ConstI64 i64x1 const_i64=-115
+node $tok_cli = ConstI64 i64x1 const_i64=77
+node $t5000 = ConstI64 i64x1 const_i64=5000
 {write_srv}
 {write_nolisten}
 
@@ -1576,7 +1582,26 @@ node $nlg = SysGetsockname i64x1 a=$nl b=0 c=$off32 d=$sixteen
 
 # Non-blocking client 1 connects to listening server -> MUST return 0 in both tiers!
 node $cli = SysSocket i64x1 a=$af4 b=$tcp c=$nb
-node $cn_ok = SysConnect i64x1 a=$cli b=0 c=$z d=$sixteen
+node $cn_raw = SysConnect i64x1 a=$cli b=0 c=$z d=$sixteen
+# #119: a SOCK_NONBLOCK connect never blocks: it returns 0 (handshake already done) or -115.
+# Normalize the set (0 or -115) to 0 (anything else stays non-zero) so Tier 0 == AOT is deterministic.
+node $bad_init = LocalSet i64x1 a=0 b=$one
+node $is_c0 = CmpEq maskx1 a=$cn_raw b=$z
+node $if_c0 = If i64x1 a=$is_c0 b=0
+node $ok_c0 = LocalSet i64x1 a=0 b=$z
+node $end_c0 = End i64x1 a=0 b=0
+node $is_c115 = CmpEq maskx1 a=$cn_raw b=$m115
+node $if_c115 = If i64x1 a=$is_c115 b=0
+node $ok_c115 = LocalSet i64x1 a=0 b=$z
+node $end_c115 = End i64x1 a=0 b=0
+node $cn_ok = LocalGet i64x1 a=0 b=0
+# Wait (bounded) for EPOLLOUT: the handshake is complete afterwards in both tiers.
+node $ep = SysEpollCreate i64x1 a=$z b=0
+node $ca_ep = CallArg i64x1 a=$four b=$tok_cli
+node $ep_add = SysEpollCtl i64x1 a=$ep b=$one c=$cli
+node $ca_ew = CallArg i64x1 a=$one b=$t5000
+node $ep_n = SysEpollWait i64x1 a=$ep b=2 c=$z
+node $ep_ev = RegionLoad i64x1 a=2 b=$z
 node $acc = SysAccept i64x1 a=$srv b=none c=none d=$z
 # Client socket MUST remain non-blocking -> SysRead when idle returns -11 (-EAGAIN)!
 node $rd_eagain = SysRead i64x1 a=$cli b=1 c=$off32 d=$four
@@ -1587,20 +1612,35 @@ node $echo = SysWrite i64x1 a=$one b=1 c=$off32 d=$rd
 
 # Non-blocking client 2 connects to bound-not-listening socket -> MUST return -111 (-ECONNREFUSED)!
 node $cli2 = SysSocket i64x1 a=$af4 b=$tcp c=$nb
-node $cn_ref = SysConnect i64x1 a=$cli2 b=0 c=$off32 d=$sixteen
+node $cn_ref_raw = SysConnect i64x1 a=$cli2 b=0 c=$off32 d=$sixteen
+# #119: Linux may report the loopback RST immediately (-111) or after the handshake attempt
+# (-115 with the error pending); both are valid non-blocking results. Normalize to -111.
+node $m111 = ConstI64 i64x1 const_i64=-111
+node $rf_init = LocalSet i64x1 a=1 b=$cn_ref_raw
+node $is_rf115 = CmpEq maskx1 a=$cn_ref_raw b=$m115
+node $if_rf115 = If i64x1 a=$is_rf115 b=0
+node $rf_set = LocalSet i64x1 a=1 b=$m111
+node $end_rf115 = End i64x1 a=0 b=0
+node $cn_ref = LocalGet i64x1 a=1 b=0
 
 node $cl1 = SysClose i64x1 a=$cli b=0
 node $cl2 = SysClose i64x1 a=$acc b=0
 node $cl3 = SysClose i64x1 a=$srv b=0
 node $cl4 = SysClose i64x1 a=$cli2 b=0
 node $cl5 = SysClose i64x1 a=$nl b=0
+node $cl6 = SysClose i64x1 a=$ep b=0
 
-# Checksum: cn_ok(0) + rd_eagain(-11) + wr(4) + rd(4) + echo(4) + cn_ref(-111) = -110
+# Checksum: cn_ok(0) + rd_eagain(-11) + wr(4) + rd(4) + echo(4) + cn_ref(-111)
+#   + (ep_n(1) - 1)(0) + (ep_ev(4) - 4)(0) = -110
+node $ep_n_m1 = Sub i64x1 a=$ep_n b=$one
+node $ep_ev_m4 = Sub i64x1 a=$ep_ev b=$four
 node $s1 = Add i64x1 a=$cn_ok b=$rd_eagain
 node $s2 = Add i64x1 a=$wr b=$rd
 node $s3 = Add i64x1 a=$echo b=$cn_ref
 node $s4 = Add i64x1 a=$s1 b=$s2
-node $out = Add i64x1 a=$s4 b=$s3
+node $s5 = Add i64x1 a=$ep_n_m1 b=$ep_ev_m4
+node $s6 = Add i64x1 a=$s4 b=$s3
+node $out = Add i64x1 a=$s6 b=$s5
 output $out
 ",
         write_srv = rul_write_ipv4_loopback_zero("nbs", 0, 0),
@@ -1621,6 +1661,241 @@ output $out
     assert!(stderr.is_empty());
     assert_eq!(ret, Some(-110));
 
+    Ok(())
+}
+
+/// #119 regression: `SysConnect` on a `SOCK_NONBLOCK` socket must return `-EINPROGRESS` (-115)
+/// immediately instead of blocking, in Tier 0 and in the ELF64 AOT backend.
+///
+/// The listener uses `backlog = 0` and never accepts, so once its accept queue is full the kernel
+/// drops further SYNs and a non-blocking `connect` can only report `-115`. This is deterministic
+/// and independent of any external route (no TEST-NET addresses). Before the fix the AOT binary
+/// sat in `poll(-1)` for the whole SYN retransmission window (minutes).
+#[test]
+fn test_v07_nonblocking_connect_in_progress_does_not_block_issue_119() -> Result<(), String> {
+    let rul = format!(
+        "\
+cap NET
+proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
+node $af4 = ConstI64 i64x1 const_i64=2
+node $tcp = ConstI64 i64x1 const_i64=1
+node $nb = ConstI64 i64x1 const_i64=2048
+node $z = ConstI64 i64x1 const_i64=0
+node $sixteen = ConstI64 i64x1 const_i64=16
+{write_srv}
+node $srv = SysSocket i64x1 a=$af4 b=$tcp c=$z
+node $sb = SysBind i64x1 a=$srv b=0 c=$z d=$sixteen
+node $sg = SysGetsockname i64x1 a=$srv b=0 c=$z d=$sixteen
+node $sl = SysListen i64x1 a=$srv b=$z
+node $c1 = SysSocket i64x1 a=$af4 b=$tcp c=$nb
+node $k1 = SysConnect i64x1 a=$c1 b=0 c=$z d=$sixteen
+node $c2 = SysSocket i64x1 a=$af4 b=$tcp c=$nb
+node $k2 = SysConnect i64x1 a=$c2 b=0 c=$z d=$sixteen
+node $c3 = SysSocket i64x1 a=$af4 b=$tcp c=$nb
+node $k3 = SysConnect i64x1 a=$c3 b=0 c=$z d=$sixteen
+node $c4 = SysSocket i64x1 a=$af4 b=$tcp c=$nb
+node $k4 = SysConnect i64x1 a=$c4 b=0 c=$z d=$sixteen
+node $x1 = SysClose i64x1 a=$c1 b=0
+node $x2 = SysClose i64x1 a=$c2 b=0
+node $x3 = SysClose i64x1 a=$c3 b=0
+node $x4 = SysClose i64x1 a=$c4 b=0
+node $x5 = SysClose i64x1 a=$srv b=0
+output $k4
+",
+        write_srv = rul_write_ipv4_loopback_zero("nbs", 0, 0),
+    );
+    let prog = assemble_rul(&rul).map_err(|e| format!("assemble issue_119: {e}"))?;
+    let started = std::time::Instant::now();
+    let (code, _stdout, stderr, ret) =
+        assert_tier0_eq_aot_io(&prog, "issue_119_nonblock_connect", &[], &[], None, None)?;
+    let elapsed = started.elapsed();
+    assert_eq!(code, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(ret, Some(-115), "full accept queue must yield -EINPROGRESS");
+    // Tier 0 + AOT compile + AOT run together; a blocking connect needs minutes, so this bound
+    // catches a regression without being sensitive to a loaded CI machine.
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "non-blocking connect must not block (took {elapsed:?})"
+    );
+    Ok(())
+}
+
+/// Builds a Tier 0 program around one non-blocking client connect (#119).
+///
+/// `target` is either a live listener (`"live"`) or a loopback port that was bound and closed
+/// again (`"dead"`, connection refused). `tail` runs after the client was registered for
+/// `EPOLLOUT` with a bounded `SysEpollWait`; it may use `$cn` (first connect result), `$ep_n`
+/// (number of ready events), `$ep_ev` (first event mask) and `$cli`, and must define `$res`.
+fn nb_connect_tier0_program(target: &str, tail: &str, wait: bool) -> String {
+    let setup = if target == "live" {
+        "\
+node $srv = SysSocket i64x1 a=$af4 b=$tcp c=$z
+node $sb = SysBind i64x1 a=$srv b=0 c=$z d=$sixteen
+node $sg = SysGetsockname i64x1 a=$srv b=0 c=$z d=$sixteen
+node $sl = SysListen i64x1 a=$srv b=$eight
+"
+    } else {
+        "\
+node $srv = SysSocket i64x1 a=$af4 b=$tcp c=$z
+node $sb = SysBind i64x1 a=$srv b=0 c=$z d=$sixteen
+node $sg = SysGetsockname i64x1 a=$srv b=0 c=$z d=$sixteen
+node $sc = SysClose i64x1 a=$srv b=0
+"
+    };
+    let wait_nodes = if wait {
+        "\
+node $ca_ew = CallArg i64x1 a=$one b=$t5000
+node $ep_n = SysEpollWait i64x1 a=$ep b=1 c=$z
+node $ep_ev = RegionLoad i64x1 a=1 b=$z
+"
+    } else {
+        ""
+    };
+    format!(
+        "\
+cap NET
+proof 1 rule=region_decl target=0 lo=32 hi=32 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=16 hi=16 witness=i64:plain
+node $af4 = ConstI64 i64x1 const_i64=2
+node $tcp = ConstI64 i64x1 const_i64=1
+node $nb = ConstI64 i64x1 const_i64=2048
+node $z = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+node $four = ConstI64 i64x1 const_i64=4
+node $eight = ConstI64 i64x1 const_i64=8
+node $sixteen = ConstI64 i64x1 const_i64=16
+node $tok = ConstI64 i64x1 const_i64=77
+node $t5000 = ConstI64 i64x1 const_i64=5000
+{write_addr}
+{setup}
+node $cli = SysSocket i64x1 a=$af4 b=$tcp c=$nb
+node $cn = SysConnect i64x1 a=$cli b=0 c=$z d=$sixteen
+node $ep = SysEpollCreate i64x1 a=$z b=0
+node $ca_ep = CallArg i64x1 a=$four b=$tok
+node $ep_add = SysEpollCtl i64x1 a=$ep b=$one c=$cli
+{wait_nodes}{tail}
+node $x_ep = SysClose i64x1 a=$ep b=0
+node $x_cli = SysClose i64x1 a=$cli b=0
+output $res
+",
+        write_addr = rul_write_ipv4_loopback_zero("nba", 0, 0),
+    )
+}
+
+fn run_nb_connect_tier0(target: &str, tail: &str, tag: &str) -> Result<i64, String> {
+    run_nb_connect_tier0_opt(target, tail, tag, true)
+}
+
+fn run_nb_connect_tier0_opt(
+    target: &str,
+    tail: &str,
+    tag: &str,
+    wait: bool,
+) -> Result<i64, String> {
+    let prog = assemble_rul(&nb_connect_tier0_program(target, tail, wait))
+        .map_err(|e| format!("{tag}: assemble: {e}"))?;
+    let started = std::time::Instant::now();
+    let out = execute_tier0_with_io(
+        &prog,
+        &[],
+        &Tier0IoEnv {
+            args: &[],
+            stdin: &[],
+            cwd: None,
+        },
+    )
+    .map_err(|e| format!("{tag}: Tier 0 failed: {e}"))?;
+    let elapsed = started.elapsed();
+    if elapsed >= std::time::Duration::from_secs(10) {
+        return Err(format!("{tag}: took {elapsed:?}, connect must not block"));
+    }
+    let rep = out.report.ok_or_else(|| format!("{tag}: no report"))?;
+    scalar_i64_of(&rep.output)
+}
+
+/// #119 Tier 0 state machine: `SOCK_NONBLOCK` connect returns -115, completion is reported via
+/// `EPOLLOUT`, failure via `EPOLLERR|EPOLLHUP`, and the follow-up syscalls behave like Linux.
+#[test]
+fn test_v07_tier0_nonblocking_connect_state_machine_issue_119() -> Result<(), String> {
+    // The first connect never blocks and reports -EINPROGRESS (-115).
+    assert_eq!(
+        run_nb_connect_tier0("live", "node $res = Add i64x1 a=$cn b=$z\n", "first")?,
+        -115
+    );
+    // Completion: exactly one ready event, EPOLLOUT (4).
+    assert_eq!(
+        run_nb_connect_tier0(
+            "live",
+            "node $n1 = Sub i64x1 a=$ep_n b=$one\nnode $res = Add i64x1 a=$n1 b=$ep_ev\n",
+            "epollout",
+        )?,
+        4
+    );
+    // The first connect after completion returns 0, the next one -EISCONN (-106).
+    assert_eq!(
+        run_nb_connect_tier0(
+            "live",
+            "node $c2 = SysConnect i64x1 a=$cli b=0 c=$z d=$sixteen\nnode $res = Add i64x1 a=$c2 b=$z\n",
+            "post_complete_connect",
+        )?,
+        0
+    );
+    assert_eq!(
+        run_nb_connect_tier0(
+            "live",
+            "node $c2 = SysConnect i64x1 a=$cli b=0 c=$z d=$sixteen\nnode $c3 = SysConnect i64x1 a=$cli b=0 c=$z d=$sixteen\nnode $res = Add i64x1 a=$c3 b=$z\n",
+            "eisconn",
+        )?,
+        -106
+    );
+    // The connected socket is writable, and getsockname does not block or fail.
+    assert_eq!(
+        run_nb_connect_tier0(
+            "live",
+            "node $pl = ConstI64 i64x1 const_i64=0\nnode $w = SysWrite i64x1 a=$cli b=0 c=$z d=$four\nnode $res = Add i64x1 a=$w b=$z\n",
+            "write_after_connect",
+        )?,
+        4
+    );
+    assert_eq!(
+        run_nb_connect_tier0(
+            "live",
+            "node $gs = SysGetsockname i64x1 a=$cli b=0 c=$z d=$sixteen\nnode $res = Add i64x1 a=$gs b=$z\n",
+            "getsockname_after_connect",
+        )?,
+        16 // sockaddr_in length
+    );
+    // Refused connection: -115 first, then EPOLLERR|EPOLLHUP (+EPOLLOUT when requested) = 28.
+    assert_eq!(
+        run_nb_connect_tier0(
+            "dead",
+            "node $res = Add i64x1 a=$ep_ev b=$z\n",
+            "refused_events"
+        )?,
+        28
+    );
+    // ... and the next connect reports the saved error once (-ECONNREFUSED = -111).
+    assert_eq!(
+        run_nb_connect_tier0(
+            "dead",
+            "node $c2 = SysConnect i64x1 a=$cli b=0 c=$z d=$sixteen\nnode $res = Add i64x1 a=$c2 b=$z\n",
+            "refused_errno",
+        )?,
+        -111
+    );
+    // A second connect while the first is still pending is -EALREADY (-114); on a fast loopback
+    // the handshake may already be done, in which case it is the post-completion 0.
+    let again = run_nb_connect_tier0_opt(
+        "live",
+        "node $c2 = SysConnect i64x1 a=$cli b=0 c=$z d=$sixteen\nnode $res = Add i64x1 a=$c2 b=$z\n",
+        "ealready",
+        false,
+    )?;
+    assert!(
+        again == -114 || again == 0,
+        "unexpected second connect result {again}"
+    );
     Ok(())
 }
 

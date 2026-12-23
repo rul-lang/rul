@@ -14,6 +14,10 @@ All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Ti
   - `structuredContent` is not added. No new crate, no `.rl` format, verifier, or backend change.
 
 ### Fixed
+- **`SysConnect` on a `SOCK_NONBLOCK` socket no longer blocks ([`src/engine.rs`](src/engine.rs), [`src/aot.rs`](src/aot.rs), [`src/aot_aarch64.rs`](src/aot_aarch64.rs), [`src/aot_windows_rt.rs`](src/aot_windows_rt.rs); `#119`)**:
+  - The ELF64 x86_64, AArch64 (Linux and macOS) and Windows x64 backends waited in `poll(-1)` / `WSAPoll(-1)` after `-EINPROGRESS`, so a connect that never completed (full accept queue, dropped SYN) hung for minutes. They now return `-115` immediately, as the spec says; completion is reported through `SysEpollWait`. The `-111` pre-check for bound, non-listening sockets on macOS and Windows stays.
+  - Tier 0 connects a non-blocking TCP socket on a bounded background worker (at most 256, 60 s connect timeout) and returns `-115` at once. `SysEpollWait` reports `EPOLLOUT` on success and `EPOLLERR|EPOLLHUP` on failure; a repeated `SysConnect` returns `-114` while pending, then `0` once after success (`-106` afterwards) or the saved `-errno` once after failure.
+  - No new opcode, no `.rl` format change, no `unsafe`, no new crate.
 - **`rul-bench` compares like with like ([`src/bin/rul_bench.rs`](src/bin/rul_bench.rs), [`src/suite10.rs`](src/suite10.rs), [`scripts/collect_benchmarks.py`](scripts/collect_benchmarks.py))**:
   - The hand-written 8-accumulator baseline `[C]` now uses the same plain select as the Tier 2 kernel instead of multiplying by a `bool -> u8 -> f64` mask, which made it slower than it should be.
   - Added `[G]`, the same loop on as many threads as `ExecPolicy::MultiCore` uses, and a summary line comparing Rul with it at equal thread counts. The collector records `[G]` too.

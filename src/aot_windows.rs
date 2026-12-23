@@ -97,7 +97,6 @@ pub(crate) const WIN_SOL_SOCKET: u32 = 0xFFFF;
 pub(crate) const WIN_SO_REUSEADDR: u32 = 0x0004;
 pub(crate) const WIN_SO_EXCLUSIVEADDRUSE: u32 = !WIN_SO_REUSEADDR; // -5i32 (0xFFFF_FFFB)
 pub(crate) const WIN_SO_RCVTIMEO: u32 = 0x1006;
-pub(crate) const WIN_SO_ERROR: u32 = 0x1007;
 pub(crate) const WIN_IPPROTO_TCP: u32 = 6;
 pub(crate) const WIN_TCP_NODELAY: u32 = 0x0001;
 pub(crate) const WIN_FIONBIO: u32 = 0x8004_667E;
@@ -182,7 +181,6 @@ pub(crate) enum WinImportKind {
     Socket,
     Closesocket,
     Setsockopt,
-    Getsockopt,
     Ioctlsocket,
     Bind,
     Listen,
@@ -235,7 +233,6 @@ impl WinImportKind {
             | Self::Socket
             | Self::Closesocket
             | Self::Setsockopt
-            | Self::Getsockopt
             | Self::Ioctlsocket
             | Self::Bind
             | Self::Listen
@@ -288,7 +285,6 @@ impl WinImportKind {
             Self::Socket => "socket",
             Self::Closesocket => "closesocket",
             Self::Setsockopt => "setsockopt",
-            Self::Getsockopt => "getsockopt",
             Self::Ioctlsocket => "ioctlsocket",
             Self::Bind => "bind",
             Self::Listen => "listen",

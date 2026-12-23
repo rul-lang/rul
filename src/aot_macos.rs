@@ -105,7 +105,6 @@ pub(crate) const DARWIN_F_DUPFD_CLOEXEC: u16 = 67;
 pub(crate) const DARWIN_SOL_SOCKET: u16 = 0xFFFF;
 pub(crate) const DARWIN_SO_REUSEADDR: u16 = 0x0004;
 pub(crate) const DARWIN_SO_REUSEPORT: u16 = 0x0200;
-pub(crate) const DARWIN_SO_ERROR: u16 = 0x1007;
 pub(crate) const DARWIN_SO_NOSIGPIPE: u16 = 0x1022;
 pub(crate) const DARWIN_IPPROTO_TCP: u16 = 6;
 pub(crate) const DARWIN_TCP_NODELAY: u16 = 1;
@@ -360,7 +359,6 @@ pub(crate) enum DarwinSym {
     Sysconf,
     Socket,
     Setsockopt,
-    Getsockopt,
     Bind,
     Listen,
     Accept,
@@ -408,7 +406,6 @@ impl DarwinSym {
             Self::Sysconf => "_sysconf",
             Self::Socket => "_socket",
             Self::Setsockopt => "_setsockopt",
-            Self::Getsockopt => "_getsockopt",
             Self::Bind => "_bind",
             Self::Listen => "_listen",
             Self::Accept => "_accept",

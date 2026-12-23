@@ -21,11 +21,10 @@ use crate::aot_windows::{
     WIN_IPPROTO_TCP, WIN_MB_ERR_INVALID_CHARS, WIN_MEM_COMMIT_RESERVE, WIN_MEM_RELEASE,
     WIN_PAGE_NOACCESS, WIN_PAGE_READWRITE, WIN_POLLERR, WIN_POLLHUP, WIN_POLLNVAL, WIN_POLLRDBAND,
     WIN_POLLRDNORM, WIN_POLLWRNORM, WIN_REUSEPORT_GROUPS_OFF, WIN_REUSEPORT_GROUP_BYTES,
-    WIN_REUSEPORT_MAX_GROUPS, WIN_RP_GRP_LISTENING, WIN_RP_GRP_NONBLOCK, WIN_SOL_SOCKET,
-    WIN_SO_ERROR, WIN_STD_ERROR_HANDLE, WIN_STD_INPUT_HANDLE, WIN_STD_OUTPUT_HANDLE,
-    WIN_SYNCHRONIZE, WIN_TCP_NODELAY, WIN_VFD_IS_DIR, WIN_VFD_NONBLOCK, WIN_VFD_REUSEPORT,
-    WIN_VFD_SLOT_BYTES, WIN_VFD_TCP_BOUND, WIN_VFD_TCP_CONNECTED, WIN_VFD_TCP_CONNECTING,
-    WIN_VFD_TCP_LISTENING, WIN_WPATH_SCRATCH_OFF,
+    WIN_REUSEPORT_MAX_GROUPS, WIN_RP_GRP_LISTENING, WIN_RP_GRP_NONBLOCK, WIN_STD_ERROR_HANDLE,
+    WIN_STD_INPUT_HANDLE, WIN_STD_OUTPUT_HANDLE, WIN_SYNCHRONIZE, WIN_TCP_NODELAY, WIN_VFD_IS_DIR,
+    WIN_VFD_NONBLOCK, WIN_VFD_REUSEPORT, WIN_VFD_SLOT_BYTES, WIN_VFD_TCP_BOUND,
+    WIN_VFD_TCP_CONNECTED, WIN_VFD_TCP_CONNECTING, WIN_VFD_TCP_LISTENING, WIN_WPATH_SCRATCH_OFF,
 };
 use crate::bytecode::{
     ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_SOCK_FLAGS,
@@ -3749,62 +3748,33 @@ fn emit_stub_sys_connect(
     let connected_ok_1 = code.len() - 4;
 
     sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
-    // If WSAEWOULDBLOCK (10035) or WSAEINPROGRESS (10036): wait via WSAPoll(POLLWRNORM, -1) + getsockopt(SO_ERROR)
+    // `SOCK_NONBLOCK` sockets: WSAEWOULDBLOCK (10035) / WSAEINPROGRESS (10036) mean the handshake is
+    // under way. Return -EINPROGRESS (-115) immediately (docs/rul_spec_v1.md `SysConnect`); the
+    // caller waits via a bounded `SysEpollWait` (WSAPoll) and re-issues `SysConnect`.
+    // Blocking sockets block inside Winsock `connect()` and never reach this branch.
     code.extend_from_slice(&[0x3D]);
     code.extend_from_slice(&10035u32.to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
-    let wait_nb_1 = code.len() - 4;
+    let in_progress_1 = code.len() - 4;
     code.extend_from_slice(&[0x3D]);
     code.extend_from_slice(&10036u32.to_le_bytes());
     code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]);
-    let wait_nb_2 = code.len() - 4;
+    let in_progress_2 = code.len() - 4;
     sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
 
-    let wait_nb_pos = code.len();
-    patch_rel32(code, wait_nb_1, wait_nb_pos)?;
-    patch_rel32(code, wait_nb_2, wait_nb_pos)?;
-    code.extend_from_slice(&[0x48, 0x8B, 0x03]);
-    store_rsp_q(code, 80, RAX);
-    mov_r32_imm32(code, RAX, u32::from(WIN_POLLWRNORM));
-    store_rsp_d(code, 88, RAX);
-    lea_rsp(code, RCX, 80);
-    mov_r32_imm32(code, RDX, 1);
-    mov_r32_imm32(code, R8, (-1_i32).cast_unsigned());
-    sink.call_iat_raw(code, WinImportKind::WsaPoll);
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]); // WSAPoll < 0 -> wsa_err
-    let wsa_err_1 = code.len() - 4;
-    // getsockopt(sock, SOL_SOCKET, SO_ERROR, &[rsp+96], &[rsp+100]=4)
-    code.extend_from_slice(&[0xC7, 0x44, 0x24, 96, 0, 0, 0, 0]);
-    code.extend_from_slice(&[0xC7, 0x44, 0x24, 100, 4, 0, 0, 0]);
-    code.extend_from_slice(&[0x48, 0x8B, 0x0B]);
-    mov_r32_imm32(code, RDX, WIN_SOL_SOCKET);
-    mov_r32_imm32(code, R8, WIN_SO_ERROR);
-    lea_rsp(code, R9, 96);
-    lea_rsp(code, RAX, 100);
-    store_rsp_q(code, 32, RAX);
-    sink.call_iat_raw(code, WinImportKind::Getsockopt);
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // getsockopt != 0 (< 0) -> wsa_err
-    let wsa_err_2 = code.len() - 4;
-    code.extend_from_slice(&[0x8B, 0x44, 0x24, 96]); // eax = so_error
-    code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // 0 -> connected_ok
-    let connected_ok_2 = code.len() - 4;
-    sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
-    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
-    done_p.push(code.len() - 4);
-
-    let wsa_err_pos = code.len();
-    patch_rel32(code, wsa_err_1, wsa_err_pos)?;
-    patch_rel32(code, wsa_err_2, wsa_err_pos)?;
-    sink.call_iat_raw(code, WinImportKind::WsaGetLastError);
-    sink.call_helper(code, WinHelperStubKind::ErrToNegErrno);
+    let in_progress_pos = code.len();
+    patch_rel32(code, in_progress_1, in_progress_pos)?;
+    patch_rel32(code, in_progress_2, in_progress_pos)?;
+    // Mark the socket as connecting so `SysEpollWait` does not synthesize EPOLLHUP for it.
+    emit_win_vfd_or_flag_rbx(code, WIN_VFD_TCP_CONNECTING)?;
+    mov_r64_sext32(code, RAX, -115); // -EINPROGRESS
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
     done_p.push(code.len() - 4);
 
     let conn_ok_pos = code.len();
     patch_rel32(code, connected_ok_1, conn_ok_pos)?;
-    patch_rel32(code, connected_ok_2, conn_ok_pos)?;
     emit_win_vfd_or_flag_rbx(code, WIN_VFD_TCP_CONNECTED)?;
     mov_r32_imm32(code, RAX, 0);
     code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);

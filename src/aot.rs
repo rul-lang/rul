@@ -6502,38 +6502,9 @@ fn emit_sc_sys_bind_or_connect(
             let eintr_patch = code.len() - 4;
             patch_rel32(code, eintr_patch, retry_pos)?;
 
-            // Match Tier 0 blocking-connect semantics on SOCK_NONBLOCK TCP sockets:
-            // when connect(2) returns -EINPROGRESS (-115), wait via poll(fd, POLLOUT, -1)
-            // (retrying on -EINTR) and read getsockopt(fd, SOL_SOCKET, SO_ERROR).
-            code.extend_from_slice(&[0x48, 0x83, 0xF8, 0x8D, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // cmp rax, -115; jne done
-            done_patches.push(code.len() - 4);
-
-            emit_mov_gpr_gpr(code, REG_R12, REG_RDI); // r12 = os_fd
-            emit_lea_r15_disp(code, REG_RDI, SC_NET_SCRATCH_OFF); // rdi = &pollfd
-            code.extend_from_slice(&[0x44, 0x89, 0x27]); // mov dword ptr [rdi], r12d (pollfd.fd)
-            code.extend_from_slice(&[0xC7, 0x47, 0x04, 0x04, 0x00, 0x00, 0x00]); // mov dword ptr [rdi+4], POLLOUT(4)
-            code.extend_from_slice(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1 (nfds)
-            code.extend_from_slice(&[0x48, 0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rdx, -1 (timeout)
-            let poll_retry_pos = code.len();
-            code.extend_from_slice(&[0xB8, 7, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 7 (SYS_poll); syscall
-            code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // cmp rax, -4; je poll_retry
-            let poll_eintr_patch = code.len() - 4;
-            patch_rel32(code, poll_eintr_patch, poll_retry_pos)?;
-            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; js done
-            done_patches.push(code.len() - 4);
-
-            emit_mov_gpr_gpr(code, REG_RDI, REG_R12);
-            code.extend_from_slice(&[0xBE, 0x01, 0x00, 0x00, 0x00]); // mov esi, 1 (SOL_SOCKET)
-            code.extend_from_slice(&[0xBA, 0x04, 0x00, 0x00, 0x00]); // mov edx, 4 (SO_ERROR)
-            emit_lea_r15_disp(code, REG_R10, SC_NET_SCRATCH_OFF + 8); // r10 = &optval
-            emit_lea_r15_disp(code, REG_R8, SC_NET_SCRATCH_OFF + 12); // r8 = &optlen
-            code.extend_from_slice(&[0x41, 0xC7, 0x02, 0x00, 0x00, 0x00, 0x00]); // mov dword ptr [r10], 0
-            code.extend_from_slice(&[0x41, 0xC7, 0x00, 0x04, 0x00, 0x00, 0x00]); // mov dword ptr [r8], 4
-            code.extend_from_slice(&[0xB8, 55, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 55 (SYS_getsockopt); syscall
-            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; js done
-            done_patches.push(code.len() - 4);
-            code.extend_from_slice(&[0x49, 0x63, 0x02]); // movsxd rax, dword ptr [r10]
-            code.extend_from_slice(&[0x48, 0xF7, 0xD8]); // neg rax
+            // `SOCK_NONBLOCK` TCP sockets return -EINPROGRESS (-115) straight from the kernel
+            // (docs/rul_spec_v1.md `SysConnect`): the caller waits with a bounded `SysEpollWait`
+            // and re-issues `SysConnect` to collect the result. Blocking sockets block in-kernel.
         }
         code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
         done_patches.push(code.len() - 4);
