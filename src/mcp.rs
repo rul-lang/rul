@@ -231,6 +231,9 @@ const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion
 /// `_meta` key carrying `serverInfo` in `server/discover` results.
 const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
 
+/// Longest client-supplied version string echoed back in a `-32022` error.
+const MAX_ECHOED_VERSION_CHARS: usize = 64;
+
 /// Cache lifetime advertised for the compile-time static catalogs (1 hour).
 const CATALOG_TTL_MS: u64 = 3_600_000;
 
@@ -293,7 +296,8 @@ fn reject_unsupported_meta_version(
         Some(version) => version.as_str(),
         None => "",
     };
-    let requested_esc = escape_json_string(requested);
+    let requested: String = requested.chars().take(MAX_ECHOED_VERSION_CHARS).collect();
+    let requested_esc = escape_json_string(&requested);
     let message = escape_json_string(&format!("Unsupported protocol version '{requested}'"));
     Some(format!(
         r#"{{"jsonrpc":"2.0","id":{req_id},"error":{{"code":-32022,"message":"{message}","data":{{"supported":{},"requested":"{requested_esc}"}}}}}}"#,
@@ -2998,16 +3002,16 @@ const TOOLS_CATALOG_JSON: &str = {
 };
 
 /// Tools that never write files, spawn processes, or reach the network. Fail-closed: any tool
-/// name not listed here is advertised with `readOnlyHint: false`.
+/// name not listed here is advertised with `readOnlyHint: false`. `rul_trace`,
+/// `rul_autotune_schedule`, and `rul_test_differential` are deliberately absent: they run the
+/// program (Tier 0 with real file descriptors, temporary ELF files, spawned processes), so a
+/// program that holds file-write capabilities can have real side effects.
 fn tool_read_only_hint(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "rul_isa_reference"
             | "rul_diagnose_and_repair_hint"
             | "rul_decompile_and_inspect"
-            | "rul_trace"
-            | "rul_test_differential"
-            | "rul_autotune_schedule"
             | "rul_cas_intrinsics"
     )
 }
@@ -3410,21 +3414,21 @@ fn extract_json_u64_field(json: &str, key: &str) -> Option<u64> {
 mod protocol_tests {
     use super::*;
 
-    const TOOL_NAMES_READ_ONLY: [&str; 7] = [
+    const TOOL_NAMES_READ_ONLY: [&str; 4] = [
         "rul_isa_reference",
         "rul_diagnose_and_repair_hint",
         "rul_decompile_and_inspect",
-        "rul_trace",
-        "rul_test_differential",
-        "rul_autotune_schedule",
         "rul_cas_intrinsics",
     ];
-    const TOOL_NAMES_SIDE_EFFECT: [&str; 5] = [
+    const TOOL_NAMES_SIDE_EFFECT: [&str; 8] = [
         "rul_assemble_and_verify",
         "rul_link_modules",
         "rul_lint_and_optimize",
         "rul_compile_standalone",
         "rul_report_issue",
+        "rul_trace",
+        "rul_test_differential",
+        "rul_autotune_schedule",
     ];
 
     fn call(line: &str) -> String {
@@ -3579,6 +3583,21 @@ mod protocol_tests {
             &format!(r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":"2099-01-01"}}}}"#),
         ));
         assert!(resp.contains(r#""requested":"2099-01-01""#));
+    }
+
+    #[test]
+    fn unsupported_version_echo_is_truncated() {
+        let long = "x".repeat(5000);
+        let params = format!(r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":"{long}"}}}}"#);
+        let resp = call(&request(18, "server/discover", &params));
+        assert!(resp.contains(r#""code":-32022"#));
+        assert!(resp.contains(&format!(r#""requested":"{}""#, "x".repeat(64))));
+        assert!(!resp.contains(&"x".repeat(65)));
+        let multibyte = "é".repeat(100);
+        let params = format!(r#"{{"_meta":{{"{PROTOCOL_VERSION_META_KEY}":"{multibyte}"}}}}"#);
+        let resp = call(&request(19, "server/discover", &params));
+        assert!(resp.contains(&"é".repeat(64)));
+        assert!(!resp.contains(&"é".repeat(65)));
     }
 
     #[test]
