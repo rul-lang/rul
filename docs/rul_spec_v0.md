@@ -104,7 +104,7 @@ In columnar data pipelines, over 90% of nodes use `proof_idx = 0` (`TRIVIAL_BY_S
 - Specifically, declaring **`pre=leased, post=leased`** on slot `S` means:
   1. The caller **must** hold an active `RegionLease` on slot `S` at the call site (calling with `S` in `Owned` or `Moved` state is rejected with `RegionTypestateMismatch`).
   2. Inside the callee, slot `S` begins in `Leased` state, allowing read-only operations (`RegionLen`, `RegionLoad`) while statically forbidding mutation (`RegionStore`, `RegionGrow`, `RegionNew`, `RegionFree`, `RegionDrop`, `RegionMove`) or nested `RegionLease`.
-  3. On return, slot `S` remains `Leased` in the caller until the caller executes `RegionEndLease`.
+  3. On return, slot `S` remains `Leased` in the caller until the caller executes `RegionEndLease`. The slot is then read-only for that function: it may `RegionEndLease S` and `RegionLease S` again, but any operation that writes, reallocates, or moves `S` (in the function or in any callee) is rejected with `InvalidRegionEffect`. `TaskSpawn` writes none of the caller's slots, because a worker has its own regions. The check is a single pass: a forward, recursive, or otherwise not yet verified callee is conservatively assumed to write its whole footprint except the slots it declares `pre=leased, post=leased`. Imported callees are checked when the linker verifies the linked image.
   4. Slots outside `dom(callee)` retain their caller typestate unchanged across the call (frame rule).
   5. Entry functions must require `Owned` (`pre_leased == 0`) on every slot in `dom(entry)`.
 

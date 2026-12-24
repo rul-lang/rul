@@ -114,6 +114,8 @@ mod v13_cas_join_membership_tests;
 #[cfg(test)]
 mod v13_group_by_tests;
 #[cfg(test)]
+mod v13_inherited_lease_tests;
+#[cfg(test)]
 mod v13_multicolumn_zonemap_tests;
 #[cfg(test)]
 mod v13_tile_decode_provider_tests;
