@@ -108,6 +108,8 @@ mod v12_stdlib_codecs_and_caps_tests;
 #[cfg(test)]
 mod v12_windows_pe64_wsapoll_tests;
 #[cfg(test)]
+mod v13_bulk_copy_trap_parity_tests;
+#[cfg(test)]
 mod v13_cas_join_membership_tests;
 #[cfg(test)]
 mod v13_group_by_tests;

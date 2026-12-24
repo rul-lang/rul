@@ -3789,7 +3789,9 @@ fn patch_rel8(out: &mut [u8], disp_pos: usize, target_pos: usize) -> Result<(), 
 ///
 /// Self-contained: handles 0-trips (`CF=1`), normal non-overlapping 32B SSE2 + 8B + 1B copy
 /// (`CF=0, rax=limit`), same-slot forward-overlapping 1B copy (`CF=0, rax=limit`), and exact
-/// `Tier 0` trap priority (`71` OOB vs `70` `LoopBound`), allowing callers to omit the scalar loop.
+/// `Tier 0` traps, allowing callers to omit the scalar loop. A trapping copy first writes the same
+/// prefix the scalar loop would, then raises `71` (OOB) or `70` (`LoopBound`), because library
+/// callers can still read the destination after a trap.
 ///
 /// Calling convention (caller saves `{rsi, rdi, rcx, rdx}` and wrapper pushes `dst_len`, `dst_ptr`):
 /// - Inputs: `rdi = i_init`, `rcx = limit`, `rsi = base_a`, `rdx = base_b`, `r10 = src_base_ptr`,
@@ -3825,24 +3827,22 @@ fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     out.extend_from_slice(&[0x4D, 0x39, 0xDA]); // cmp r10, r11
     out.extend_from_slice(&[0x4D, 0x0F, 0x42, 0xDA]); // cmovb r11, r10 (first_oob)
 
-    // 5. Exact Tier 0 trap priority:
-    //    - If first_oob < trips: trap 70 if bound_hi < first_oob, else trap 71 (OOB checked before Br 0 fuel).
-    //    - Else if trips > bound_hi: trap 70.
+    // 5. rcx = bytes Tier 0 writes, r10d = pending trap code (0 = none):
+    //    - first_oob < trips: iterations before first_oob store, then trap 71.
+    //    - bound_hi < rcx: iteration bound_hi still stores before its back-edge traps 70.
+    out.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
     out.extend_from_slice(&[0x49, 0x39, 0xCB]); // cmp r11, rcx (first_oob vs trips)
     out.extend_from_slice(&[0x73, 0x00]); // jae no_oob
     let no_oob_patch = out.len() - 1;
-    out.extend_from_slice(&[0x4C, 0x39, 0xD8]); // cmp rax, r11 (bound_hi vs first_oob)
-    out.extend_from_slice(&[0x72, 0x00]); // jb trap_bound_70
-    let jb_trap70_patch = out.len() - 1;
-    emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+    emit_mov_gpr_gpr(out, REG_RCX, REG_R11);
+    out.extend_from_slice(&[0x41, 0xB2, AOT_EXIT_GATHER_OOB as u8]); // mov r10b, 71
     let no_oob_pos = out.len();
     patch_rel8(out, no_oob_patch, no_oob_pos)?;
-    out.extend_from_slice(&[0x48, 0x39, 0xC1]); // cmp rcx, rax (trips vs bound_hi)
-    out.extend_from_slice(&[0x76, 0x00]); // jbe bounds_ok
+    out.extend_from_slice(&[0x48, 0x39, 0xC8]); // cmp rax, rcx (bound_hi vs bytes)
+    out.extend_from_slice(&[0x73, 0x00]); // jae bounds_ok
     let bounds_ok_patch = out.len() - 1;
-    let trap70_pos = out.len();
-    patch_rel8(out, jb_trap70_patch, trap70_pos)?;
-    emit_sys_exit(out, AOT_EXIT_CONTRACT_FAILED as u32);
+    out.extend_from_slice(&[0x48, 0x8D, 0x48, 0x01]); // lea rcx, [rax + 1]
+    out.extend_from_slice(&[0x41, 0xB2, AOT_EXIT_CONTRACT_FAILED as u8]); // mov r10b, 70
     let bounds_ok_pos = out.len();
     patch_rel8(out, bounds_ok_patch, bounds_ok_pos)?;
 
@@ -3916,8 +3916,17 @@ fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     let done_pos = out.len();
     patch_rel8(out, skip1_patch, done_pos)?;
 
-    // Success: CF=0, rax=limit.
-    out.extend_from_slice(&[0xF8, 0xC3]); // clc; ret
+    // 11. Raise the pending trap now that the prefix is written.
+    out.extend_from_slice(&[0x45, 0x84, 0xD2]); // test r10b, r10b
+    out.extend_from_slice(&[0x75, 0x02]); // jnz trap
+    out.extend_from_slice(&[0xF8, 0xC3]); // clc; ret (success: CF=0, rax=limit)
+    out.extend_from_slice(&[0x41, 0x80, 0xFA, AOT_EXIT_GATHER_OOB as u8]); // cmp r10b, 71
+    out.extend_from_slice(&[0x75, 0x00]); // jne trap_bound_70
+    let trap70_patch = out.len() - 1;
+    emit_sys_exit(out, AOT_EXIT_GATHER_OOB as u32);
+    let trap70_pos = out.len();
+    patch_rel8(out, trap70_patch, trap70_pos)?;
+    emit_sys_exit(out, AOT_EXIT_CONTRACT_FAILED as u32);
     Ok(())
 }
 
