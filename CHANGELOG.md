@@ -2,6 +2,21 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and cross-OS native AOT compilers (`ELF64`, `Mach-O 64`, `PE32+`) are documented in this file.
 
+## [1.3.3] — 2026-12-24
+
+Patch release on top of `v1.3.2` with two correctness fixes: the verifier now rejects writes to a region slot inherited as `pre=leased, post=leased` (`#124`), and the x86_64 bulk `u8` copy writes the same prefix as Tier 0 before it traps (`#125`). No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
+
+**Compatibility**: a program that verified under `v1.3.2` but writes a slot it declares `pre=leased, post=leased` is now rejected with `InvalidRegionEffect`.
+
+### Fixed
+- **A slot inherited as leased cannot be written ([`src/verifier.rs`](src/verifier.rs), [`src/v13_inherited_lease_tests.rs`](src/v13_inherited_lease_tests.rs), [`docs/rul_spec_v0.md`](docs/rul_spec_v0.md); `#124`, `#127`)**:
+  - A function declaring `pre=leased, post=leased` on a slot (including `CallerBufRo` exports) could end the caller's read lease, write, reallocate or move the slot, and retake the lease before returning, while the caller still assumed the data was unchanged.
+  - Such a slot is now read-only for the whole function. `RegionEndLease` and `RegionLease` on it stay valid, but any write, reallocation or move, directly or through a callee, fails with `InvalidRegionEffect`. `TaskSpawn` does not count as a write, because a worker has its own regions.
+  - The check stays a single O(N) pass. Forward, recursive and not yet verified callees are assumed to write their whole footprint except the slots they declare `pre=leased, post=leased`, so a valid program can be rejected when such a callee only reads. Imported callees are checked when the linker verifies the linked image.
+- **x86_64 bulk `u8` copy writes the Tier 0 prefix before trapping ([`src/aot.rs`](src/aot.rs), [`src/v13_bulk_copy_trap_parity_tests.rs`](src/v13_bulk_copy_trap_parity_tests.rs); `#125`, `#126`)**:
+  - On x86_64 (Linux and Windows) the bulk copy stub raised trap `71` (out of bounds) or `70` (`LoopBound` exceeded) before storing any byte, while Tier 0 and AArch64 store every iteration that precedes the trap. Callers of a shared library could see the difference in their destination buffer.
+  - The stub now copies exactly the bytes the scalar loop would have written, then raises the pending trap. Copies that do not trap are unchanged; the shared stub grows by 16 bytes.
+
 ## [1.3.2] — 2026-12-23
 
 Stabilization, columnar analytics, and MCP protocol release on top of `v1.3.1`: adds multi-column `ArenaZoneMap` predicate pruning with opt-in per-tile Bloom filters (`#99`, `#108`), `Sync` per-tile `TileDecodeProvider` on `VerifiedProgram` (`#115`), `stdlib/group_by.rul` (17th stdlib module / 20 embedded MCP resources) plus pair-emitting hash join and constant-set membership CAS primitives (`#101`, `#105`, `#107`), `rul-mcp` protocol negotiation, `server/discover`, tool annotations, and cache hints (`#116`), non-gating Benchmarks CI and release-gate isolation (`#104`, `#106`, `#118`), and fixes for non-blocking `SysConnect` `-EINPROGRESS` across all backends (`#119`), canonical decompiler `output <idx>` and symbolic names (`#109`, `#111`), `hash_join_sum_i64` key mixing (`#112`), OpenSSL error-queue draining in `stdlib/tls.rul` (`bf422e1`), and `rul-bench` parity (`#114`). **Zero `.rl` binary format changes** (`v1.0` `minor = 0` and `v1.1` `minor = 1` unchanged), no new opcode, `#![forbid(unsafe_code)]`, and zero external crates in root `Cargo.toml`.
