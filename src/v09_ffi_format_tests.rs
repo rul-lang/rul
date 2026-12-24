@@ -1043,9 +1043,8 @@ output $r
     verify_program(&assemble_rul(valid_outer_ffi_buf_across_pure_loop).map_err(|e| e.to_string())?)
         .map_err(|e| format!("valid_outer_ffi_buf_across_pure_loop should succeed: {e}"))?;
 
-    // 6j. Cross-call invalidation: a callee whose footprint includes a leased slot can internally
-    //     execute EndLease -> Grow -> Lease, so pre-call FfiBuf descriptors on that slot must be
-    //     invalidated across Call.
+    // 6j. Cross-call invalidation: pre-call FfiBuf descriptors on a leased slot in the callee's
+    //     footprint are invalidated across Call, even when the callee only retakes the lease.
     let stale_after_call_leased_footprint = "\
 cap FFI
 ffi 0 lib=\"libc.so.6\" sym=\"strlen\" params=ptr_ro ret=i64
@@ -1057,9 +1056,8 @@ proof 5 rule=func_region_effect func=1 slot=0 pre=owned post=owned
 node $helper = Func i64x1 a=0 b=0
 node $h1 = ConstI64 i64x1 const_i64=1
 node $hu = RegionEndLease u8x1 a=0 b=0
-node $hg = RegionGrow i64x1 a=0 b=$h1
 node $hl = RegionLease u8x1 a=0 b=0
-node $hr = Return i64x1 a=$hg b=0
+node $hr = Return i64x1 a=$h1 b=0
 node $he = End i64x1 a=0 b=0
 node $main = Func i64x1 a=1 b=0
 node $z = ConstI64 i64x1 const_i64=0
@@ -1079,6 +1077,16 @@ output $main
         )
         .map_err(|e| e.kind),
         Err(VerifyErrorKind::InvalidFfiUse(_))
+    ));
+    // The callee may not reallocate the inherited slot while it holds no lease on it.
+    let grow_inherited = stale_after_call_leased_footprint.replace(
+        "node $hl = RegionLease",
+        "node $hg = RegionGrow i64x1 a=0 b=$h1\nnode $hl = RegionLease",
+    );
+    assert!(matches!(
+        verify_program(&assemble_rul(&grow_inherited).map_err(|e| e.to_string())?)
+            .map_err(|e| e.kind),
+        Err(VerifyErrorKind::InvalidRegionEffect { func_id: 0, .. })
     ));
 
     // 7. Static non-aliasing check for mutable FFI slices (including across CallArg proof=1).

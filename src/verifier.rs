@@ -523,6 +523,8 @@ struct CompletedFunc {
     worst_case_steps: u64,
     max_call_depth: u32,
     max_stack_units: u32,
+    /// Region slots this function may write, directly or through its callees.
+    may_write: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +563,7 @@ struct CallTableSummary {
     offset: u32,
     entry_count: u32,
     cost_summary: Option<(u64, u32, u32)>,
+    may_write: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1041,6 +1044,7 @@ struct VerifierState {
     cur_steps: u64,
     cur_max_callee_depth: u32,
     cur_max_callee_stack_units: u32,
+    cur_may_write: u64,
 }
 
 pub(crate) fn scan_func_sigs(program: &RulProgram) -> Result<Vec<FuncSigInfo>, VerifyDiagnostic> {
@@ -2092,6 +2096,7 @@ fn scan_const_data_tables(
                     offset: proof.bound_lo,
                     entry_count,
                     cost_summary: None,
+                    may_write: None,
                 });
             }
             _ => {}
@@ -2579,6 +2584,7 @@ fn verify_program_core(
         cur_steps: 0,
         cur_max_callee_depth: 0,
         cur_max_callee_stack_units: 0,
+        cur_may_write: 0,
     };
     let mut max_fusion_group: u8 = 0;
     let mut has_gather = false;
@@ -3220,7 +3226,7 @@ fn check_ffi_buf_typestate(
     node_idx: u32,
     slot: u16,
     mode: FfiBufMode,
-    state: &VerifierState,
+    state: &mut VerifierState,
 ) -> Result<(), VerifyDiagnostic> {
     if !state.reachable {
         return Ok(());
@@ -3620,6 +3626,75 @@ fn check_loop_region_invariant(
     })
 }
 
+/// Records that the current function may write the slots in `written`.
+///
+/// A slot declared `pre=leased, post=leased` is borrowed read-only from the caller. The function
+/// may end and retake that lease, but neither it nor a callee may write the slot.
+fn record_region_writes(
+    node_idx: u32,
+    written: u64,
+    state: &mut VerifierState,
+) -> Result<(), VerifyDiagnostic> {
+    let Some(active) = state.current_func else {
+        return Ok(());
+    };
+    let inherited = state
+        .func_contracts
+        .get(usize::from(active.sig.func_id))
+        .map_or(0, |c| c.pre_leased & c.post_leased);
+    if inherited & written != 0 {
+        return Err(VerifyDiagnostic {
+            node_idx,
+            kind: VerifyErrorKind::InvalidRegionEffect {
+                func_id: active.sig.func_id,
+                reason: "cannot write a slot declared pre=leased, post=leased, directly or through a callee (a forward, recursive or not yet verified callee counts as writing its whole footprint except the slots it declares pre=leased, post=leased)",
+            },
+        });
+    }
+    state.cur_may_write |= written;
+    Ok(())
+}
+
+/// Upper bound on the slots a call to `func_id` may write.
+///
+/// A callee that is already verified has an exact mask. Any other callee (forward or recursive)
+/// is assumed to write everything it does not itself inherit as leased. An import has no body
+/// yet (only possible in module verification); the linker verifies the linked image again.
+fn callee_may_write(state: &VerifierState, func_id: usize, contract: &FuncRegionContract) -> u64 {
+    if state.imported_funcs.get(func_id).copied().unwrap_or(false) {
+        return 0;
+    }
+    match state.completed_funcs.get(func_id) {
+        Some(Some(done)) => done.may_write,
+        _ => contract.dom_mask & !(contract.pre_leased & contract.post_leased),
+    }
+}
+
+/// Union of [`callee_may_write`] over a call table, computed once per table to stay O(N).
+fn call_table_may_write(
+    program: &RulProgram,
+    state: &mut VerifierState,
+    table_id: usize,
+    table: &CallTableSummary,
+) -> u64 {
+    if let Some(mask) = table.may_write {
+        return mask;
+    }
+    let lo = table.offset as usize;
+    let byte_len = (table.entry_count as usize).saturating_mul(4);
+    let mut mask = 0;
+    if let Some(slice) = program.const_data.get(lo..lo.saturating_add(byte_len)) {
+        for chunk in slice.as_chunks::<4>().0 {
+            let func_id = u32::from_le_bytes(*chunk) as usize;
+            mask |= callee_may_write(state, func_id, &table.contract);
+        }
+    }
+    if let Some(cached) = state.call_tables.get_mut(table_id) {
+        cached.may_write = Some(mask);
+    }
+    mask
+}
+
 fn check_region_in_footprint(
     node_idx: u32,
     slot: u16,
@@ -3822,12 +3897,13 @@ pub(crate) const fn check_region_join_bits(
 fn check_region_mutate(
     node_idx: u32,
     slot: u16,
-    state: &VerifierState,
+    state: &mut VerifierState,
 ) -> Result<(), VerifyDiagnostic> {
     if !state.reachable {
         return Ok(());
     }
-    check_region_mutate_bits(node_idx, slot, state.region_owned, state.region_leased)
+    check_region_mutate_bits(node_idx, slot, state.region_owned, state.region_leased)?;
+    record_region_writes(node_idx, 1u64 << slot, state)
 }
 
 fn join_control_exit(
@@ -6277,7 +6353,9 @@ fn verify_node_semantics(
                         worst_case_steps,
                         max_call_depth,
                         max_stack_units,
+                        may_write: state.cur_may_write,
                     };
+                    state.cur_may_write = 0;
                     if let Some(slot) = state.completed_funcs.get_mut(usize::from(sig.func_id)) {
                         *slot = Some(completed);
                     }
@@ -6515,6 +6593,7 @@ fn verify_node_semantics(
                     &mut state.region_owned,
                     state.region_leased,
                 )?;
+                record_region_writes(node_idx, 1u64 << decl.slot, state)?;
                 bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)
@@ -6955,6 +7034,8 @@ fn verify_node_semantics(
                     &mut state.region_owned,
                     state.region_leased,
                 )?;
+                let written = (1u64 << src_decl.slot) | (1u64 << dst_decl.slot);
+                record_region_writes(node_idx, written, state)?;
                 bump_region_epoch(state, src_decl.slot);
                 bump_region_epoch(state, dst_decl.slot);
             }
@@ -7015,6 +7096,7 @@ fn verify_node_semantics(
                     &mut state.region_owned,
                     state.region_leased,
                 )?;
+                record_region_writes(node_idx, 1u64 << decl.slot, state)?;
                 bump_region_epoch(state, decl.slot);
             }
             Ok(NodeMeta::VOID)
@@ -7130,6 +7212,7 @@ fn verify_node_semantics(
             state.cur_steps = 0;
             state.cur_max_callee_depth = 0;
             state.cur_max_callee_stack_units = 0;
+            state.cur_may_write = 0;
             state.current_func = Some(ActiveFunc {
                 sig,
                 start_node: node_idx,
@@ -7739,11 +7822,13 @@ fn verify_node_semantics(
                         },
                     });
                 }
+                let written = callee_may_write(state, target_id as usize, &callee_contract);
+                record_region_writes(node_idx, written, state)?;
                 state.region_owned = (state.region_owned & !dom) | callee_contract.post_owned;
                 state.region_leased = (state.region_leased & !dom) | callee_contract.post_leased;
-                // Any slot inside the callee's footprint may undergo internal typestate or
-                // reallocation transitions (e.g., EndLease -> Grow -> Lease) even when entry and
-                // exit masks match, so invalidate all pre-call FfiBuf descriptors on `dom`.
+                // A callee may reallocate a slot (e.g. Grow, or Lease -> EndLease -> Grow) and
+                // still leave the masks unchanged, so invalidate every pre-call FfiBuf
+                // descriptor on `dom`. Conservative for slots the callee only reads.
                 let mut mutated_dom = dom;
                 while mutated_dom != 0 {
                     let s = u16::try_from(mutated_dom.trailing_zeros()).unwrap_or(0);
@@ -8259,11 +8344,13 @@ fn verify_node_semantics(
                         },
                     });
                 }
+                let written = call_table_may_write(program, state, table_id as usize, &table);
+                record_region_writes(node_idx, written, state)?;
                 state.region_owned = (state.region_owned & !dom) | callee_contract.post_owned;
                 state.region_leased = (state.region_leased & !dom) | callee_contract.post_leased;
-                // Any slot inside the callee's footprint may undergo internal typestate or
-                // reallocation transitions (e.g., EndLease -> Grow -> Lease) even when entry and
-                // exit masks match, so invalidate all pre-call FfiBuf descriptors on `dom`.
+                // A callee may reallocate a slot (e.g. Grow, or Lease -> EndLease -> Grow) and
+                // still leave the masks unchanged, so invalidate every pre-call FfiBuf
+                // descriptor on `dom`. Conservative for slots the callee only reads.
                 let mut mutated_dom = dom;
                 while mutated_dom != 0 {
                     let s = u16::try_from(mutated_dom.trailing_zeros()).unwrap_or(0);
@@ -9724,6 +9811,7 @@ fn verify_node_semantics(
                                 },
                             });
                         }
+                        record_region_writes(node_idx, src_bit, state)?;
                         if is_blocking {
                             state.region_owned &= !src_bit;
                             bump_region_epoch(state, src_decl.slot);
@@ -9852,6 +9940,7 @@ fn verify_node_semantics(
                                 },
                             });
                         }
+                        record_region_writes(node_idx, dst_bit, state)?;
                         state.region_owned |= dst_bit;
                         bump_region_epoch(state, dst_decl.slot);
                     }
@@ -10271,7 +10360,6 @@ fn verify_node_semantics(
                     },
                 });
             }
-
             Ok(NodeMeta::value(ValueShape::Scalar, ElemType::I64, None))
         }
         Opcode::TaskJoin => {
