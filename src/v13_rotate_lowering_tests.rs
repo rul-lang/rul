@@ -86,10 +86,12 @@ fn count_a64_ror32(disasm: &str) -> usize {
 }
 
 fn eval_tier0_i64(prog: &RulProgram, tag: &str) -> Result<i64, String> {
-    match execute_tier0_interpreter(prog, &[]).map_err(|e| format!("{tag}: tier0 failed: {e}"))? {
+    let report =
+        execute_tier0_interpreter(prog, &[]).map_err(|e| format!("{tag}: tier0 failed: {e}"))?;
+    match report.output {
         RuntimeValue::TypedScalar(ts) if ts.elem == ElemType::I64 => Ok(ts.bits.cast_signed()),
         RuntimeValue::Scalar(v) => Ok(v.to_bits().cast_signed()),
-        other => Err(format!("{tag}: expected ScalarI64, got {other:?}")),
+        other => Err(format!("{tag}: expected I64 scalar, got {other:?}")),
     }
 }
 
