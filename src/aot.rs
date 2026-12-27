@@ -2394,6 +2394,13 @@ pub(crate) struct ScUnitScratch {
     pub(crate) fused_into_branch: Vec<u32>,
     pub(crate) barrier_positions: Vec<u32>,
     pub(crate) has_any_loop: bool,
+    /// Per-node rotate lowering code: `0` none, `1..=31` the `ShrU` that emits `ror r32, k`,
+    /// [`SC_ROT_DEAD`] its paired `Shl`, [`SC_ROT_JOIN`] the joining `BitOr`.
+    pub(crate) rot: Vec<u8>,
+    /// Exact operand use count per node (`ScNodeInfo` only keeps a saturated one).
+    total_uses: Vec<u32>,
+    /// Uses that discard bits `32..64` of the operand.
+    low_uses: Vec<u32>,
     local_get_head: [u32; 64],
     loop_stack: Vec<u32>,
     ctrl_scan: Vec<(Opcode, u32)>,
@@ -2421,6 +2428,9 @@ impl ScUnitScratch {
             fused_into_branch: Vec::new(),
             barrier_positions: Vec::new(),
             has_any_loop: false,
+            rot: Vec::new(),
+            total_uses: Vec::new(),
+            low_uses: Vec::new(),
             local_get_head: [u32::MAX; 64],
             loop_stack: Vec::new(),
             ctrl_scan: Vec::new(),
@@ -2454,6 +2464,10 @@ impl ScUnitScratch {
         self.fused_into_branch.resize(len, u32::MAX);
         self.barrier_positions.clear();
         self.has_any_loop = false;
+        self.rot.clear();
+        self.rot.resize(len, 0);
+        self.total_uses.clear();
+        self.total_uses.resize(len, 0);
         self.local_get_head = [u32::MAX; 64];
         self.loop_stack.clear();
         self.ctrl_scan.clear();
@@ -4345,8 +4359,39 @@ pub(crate) fn sc_region_off(slot: usize, field_off: i32) -> i32 {
     slot_i32.saturating_mul(32).saturating_add(field_off)
 }
 
+/// Linux `madvise` syscall number on `x86_64` (`__NR_madvise`).
+const LINUX_X86_SYS_MADVISE: u32 = 28;
+/// Linux `MADV_NOHUGEPAGE` advice constant (`<asm-generic/mman-common.h>`).
+const LINUX_MADV_NOHUGEPAGE: u32 = 15;
+/// Minimum anonymous mapping size (`2 MiB`, the Linux THP hugepage size) that receives
+/// `MADV_NOHUGEPAGE` to prevent sparse/stack VMAs from inflating RSS via 2 MiB THP promotion.
+const LINUX_NOHUGEPAGE_THRESHOLD_BYTES: u32 = 2 * 1024 * 1024;
+
+/// Best-effort Linux `SYS_madvise(rax=addr, rsi=len, MADV_NOHUGEPAGE)` when `rsi >= 2 MiB`.
+/// Unconditionally restores `rax = addr` so kernel `EINVAL` (e.g. kernels without THP) is ignored.
+fn emit_sc_sys_madvise_nohugepage_if_large(code: &mut Vec<u8>) {
+    // cmp rsi, 2 MiB
+    code.extend_from_slice(&[0x48, 0x81, 0xFE]);
+    code.extend_from_slice(&LINUX_NOHUGEPAGE_THRESHOLD_BYTES.to_le_bytes());
+    // jb skip
+    code.extend_from_slice(&[0x72, 0x00]);
+    let jb_disp_idx = code.len().saturating_sub(1);
+    code.extend_from_slice(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+    code.push(0xBA); // mov edx, MADV_NOHUGEPAGE
+    code.extend_from_slice(&LINUX_MADV_NOHUGEPAGE.to_le_bytes());
+    code.push(0xB8); // mov eax, SYS_madvise
+    code.extend_from_slice(&LINUX_X86_SYS_MADVISE.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x05]); // syscall
+    code.extend_from_slice(&[0x48, 0x89, 0xF8]); // mov rax, rdi (restore mapped base)
+    let skip_bytes = code.len().saturating_sub(jb_disp_idx.saturating_add(1));
+    if let (Some(slot), Ok(disp)) = (code.get_mut(jb_disp_idx), u8::try_from(skip_bytes)) {
+        *slot = disp;
+    }
+}
+
 /// Emits `SYS_mmap(NULL, rsi, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)`
 /// and fails closed with exit `74` if the kernel returns an error (`rax >= -4095`).
+/// On Linux, advises `MADV_NOHUGEPAGE` (best-effort) whenever `rsi >= 2 MiB`.
 fn emit_sc_sys_mmap_anon(code: &mut Vec<u8>) {
     if is_win64_target() {
         win64_call_helper(
@@ -4364,6 +4409,7 @@ fn emit_sc_sys_mmap_anon(code: &mut Vec<u8>) {
     code.extend_from_slice(&[0x0F, 0x05]); // syscall
     code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
     emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+    emit_sc_sys_madvise_nohugepage_if_large(code);
 }
 
 /// Emits `SYS_mremap(rdi, rsi, rdx, MREMAP_MAYMOVE=1, 0)` and fails closed with exit `74` on error.
@@ -4396,6 +4442,8 @@ fn emit_sc_sys_mremap(code: &mut Vec<u8>) {
     code.extend_from_slice(&[0x0F, 0x05]); // syscall
     code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x72, 0x0C]);
     emit_sys_exit(code, AOT_EXIT_REGION_OOM as u32);
+    emit_mov_gpr_gpr(code, REG_RSI, REG_RDX); // rsi = new_cap
+    emit_sc_sys_madvise_nohugepage_if_large(code);
 }
 
 /// Emits `SYS_munmap(rdi, rsi)`.
@@ -8749,6 +8797,7 @@ fn emit_sc_sys_mmap_anon_or_branch(code: &mut Vec<u8>, fail_patches: &mut Vec<us
     code.extend_from_slice(&[0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05]); // SYS_mmap
     code.extend_from_slice(&[0x48, 0x3D, 0x01, 0xF0, 0xFF, 0xFF, 0x0F, 0x83, 0, 0, 0, 0]);
     fail_patches.push(code.len() - 4);
+    emit_sc_sys_madvise_nohugepage_if_large(code);
 }
 
 /// Emits the shared POSIX `pthread_create` worker entry trampoline (`void *fn(void *startup_ptr)`).
@@ -10829,6 +10878,9 @@ pub(crate) struct ScUnitMeta {
 #[inline]
 fn sc_record_use(scratch: &mut ScUnitScratch, v: usize, at_idx: usize) -> Option<ElemType> {
     let at_u32 = u32::try_from(at_idx).unwrap_or(u32::MAX);
+    if let Some(n) = scratch.total_uses.get_mut(v) {
+        *n = n.saturating_add(1);
+    }
     if let Some(info) = scratch.nodes.get_mut(v) {
         info.inc_use();
         if at_u32 > info.last_use {
@@ -11103,6 +11155,161 @@ fn sc_analyze_sys_chan_task_op(
             scratch.barrier_positions.push(idx_u32);
         }
         _ => {}
+    }
+}
+
+pub(crate) const SC_ROT_DEAD: u8 = 0xFE;
+pub(crate) const SC_ROT_JOIN: u8 = 0xFF;
+const SC_LOW32: u64 = 0xFFFF_FFFF;
+
+fn sc_const_u32(unit_nodes: &[crate::bytecode::NodeFrame], v: usize) -> Option<u64> {
+    let f = unit_nodes.get(v)?;
+    if f.opcode != Opcode::ConstI64 {
+        return None;
+    }
+    u64::try_from(f.decode_const_i64())
+        .ok()
+        .filter(|&c| c <= SC_LOW32)
+}
+
+/// True when the instruction defining `v` alone guarantees `0 <= v < 2^32`.
+fn sc_below_2_32(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    v: usize,
+) -> bool {
+    let Some(f) = unit_nodes.get(v) else {
+        return false;
+    };
+    if scratch.node_elem(v) != ElemType::I64 {
+        return false;
+    }
+    match f.opcode {
+        Opcode::BitAnd => {
+            sc_const_u32(unit_nodes, f.in_a as usize).is_some()
+                || sc_const_u32(unit_nodes, f.in_b as usize).is_some()
+        }
+        Opcode::ShrU => {
+            sc_const_u32(unit_nodes, f.in_b as usize).is_some_and(|c| (32..=63).contains(&c))
+        }
+        Opcode::Cast => matches!(
+            scratch.node_elem(f.in_a as usize),
+            ElemType::U8 | ElemType::BoolMask
+        ),
+        _ => false,
+    }
+}
+
+/// Matches `(x >> k) | (x << (32 - k))` and returns `(shr_node, shl_node, k)`.
+fn sc_match_rotate(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    or_idx: usize,
+    last_control: usize,
+) -> Option<(usize, usize, u8)> {
+    let or = unit_nodes.get(or_idx)?;
+    if scratch.node_elem(or_idx) != ElemType::I64 {
+        return None;
+    }
+    let (a, b) = (or.in_a as usize, or.in_b as usize);
+    let (shr, shl) = match (unit_nodes.get(a)?.opcode, unit_nodes.get(b)?.opcode) {
+        (Opcode::ShrU, Opcode::Shl) => (a, b),
+        (Opcode::Shl, Opcode::ShrU) => (b, a),
+        _ => return None,
+    };
+    let (shr_f, shl_f) = (unit_nodes.get(shr)?, unit_nodes.get(shl)?);
+    let x = shr_f.in_a as usize;
+    let single_use =
+        |v: usize| scratch.total_uses.get(v) == Some(&1) && scratch.node_elem(v) == ElemType::I64;
+    if shl_f.in_a as usize != x || !single_use(shr) || !single_use(shl) {
+        return None;
+    }
+    let k = sc_const_u32(unit_nodes, shr_f.in_b as usize)?;
+    let m = sc_const_u32(unit_nodes, shl_f.in_b as usize)?;
+    if !(1..=31).contains(&k) || k.saturating_add(m) != 32 {
+        return None;
+    }
+    // Straight-line from the definition of `x`, so its home holds this very value.
+    if x <= last_control || !sc_below_2_32(unit_nodes, scratch, x) {
+        return None;
+    }
+    Some((shr, shl, u8::try_from(k).ok()?))
+}
+
+/// Marks 32-bit rotate idioms whose upper 32 result bits are never observed.
+/// Two linear passes, and the second only when a candidate exists.
+fn sc_mark_rotates(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    output_node_opt: Option<usize>,
+    scratch: &mut ScUnitScratch,
+) {
+    let mut last_control = 0usize;
+    let mut found = false;
+    for (idx, f) in unit_nodes.iter().enumerate() {
+        match f.opcode {
+            Opcode::Func
+            | Opcode::Block
+            | Opcode::Loop
+            | Opcode::If
+            | Opcode::Else
+            | Opcode::End
+            | Opcode::Br
+            | Opcode::BrIf
+            | Opcode::BrTable
+            | Opcode::Return => last_control = idx,
+            Opcode::BitOr if sc_match_rotate(unit_nodes, scratch, idx, last_control).is_some() => {
+                if let Some(code) = scratch.rot.get_mut(idx) {
+                    *code = SC_ROT_JOIN;
+                    found = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !found {
+        return;
+    }
+
+    // Users always follow their operands, so a reverse walk sees every user of a node first.
+    scratch.low_uses.clear();
+    scratch.low_uses.resize(unit_nodes.len(), 0);
+    for (idx, f) in unit_nodes.iter().enumerate().rev() {
+        let low_only = output_node_opt != Some(idx)
+            && scratch.low_uses.get(idx) == scratch.total_uses.get(idx);
+        let (a, b) = (f.in_a as usize, f.in_b as usize);
+        let low_operands: [Option<usize>; 2] = if scratch.node_elem(idx) == ElemType::I64 {
+            match f.opcode {
+                Opcode::BitAnd if sc_const_u32(unit_nodes, b).is_some() => [Some(a), None],
+                Opcode::BitAnd if sc_const_u32(unit_nodes, a).is_some() => [Some(b), None],
+                Opcode::BitXor | Opcode::Add if low_only => [Some(a), Some(b)],
+                _ => [None, None],
+            }
+        } else {
+            [None, None]
+        };
+        for v in low_operands.into_iter().flatten() {
+            if let Some(n) = scratch.low_uses.get_mut(v) {
+                *n = n.saturating_add(1);
+            }
+        }
+        if scratch.rot.get(idx) != Some(&SC_ROT_JOIN) {
+            continue;
+        }
+        let parts = if low_only {
+            sc_match_rotate(unit_nodes, scratch, idx, 0)
+        } else {
+            None
+        };
+        if let Some((shr, shl, k)) = parts {
+            if let Some(code) = scratch.rot.get_mut(shr) {
+                *code = k;
+            }
+            if let Some(code) = scratch.rot.get_mut(shl) {
+                *code = SC_ROT_DEAD;
+            }
+        } else if let Some(code) = scratch.rot.get_mut(idx) {
+            *code = 0;
+        }
     }
 }
 
@@ -11733,6 +11940,8 @@ pub(crate) fn sc_analyze_unit(
             }
         }
     }
+
+    sc_mark_rotates(unit_nodes, output_node_opt, scratch);
 
     Ok(ScUnitMeta {
         local_elem,
@@ -13745,6 +13954,27 @@ fn sc_emit_unit(
                     )?;
                     scratch.set_home(idx, dst)?;
                 }
+                Opcode::BitOr if scratch.rot.get(idx) == Some(&SC_ROT_JOIN) => {
+                    if uc > 0 {
+                        // The paired `ShrU` already holds the rotated value.
+                        let (src, src_idx) = if scratch.rot.get(a_idx) == Some(&SC_ROT_DEAD) {
+                            (home_b, b_idx)
+                        } else {
+                            (home_a, a_idx)
+                        };
+                        let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
+                            .or_else(|| {
+                                alloc.try_reuse_gpr(src_idx, idx, eff_lu, spans_bar, scratch)
+                            })
+                            .unwrap_or_else(|| {
+                                alloc.alloc_home(idx, ElemType::I64, eff_lu, spans_bar, scratch)
+                            });
+                        let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
+                        emit_load_home_into_gpr(out, dst_r, src, spill_base_slot);
+                        emit_store_gpr_into_home(out, dst, dst_r, spill_base_slot);
+                        scratch.set_home(idx, dst)?;
+                    }
+                }
                 Opcode::BitAnd
                 | Opcode::BitOr
                 | Opcode::BitXor
@@ -13809,7 +14039,8 @@ fn sc_emit_unit(
                     }
                 }
                 Opcode::Shl | Opcode::ShrU | Opcode::ShrS => {
-                    if uc > 0 {
+                    let rot = scratch.rot.get(idx).copied().unwrap_or(0);
+                    if uc > 0 && rot != SC_ROT_DEAD {
                         let elem_a = scratch.node_elem(a_idx);
                         let dst = direct_local_dst(unit_nodes, scratch, &local_home, idx)
                             .or_else(|| alloc.try_reuse_gpr(a_idx, idx, eff_lu, spans_bar, scratch))
@@ -13825,16 +14056,23 @@ fn sc_emit_unit(
                                 }
                             });
                         let rcx_live = (alloc.free_gpr_mask & (1u16 << REG_RCX)) == 0;
-                        emit_sc_shift(
-                            out,
-                            frame.opcode,
-                            elem_a,
-                            home_a,
-                            home_b,
-                            dst,
-                            rcx_live,
-                            spill_base_slot,
-                        );
+                        if rot == 0 {
+                            emit_sc_shift(
+                                out,
+                                frame.opcode,
+                                elem_a,
+                                home_a,
+                                home_b,
+                                dst,
+                                rcx_live,
+                                spill_base_slot,
+                            );
+                        } else {
+                            let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
+                            emit_load_home_into_gpr(out, dst_r, home_a, spill_base_slot);
+                            emit_shift32_ri(out, 1, dst_r, rot); // ror r32, k
+                            emit_store_gpr_into_home(out, dst, dst_r, spill_base_slot);
+                        }
                         scratch.set_home(idx, dst)?;
                     }
                 }
