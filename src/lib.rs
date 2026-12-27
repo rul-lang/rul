@@ -112,6 +112,8 @@ mod v13_bulk_copy_trap_parity_tests;
 #[cfg(test)]
 mod v13_cas_join_membership_tests;
 #[cfg(test)]
+mod v13_comparison_fusion_tests;
+#[cfg(test)]
 mod v13_group_by_tests;
 #[cfg(test)]
 mod v13_inherited_lease_tests;

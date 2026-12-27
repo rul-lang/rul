@@ -10861,7 +10861,7 @@ impl L1TilePlan {
             for tile_idx in 0..total_tiles {
                 if let Some(&(min_v, max_v)) = zm.tile_bounds.get(tile_idx) {
                     if ArenaZoneMap::is_valid_tile_bounds(min_v, max_v)
-                        && (fast.threshold.is_nan() || max_v <= fast.threshold)
+                        && fast.cmp_op.skips_tile(min_v, max_v, fast.threshold)
                     {
                         skipped = skipped.saturating_add(1);
                     }
@@ -11007,9 +11007,56 @@ enum ExactValueExpr {
     AddConst(f64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastCmpOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+const FAST_CMP_GT: u8 = 0;
+const FAST_CMP_GE: u8 = 1;
+const FAST_CMP_LT: u8 = 2;
+const FAST_CMP_LE: u8 = 3;
+
+impl FastCmpOp {
+    /// Returns `true` iff every element in a valid tile `[min_v, max_v]` evaluates to `false`
+    /// under `x <op> threshold` (IEEE-754 safe when `has_nan` is `true`, including all-`NaN`
+    /// tiles encoded as `(+inf, -inf)`).
+    #[inline(always)]
+    fn skips_tile(self, min_v: f64, max_v: f64, threshold: f64) -> bool {
+        if threshold.is_nan() || min_v > max_v {
+            return true;
+        }
+        match self {
+            Self::Gt => max_v <= threshold,
+            Self::Ge => max_v < threshold,
+            Self::Lt => min_v >= threshold,
+            Self::Le => min_v > threshold,
+        }
+    }
+
+    /// Returns `true` iff every element in a `NaN`-free valid tile `[min_v, max_v]` evaluates
+    /// to `true` under `x <op> threshold`.
+    #[inline(always)]
+    fn all_pass_tile(self, min_v: f64, max_v: f64, threshold: f64, has_nan: bool) -> bool {
+        if has_nan || threshold.is_nan() || min_v > max_v {
+            return false;
+        }
+        match self {
+            Self::Gt => min_v > threshold,
+            Self::Ge => min_v >= threshold,
+            Self::Lt => max_v < threshold,
+            Self::Le => max_v <= threshold,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ExactPredicatedKernel {
     arena_id: usize,
+    cmp_op: FastCmpOp,
     threshold: f64,
     expr: ExactValueExpr,
 }
@@ -11323,8 +11370,76 @@ fn build_l1_tile_plan(program: &RulProgram, live: &[bool]) -> Option<L1TilePlan>
     })
 }
 
+fn match_single_fast_cmp(program: &RulProgram, node_idx: usize) -> Option<(usize, FastCmpOp, f64)> {
+    let node = program.nodes.get(node_idx)?;
+    let (op_ab, op_ba) = match node.opcode {
+        Opcode::CmpGt => (FastCmpOp::Gt, FastCmpOp::Lt),
+        Opcode::CmpLt => (FastCmpOp::Lt, FastCmpOp::Gt),
+        _ => return None,
+    };
+    let lhs = program.nodes.get(node.in_a as usize)?;
+    let rhs = program.nodes.get(node.in_b as usize)?;
+    if lhs.opcode == Opcode::ArenaInput && rhs.opcode == Opcode::ConstF64 {
+        Some((node.in_a as usize, op_ab, rhs.decode_const_f64()))
+    } else if lhs.opcode == Opcode::ConstF64 && rhs.opcode == Opcode::ArenaInput {
+        Some((node.in_b as usize, op_ba, lhs.decode_const_f64()))
+    } else {
+        None
+    }
+}
+
+fn match_eq_fast_cmp(program: &RulProgram, node_idx: usize) -> Option<(usize, f64)> {
+    let node = program.nodes.get(node_idx)?;
+    if node.opcode != Opcode::CmpEq {
+        return None;
+    }
+    let lhs = program.nodes.get(node.in_a as usize)?;
+    let rhs = program.nodes.get(node.in_b as usize)?;
+    if lhs.opcode == Opcode::ArenaInput && rhs.opcode == Opcode::ConstF64 {
+        Some((node.in_a as usize, rhs.decode_const_f64()))
+    } else if lhs.opcode == Opcode::ConstF64 && rhs.opcode == Opcode::ArenaInput {
+        Some((node.in_b as usize, lhs.decode_const_f64()))
+    } else {
+        None
+    }
+}
+
+fn match_fast_cmp_mask(program: &RulProgram, mask_idx: usize) -> Option<(usize, FastCmpOp, f64)> {
+    if let Some(hit) = match_single_fast_cmp(program, mask_idx) {
+        return Some(hit);
+    }
+    let mask_node = program.nodes.get(mask_idx)?;
+    if mask_node.opcode != Opcode::MaskOr {
+        return None;
+    }
+    let a = mask_node.in_a as usize;
+    let b = mask_node.in_b as usize;
+    let ((col_idx, op, cmp_thr), (eq_col_idx, eq_thr)) = match (
+        match_single_fast_cmp(program, a),
+        match_eq_fast_cmp(program, b),
+    ) {
+        (Some(c), Some(e)) => (c, e),
+        _ => (
+            match_single_fast_cmp(program, b)?,
+            match_eq_fast_cmp(program, a)?,
+        ),
+    };
+    let same_thr = cmp_thr == eq_thr || (cmp_thr.is_nan() && eq_thr.is_nan());
+    if col_idx != eq_col_idx || !same_thr {
+        return None;
+    }
+    let fused_op = match op {
+        FastCmpOp::Gt => FastCmpOp::Ge,
+        FastCmpOp::Lt => FastCmpOp::Le,
+        FastCmpOp::Ge | FastCmpOp::Le => return None,
+    };
+    Some((col_idx, fused_op, cmp_thr))
+}
+
 /// Traces exact `(in_a, in_b)` edges from `reduce_input_idx` to check if the live sub-DAG
-/// is `SelectZero(CmpGt(ArenaInput(a), ConstF64(thr)), expr(ArenaInput(a)))`.
+/// is `SelectZero(mask, expr(ArenaInput(a)))` where `mask` is `CmpGt`/`CmpLt` (either
+/// operand order) or the canonical `>=`/`<=` fusion `MaskOr(CmpGt|CmpLt, CmpEq)` over the
+/// same `ArenaInput(a)` and matching `ConstF64(thr)`.
 ///
 /// Unlike a flat list scan, this follows exact SSA edges, so dead nodes or reordered
 /// constants cannot affect the matched kernel.
@@ -11337,23 +11452,12 @@ fn trace_exact_predicated_dag(
         return None;
     }
 
-    let cmp_node = program.nodes.get(sel_node.in_a as usize)?;
-    if cmp_node.opcode != Opcode::CmpGt {
-        return None;
-    }
-
-    let col_idx = cmp_node.in_a as usize;
+    let (col_idx, cmp_op, threshold) = match_fast_cmp_mask(program, sel_node.in_a as usize)?;
     let col_node = program.nodes.get(col_idx)?;
     if col_node.opcode != Opcode::ArenaInput {
         return None;
     }
     let arena_id = col_node.in_a as usize;
-
-    let thr_node = program.nodes.get(cmp_node.in_b as usize)?;
-    if thr_node.opcode != Opcode::ConstF64 {
-        return None;
-    }
-    let threshold = thr_node.decode_const_f64();
 
     let val_idx = sel_node.in_b as usize;
     let expr = if val_idx == col_idx {
@@ -11400,6 +11504,7 @@ fn trace_exact_predicated_dag(
 
     Some(ExactPredicatedKernel {
         arena_id,
+        cmp_op,
         threshold,
         expr,
     })
@@ -11489,14 +11594,19 @@ fn run_fast_predicated_with_provider(
         if let Some(zm) = zonemap {
             if let Some(&(min_v, max_v)) = zm.tile_bounds.get(tile_start / L1_TILE_LEN) {
                 if ArenaZoneMap::is_valid_tile_bounds(min_v, max_v) {
-                    // Zone-Map Skip: entire block is <= threshold (or threshold is NaN).
+                    // Zone-Map Skip: entire block fails `x <op> threshold` (or threshold is NaN).
                     // The tile is pruned before any decode work happens.
-                    if fast.threshold.is_nan() || max_v <= fast.threshold {
+                    if fast.cmp_op.skips_tile(min_v, max_v, fast.threshold) {
                         tile_start = tile_end;
                         continue;
                     }
-                    // Zone-Map All-Pass: entire block is > threshold and contains no NaN.
-                    all_pass = !zm.tile_has_nan(tile_start / L1_TILE_LEN) && min_v > fast.threshold;
+                    // Zone-Map All-Pass: entire block satisfies `x <op> threshold` with no NaN.
+                    all_pass = fast.cmp_op.all_pass_tile(
+                        min_v,
+                        max_v,
+                        fast.threshold,
+                        zm.tile_has_nan(tile_start / L1_TILE_LEN),
+                    );
                 }
             }
         }
@@ -11516,7 +11626,7 @@ fn run_fast_predicated_with_provider(
         total += if all_pass {
             eval_unconditional_tile_f64x8(tile, fast.expr)
         } else {
-            eval_predicated_slice_f64x8(tile, fast.threshold, fast.expr)
+            eval_predicated_slice_f64x8(tile, fast.cmp_op, fast.threshold, fast.expr)
         };
         tile_start = tile_end;
     }
@@ -11641,23 +11751,28 @@ fn run_fast_predicated_range(
             let global_tile_idx = base_tile_idx + local_tile_idx;
             if let Some(&(min_v, max_v)) = zm.tile_bounds.get(global_tile_idx) {
                 if ArenaZoneMap::is_valid_tile_bounds(min_v, max_v) {
-                    // Zone-Map Skip: entire 1,024-element block is <= threshold (or threshold is NaN)!
-                    if fast.threshold.is_nan() || max_v <= fast.threshold {
+                    // Zone-Map Skip: entire 1,024-element block fails `x <op> threshold`.
+                    if fast.cmp_op.skips_tile(min_v, max_v, fast.threshold) {
                         continue;
                     }
-                    // Zone-Map All-Pass: entire 1,024-element block is > threshold and contains no NaN.
-                    if !zm.tile_has_nan(global_tile_idx) && min_v > fast.threshold {
+                    // Zone-Map All-Pass: entire 1,024-element block passes with no NaN.
+                    if fast.cmp_op.all_pass_tile(
+                        min_v,
+                        max_v,
+                        fast.threshold,
+                        zm.tile_has_nan(global_tile_idx),
+                    ) {
                         total += eval_unconditional_tile_f64x8(tile, fast.expr);
                         continue;
                     }
                 }
             }
-            total += eval_predicated_slice_f64x8(tile, fast.threshold, fast.expr);
+            total += eval_predicated_slice_f64x8(tile, fast.cmp_op, fast.threshold, fast.expr);
         }
         return total;
     }
 
-    eval_predicated_slice_f64x8(slice, fast.threshold, fast.expr)
+    eval_predicated_slice_f64x8(slice, fast.cmp_op, fast.threshold, fast.expr)
 }
 
 #[inline(always)]
@@ -11714,62 +11829,131 @@ fn eval_unconditional_tile_f64x8(tile: &[f64], expr: ExactValueExpr) -> f64 {
 }
 
 #[inline(always)]
-fn eval_predicated_slice_f64x8(slice: &[f64], threshold: f64, expr: ExactValueExpr) -> f64 {
+fn eval_predicated_slice_f64x8(
+    slice: &[f64],
+    cmp_op: FastCmpOp,
+    threshold: f64,
+    expr: ExactValueExpr,
+) -> f64 {
+    match cmp_op {
+        FastCmpOp::Gt => eval_predicated_slice_op::<FAST_CMP_GT>(slice, threshold, expr),
+        FastCmpOp::Ge => eval_predicated_slice_op::<FAST_CMP_GE>(slice, threshold, expr),
+        FastCmpOp::Lt => eval_predicated_slice_op::<FAST_CMP_LT>(slice, threshold, expr),
+        FastCmpOp::Le => eval_predicated_slice_op::<FAST_CMP_LE>(slice, threshold, expr),
+    }
+}
+
+#[inline(always)]
+fn fast_cmp_holds<const OP: u8>(x: f64, threshold: f64) -> bool {
+    match OP {
+        FAST_CMP_GT => x > threshold,
+        FAST_CMP_GE => x >= threshold,
+        FAST_CMP_LT => x < threshold,
+        _ => x <= threshold,
+    }
+}
+
+#[inline(always)]
+fn eval_predicated_slice_op<const OP: u8>(
+    slice: &[f64],
+    threshold: f64,
+    expr: ExactValueExpr,
+) -> f64 {
     let mut acc = [0.0f64; 8];
     let (chunks, remainder) = slice.as_chunks::<8>();
     match expr {
         ExactValueExpr::Square => {
             for chunk in chunks {
                 for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if x > threshold { x * x } else { 0.0 };
+                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                        x * x
+                    } else {
+                        0.0
+                    };
                 }
             }
             for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if x > threshold { x * x } else { 0.0 };
+                *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                    x * x
+                } else {
+                    0.0
+                };
             }
             (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::MulConst(k) => {
             for chunk in chunks {
                 for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if x > threshold { x * k } else { 0.0 };
+                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                        x * k
+                    } else {
+                        0.0
+                    };
                 }
             }
             for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if x > threshold { x * k } else { 0.0 };
+                *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                    x * k
+                } else {
+                    0.0
+                };
             }
             (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::DivConst(k) => {
             for chunk in chunks {
                 for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if x > threshold { x / k } else { 0.0 };
+                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                        x / k
+                    } else {
+                        0.0
+                    };
                 }
             }
             for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if x > threshold { x / k } else { 0.0 };
+                *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                    x / k
+                } else {
+                    0.0
+                };
             }
             (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::AddConst(k) => {
             for chunk in chunks {
                 for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if x > threshold { x + k } else { 0.0 };
+                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                        x + k
+                    } else {
+                        0.0
+                    };
                 }
             }
             for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if x > threshold { x + k } else { 0.0 };
+                *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                    x + k
+                } else {
+                    0.0
+                };
             }
             (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
         ExactValueExpr::Identity => {
             for chunk in chunks {
                 for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if x > threshold { x } else { 0.0 };
+                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                        x
+                    } else {
+                        0.0
+                    };
                 }
             }
             for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if x > threshold { x } else { 0.0 };
+                *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                    x
+                } else {
+                    0.0
+                };
             }
             (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
