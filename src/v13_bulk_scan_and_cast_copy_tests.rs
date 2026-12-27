@@ -478,7 +478,7 @@ fn build_library() -> Result<RulProgram, String> {
                     let val = (k + 1) * 100;
                     let _ = write!(
                         fp_init,
-                        "node $fc{k}_{f} = ConstF64 f64x1 const_f64={val}.0\n\
+                        "node $fc{k}_{f} = ConstF64 f64x1 const={val}.0\n\
                          node $fs{k}_{f} = LocalSet f64x1 a={slot} b=$fc{k}_{f}\n"
                     );
                 }
