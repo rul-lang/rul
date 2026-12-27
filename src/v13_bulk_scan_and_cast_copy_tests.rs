@@ -16,7 +16,7 @@ use crate::aot::{
     AotConstSeg, AotDispatchTables, AotRegionDecl, AotTarget, BulkByteSrc, BulkScanTest,
     BulkU8LoopKind, ConstScanTest, ScProgramFlags, ScUnitScratch,
 };
-use crate::bytecode::{ElemType, FfiMetadata, Opcode, RegionRole, RulProgram};
+use crate::bytecode::{ElemType, FfiMetadata, FuncSigInfo, Opcode, RegionRole, RulProgram};
 use crate::engine::{execute_tier0_export_call, Tier0ExportArg};
 use crate::optimizer::{lint_program, optimize_program};
 use crate::transpiler::assemble_rul;
@@ -667,7 +667,7 @@ fn build_cases() -> Vec<TestCase> {
             for pos in [0, len / 2, len - 1] {
                 let target = if pos == len - 1 { 0xFF } else { b'Z' };
                 cases.push(TestCase {
-                    export: if pos % 2 == 0 { f_ret } else { f_br },
+                    export: if pos.is_multiple_of(2) { f_ret } else { f_br },
                     src: fill_with_byte(len, pos, target),
                     dst_len: 0,
                     a0: 0,
@@ -692,15 +692,13 @@ fn build_cases() -> Vec<TestCase> {
                 a0: i64::try_from(off).unwrap_or(0),
                 a1: i64::try_from(len).unwrap_or(0),
                 a2: 0,
-                guard_tail: off % 2 == 0,
+                guard_tail: off.is_multiple_of(2),
             });
             // Match at very last byte (and also put a matching byte BEFORE `off` to ensure it's ignored!)
             if off < len {
                 let mut buf = fill_with_byte(len, len - 1, 0);
-                if off > 0 {
-                    if let Some(prev) = buf.get_mut(off - 1) {
-                        *prev = 0;
-                    }
+                if let Some(prev) = off.checked_sub(1).and_then(|p| buf.get_mut(p)) {
+                    *prev = 0;
                 }
                 cases.push(TestCase {
                     export: f_br,
@@ -1315,12 +1313,13 @@ fn test_bulk_scan_const_classification_and_detector_coverage() -> Result<(), Str
     verify_shared_library(&opt).map_err(|e| format!("verify opt: {e}"))?;
 
     for (label, prog) in [("plain", &plain), ("opt", &opt)] {
-        let lint = lint_program(prog);
+        let lint = lint_program(prog, None);
         let eligible_funcs: Vec<u16> = lint
-            .scalar_byte_loops
+            .scalar_byte_loop
+            .loops
             .iter()
             .filter(|f| f.aot_bulk_fast_path_eligible)
-            .map(|f| f.func_id)
+            .filter_map(|f| f.func_id)
             .collect();
         // Every export except `scan_always_true` (always-true `< 300`) must be recognized.
         let always_id = u16::try_from(export_idx("scan_always_true")).unwrap_or(u16::MAX);
@@ -1342,14 +1341,20 @@ fn test_bulk_scan_const_classification_and_detector_coverage() -> Result<(), Str
 
         // Direct `detect_bulk_u8_loop` check per function unit.
         let mut regions = [None; 64];
-        for slot in 0..3 {
-            if let Some(r) = regions.get_mut(slot) {
-                *r = Some(AotRegionDecl {
-                    elem: ElemType::U8,
-                    role: RegionRole::Plain,
-                    min_len: 0,
-                    max_len: 4096,
-                });
+        for r in regions.iter_mut().take(3) {
+            *r = Some(AotRegionDecl {
+                elem: ElemType::U8,
+                role: RegionRole::Plain,
+                min_len: 0,
+                max_len: 4096,
+            });
+        }
+        let mut func_sigs: Vec<Option<FuncSigInfo>> = vec![None; EXPORTS.len()];
+        for proof in &prog.proofs {
+            if let Some(sig) = proof.decode_func_sig() {
+                if let Some(slot) = func_sigs.get_mut(usize::from(sig.func_id)) {
+                    *slot = Some(sig);
+                }
             }
         }
         let tables = AotDispatchTables {
@@ -1370,38 +1375,29 @@ fn test_bulk_scan_const_classification_and_detector_coverage() -> Result<(), Str
             shared_lib: true,
             func_proof_windows: Vec::new(),
         };
-        let mut scratch = ScUnitScratch::new(ScProgramFlags::default());
-        // Split nodes into per-function slices.
-        let mut pos = 0usize;
-        while let Some(head) = prog.nodes.get(pos) {
-            if head.opcode != Opcode::Func {
-                pos += 1;
-                continue;
-            }
-            let fid = head.in_a as usize;
-            let mut end = pos + 1;
-            let mut depth = 1usize;
-            while let Some(nf) = prog.nodes.get(end) {
-                if depth == 0 {
-                    break;
-                }
-                match nf.opcode {
-                    Opcode::Block | Opcode::Loop | Opcode::If => depth += 1,
-                    Opcode::End => depth -= 1,
-                    _ => {}
-                }
-                end += 1;
-            }
-            let Some(unit) = prog.nodes.get(pos..end) else {
+        let scan = ScProgramFlags::scan_program(prog).map_err(|e| format!("scan {label}: {e}"))?;
+        let mut scratch = ScUnitScratch::new(scan.flags);
+        for &(fid, fn_start, fn_end, _) in &scan.func_spans {
+            let Some(unit) = prog.nodes.get(fn_start..=fn_end) else {
                 break;
             };
-            let _ = sc_analyze_unit(unit, &mut scratch, false, true);
+            let cur_sig = func_sigs.get(fid).copied().flatten();
+            sc_analyze_unit(
+                unit,
+                &regions,
+                &func_sigs,
+                &tables,
+                cur_sig,
+                None,
+                &mut scratch,
+            )
+            .map_err(|e| format!("analyze {label} func {fid}: {e}"))?;
             let mut detected = None;
             for (i, f) in unit.iter().enumerate() {
                 if f.opcode == Opcode::Loop {
                     let loop_end = scratch.nodes.get(i).map_or(0, |n| n.aux as usize);
                     detected = detect_bulk_u8_loop(
-                        unit, &scratch, &regions, prog, &tables, None, i, loop_end,
+                        unit, &scratch, &regions, prog, &tables, cur_sig, i, loop_end,
                     );
                 }
             }
@@ -1476,7 +1472,6 @@ fn test_bulk_scan_const_classification_and_detector_coverage() -> Result<(), Str
                     );
                 }
             }
-            pos = end;
         }
     }
     Ok(())
@@ -1531,15 +1526,18 @@ fn test_bulk_scan_cross_arch_codegen_and_disassembly() -> Result<(), String> {
                 !dis_a64.contains("<unknown>") && !dis_a64.contains("\tudf"),
                 "AArch64 ({label}) disassembly contains unknown/udf instruction"
             );
-            for mnemonic in ["dup\t", "cmhs\t", "shrn\t", "rbit\t", "clz\t"] {
+            for mnemonic in ["dup", "cmhs", "shrn", "rbit", "clz"] {
+                let found = dis_a64
+                    .lines()
+                    .any(|line| line.split_whitespace().any(|tok| tok == mnemonic));
                 assert!(
-                    dis_a64.contains(mnemonic),
+                    found,
                     "AArch64 ({label}) disassembly missing expected NEON scan mnemonic `{mnemonic}`"
                 );
             }
 
             let out_x64 = Command::new("llvm-objdump")
-                .args(["-d"])
+                .arg("-d")
                 .arg(&x64_lib)
                 .output()
                 .map_err(|e| format!("llvm-objdump x64: {e}"))?;
