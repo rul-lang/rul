@@ -86,10 +86,17 @@ fn madvise_nohugepage_emitted_in_x86_64_and_aarch64_machine_code() -> Result<(),
     }
 
     // Verify x86_64 emits cmpq $0x200000, %rsi + movl $0xf, %edx + movl $0x1c, %eax + syscall.
+    let x86_entry_bytes: [u8; 8] = x86_elf
+        .get(24..32)
+        .ok_or_else(|| "x86_64 ELF too short".to_owned())?
+        .try_into()
+        .map_err(|e| format!("x86_64 e_entry: {e}"))?;
+    let x86_entry = u64::from_le_bytes(x86_entry_bytes);
     let x86_path = tmp_path("x86", ".elf");
     fs::write(&x86_path, &x86_elf).map_err(|e| format!("write x86: {e}"))?;
     let x86_out = Command::new("llvm-objdump")
         .args(["--arch=x86_64", "-d"])
+        .arg(format!("--start-address={x86_entry:#x}"))
         .arg(&x86_path)
         .output();
     let _ = fs::remove_file(&x86_path);

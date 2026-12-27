@@ -54,11 +54,28 @@ fn has_llvm_objdump() -> bool {
     })
 }
 
+fn elf64_entry_vaddr(elf: &[u8], tag: &str) -> Result<u64, String> {
+    let bytes: [u8; 8] = elf
+        .get(24..32)
+        .ok_or_else(|| format!("{tag}: ELF64 too short ({} bytes)", elf.len()))?
+        .try_into()
+        .map_err(|e| format!("{tag}: invalid ELF64 e_entry slice: {e}"))?;
+    let entry = u64::from_le_bytes(bytes);
+    if entry == 0 {
+        return Err(format!("{tag}: ELF64 e_entry is zero"));
+    }
+    Ok(entry)
+}
+
 fn disassemble_elf(elf: &[u8], arch: &str, tag: &str) -> Result<String, String> {
+    let entry = elf64_entry_vaddr(elf, tag)?;
     let path = tmp_path(tag, ".elf");
     fs::write(&path, elf).map_err(|e| format!("{tag}: write temp ELF: {e}"))?;
     let mut cmd = Command::new("llvm-objdump");
-    cmd.arg(format!("--arch={arch}")).arg("-d").arg(&path);
+    cmd.arg(format!("--arch={arch}"))
+        .arg(format!("--start-address={entry:#x}"))
+        .arg("-d")
+        .arg(&path);
     let output = cmd.output();
     let _ = fs::remove_file(&path);
     let output = output.map_err(|e| format!("{tag}: invoke llvm-objdump: {e}"))?;
@@ -69,6 +86,11 @@ fn disassemble_elf(elf: &[u8], arch: &str, tag: &str) -> Result<String, String> 
         ));
     }
     let disasm = String::from_utf8_lossy(&output.stdout).into_owned();
+    if disasm.trim().is_empty() {
+        return Err(format!(
+            "{tag}: llvm-objdump ({arch}) produced empty output"
+        ));
+    }
     for line in disasm.lines() {
         if line.contains("<unknown>") || line.contains("\tudf\t") || line.ends_with("\tudf") {
             return Err(format!("{tag}: invalid {arch} instruction: {line}"));
