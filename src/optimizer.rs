@@ -21,6 +21,9 @@ use std::fmt::{self, Write as _};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
+use crate::aot::{
+    peel_u8_cast_pair, BulkScanTest, ConstScanTest, BULK_LOOP_MAX_NODES, BULK_SCAN_MAX_TESTS,
+};
 use crate::bytecode::{
     ArenaDescriptor, ChanKind, ElemType, ExportMetadata, FuncSigInfo, LinkDirection, LinkMetadata,
     LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RulProgram, TokenOp,
@@ -2211,7 +2214,7 @@ struct LoopByteFrame {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "exact structural mirror of AOT detect_bulk_u8_loop for canonical u8x1 copy/eq idioms"
+    reason = "exact structural mirror of AOT detect_bulk_u8_loop for canonical u8x1 copy/eq/scan idioms"
 )]
 fn is_canonical_bulk_u8_loop_shape(
     unit: &[NodeFrame],
@@ -2220,8 +2223,10 @@ fn is_canonical_bulk_u8_loop_shape(
     loop_idx: usize,
     end_idx: usize,
 ) -> bool {
-    // Strictly O(1) per loop: canonical copy/eq loops are tiny (<= 40 nodes after `Loop`).
-    if end_idx <= loop_idx.saturating_add(5) || end_idx.saturating_sub(loop_idx) > 40 {
+    // Strictly O(1) per loop: canonical loops are tiny (<= BULK_LOOP_MAX_NODES after `Loop`).
+    if end_idx <= loop_idx.saturating_add(5)
+        || end_idx.saturating_sub(loop_idx) > BULK_LOOP_MAX_NODES
+    {
         return false;
     }
     let Some(br_frame) = unit.get(end_idx - 1) else {
@@ -2368,9 +2373,13 @@ fn is_canonical_bulk_u8_loop_shape(
     let mut load1: Option<usize> = None;
     let mut load2: Option<usize> = None;
     let mut store_val: Option<usize> = None;
-    let mut cmp_eq_node: Option<(usize, usize, usize)> = None;
+    let mut cmps = [None::<(usize, Opcode, usize, usize)>; BULK_SCAN_MAX_TESTS];
+    let mut cmp_count = 0usize;
     let mut mask_not_eq: Option<(usize, usize)> = None;
-    let mut if_span: Option<(usize, usize, usize)> = None;
+    let mut if_conds = [None::<usize>; BULK_SCAN_MAX_TESTS];
+    let mut if_count = 0usize;
+    let mut casts = 0usize;
+    let mut widen: Option<(usize, usize)> = None;
 
     let mut cur = brif_idx + 1;
     while cur < lset_idx {
@@ -2425,11 +2434,27 @@ fn is_canonical_bulk_u8_loop_shape(
                 store_val = Some(val_node as usize);
                 cur += 1;
             }
-            Opcode::CmpEq => {
-                if cmp_eq_node.is_some() {
+            Opcode::Cast => {
+                if !matches!(
+                    node_elems.get(f.in_a as usize),
+                    Some(ElemType::U8 | ElemType::I64)
+                ) {
                     return false;
                 }
-                cmp_eq_node = Some((cur, f.in_a as usize, f.in_b as usize));
+                if f.type_lane.elem == ElemType::I64 {
+                    widen = Some((cur, f.in_a as usize));
+                } else if f.type_lane.elem != ElemType::U8 {
+                    return false;
+                }
+                casts += 1;
+                cur += 1;
+            }
+            Opcode::CmpEq | Opcode::CmpLt | Opcode::CmpGt => {
+                let Some(entry) = cmps.get_mut(cmp_count) else {
+                    return false;
+                };
+                *entry = Some((cur, f.opcode, f.in_a as usize, f.in_b as usize));
+                cmp_count += 1;
                 cur += 1;
             }
             Opcode::MaskNot => {
@@ -2440,9 +2465,6 @@ fn is_canonical_bulk_u8_loop_shape(
                 cur += 1;
             }
             Opcode::If => {
-                if if_span.is_some() {
-                    return false;
-                }
                 let mut inner_depth = 1usize;
                 let mut k = cur + 1;
                 let mut found_end: Option<usize> = None;
@@ -2499,38 +2521,104 @@ fn is_canonical_bulk_u8_loop_shape(
                 if !unconditionally_exits_loop {
                     return false;
                 }
-                if_span = Some((cur, f.in_a as usize, if_end));
+                let Some(entry) = if_conds.get_mut(if_count) else {
+                    return false;
+                };
+                *entry = Some(f.in_a as usize);
+                if_count += 1;
                 cur = if_end + 1;
             }
             _ => return false,
         }
     }
 
-    // Pattern A: Canonical bulk byte copy (`load1 -> RegionStore`).
+    // Pattern A: Copy (`load1 -> [Cast i64 -> Cast u8] -> RegionStore`).
     if let (Some(ld_idx), None, Some(val_node)) = (load1, load2, store_val) {
-        if cmp_eq_node.is_none() && mask_not_eq.is_none() && if_span.is_none() && val_node == ld_idx
-        {
-            return true;
-        }
+        let used_once = |mid: usize| {
+            let mut uses = 0usize;
+            for n in (loop_idx + 1)..lset_idx {
+                for_each_ssa_operand(unit, n, &[false; MAX_CHAN_SLOTS], |op| {
+                    uses += usize::from(op as usize == mid);
+                });
+            }
+            uses == 1
+        };
+        let peeled = peel_u8_cast_pair(
+            unit,
+            loop_idx,
+            val_node,
+            |n| node_elems.get(n).copied(),
+            used_once,
+        );
+        let casts_ok = (peeled == val_node && casts == 0) || (peeled != val_node && casts == 2);
+        return cmp_count == 0
+            && mask_not_eq.is_none()
+            && if_count == 0
+            && casts_ok
+            && peeled == ld_idx;
     }
 
-    // Pattern B: Canonical bulk byte equality (`load1`, `load2`, `CmpEq`, `MaskNot`, `If(!eq) { exit }`).
+    // Pattern B: Byte equality (`load1`, `load2`, `CmpEq`, `MaskNot`, `If(!eq) { exit }`).
     if let (
         Some(ld_a),
         Some(ld_b),
         None,
-        Some((eq_idx, eq_a, eq_b)),
+        Some((eq_idx, Opcode::CmpEq, eq_a, eq_b)),
         Some((neq_idx, neq_in)),
-        Some((_if_idx, if_cond, _if_end)),
-    ) = (load1, load2, store_val, cmp_eq_node, mask_not_eq, if_span)
-    {
+        Some(if_cond),
+    ) = (
+        load1,
+        load2,
+        store_val,
+        cmps.first().copied().flatten(),
+        mask_not_eq,
+        if_conds.first().copied().flatten(),
+    ) {
         let operands_match = (eq_a == ld_a && eq_b == ld_b) || (eq_a == ld_b && eq_b == ld_a);
-        if operands_match && neq_in == eq_idx && if_cond == neq_idx {
-            return true;
-        }
+        let single = cmp_count == 1 && if_count == 1 && casts == 0;
+        return single && operands_match && neq_in == eq_idx && if_cond == neq_idx;
     }
 
-    false
+    // Pattern C: Byte scan (`load`, `Cast i64`, then 1..=4 x { `Cmp*`, `If(cmp) { exit }` }).
+    let (Some(ld_idx), None, None, None, Some((cast_idx, cast_src))) =
+        (load1, load2, store_val, mask_not_eq, widen)
+    else {
+        return false;
+    };
+    if casts != 1 || cast_src != ld_idx || cmp_count == 0 || cmp_count != if_count {
+        return false;
+    }
+    let mut live_tests = 0usize;
+    for (cmp, if_cond) in cmps.iter().zip(if_conds.iter()).take(cmp_count) {
+        let Some((cmp_at, op, a, b)) = *cmp else {
+            return false;
+        };
+        if *if_cond != Some(cmp_at) {
+            return false;
+        }
+        let (other, byte_on_left) = if a == cast_idx {
+            (b, true)
+        } else if b == cast_idx {
+            (a, false)
+        } else {
+            return false;
+        };
+        if !is_bulk_val(other) {
+            return false;
+        }
+        match unit.get(other) {
+            Some(k) if k.opcode == Opcode::ConstI64 => {
+                match BulkScanTest::from_const(op, k.decode_const_i64(), byte_on_left) {
+                    Some(ConstScanTest::Range(_)) => live_tests += 1,
+                    Some(ConstScanTest::Never) => {}
+                    Some(ConstScanTest::Always) | None => return false,
+                }
+            }
+            _ if op == Opcode::CmpEq => live_tests += 1,
+            _ => return false,
+        }
+    }
+    live_tests > 0
 }
 
 struct LintUnitCtx<'a> {
@@ -2888,13 +2976,13 @@ fn lint_ssa_unit(
                                     idx,
                                 );
                                 let recommendation = if eligible {
-                                    "Loop matches AOT's canonical bulk-u8 fast path (8-byte/SIMD lowering); for higher-level string/span operations consider reusing `stdlib/str_buf` helpers (`str::eq_span`, `str::find_substr`, `str::append_input_span`).".to_owned()
+                                    "Loop matches AOT's canonical bulk-u8 copy, compare or scan fast path (8-byte/SIMD lowering); for higher-level string/span operations consider reusing `stdlib/str_buf` helpers (`str::eq_span`, `str::find_substr`, `str::append_input_span`).".to_owned()
                                 } else if pattern == "byte_copy" {
                                     "Restructure byte copy into canonical bulk-copy shape (<= 40 nodes: `CmpLt(i, limit) -> MaskNot -> BrIf 1 -> RegionLoad/ConstDataLoad u8x1 -> RegionStore u8x1 -> Add(i, 1) -> LocalSet(i) -> Br 0`) so AOT lowers to the 8-byte/SIMD bulk-copy fast path, or delegate to `stdlib/str_buf` (`str::append_input_span`).".to_owned()
                                 } else if pattern == "byte_compare" {
                                     "Restructure byte compare into canonical bulk-eq shape or call `stdlib/str_buf` (`str::eq_span`, `str::find_substr`) to leverage AOT bulk-compare lowering.".to_owned()
                                 } else {
-                                    "1-byte-per-iteration `u8x1` loop detected; consider widening to canonical bulk-copy/bulk-eq loop structure, 8-byte `i64x1` chunk loads where alignment/bounds allow, or `stdlib/str_buf` span helpers.".to_owned()
+                                    "1-byte-per-iteration `u8x1` loop detected; consider a canonical bulk-copy, bulk-eq or byte-scan loop (`RegionLoad u8x1 -> Cast -> 1..=4 x { CmpEq/CmpLt/CmpGt -> If .. End }` with each `If` leaving the loop), 8-byte `i64x1` chunk loads where alignment/bounds allow, or `stdlib/str_buf` span helpers.".to_owned()
                                 };
                                 byte_loops.push(ScalarByteLoopFinding {
                                     func_id,

@@ -26,20 +26,20 @@ use crate::aot::{
     build_pthread_augmented_ffi_meta, build_sysv_dt_hash, detect_bulk_u8_loop, sc_analyze_unit,
     sc_region_off, AotBrTable, AotCallTable, AotChanDecl, AotColMeta, AotCompileReport,
     AotConstSeg, AotDispatchTables, AotError, AotNodePhase, AotReduction, AotRegionDecl, AotTarget,
-    BulkByteSrc, BulkLoopVal, BulkU8LoopInfo, BulkU8LoopKind, ColumnarAnalysis, ScHome,
-    ScLocalHome, ScProgramFlags, ScUnitMeta, ScUnitScratch, AOT_EXIT_CAST_ERR,
+    BulkByteSrc, BulkLoopVal, BulkScanTest, BulkU8LoopInfo, BulkU8LoopKind, ColumnarAnalysis,
+    ScHome, ScLocalHome, ScProgramFlags, ScUnitMeta, ScUnitScratch, AOT_EXIT_CAST_ERR,
     AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
-    AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW, ELF_BASE_VADDR,
-    ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT, MATH_CONST_TABLE,
-    MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3, MATH_EXP_C4, MATH_EXP_C5,
-    MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9, MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO,
-    MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1, MATH_LG2, MATH_LG3, MATH_LG4,
-    MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO, MATH_LOG2_E, MATH_MANT_MASK,
-    MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF, MATH_TWO52_BITS, MATH_TWO52_PLUS_1022,
-    MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO, SC_CALLER_PINNED_MASK_OFF, SC_INIT_RSP_OFF,
-    SC_LANDING_IP_OFF, SC_LANDING_SP_OFF, SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_ROT_DEAD,
-    SC_ROT_JOIN, SC_SCRATCH_IO_OFF, SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF,
-    SC_WORKER_SLOT_PTR_OFF,
+    AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW, BULK_SCAN_MIN_TRIPS,
+    ELF_BASE_VADDR, ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT,
+    MATH_CONST_TABLE, MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3,
+    MATH_EXP_C4, MATH_EXP_C5, MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9,
+    MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO, MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1,
+    MATH_LG2, MATH_LG3, MATH_LG4, MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO,
+    MATH_LOG2_E, MATH_MANT_MASK, MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF,
+    MATH_TWO52_BITS, MATH_TWO52_PLUS_1022, MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO,
+    SC_CALLER_PINNED_MASK_OFF, SC_INIT_RSP_OFF, SC_LANDING_IP_OFF, SC_LANDING_SP_OFF,
+    SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_ROT_DEAD, SC_ROT_JOIN, SC_SCRATCH_IO_OFF,
+    SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF, SC_WORKER_SLOT_PTR_OFF,
 };
 use crate::aot_macos::{
     align_up_16384, build_macho64_image, DarwinSym, Macho64BuildInput, DARWIN_AF_INET6,
@@ -1017,6 +1017,18 @@ impl Arm64Asm {
         );
     }
 
+    /// `RBIT Xd, Xn` (reverse bit order across all 64 bits).
+    #[inline]
+    fn rbit_x(&mut self, rd: u8, rn: u8) {
+        self.emit(0xDAC0_0000 | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// `CLZ Xd, Xn` (count leading zero bits in 64-bit register).
+    #[inline]
+    fn clz_x(&mut self, rd: u8, rn: u8) {
+        self.emit(0xDAC0_1000 | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
     #[inline]
     fn csel_x(&mut self, rd: u8, rn: u8, rm: u8, cond: u8) {
         self.emit(
@@ -1656,6 +1668,12 @@ impl Arm64Asm {
         self.emit(0x4E08_0C00 | (u32::from(xn & 31) << 5) | u32::from(vd & 31));
     }
 
+    /// `DUP Vd.16B, Wn` (broadcast low 8 bits of `Wn` into all 16 byte lanes).
+    #[inline]
+    fn dup_v16b_w(&mut self, vd: u8, wn: u8) {
+        self.emit(0x4E01_0C00 | (u32::from(wn & 31) << 5) | u32::from(vd & 31));
+    }
+
     #[inline]
     fn dup_v2d_lane0(&mut self, vd: u8, vn: u8) {
         self.emit(0x4E08_0400 | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
@@ -1842,6 +1860,35 @@ impl Arm64Asm {
                 | (u32::from(vn & 31) << 5)
                 | u32::from(vd & 31),
         );
+    }
+
+    /// `SUB Vd.16B, Vn.16B, Vm.16B` (16-lane wrapping byte subtraction).
+    #[inline]
+    fn sub_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6E20_8400
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    /// `CMHS Vd.16B, Vn.16B, Vm.16B` (16-lane unsigned `>=`, lane = `0xFF` or `0x00`).
+    #[inline]
+    fn cmhs_v16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit(
+            0x6E20_3C00
+                | (u32::from(vm & 31) << 16)
+                | (u32::from(vn & 31) << 5)
+                | u32::from(vd & 31),
+        );
+    }
+
+    /// `SHRN Vd.8B, Vn.8H, #shift` (`shift` in `1..=8`, e.g. `4` packs 16 byte masks into 16 nibbles).
+    #[inline]
+    fn shrn_v8b_v8h(&mut self, vd: u8, vn: u8, shift: u8) {
+        let imm = u32::from(16u8.saturating_sub(shift.clamp(1, 8)));
+        self.emit(0x0F00_8400 | (imm << 16) | (u32::from(vn & 31) << 5) | u32::from(vd & 31));
     }
 
     #[inline]
@@ -3901,9 +3948,13 @@ enum A64StubKind {
     ChanClose = 17,
     BulkCopyU8 = 18,
     BulkEqU8 = 19,
+    BulkScanU8x1 = 20,
+    BulkScanU8x2 = 21,
+    BulkScanU8x3 = 22,
+    BulkScanU8x4 = 23,
 }
 
-const A64_STUB_COUNT: usize = 20;
+const A64_STUB_COUNT: usize = 24;
 
 enum A64BrTableEntry {
     /// Already-resolved target byte offset inside `asm.code` (e.g. `Loop` header).
@@ -4760,6 +4811,311 @@ fn emit_a64_bulk_eq_u8_stub(asm: &mut Arm64Asm) -> Result<(), AotError> {
     Ok(())
 }
 
+/// Shared out-of-line `AArch64` `NEON` 16-byte scan stub, specialised by test count (`1..=4`).
+///
+/// Advances only the induction variable (`X4`); the original scalar loop then runs the matching
+/// (or exiting) iteration itself so every trap (`70`/`71`) and side effect matches `Tier 0`.
+/// Never reads outside `[src_ptr, src_ptr + src_len)`: the trailing partial chunk is loaded from
+/// `src_ptr + src_len - 16`.
+///
+/// - Inputs: `X4 = i_init`, `X5 = limit`, `X6 = base`, `X8` = `lo` bytes (bits `8*t`) and `span`
+///   bytes (bits `32 + 8*t`), `X13 = src_ptr`, `X14 = src_len`, `X16 = bound_hi` (`u64::MAX` when
+///   unbounded).
+/// - Returns `X4` = new `i`. Preserves `X15` (caller's saved `LR`), `SP`, all allocatable GPRs,
+///   and all allocatable `v4..=v27` registers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear AArch64 NEON 16-byte bulk scan stub with tail and trap-preserving guards"
+)]
+fn emit_a64_bulk_scan_u8_stub(asm: &mut Arm64Asm, tests: u8) -> Result<(), AotError> {
+    const DATA: u8 = 0;
+    const TMP: u8 = 1;
+    const ACC: u8 = 2;
+    const LO_REGS: [u8; 4] = [3, 28, 29, 30];
+    const SPAN_REGS: [u8; 4] = [31, 4, 5, 6];
+    let n_tests = usize::from(tests);
+    let mut keep_patches: Vec<usize> = Vec::new();
+
+    // Guards: any 0-trip, signed overflow, negative/OOB start, or `src_len < 16` returns `i_init`.
+    asm.cmp_x(X4, X5);
+    keep_patches.push(asm.b_cond_placeholder(CC_GE));
+    asm.subs_x(X5, X5, X4); // X5 = trips
+    keep_patches.push(asm.b_cond_placeholder(CC_VS));
+    asm.adds_x(X6, X6, X4); // X6 = start = base + i_init
+    keep_patches.push(asm.b_cond_placeholder(CC_VS));
+    keep_patches.push(asm.b_cond_placeholder(CC_MI));
+    asm.cmp_imm(X14, 16);
+    keep_patches.push(asm.b_cond_placeholder(CC_LO));
+    asm.cmp_x(X6, X14);
+    keep_patches.push(asm.b_cond_placeholder(CC_HS));
+
+    // Pointers and `n_cap = min(bytes_left, bound_hi, trips)`.
+    asm.add_x(X6, X6, X13); // X6 = cursor = src_ptr + start
+    asm.add_x(X13, X13, X14); // X13 = src_end
+    asm.sub_x(X14, X13, X6); // X14 = bytes_left
+    asm.sub_imm(X13, X13, 16); // X13 = last_chunk = src_end - 16
+    asm.cmp_x(X14, X16);
+    asm.csel_x(X14, X16, X14, CC_HI); // min(bytes_left, bound_hi)
+    asm.cmp_x(X14, X5);
+    asm.csel_x(X14, X5, X14, CC_HI); // X14 = n_cap
+                                     // Result when nothing matches: `limit` if every iteration is in range, else `i_init`.
+    asm.add_x(X16, X4, X5); // X16 = limit
+    asm.cmp_x(X14, X5);
+    asm.csel_x(X5, X16, X4, CC_EQ); // X5 = nomatch_result
+
+    // Save any allocatable NEON registers touched (`v4..=v6` when `tests >= 2`).
+    if tests >= 2 {
+        asm.stp_q_pre(4, 5, SP, -32);
+    }
+    if tests >= 4 {
+        asm.stp_q_pre(6, 7, SP, -32);
+    }
+
+    // Broadcast each `(lo_t, span_t)` byte into its 16-lane vector register.
+    for (idx, (&lo_reg, &span_reg)) in LO_REGS
+        .iter()
+        .zip(SPAN_REGS.iter())
+        .take(n_tests)
+        .enumerate()
+    {
+        asm.dup_v16b_w(lo_reg, X8);
+        asm.lsr_imm(X16, X8, 32);
+        asm.dup_v16b_w(span_reg, X16);
+        if idx + 1 < n_tests {
+            asm.lsr_imm(X8, X8, 8);
+        }
+    }
+    asm.movz(X8, 0, 0); // X8 = k (offset from i_init)
+
+    // Produces a 64-bit nibble mask in `X16`: nibble `j` (bits `4j..4j+3`) is `0xF` iff lane `j` matched.
+    let emit_match_mask = |buf: &mut Arm64Asm| {
+        for (idx, (&lo_reg, &span_reg)) in LO_REGS
+            .iter()
+            .zip(SPAN_REGS.iter())
+            .take(n_tests)
+            .enumerate()
+        {
+            buf.sub_v16b(TMP, DATA, lo_reg);
+            if idx == 0 {
+                buf.cmhs_v16b(ACC, span_reg, TMP);
+            } else {
+                buf.cmhs_v16b(TMP, span_reg, TMP);
+                buf.orr_v16b(ACC, ACC, TMP);
+            }
+        }
+        buf.shrn_v8b_v8h(ACC, ACC, 4);
+        buf.fmov_x_d(X16, ACC);
+    };
+
+    let loop_pos = asm.pos();
+    asm.cmp_x(X6, X13);
+    let tail_patch = asm.b_cond_placeholder(CC_HI);
+    asm.ldr_q_uoff(DATA, X6, 0);
+    emit_match_mask(asm);
+    let found_patch = asm.cbnz_placeholder(X16);
+    asm.add_imm(X6, X6, 16);
+    asm.add_imm(X8, X8, 16);
+    asm.cmp_x(X8, X14);
+    asm.b_cond_to(CC_LO, loop_pos)?;
+    let nomatch_uncond_patch = asm.b_placeholder();
+
+    let tail_pos = asm.pos();
+    asm.patch_b_cond(tail_patch, tail_pos)?;
+    asm.ldr_q_uoff(DATA, X13, 0);
+    emit_match_mask(asm);
+    asm.sub_x(X17, X6, X13); // 1..=15 bytes before cursor
+    asm.lsl_imm(X17, X17, 2); // 4..=60 bits
+    asm.lsrv_x(X16, X16, X17);
+    let mut nomatch_cond_patches = vec![asm.cbz_placeholder(X16)];
+
+    let found_pos = asm.pos();
+    asm.patch_b_cond(found_patch, found_pos)?;
+    asm.rbit_x(X16, X16);
+    asm.clz_x(X16, X16);
+    asm.lsr_imm(X16, X16, 2); // lane index 0..=15
+    asm.add_x(X8, X8, X16);
+    asm.cmp_x(X8, X14);
+    nomatch_cond_patches.push(asm.b_cond_placeholder(CC_HS));
+    asm.add_x(X4, X4, X8);
+    let done_patch = asm.b_placeholder();
+
+    let nomatch_pos = asm.pos();
+    asm.patch_b(nomatch_uncond_patch, nomatch_pos)?;
+    for p in nomatch_cond_patches {
+        asm.patch_b_cond(p, nomatch_pos)?;
+    }
+    asm.mov_x(X4, X5);
+
+    let done_pos = asm.pos();
+    asm.patch_b(done_patch, done_pos)?;
+    if tests >= 4 {
+        asm.ldp_q_post(6, 7, SP, 32);
+    }
+    if tests >= 2 {
+        asm.ldp_q_post(4, 5, SP, 32);
+    }
+    asm.ret();
+
+    let keep_pos = asm.pos();
+    for p in keep_patches {
+        asm.patch_b_cond(p, keep_pos)?;
+    }
+    asm.ret();
+    Ok(())
+}
+
+/// Emits the call to the shared `AArch64` `NEON` byte scan stub in front of a scalar scan `Loop`.
+/// Uses exclusively unallocated scratch GPRs (`X4, X5, X6, X8, X13, X14, X15, X16, X17`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "AArch64 bulk scan emitter needs asm buffer, tables, homes, patches and the kernel"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear AArch64 bulk scan call-site sequence with short-trip and needle guards"
+)]
+fn emit_a64_bulk_scan_u8(
+    asm: &mut Arm64Asm,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    tables: &AotDispatchTables,
+    spill_base_slot: u32,
+    patches: &mut A64PatchLists,
+    info: BulkU8LoopInfo,
+    src: BulkByteSrc,
+    base: BulkLoopVal,
+    tests: &[BulkScanTest],
+) -> Result<(), AotError> {
+    let count = u8::try_from(tests.len()).unwrap_or(u8::MAX);
+    let kind = match count {
+        1 => A64StubKind::BulkScanU8x1,
+        2 => A64StubKind::BulkScanU8x2,
+        3 => A64StubKind::BulkScanU8x3,
+        4 => A64StubKind::BulkScanU8x4,
+        _ => return Ok(()),
+    };
+    let const_seg = match src {
+        BulkByteSrc::ConstData(seg_id) => {
+            let seg = tables
+                .const_segs
+                .get(seg_id)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+            if seg.len < u32::from(BULK_SCAN_MIN_TRIPS) {
+                return Ok(());
+            }
+            Some(seg)
+        }
+        BulkByteSrc::Region(_) => None,
+    };
+
+    let mut skip_patches: Vec<usize> = Vec::new();
+    a64_load_bulk_val(
+        asm,
+        X4,
+        BulkLoopVal::Local(info.i_slot),
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    a64_load_bulk_val(
+        asm,
+        X5,
+        info.limit,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    asm.cmp_x(X4, X5);
+    skip_patches.push(asm.b_cond_placeholder(CC_GE));
+    asm.subs_x(X16, X5, X4);
+    skip_patches.push(asm.b_cond_placeholder(CC_VS));
+    asm.cmp_imm(X16, u16::from(BULK_SCAN_MIN_TRIPS));
+    skip_patches.push(asm.b_cond_placeholder(CC_LO));
+
+    // A needle outside `0..=255` never matches: stay in the scalar loop.
+    for test in tests {
+        if let BulkScanTest::Needle(val) = *test {
+            a64_load_bulk_val(
+                asm,
+                X16,
+                val,
+                unit_nodes,
+                scratch,
+                local_home,
+                spill_base_slot,
+            );
+            asm.cmp_imm(X16, 255);
+            skip_patches.push(asm.b_cond_placeholder(CC_HI));
+        }
+    }
+
+    a64_load_bulk_val(
+        asm,
+        X6,
+        base,
+        unit_nodes,
+        scratch,
+        local_home,
+        spill_base_slot,
+    );
+    let mut pack = 0u64;
+    for (shift, test) in (0u8..).step_by(8).zip(tests) {
+        if let BulkScanTest::Range { lo, span } = *test {
+            pack |= (u64::from(lo) << shift) | (u64::from(span) << (32 + shift));
+        }
+    }
+    asm.mov_imm64(X8, pack);
+    for (shift, test) in (0u8..).step_by(8).zip(tests) {
+        if let BulkScanTest::Needle(val) = *test {
+            a64_load_bulk_val(
+                asm,
+                X16,
+                val,
+                unit_nodes,
+                scratch,
+                local_home,
+                spill_base_slot,
+            );
+            asm.orr_x_lsl(X8, X8, X16, shift);
+        }
+    }
+
+    if let (Some(seg), BulkByteSrc::ConstData(_)) = (const_seg, src) {
+        let adrp_pos = asm.adrp_add_placeholder(X13);
+        patches.const_data_patches.push((adrp_pos, seg.offset));
+        asm.mov_imm64(X14, u64::from(seg.len));
+    } else if let BulkByteSrc::Region(slot) = src {
+        asm.ldr_x_uoff(X13, X28_META, sc_region_off(slot, 0).cast_unsigned());
+        asm.ldr_x_uoff(X14, X28_META, sc_region_off(slot, 8).cast_unsigned());
+    }
+    if let Some(bound) = info.loop_bound {
+        asm.mov_imm64(X16, u64::from(bound));
+    } else {
+        asm.movn(X16, 0, 0); // u64::MAX
+    }
+
+    asm.mov_x(X15, X30_LR);
+    let bl_pos = asm.bl_placeholder();
+    patches.stub_patches.push((bl_pos, kind, false));
+    asm.mov_x(X30_LR, X15);
+
+    let i_lh = local_home
+        .get(info.i_slot)
+        .copied()
+        .unwrap_or(ScLocalHome::Unused);
+    a64_store_gpr_into_local(asm, i_lh, X4);
+
+    let skip_pos = asm.pos();
+    for p in skip_patches {
+        asm.patch_b_cond(p, skip_pos)?;
+    }
+    Ok(())
+}
+
 /// Returns `(patch_pos, is_cond)` jump patches targeting the enclosing `Block`'s `End`.
 #[expect(
     clippy::too_many_arguments,
@@ -4786,6 +5142,29 @@ fn emit_a64_bulk_u8_loop(
     if !matches!(i_lh, ScLocalHome::Gpr(_) | ScLocalHome::Slot(_)) {
         return Ok(Vec::new());
     }
+    if let BulkU8LoopKind::Scan {
+        src,
+        base,
+        tests,
+        count,
+    } = info.kind
+    {
+        let tests = tests.get(..usize::from(count)).unwrap_or_default();
+        emit_a64_bulk_scan_u8(
+            asm,
+            unit_nodes,
+            scratch,
+            local_home,
+            tables,
+            spill_base_slot,
+            patches,
+            info,
+            src,
+            base,
+            tests,
+        )?;
+        return Ok(Vec::new());
+    }
 
     let (base_a, base_b, src_a_kind, src_b_kind) = match info.kind {
         BulkU8LoopKind::Copy {
@@ -4800,6 +5179,7 @@ fn emit_a64_bulk_u8_loop(
             src_b,
             b_base,
         } => (a_base, b_base, src_a, src_b),
+        BulkU8LoopKind::Scan { .. } => return Ok(Vec::new()),
     };
 
     // Load operands into unallocated scratch registers:
@@ -5015,6 +5395,7 @@ fn emit_a64_bulk_u8_loop(
                 asm.patch_b_cond(p, fallback_pos)?;
             }
         }
+        BulkU8LoopKind::Scan { .. } => {}
     }
 
     Ok(block_exit_patches)
@@ -18178,6 +18559,10 @@ fn compile_aarch64_structured(
         A64StubKind::ChanClose,
         A64StubKind::BulkCopyU8,
         A64StubKind::BulkEqU8,
+        A64StubKind::BulkScanU8x1,
+        A64StubKind::BulkScanU8x2,
+        A64StubKind::BulkScanU8x3,
+        A64StubKind::BulkScanU8x4,
     ];
     for kind in all_stubs {
         if !used_stubs.get(kind as usize).copied().unwrap_or(false) {
@@ -18258,6 +18643,18 @@ fn compile_aarch64_structured(
             }
             A64StubKind::BulkEqU8 => {
                 emit_a64_bulk_eq_u8_stub(&mut asm)?;
+            }
+            A64StubKind::BulkScanU8x1 => {
+                emit_a64_bulk_scan_u8_stub(&mut asm, 1)?;
+            }
+            A64StubKind::BulkScanU8x2 => {
+                emit_a64_bulk_scan_u8_stub(&mut asm, 2)?;
+            }
+            A64StubKind::BulkScanU8x3 => {
+                emit_a64_bulk_scan_u8_stub(&mut asm, 3)?;
+            }
+            A64StubKind::BulkScanU8x4 => {
+                emit_a64_bulk_scan_u8_stub(&mut asm, 4)?;
             }
         }
     }
