@@ -384,9 +384,9 @@ node $s = Add f64x1 a=$a b=$b
 node $p = Mul f64x1 a=$s b=$a
 node $ef0 = End f64x1 a=$p b=1
 node $main = Func f64x1 a=1 b=0
-node $c1 = ConstF64 f64x1 const_f64=2.5
-node $c2 = ConstF64 f64x1 const_f64=1.5
-node $c9 = ConstF64 f64x1 const_f64=9.0
+node $c1 = ConstF64 f64x1 const=2.5
+node $c2 = ConstF64 f64x1 const=1.5
+node $c9 = ConstF64 f64x1 const=9.0
 node $s0 = LocalSet f64x1 a=0 b=$c1
 node $s1 = LocalSet f64x1 a=1 b=$c2
 node $g0a = LocalGet f64x1 a=0 b=0
@@ -440,7 +440,7 @@ proof 2 rule=loop_bound target=0 lo=0 hi=4 witness=0
 proof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64
 proof 4 rule=func_sig target=1 lo=0 hi=none witness=i64
 proof 5 rule=func_region_effect func=0 slot=0 pre=owned post=owned
-proof 6 rule=func_region_effect func=1 slot=0 pre=none post=none
+proof 6 rule=func_region_effect func=1 slot=0 pre=owned post=owned
 node $f0 = Func i64x1 a=0 b=0
 node $idx = LocalGet i64x1 a=0 b=0
 node $b = RegionLoad u8x1 a=0 b=$idx
@@ -469,7 +469,6 @@ node $si2 = LocalSet i64x1 a=0 b=$ni
 node $cont = Br i64x1 a=0 b=0
 node $elp = End i64x1 a=0 b=0
 node $eblk = End i64x1 a=0 b=0
-node $rf = RegionFree u8x1 a=0 b=0
 node $out = LocalGet i64x1 a=1 b=0
 node $em = End i64x1 a=$out b=1
 output $main
@@ -542,7 +541,7 @@ proof 3 rule=func_sig target=1 lo=1 hi=i64 witness=i64
 proof 4 rule=func_sig target=2 lo=0 hi=none witness=i64
 proof func_region_effect func=0 slot=0 pre=leased post=leased
 proof func_region_effect func=1 slot=0 pre=leased post=leased
-proof func_region_effect func=2 slot=0 pre=none post=none
+proof func_region_effect func=2 slot=0 pre=owned post=owned
 node $f0 = Func i64x1 a=0 b=0
 node $p0 = LocalGet i64x1 a=0 b=0
 node $ld = RegionLoad u8x1 a=0 b=$p0
@@ -564,7 +563,6 @@ node $st = RegionStore u8x1 a=0 b=$i0 c=$b41
 node $ls = RegionLease u8x1 a=0 b=0
 node $res = Call i64x1 a=1 b=$i0 c=none
 node $el = RegionEndLease u8x1 a=0 b=0
-node $rf = RegionFree u8x1 a=0 b=0
 node $em = End i64x1 a=$res b=1
 output $main
 ";
@@ -581,7 +579,7 @@ proof 3 rule=func_sig target=1 lo=0 hi=none witness=i64
 proof 4 rule=func_sig target=2 lo=0 hi=none witness=i64
 proof func_region_effect func=0 slot=0 pre=owned post=owned
 proof func_region_effect func=1 slot=0 pre=leased post=leased
-proof func_region_effect func=2 slot=0 pre=none post=none
+proof func_region_effect func=2 slot=none
 node $f0 = Func i64x1 a=0 b=0
 node $z = ConstI64 i64x1 const_i64=0
 node $b = Cast u8x1 a=$z b=0

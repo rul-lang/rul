@@ -1191,9 +1191,9 @@ const fn is_local_fwd_barrier(op: Opcode) -> bool {
     ) || is_call_or_syscall_barrier(op)
 }
 
-/// Runs intra-block `LocalGet` forwarding + backward bitset liveness DCE (including dead-local
-/// `LocalSet` elimination) + constant pooling + basic-block `Cmp*` sinking on a single SSA unit
-/// (`Func .. End` when `is_func_unit == true`, or top-level program when `false`).
+/// Runs intra-block `LocalGet` forwarding + backward bitset liveness DCE + constant pooling +
+/// basic-block `Cmp*` sinking on a single SSA unit (`Func .. End` when `is_func_unit == true`, or
+/// top-level program when `false`).
 ///
 /// Writes optimized frames into `out_nodes` (starting at `out_nodes.len()`), populates
 /// `unit_old_to_new` with global new node indices, and returns [`UnitOptStats`].
@@ -1236,7 +1236,6 @@ fn optimize_ssa_unit(
         scratch.fwd_map.push(i_u32);
     }
     let mut bb_local_val: [u32; RUL_MAX_LOCAL_SLOTS] = [u32::MAX; RUL_MAX_LOCAL_SLOTS];
-    let mut local_read_after_fwd: [bool; RUL_MAX_LOCAL_SLOTS] = [false; RUL_MAX_LOCAL_SLOTS];
     let mut forwarded_locals: usize = 0;
 
     for (idx, &frame) in unit.iter().enumerate() {
@@ -1273,14 +1272,7 @@ fn optimize_ssa_unit(
                     forwarded_locals = forwarded_locals.saturating_add(1);
                 } else {
                     *cache_entry = u32::try_from(idx).unwrap_or(u32::MAX);
-                    if let Some(rd) = local_read_after_fwd.get_mut(slot) {
-                        *rd = true;
-                    }
                 }
-            }
-        } else if frame.opcode == Opcode::LocalGet {
-            if let Some(rd) = local_read_after_fwd.get_mut(frame.in_a as usize) {
-                *rd = true;
             }
         }
     }
@@ -1326,14 +1318,7 @@ fn optimize_ssa_unit(
         }
     }
     for (idx, &frame) in work_unit.iter().enumerate() {
-        let dead_local_set = frame.opcode == Opcode::LocalSet
-            && frame.proof_idx == 0
-            && frame.token_op == TokenOp::PURE
-            && !local_read_after_fwd
-                .get(frame.in_a as usize)
-                .copied()
-                .unwrap_or(true);
-        if !dead_local_set && !is_dce_eligible(frame, idx, &scratch.node_elems) {
+        if !is_dce_eligible(frame, idx, &scratch.node_elems) {
             if let Some(slot) = scratch.live.get_mut(idx) {
                 *slot = true;
             }
