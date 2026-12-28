@@ -26,8 +26,8 @@ use crate::aot::{
 };
 use crate::bytecode::{
     ArenaDescriptor, ChanKind, ElemType, ExportMetadata, FuncSigInfo, LinkDirection, LinkMetadata,
-    LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RulProgram, TokenOp,
-    CALL_ARG_SENTINEL, MAX_CHAN_SLOTS, MAX_REGION_SLOTS,
+    LinkSymbolKind, NodeFrame, Opcode, ProofEntry, ProofRuleKind, RulProgram, ScheduleHint,
+    SimdWidth, TokenOp, TypeLane, CALL_ARG_SENTINEL, MAX_CHAN_SLOTS, MAX_REGION_SLOTS,
 };
 use crate::diagnostics::escape_json_string;
 use crate::transpiler::{program_to_compact_rul, program_to_rul};
@@ -57,6 +57,10 @@ pub struct OptimizeReport {
     pub eliminated_dead_nodes: usize,
     /// Number of `Cmp*` / `MaskNot(Cmp*)` branch conditions sunk adjacent to `If`/`BrIf`.
     pub sunk_branch_cmps: usize,
+    /// Number of call sites eliminated by lightweight $O(N)$ leaf/wrapper function inlining.
+    pub inlined_calls: usize,
+    /// Number of intra-block redundant `LocalGet` reads forwarded to dominating SSA values.
+    pub forwarded_locals: usize,
     /// Wall-clock optimization duration in nanoseconds (including postcondition verification).
     pub elapsed_ns: u64,
 }
@@ -182,6 +186,8 @@ struct ConstPoolEntry {
 /// Reusable scratch buffers shared across all functions in one [`optimize_program`] call.
 #[derive(Default)]
 struct UnitOptScratch {
+    fwd_map: Vec<u32>,
+    stage0_nodes: Vec<NodeFrame>,
     node_elems: Vec<ElemType>,
     live: Vec<bool>,
     const_map: FastConstMap,
@@ -1154,6 +1160,7 @@ struct UnitOptStats {
     pooled_constants: usize,
     eliminated_dead_nodes: usize,
     sunk_branch_cmps: usize,
+    forwarded_locals: usize,
 }
 
 struct UnitOptCtx<'a> {
@@ -1161,14 +1168,38 @@ struct UnitOptCtx<'a> {
     chan_is_scalar: &'a [bool; MAX_CHAN_SLOTS],
 }
 
-/// Runs backward bitset liveness DCE + constant pooling + basic-block `Cmp*` sinking on a single
-/// SSA unit (`Func .. End` when `is_func_unit == true`, or top-level program when `false`).
+const fn is_local_fwd_barrier(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Func
+            | Opcode::Block
+            | Opcode::Loop
+            | Opcode::If
+            | Opcode::Else
+            | Opcode::End
+            | Opcode::Br
+            | Opcode::BrIf
+            | Opcode::BrTable
+            | Opcode::Return
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose
+            | Opcode::ChanBindEventfd
+    ) || is_call_or_syscall_barrier(op)
+}
+
+/// Runs intra-block `LocalGet` forwarding + backward bitset liveness DCE (including dead-local
+/// `LocalSet` elimination) + constant pooling + basic-block `Cmp*` sinking on a single SSA unit
+/// (`Func .. End` when `is_func_unit == true`, or top-level program when `false`).
 ///
 /// Writes optimized frames into `out_nodes` (starting at `out_nodes.len()`), populates
 /// `unit_old_to_new` with global new node indices, and returns [`UnitOptStats`].
 #[expect(
     clippy::too_many_lines,
-    reason = "single-pass O(N) DCE + constant pooling + branch-cmp sinking pipeline over one SSA unit"
+    reason = "single-pass O(N) local-forwarding + DCE + constant pooling + branch-cmp sinking pipeline over one SSA unit"
 )]
 fn optimize_ssa_unit(
     unit: &[NodeFrame],
@@ -1193,22 +1224,116 @@ fn optimize_ssa_unit(
         })?;
 
     // =========================================================================
+    // Pass 0.5: O(N) Intra-Block `LocalSet -> LocalGet` & Duplicate `LocalGet` Forwarding
+    // =========================================================================
+    scratch.fwd_map.clear();
+    scratch.fwd_map.reserve(n);
+    for i in 0..n {
+        let i_u32 = u32::try_from(i).map_err(|_e| OptimizeError::OperandIndexOverflow {
+            node_idx: i,
+            reason: "unit node index exceeds u32::MAX",
+        })?;
+        scratch.fwd_map.push(i_u32);
+    }
+    let mut bb_local_val: [u32; RUL_MAX_LOCAL_SLOTS] = [u32::MAX; RUL_MAX_LOCAL_SLOTS];
+    let mut local_read_after_fwd: [bool; RUL_MAX_LOCAL_SLOTS] = [false; RUL_MAX_LOCAL_SLOTS];
+    let mut forwarded_locals: usize = 0;
+
+    for (idx, &frame) in unit.iter().enumerate() {
+        if is_local_fwd_barrier(frame.opcode) {
+            bb_local_val.fill(u32::MAX);
+            continue;
+        }
+        if frame.opcode == Opcode::LocalSet
+            && frame.proof_idx == 0
+            && frame.token_op == TokenOp::PURE
+        {
+            let slot = frame.in_a as usize;
+            if let Some(cache_entry) = bb_local_val.get_mut(slot) {
+                let rhs_orig = frame.in_b as usize;
+                let rhs_fwd = scratch.fwd_map.get(rhs_orig).copied().unwrap_or(u32::MAX);
+                let cacheable = rhs_fwd != u32::MAX
+                    && (rhs_fwd as usize) < idx
+                    && unit.get(rhs_fwd as usize).is_some_and(|rf| {
+                        rf.token_op == TokenOp::PURE
+                            && !matches!(rf.opcode, Opcode::FfiBuf | Opcode::LocalSet)
+                    });
+                *cache_entry = if cacheable { rhs_fwd } else { u32::MAX };
+            }
+        } else if frame.opcode == Opcode::LocalGet
+            && frame.proof_idx == 0
+            && frame.token_op == TokenOp::PURE
+        {
+            let slot = frame.in_a as usize;
+            if let Some(cache_entry) = bb_local_val.get_mut(slot) {
+                if *cache_entry != u32::MAX {
+                    if let Some(fm) = scratch.fwd_map.get_mut(idx) {
+                        *fm = *cache_entry;
+                    }
+                    forwarded_locals = forwarded_locals.saturating_add(1);
+                } else {
+                    *cache_entry = u32::try_from(idx).unwrap_or(u32::MAX);
+                    if let Some(rd) = local_read_after_fwd.get_mut(slot) {
+                        *rd = true;
+                    }
+                }
+            }
+        } else if frame.opcode == Opcode::LocalGet {
+            if let Some(rd) = local_read_after_fwd.get_mut(frame.in_a as usize) {
+                *rd = true;
+            }
+        }
+    }
+
+    let eff_root_output_node = if forwarded_locals > 0 {
+        scratch.stage0_nodes.clear();
+        scratch.stage0_nodes.reserve(n);
+        for (i, &frame) in unit.iter().enumerate() {
+            let next_op = unit.get(i + 1).map(|f| f.opcode);
+            let remapped =
+                remap_frame_operands(frame, next_op, &scratch.fwd_map, chan_is_scalar, i)?;
+            scratch.stage0_nodes.push(remapped);
+        }
+        root_output_node.map(|r| {
+            scratch
+                .fwd_map
+                .get(r)
+                .copied()
+                .map_or(r, |mapped| mapped as usize)
+        })
+    } else {
+        root_output_node
+    };
+    let work_unit: &[NodeFrame] = if forwarded_locals > 0 {
+        &scratch.stage0_nodes
+    } else {
+        unit
+    };
+
+    // =========================================================================
     // Pass 0: O(N) Semantic Element-Type Inference (for exact trap-preserving DCE)
     // =========================================================================
-    infer_unit_elems(unit, arenas, &mut scratch.node_elems);
+    infer_unit_elems(work_unit, arenas, &mut scratch.node_elems);
 
     // =========================================================================
     // Pass 1: O(N) Backward Bitset Liveness (Dead-Code Elimination)
     // =========================================================================
     scratch.live.clear();
     scratch.live.resize(n, false);
-    if let Some(root) = root_output_node {
+    if let Some(root) = eff_root_output_node {
         if let Some(slot) = scratch.live.get_mut(root) {
             *slot = true;
         }
     }
-    for (idx, &frame) in unit.iter().enumerate() {
-        if !is_dce_eligible(frame, idx, &scratch.node_elems) {
+    for (idx, &frame) in work_unit.iter().enumerate() {
+        let dead_local_set = frame.opcode == Opcode::LocalSet
+            && frame.proof_idx == 0
+            && frame.token_op == TokenOp::PURE
+            && !local_read_after_fwd
+                .get(frame.in_a as usize)
+                .copied()
+                .unwrap_or(true);
+        if !dead_local_set && !is_dce_eligible(frame, idx, &scratch.node_elems) {
             if let Some(slot) = scratch.live.get_mut(idx) {
                 *slot = true;
             }
@@ -1218,7 +1343,7 @@ fn optimize_ssa_unit(
         if !scratch.live.get(idx).copied().unwrap_or(false) {
             continue;
         }
-        for_each_ssa_operand(unit, idx, chan_is_scalar, |op| {
+        for_each_ssa_operand(work_unit, idx, chan_is_scalar, |op| {
             if let Some(slot) = scratch.live.get_mut(op as usize) {
                 *slot = true;
             }
@@ -1239,7 +1364,7 @@ fn optimize_ssa_unit(
     scratch.const_entries.clear();
     let mut ctrl_depth: usize = 0;
 
-    for (idx, &frame) in unit.iter().enumerate() {
+    for (idx, &frame) in work_unit.iter().enumerate() {
         let is_live = scratch.live.get(idx).copied().unwrap_or(false);
         if is_live {
             if let Some(key) = ConstPoolKey::from_frame(frame) {
@@ -1281,7 +1406,7 @@ fn optimize_ssa_unit(
 
     if is_func_unit {
         // Node 0 is `Func` header.
-        if let Some(&func_hdr) = unit.first() {
+        if let Some(&func_hdr) = work_unit.first() {
             scratch.stage2_nodes.push(func_hdr);
             if let Some(slot) = scratch.map1.first_mut() {
                 *slot = 0;
@@ -1319,7 +1444,7 @@ fn optimize_ssa_unit(
         if !scratch.live.get(idx).copied().unwrap_or(false) {
             continue;
         }
-        let Some(&frame) = unit.get(idx) else {
+        let Some(&frame) = work_unit.get(idx) else {
             continue;
         };
         if let Some(key) = ConstPoolKey::from_frame(frame) {
@@ -1388,7 +1513,7 @@ fn optimize_ssa_unit(
     // =========================================================================
     scratch.use_count.clear();
     scratch.use_count.resize(s2_len, 0);
-    if let Some(orig_root) = root_output_node {
+    if let Some(orig_root) = eff_root_output_node {
         if let Some(&mapped_root) = scratch.map1.get(orig_root) {
             if let Some(cnt) = scratch.use_count.get_mut(mapped_root as usize) {
                 *cnt = cnt.saturating_add(1);
@@ -1502,7 +1627,13 @@ fn optimize_ssa_unit(
     }
 
     if sunk_branch_cmps == 0 {
-        for (rel_old, &rel_new) in scratch.map1.iter().enumerate() {
+        for rel_old in 0..n {
+            let fwd_idx = if forwarded_locals > 0 {
+                scratch.fwd_map.get(rel_old).copied().unwrap_or(u32::MAX) as usize
+            } else {
+                rel_old
+            };
+            let rel_new = scratch.map1.get(fwd_idx).copied().unwrap_or(u32::MAX);
             if rel_new != u32::MAX {
                 if let Some(slot) = unit_old_to_new.get_mut(rel_old) {
                     *slot = new_base.saturating_add(rel_new);
@@ -1514,6 +1645,7 @@ fn optimize_ssa_unit(
             pooled_constants,
             eliminated_dead_nodes,
             sunk_branch_cmps: 0,
+            forwarded_locals,
         });
     }
 
@@ -1545,10 +1677,16 @@ fn optimize_ssa_unit(
         }
     }
 
-    // Compose `map1` -> `map2` into `global_old_to_new`.
+    // Compose `fwd_map` -> `map1` -> `map2` into `global_old_to_new`.
     scratch.composed.clear();
     scratch.composed.resize(n, u32::MAX);
-    for (orig_idx, &s2_idx) in scratch.map1.iter().enumerate() {
+    for orig_idx in 0..n {
+        let fwd_idx = if forwarded_locals > 0 {
+            scratch.fwd_map.get(orig_idx).copied().unwrap_or(u32::MAX) as usize
+        } else {
+            orig_idx
+        };
+        let s2_idx = scratch.map1.get(fwd_idx).copied().unwrap_or(u32::MAX);
         if s2_idx != u32::MAX {
             if let Some(&s3_idx) = scratch.map2.get(s2_idx as usize) {
                 if let Some(slot) = scratch.composed.get_mut(orig_idx) {
@@ -1570,7 +1708,1184 @@ fn optimize_ssa_unit(
         pooled_constants,
         eliminated_dead_nodes,
         sunk_branch_cmps,
+        forwarded_locals,
     })
+}
+
+// ============================================================================
+// Lightweight O(N) Bottom-Up Leaf/Wrapper Function Inlining
+// ============================================================================
+
+/// Maximum `NodeFrame` count (including `Func` and `End`) of a leaf callee (`0` calls) eligible
+/// for inlining.
+const MAX_INLINE_LEAF_NODES: usize = 64;
+
+/// Maximum `NodeFrame` count of a tiny non-leaf forwarding wrapper (`1..=2` calls) eligible for
+/// inlining.
+const MAX_INLINE_WRAPPER_NODES: usize = 24;
+
+/// Maximum `Call` instructions allowed inside a tiny forwarding wrapper callee.
+const MAX_INLINE_WRAPPER_CALLS: usize = 2;
+
+/// Maximum nodes added to any single caller by leaf inlining.
+const MAX_CALLER_INLINE_GROWTH: usize = 2_048;
+
+/// Hard per-function node ceiling after inlining (well below the 65,535 packed `u16` limit).
+const MAX_CALLER_NODES_AFTER_INLINE: usize = 60_000;
+
+/// Minimum global node-growth budget for small programs (`total_added <= max(orig_nodes, this)`).
+const MIN_GLOBAL_INLINE_BUDGET: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineCalleeShape {
+    /// No `Return` inside nested control flow; exits via fallthrough `End`.
+    StraightLineFallthrough,
+    /// No `Return` inside nested control flow; exits at a single top-level `Return`.
+    StraightLineReturn { ret_idx: usize },
+    /// Contains one or more `Return`s inside nested `If`/`Block`; needs a wrapper `Block`.
+    MultiExit,
+}
+
+#[derive(Debug, Clone)]
+struct CalleeInfo {
+    sig: FuncSigInfo,
+    eligible: bool,
+    call_count: usize,
+    max_call_target: u32,
+    written_locals: u64,
+    used_locals: u64,
+    local_elems: [Option<ElemType>; RUL_MAX_LOCAL_SLOTS],
+    shape: InlineCalleeShape,
+}
+
+impl CalleeInfo {
+    fn ineligible(sig: FuncSigInfo) -> Self {
+        Self {
+            sig,
+            eligible: false,
+            call_count: 0,
+            max_call_target: 0,
+            written_locals: 0,
+            used_locals: 0,
+            local_elems: [None; RUL_MAX_LOCAL_SLOTS],
+            shape: InlineCalleeShape::MultiExit,
+        }
+    }
+}
+
+#[inline]
+const fn elem_pool_idx(elem: ElemType) -> usize {
+    match elem {
+        ElemType::I64 => 0,
+        ElemType::F64 => 1,
+        ElemType::U8 => 2,
+        ElemType::BoolMask => 3,
+    }
+}
+
+#[inline]
+const fn scalar_type_lane(elem: ElemType) -> TypeLane {
+    TypeLane {
+        elem,
+        width: SimdWidth::Scalar,
+    }
+}
+
+#[inline]
+const fn make_pure_frame(opcode: Opcode, elem: ElemType, in_a: u32, in_b: u32) -> NodeFrame {
+    NodeFrame {
+        opcode,
+        type_lane: scalar_type_lane(elem),
+        schedule: ScheduleHint::UNFUSED,
+        proof_idx: 0,
+        token_op: TokenOp::PURE,
+        in_a,
+        in_b,
+    }
+}
+
+fn collect_call_tables(program: &RulProgram) -> HashMap<u16, Vec<u16>> {
+    let mut tables = HashMap::new();
+    for proof in &program.proofs {
+        if proof.rule_kind != ProofRuleKind::CallTable {
+            continue;
+        }
+        let lo = proof.bound_lo as usize;
+        let byte_len = (proof.bound_hi as usize).saturating_mul(4);
+        let Some(slice) = program.const_data.get(lo..lo.saturating_add(byte_len)) else {
+            continue;
+        };
+        let mut entries = Vec::with_capacity(proof.bound_hi as usize);
+        for chunk in slice.as_chunks::<4>().0 {
+            if let Ok(fid) = u16::try_from(u32::from_le_bytes(*chunk)) {
+                entries.push(fid);
+            }
+        }
+        tables.insert(proof.target_arena, entries);
+    }
+    tables
+}
+
+/// Iterative $O(V + E)$ Tarjan SCC computation returning `(in_cycle, topo_bottom_up)`.
+///
+/// `topo_bottom_up` lists units in reverse topological order (callees before callers) so a single
+/// forward pass over `topo_bottom_up` optimizes and analyzes every callee before its callers.
+fn tarjan_scc_bottom_up(num_units: usize, edges: &[Vec<usize>]) -> (Vec<bool>, Vec<usize>) {
+    let mut index = vec![u32::MAX; num_units];
+    let mut lowlink = vec![u32::MAX; num_units];
+    let mut on_stack = vec![false; num_units];
+    let mut in_cycle = vec![false; num_units];
+    let mut scc_stack: Vec<usize> = Vec::with_capacity(num_units);
+    let mut topo_bottom_up: Vec<usize> = Vec::with_capacity(num_units);
+    let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+    let mut next_index: u32 = 0;
+
+    for start in 0..num_units {
+        if index.get(start).copied().unwrap_or(0) != u32::MAX {
+            continue;
+        }
+        if let Some(slot) = index.get_mut(start) {
+            *slot = next_index;
+        }
+        if let Some(slot) = lowlink.get_mut(start) {
+            *slot = next_index;
+        }
+        next_index = next_index.saturating_add(1);
+        scc_stack.push(start);
+        if let Some(slot) = on_stack.get_mut(start) {
+            *slot = true;
+        }
+        dfs_stack.push((start, 0));
+
+        while let Some((v, edge_pos)) = dfs_stack.last_mut() {
+            let v_id = *v;
+            let cur_edge = *edge_pos;
+            let adj = edges.get(v_id).map_or(&[][..], Vec::as_slice);
+            if let Some(&w) = adj.get(cur_edge) {
+                *edge_pos = cur_edge.saturating_add(1);
+                let w_idx = index.get(w).copied().unwrap_or(u32::MAX);
+                if w_idx == u32::MAX {
+                    if let Some(slot) = index.get_mut(w) {
+                        *slot = next_index;
+                    }
+                    if let Some(slot) = lowlink.get_mut(w) {
+                        *slot = next_index;
+                    }
+                    next_index = next_index.saturating_add(1);
+                    scc_stack.push(w);
+                    if let Some(slot) = on_stack.get_mut(w) {
+                        *slot = true;
+                    }
+                    dfs_stack.push((w, 0));
+                } else if on_stack.get(w).copied().unwrap_or(false) {
+                    if let Some(lv) = lowlink.get_mut(v_id) {
+                        *lv = (*lv).min(w_idx);
+                    }
+                }
+            } else {
+                let v_low = lowlink.get(v_id).copied().unwrap_or(u32::MAX);
+                let v_idx = index.get(v_id).copied().unwrap_or(u32::MAX);
+                dfs_stack.pop();
+                if let Some(&(parent, _)) = dfs_stack.last() {
+                    if let Some(lp) = lowlink.get_mut(parent) {
+                        *lp = (*lp).min(v_low);
+                    }
+                }
+                if v_low == v_idx {
+                    let scc_start = topo_bottom_up.len();
+                    while let Some(w) = scc_stack.pop() {
+                        if let Some(slot) = on_stack.get_mut(w) {
+                            *slot = false;
+                        }
+                        topo_bottom_up.push(w);
+                        if w == v_id {
+                            break;
+                        }
+                    }
+                    let scc_slice = topo_bottom_up.get(scc_start..).unwrap_or(&[]);
+                    let is_cyclic = scc_slice.len() > 1
+                        || edges.get(v_id).is_some_and(|adj_v| adj_v.contains(&v_id));
+                    if is_cyclic {
+                        for &member in scc_slice {
+                            if let Some(slot) = in_cycle.get_mut(member) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (in_cycle, topo_bottom_up)
+}
+
+fn compute_reaches_cycle(
+    num_units: usize,
+    edges: &[Vec<usize>],
+    in_cycle: &[bool],
+    topo_bottom_up: &[usize],
+) -> Vec<bool> {
+    let mut reaches = vec![false; num_units];
+    for &u in topo_bottom_up {
+        let self_cyc = in_cycle.get(u).copied().unwrap_or(false);
+        let child_cyc = edges.get(u).is_some_and(|adj| {
+            adj.iter()
+                .any(|&w| reaches.get(w).copied().unwrap_or(false))
+        });
+        if let Some(slot) = reaches.get_mut(u) {
+            *slot = self_cyc || child_cyc;
+        }
+    }
+    reaches
+}
+
+/// Evaluates whether an already-optimized function unit is eligible to be inlined into acyclic
+/// callers without altering traps, proofs, region typestate, or stack-budget parity.
+///
+/// Exhaustive over all 105 [`Opcode`] variants (zero wildcards).
+fn analyze_callee_for_inlining(unit: &[NodeFrame], sig: FuncSigInfo) -> CalleeInfo {
+    let len = unit.len();
+    if len < 2 || len > MAX_INLINE_LEAF_NODES {
+        return CalleeInfo::ineligible(sig);
+    }
+    let Some(&first) = unit.first() else {
+        return CalleeInfo::ineligible(sig);
+    };
+    let Some(&last) = unit.last() else {
+        return CalleeInfo::ineligible(sig);
+    };
+    if first.opcode != Opcode::Func
+        || last.opcode != Opcode::End
+        || last.proof_idx != 0
+        || last.token_op != TokenOp::PURE
+    {
+        return CalleeInfo::ineligible(sig);
+    }
+
+    let mut local_elems: [Option<ElemType>; RUL_MAX_LOCAL_SLOTS] = [None; RUL_MAX_LOCAL_SLOTS];
+    for p in 0..usize::from(sig.arity) {
+        if let (Some(&pe), Some(slot)) = (sig.params.get(p), local_elems.get_mut(p)) {
+            *slot = Some(pe);
+        }
+    }
+
+    let mut call_count: usize = 0;
+    let mut max_call_target: u32 = 0;
+    let mut written_locals: u64 = 0;
+    let mut used_locals: u64 = 0;
+    let mut depth: usize = 0;
+    let mut top_level_return: Option<usize> = None;
+    let mut has_nested_return = false;
+
+    for (k, &frame) in unit.iter().enumerate().take(len - 1).skip(1) {
+        if frame.proof_idx != 0 || frame.token_op != TokenOp::PURE {
+            return CalleeInfo::ineligible(sig);
+        }
+        match frame.opcode {
+            Opcode::ConstF64
+            | Opcode::ConstI64
+            | Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Rem
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::ShrU
+            | Opcode::ShrS
+            | Opcode::Min
+            | Opcode::Max
+            | Opcode::Fma
+            | Opcode::Abs
+            | Opcode::Sqrt
+            | Opcode::Floor
+            | Opcode::Ceil
+            | Opcode::Ln
+            | Opcode::Exp
+            | Opcode::CmpGt
+            | Opcode::CmpLt
+            | Opcode::CmpEq
+            | Opcode::CmpLtU
+            | Opcode::MaskNot
+            | Opcode::MaskAnd
+            | Opcode::MaskOr
+            | Opcode::Cast
+            | Opcode::RegionLoad
+            | Opcode::RegionStore
+            | Opcode::RegionLen
+            | Opcode::RegionGrow
+            | Opcode::ConstDataLoad
+            | Opcode::ConstDataLen
+            | Opcode::FfiBuf
+            | Opcode::FfiCall
+            | Opcode::Else
+            | Opcode::Br
+            | Opcode::BrIf => {}
+            Opcode::Block | Opcode::If => {
+                depth = depth.saturating_add(1);
+            }
+            Opcode::End => {
+                if depth == 0 {
+                    return CalleeInfo::ineligible(sig);
+                }
+                depth -= 1;
+            }
+            Opcode::Return => {
+                if top_level_return.is_none() {
+                    if depth == 0 {
+                        top_level_return = Some(k);
+                    } else {
+                        has_nested_return = true;
+                    }
+                }
+            }
+            Opcode::LocalGet => {
+                let slot = frame.in_a as usize;
+                if slot >= RUL_MAX_LOCAL_SLOTS {
+                    return CalleeInfo::ineligible(sig);
+                }
+                used_locals |= 1u64 << slot;
+                if let Some(le) = local_elems.get_mut(slot) {
+                    if le.is_none() {
+                        *le = Some(frame.type_lane.elem);
+                    }
+                }
+            }
+            Opcode::LocalSet => {
+                let slot = frame.in_a as usize;
+                if slot >= RUL_MAX_LOCAL_SLOTS {
+                    return CalleeInfo::ineligible(sig);
+                }
+                used_locals |= 1u64 << slot;
+                written_locals |= 1u64 << slot;
+                if let Some(le) = local_elems.get_mut(slot) {
+                    if le.is_none() {
+                        *le = Some(frame.type_lane.elem);
+                    }
+                }
+            }
+            Opcode::Call => {
+                call_count = call_count.saturating_add(1);
+                max_call_target = max_call_target.max(frame.in_a);
+            }
+            Opcode::CallArg => {
+                if unit.get(k + 1).map(|nf| nf.opcode) != Some(Opcode::Call) {
+                    return CalleeInfo::ineligible(sig);
+                }
+            }
+            Opcode::Func
+            | Opcode::Loop
+            | Opcode::BrTable
+            | Opcode::CallIndirect
+            | Opcode::TaskSpawn
+            | Opcode::TaskJoin
+            | Opcode::TaskSelf
+            | Opcode::ArenaInput
+            | Opcode::ArenaSlice
+            | Opcode::ArenaMutate
+            | Opcode::Gather
+            | Opcode::FilterCompact
+            | Opcode::SelectZero
+            | Opcode::ReduceSum
+            | Opcode::ReduceMax
+            | Opcode::ReduceMin
+            | Opcode::RingEnqueue
+            | Opcode::AssertContract
+            | Opcode::RegionNew
+            | Opcode::RegionFree
+            | Opcode::RegionDrop
+            | Opcode::RegionMove
+            | Opcode::RegionLease
+            | Opcode::RegionEndLease
+            | Opcode::RegionColumn
+            | Opcode::RegionColumnStore
+            | Opcode::ChanSend
+            | Opcode::ChanTrySend
+            | Opcode::ChanRecv
+            | Opcode::ChanTryRecv
+            | Opcode::ChanRecvVal
+            | Opcode::ChanClose
+            | Opcode::ChanBindEventfd
+            | Opcode::SysArgc
+            | Opcode::SysArgv
+            | Opcode::SysOpenAt
+            | Opcode::SysRead
+            | Opcode::SysWrite
+            | Opcode::SysClose
+            | Opcode::SysStat
+            | Opcode::SysClockGettime
+            | Opcode::SysExit
+            | Opcode::SysSocket
+            | Opcode::SysSetsockopt
+            | Opcode::SysBind
+            | Opcode::SysListen
+            | Opcode::SysAccept
+            | Opcode::SysConnect
+            | Opcode::SysGetsockname
+            | Opcode::SysSendTo
+            | Opcode::SysRecvFrom
+            | Opcode::SysEpollCreate
+            | Opcode::SysEpollCtl
+            | Opcode::SysEpollWait
+            | Opcode::SysEventfd
+            | Opcode::SysCpuCount => {
+                return CalleeInfo::ineligible(sig);
+            }
+        }
+    }
+
+    if depth != 0 {
+        return CalleeInfo::ineligible(sig);
+    }
+
+    let size_ok = if call_count == 0 {
+        len <= MAX_INLINE_LEAF_NODES
+    } else if call_count <= MAX_INLINE_WRAPPER_CALLS {
+        len <= MAX_INLINE_WRAPPER_NODES
+    } else {
+        false
+    };
+    if !size_ok {
+        return CalleeInfo::ineligible(sig);
+    }
+
+    let shape = if has_nested_return {
+        InlineCalleeShape::MultiExit
+    } else if let Some(ret_idx) = top_level_return {
+        InlineCalleeShape::StraightLineReturn { ret_idx }
+    } else {
+        if sig.ret_elem.is_some() && last.in_b != 1 {
+            return CalleeInfo::ineligible(sig);
+        }
+        InlineCalleeShape::StraightLineFallthrough
+    };
+
+    CalleeInfo {
+        sig,
+        eligible: true,
+        call_count,
+        max_call_target,
+        written_locals,
+        used_locals,
+        local_elems,
+        shape,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReachFrame {
+    kind: Opcode,
+    entry_reachable: bool,
+    has_exit: bool,
+    has_else: bool,
+}
+
+fn update_caller_reachability(
+    frame: NodeFrame,
+    reachable: &mut bool,
+    ctrl_stack: &mut Vec<ReachFrame>,
+) {
+    match frame.opcode {
+        Opcode::Block | Opcode::Loop | Opcode::If => {
+            ctrl_stack.push(ReachFrame {
+                kind: frame.opcode,
+                entry_reachable: *reachable,
+                has_exit: false,
+                has_else: false,
+            });
+        }
+        Opcode::Else => {
+            if let Some(top) = ctrl_stack.last_mut() {
+                if top.kind == Opcode::If {
+                    if *reachable {
+                        top.has_exit = true;
+                    }
+                    top.has_else = true;
+                    *reachable = top.entry_reachable;
+                }
+            }
+        }
+        Opcode::Br => {
+            if *reachable {
+                let d = frame.in_a as usize;
+                if d < ctrl_stack.len() {
+                    let target_idx = ctrl_stack.len() - 1 - d;
+                    if let Some(target) = ctrl_stack.get_mut(target_idx) {
+                        if matches!(target.kind, Opcode::Block | Opcode::If) {
+                            target.has_exit = true;
+                        }
+                    }
+                }
+            }
+            *reachable = false;
+        }
+        Opcode::BrIf => {
+            if *reachable {
+                let d = frame.in_b as usize;
+                if d < ctrl_stack.len() {
+                    let target_idx = ctrl_stack.len() - 1 - d;
+                    if let Some(target) = ctrl_stack.get_mut(target_idx) {
+                        if matches!(target.kind, Opcode::Block | Opcode::If) {
+                            target.has_exit = true;
+                        }
+                    }
+                }
+            }
+        }
+        Opcode::BrTable => {
+            if *reachable {
+                for target in ctrl_stack.iter_mut() {
+                    if matches!(target.kind, Opcode::Block | Opcode::If) {
+                        target.has_exit = true;
+                    }
+                }
+            }
+            *reachable = false;
+        }
+        Opcode::Return => {
+            *reachable = false;
+        }
+        Opcode::End => {
+            if let Some(popped) = ctrl_stack.pop() {
+                match popped.kind {
+                    Opcode::Block => {
+                        *reachable = *reachable || (popped.entry_reachable && popped.has_exit);
+                    }
+                    Opcode::If => {
+                        *reachable = *reachable
+                            || (popped.entry_reachable && (popped.has_exit || !popped.has_else));
+                    }
+                    Opcode::Loop => {
+                        // Matches verifier.rs: Loop fallthrough keeps current reachability.
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+struct InlinePlan {
+    direct_param_sub: [bool; 4],
+    local_remap: [u8; RUL_MAX_LOCAL_SLOTS],
+    ret_slot: Option<u8>,
+    need_ret_val: bool,
+    est_added: usize,
+}
+
+struct InlineCallerScratch {
+    expanded: Vec<NodeFrame>,
+    callee_map: Vec<u32>,
+    scratch_pool: [Vec<u8>; 4],
+    free_slots: u64,
+    caller_added: usize,
+}
+
+struct InlineProgramCtx<'a> {
+    fid_to_unit: &'a [Option<usize>],
+    opt_units: &'a [Vec<NodeFrame>],
+    callee_infos: &'a [Option<CalleeInfo>],
+    chan_is_scalar: &'a [bool; MAX_CHAN_SLOTS],
+}
+
+fn try_plan_inline_site(
+    callee_nodes: &[NodeFrame],
+    callee_info: &CalleeInfo,
+    arg_nodes: &[u32; 4],
+    caller_uses_result: bool,
+    remaining_global_budget: usize,
+    state: &mut InlineCallerScratch,
+) -> Option<InlinePlan> {
+    let arity = usize::from(callee_info.sig.arity);
+    let mut direct_param_sub = [false; 4];
+    let mut needed_slots_per_elem = [0usize; 4];
+
+    for p in 0..arity {
+        let arg_idx = arg_nodes.get(p).copied().unwrap_or(u32::MAX);
+        let is_ffi_buf = state
+            .expanded
+            .get(arg_idx as usize)
+            .is_some_and(|f| f.opcode == Opcode::FfiBuf);
+        let is_written = (callee_info.written_locals & (1u64 << p)) != 0;
+        let is_used = (callee_info.used_locals & (1u64 << p)) != 0;
+        if !is_written && !is_ffi_buf {
+            if let Some(slot) = direct_param_sub.get_mut(p) {
+                *slot = true;
+            }
+        } else if is_used {
+            let elem = callee_info.sig.params.get(p).copied()?;
+            let pidx = elem_pool_idx(elem);
+            if let Some(cnt) = needed_slots_per_elem.get_mut(pidx) {
+                *cnt = cnt.saturating_add(1);
+            }
+        }
+    }
+
+    for slot in arity..RUL_MAX_LOCAL_SLOTS {
+        if (callee_info.used_locals & (1u64 << slot)) != 0 {
+            let elem = callee_info.local_elems.get(slot).copied().flatten()?;
+            let pidx = elem_pool_idx(elem);
+            if let Some(cnt) = needed_slots_per_elem.get_mut(pidx) {
+                *cnt = cnt.saturating_add(1);
+            }
+        }
+    }
+
+    let need_ret_val = callee_info.sig.ret_elem.is_some() && caller_uses_result;
+    if callee_info.shape == InlineCalleeShape::MultiExit && need_ret_val {
+        let ret_elem = callee_info.sig.ret_elem?;
+        let pidx = elem_pool_idx(ret_elem);
+        if let Some(cnt) = needed_slots_per_elem.get_mut(pidx) {
+            *cnt = cnt.saturating_add(1);
+        }
+    }
+
+    // Estimate worst-case emitted nodes for budget enforcement before mutating slot pools.
+    let est_added = callee_nodes.len().saturating_add(arity).saturating_add(8);
+    if state.caller_added.saturating_add(est_added) > MAX_CALLER_INLINE_GROWTH
+        || state.expanded.len().saturating_add(est_added) > MAX_CALLER_NODES_AFTER_INLINE
+        || est_added > remaining_global_budget
+    {
+        return None;
+    }
+
+    // Verify total new local slots required beyond existing reusable pool fit in `free_slots`.
+    let mut new_slots_needed: usize = 0;
+    for pidx in 0..4 {
+        let want = needed_slots_per_elem.get(pidx).copied().unwrap_or(0);
+        let have = state.scratch_pool.get(pidx).map_or(0, Vec::len);
+        new_slots_needed = new_slots_needed.saturating_add(want.saturating_sub(have));
+    }
+    if new_slots_needed > state.free_slots.count_ones() as usize {
+        return None;
+    }
+
+    // Grow `scratch_pool` from `free_slots` atomically now that capacity is proven.
+    for pidx in 0..4 {
+        let want = needed_slots_per_elem.get(pidx).copied().unwrap_or(0);
+        if let Some(pool) = state.scratch_pool.get_mut(pidx) {
+            while pool.len() < want {
+                let bit = state.free_slots.trailing_zeros();
+                if bit >= 64 {
+                    return None;
+                }
+                state.free_slots &= !(1u64 << bit);
+                pool.push(u8::try_from(bit).ok()?);
+            }
+        }
+    }
+
+    // Assign distinct scratch slots from `scratch_pool` for this call site.
+    let mut pool_cursor = [0usize; 4];
+    let mut local_remap = [u8::MAX; RUL_MAX_LOCAL_SLOTS];
+
+    for p in 0..arity {
+        let is_used = (callee_info.used_locals & (1u64 << p)) != 0;
+        if !direct_param_sub.get(p).copied().unwrap_or(false) && is_used {
+            let elem = callee_info.sig.params.get(p).copied()?;
+            let pidx = elem_pool_idx(elem);
+            let cur = pool_cursor.get_mut(pidx)?;
+            let assigned = state.scratch_pool.get(pidx)?.get(*cur).copied()?;
+            *cur = cur.saturating_add(1);
+            if let Some(dst) = local_remap.get_mut(p) {
+                *dst = assigned;
+            }
+        }
+    }
+    for slot in arity..RUL_MAX_LOCAL_SLOTS {
+        if (callee_info.used_locals & (1u64 << slot)) != 0 {
+            let elem = callee_info.local_elems.get(slot).copied().flatten()?;
+            let pidx = elem_pool_idx(elem);
+            let cur = pool_cursor.get_mut(pidx)?;
+            let assigned = state.scratch_pool.get(pidx)?.get(*cur).copied()?;
+            *cur = cur.saturating_add(1);
+            if let Some(dst) = local_remap.get_mut(slot) {
+                *dst = assigned;
+            }
+        }
+    }
+    let ret_slot = if callee_info.shape == InlineCalleeShape::MultiExit && need_ret_val {
+        let ret_elem = callee_info.sig.ret_elem?;
+        let pidx = elem_pool_idx(ret_elem);
+        let cur = pool_cursor.get_mut(pidx)?;
+        let assigned = state.scratch_pool.get(pidx)?.get(*cur).copied()?;
+        *cur = cur.saturating_add(1);
+        Some(assigned)
+    } else {
+        None
+    };
+
+    Some(InlinePlan {
+        direct_param_sub,
+        local_remap,
+        ret_slot,
+        need_ret_val,
+        est_added,
+    })
+}
+
+/// Splices one eligible callee call site into `state.expanded`, returning the SSA result node
+/// index (or `u32::MAX` for void / unused multi-exit results).
+fn splice_inlined_callee(
+    callee_nodes: &[NodeFrame],
+    callee_info: &CalleeInfo,
+    plan: &InlinePlan,
+    arg_nodes: &[u32; 4],
+    chan_is_scalar: &[bool; MAX_CHAN_SLOTS],
+    state: &mut InlineCallerScratch,
+) -> Result<u32, OptimizeError> {
+    let expanded_nodes = &mut state.expanded;
+    let callee_map = &mut state.callee_map;
+    let m = callee_nodes.len();
+    let arity = usize::from(callee_info.sig.arity);
+    callee_map.clear();
+    callee_map.resize(m, u32::MAX);
+
+    // Emit `LocalSet` initializers for any mutable (or `FfiBuf`) callee parameter.
+    for p in 0..arity {
+        if plan.direct_param_sub.get(p).copied().unwrap_or(false) {
+            continue;
+        }
+        let remapped_slot = plan.local_remap.get(p).copied().unwrap_or(u8::MAX);
+        if remapped_slot == u8::MAX {
+            continue;
+        }
+        let elem = callee_info
+            .sig
+            .params
+            .get(p)
+            .copied()
+            .unwrap_or(ElemType::I64);
+        let arg_idx = arg_nodes.get(p).copied().unwrap_or(u32::MAX);
+        expanded_nodes.push(make_pure_frame(
+            Opcode::LocalSet,
+            elem,
+            u32::from(remapped_slot),
+            arg_idx,
+        ));
+    }
+
+    match callee_info.shape {
+        InlineCalleeShape::StraightLineFallthrough
+        | InlineCalleeShape::StraightLineReturn { .. } => {
+            let body_end = match callee_info.shape {
+                InlineCalleeShape::StraightLineReturn { ret_idx } => ret_idx,
+                InlineCalleeShape::StraightLineFallthrough | InlineCalleeShape::MultiExit => {
+                    m.saturating_sub(1)
+                }
+            };
+            for k in 1..body_end {
+                let Some(&frame) = callee_nodes.get(k) else {
+                    continue;
+                };
+                if frame.opcode == Opcode::LocalGet {
+                    let slot = frame.in_a as usize;
+                    if slot < arity && plan.direct_param_sub.get(slot).copied().unwrap_or(false) {
+                        if let Some(dst) = callee_map.get_mut(k) {
+                            *dst = arg_nodes.get(slot).copied().unwrap_or(u32::MAX);
+                        }
+                        continue;
+                    }
+                }
+                let next_op = callee_nodes.get(k + 1).map(|f| f.opcode);
+                let mut remapped =
+                    remap_frame_operands(frame, next_op, callee_map, chan_is_scalar, k)?;
+                if matches!(remapped.opcode, Opcode::LocalGet | Opcode::LocalSet) {
+                    let slot = remapped.in_a as usize;
+                    let new_slot = plan.local_remap.get(slot).copied().unwrap_or(u8::MAX);
+                    remapped.in_a = u32::from(new_slot);
+                }
+                let emitted_idx = u32::try_from(expanded_nodes.len()).map_err(|_e| {
+                    OptimizeError::OperandIndexOverflow {
+                        node_idx: k,
+                        reason: "inlined function node count exceeds u32::MAX",
+                    }
+                })?;
+                expanded_nodes.push(remapped);
+                if let Some(dst) = callee_map.get_mut(k) {
+                    *dst = emitted_idx;
+                }
+            }
+            if callee_info.sig.ret_elem.is_some() {
+                let ret_old_idx = match callee_info.shape {
+                    InlineCalleeShape::StraightLineReturn { ret_idx } => {
+                        callee_nodes.get(ret_idx).map_or(0, |f| f.in_a)
+                    }
+                    InlineCalleeShape::StraightLineFallthrough => {
+                        callee_nodes.last().map_or(0, |f| f.in_a)
+                    }
+                    InlineCalleeShape::MultiExit => 0,
+                };
+                map_u32(callee_map, ret_old_idx, body_end)
+            } else {
+                Ok(u32::MAX)
+            }
+        }
+        InlineCalleeShape::MultiExit => {
+            expanded_nodes.push(make_pure_frame(Opcode::Block, ElemType::I64, 0, 0));
+            let mut inner_depth: u32 = 0;
+            let mut hit_top_return = false;
+
+            for k in 1..m.saturating_sub(1) {
+                let Some(&frame) = callee_nodes.get(k) else {
+                    continue;
+                };
+                if frame.opcode == Opcode::Return {
+                    if plan.need_ret_val {
+                        if let (Some(ret_slot), Some(ret_elem)) =
+                            (plan.ret_slot, callee_info.sig.ret_elem)
+                        {
+                            let mapped_val = map_u32(callee_map, frame.in_a, k)?;
+                            expanded_nodes.push(make_pure_frame(
+                                Opcode::LocalSet,
+                                ret_elem,
+                                u32::from(ret_slot),
+                                mapped_val,
+                            ));
+                        }
+                    }
+                    expanded_nodes.push(make_pure_frame(Opcode::Br, ElemType::I64, inner_depth, 0));
+                    if inner_depth == 0 {
+                        hit_top_return = true;
+                        break;
+                    }
+                    continue;
+                }
+
+                match frame.opcode {
+                    Opcode::Block | Opcode::Loop | Opcode::If => {
+                        inner_depth = inner_depth.saturating_add(1);
+                    }
+                    Opcode::End => {
+                        inner_depth = inner_depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+
+                if frame.opcode == Opcode::LocalGet {
+                    let slot = frame.in_a as usize;
+                    if slot < arity && plan.direct_param_sub.get(slot).copied().unwrap_or(false) {
+                        if let Some(dst) = callee_map.get_mut(k) {
+                            *dst = arg_nodes.get(slot).copied().unwrap_or(u32::MAX);
+                        }
+                        continue;
+                    }
+                }
+                let next_op = callee_nodes.get(k + 1).map(|f| f.opcode);
+                let mut remapped =
+                    remap_frame_operands(frame, next_op, callee_map, chan_is_scalar, k)?;
+                if matches!(remapped.opcode, Opcode::LocalGet | Opcode::LocalSet) {
+                    let slot = remapped.in_a as usize;
+                    let new_slot = plan.local_remap.get(slot).copied().unwrap_or(u8::MAX);
+                    remapped.in_a = u32::from(new_slot);
+                }
+                let emitted_idx = u32::try_from(expanded_nodes.len()).map_err(|_e| {
+                    OptimizeError::OperandIndexOverflow {
+                        node_idx: k,
+                        reason: "inlined function node count exceeds u32::MAX",
+                    }
+                })?;
+                expanded_nodes.push(remapped);
+                if let Some(dst) = callee_map.get_mut(k) {
+                    *dst = emitted_idx;
+                }
+            }
+
+            if !hit_top_return && plan.need_ret_val {
+                if let (Some(&last), Some(ret_slot), Some(ret_elem)) =
+                    (callee_nodes.last(), plan.ret_slot, callee_info.sig.ret_elem)
+                {
+                    if last.in_b == 1 {
+                        let mapped_val = map_u32(callee_map, last.in_a, m.saturating_sub(1))?;
+                        expanded_nodes.push(make_pure_frame(
+                            Opcode::LocalSet,
+                            ret_elem,
+                            u32::from(ret_slot),
+                            mapped_val,
+                        ));
+                    }
+                }
+            }
+
+            expanded_nodes.push(make_pure_frame(Opcode::End, ElemType::I64, 0, 0));
+
+            if plan.need_ret_val {
+                if let (Some(ret_slot), Some(ret_elem)) = (plan.ret_slot, callee_info.sig.ret_elem)
+                {
+                    let res_idx = u32::try_from(expanded_nodes.len()).map_err(|_e| {
+                        OptimizeError::OperandIndexOverflow {
+                            node_idx: m,
+                            reason: "inlined result LocalGet exceeds u32::MAX",
+                        }
+                    })?;
+                    expanded_nodes.push(make_pure_frame(
+                        Opcode::LocalGet,
+                        ret_elem,
+                        u32::from(ret_slot),
+                        0,
+                    ));
+                    return Ok(res_idx);
+                }
+            }
+            Ok(u32::MAX)
+        }
+    }
+}
+
+/// Inlines eligible leaf/wrapper `Call` sites into `caller_nodes` in $O(|F| + \text{added})$ time.
+///
+/// Returns `Ok(None)` when no call site in `caller_nodes` is eligible (zero-copy fast path).
+fn inline_calls_in_caller(
+    caller_nodes: &[NodeFrame],
+    caller_fid: u16,
+    caller_arity: u8,
+    prog_ctx: &InlineProgramCtx<'_>,
+    remaining_global_budget: &mut usize,
+) -> Result<Option<(Vec<NodeFrame>, usize)>, OptimizeError> {
+    let n = caller_nodes.len();
+    if n < 2 || *remaining_global_budget == 0 {
+        return Ok(None);
+    }
+
+    // Fast pre-scan: check if any `Call` targets an eligible callee, collect caller's used local
+    // slots (`0..64`), and count SSA uses so unused return values skip `ret_slot` allocation.
+    let mut has_eligible_call = false;
+    let mut caller_used_locals: u64 = 0;
+    for p in 0..usize::from(caller_arity) {
+        if p < RUL_MAX_LOCAL_SLOTS {
+            caller_used_locals |= 1u64 << p;
+        }
+    }
+    let mut caller_use_count: Vec<u32> = vec![0; n];
+
+    for (idx, &frame) in caller_nodes.iter().enumerate() {
+        for_each_ssa_operand(caller_nodes, idx, prog_ctx.chan_is_scalar, |op| {
+            if let Some(cnt) = caller_use_count.get_mut(op as usize) {
+                *cnt = cnt.saturating_add(1);
+            }
+        });
+        match frame.opcode {
+            Opcode::LocalGet | Opcode::LocalSet => {
+                let slot = frame.in_a as usize;
+                if slot < RUL_MAX_LOCAL_SLOTS {
+                    caller_used_locals |= 1u64 << slot;
+                }
+            }
+            Opcode::Call => {
+                if let Some(Some(cu)) = prog_ctx.fid_to_unit.get(frame.in_a as usize).copied() {
+                    if let Some(Some(ci)) = prog_ctx.callee_infos.get(cu) {
+                        if ci.eligible
+                            && (ci.call_count == 0 || ci.max_call_target < u32::from(caller_fid))
+                        {
+                            has_eligible_call = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_eligible_call {
+        return Ok(None);
+    }
+
+    let mut state = InlineCallerScratch {
+        expanded: Vec::with_capacity(n),
+        callee_map: Vec::new(),
+        scratch_pool: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        free_slots: !caller_used_locals,
+        caller_added: 0,
+    };
+    let mut old_to_new: Vec<u32> = vec![u32::MAX; n];
+    let mut caller_reachable = true;
+    let mut ctrl_stack: Vec<ReachFrame> = Vec::new();
+    let mut inlined_count: usize = 0;
+    let sentinel = u32::from(CALL_ARG_SENTINEL);
+
+    let mut i = 0usize;
+    while i < n {
+        let Some(&frame) = caller_nodes.get(i) else {
+            break;
+        };
+
+        // Check for a `CallArg` + `Call` pair (3- or 4-argument call) or standalone `Call` (0..=2).
+        let call_site = if frame.opcode == Opcode::CallArg
+            && frame.proof_idx == 0
+            && caller_nodes.get(i + 1).map(|f| f.opcode) == Some(Opcode::Call)
+        {
+            Some((Some(i), i + 1))
+        } else if frame.opcode == Opcode::Call {
+            Some((None, i))
+        } else {
+            None
+        };
+
+        if let Some((call_arg_idx_opt, call_idx)) = call_site {
+            if let Some(&call_frame) = caller_nodes.get(call_idx) {
+                let target_fid = call_frame.in_a as usize;
+                let candidate = if caller_reachable {
+                    prog_ctx
+                        .fid_to_unit
+                        .get(target_fid)
+                        .copied()
+                        .flatten()
+                        .and_then(|cu| {
+                            let ci = prog_ctx.callee_infos.get(cu)?.as_ref()?;
+                            let cnodes = prog_ctx.opt_units.get(cu)?;
+                            if ci.eligible
+                                && (ci.call_count == 0
+                                    || ci.max_call_target < u32::from(caller_fid))
+                            {
+                                Some((cnodes.as_slice(), ci))
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
+
+                if let Some((callee_nodes, callee_info)) = candidate {
+                    let (a0_raw, a1_raw) = call_frame.decode_u16_pair();
+                    let (a2_raw, a3_raw) =
+                        match call_arg_idx_opt.and_then(|ca_i| caller_nodes.get(ca_i)) {
+                            Some(&ca) => (ca.in_a, ca.in_b),
+                            None => (sentinel, sentinel),
+                        };
+                    let mut arg_nodes = [u32::MAX; 4];
+                    let raw_args = [a0_raw, a1_raw, a2_raw, a3_raw];
+                    let arity = usize::from(callee_info.sig.arity);
+                    let mut args_valid = true;
+                    for p in 0..arity {
+                        let raw = raw_args.get(p).copied().unwrap_or(sentinel);
+                        if raw == sentinel {
+                            args_valid = false;
+                            break;
+                        }
+                        let mapped = old_to_new.get(raw as usize).copied().unwrap_or(u32::MAX);
+                        if mapped == u32::MAX {
+                            args_valid = false;
+                            break;
+                        }
+                        if let Some(dst) = arg_nodes.get_mut(p) {
+                            *dst = mapped;
+                        }
+                    }
+
+                    let caller_uses_result =
+                        caller_use_count.get(call_idx).copied().unwrap_or(0) > 0;
+                    if args_valid {
+                        if let Some(plan) = try_plan_inline_site(
+                            callee_nodes,
+                            callee_info,
+                            &arg_nodes,
+                            caller_uses_result,
+                            *remaining_global_budget,
+                            &mut state,
+                        ) {
+                            let before_len = state.expanded.len();
+                            let res_idx = splice_inlined_callee(
+                                callee_nodes,
+                                callee_info,
+                                &plan,
+                                &arg_nodes,
+                                prog_ctx.chan_is_scalar,
+                                &mut state,
+                            )?;
+                            if let Some(slot) = old_to_new.get_mut(call_idx) {
+                                *slot = res_idx;
+                            }
+                            let actual_added = state
+                                .expanded
+                                .len()
+                                .saturating_sub(before_len)
+                                .min(plan.est_added);
+                            state.caller_added = state.caller_added.saturating_add(actual_added);
+                            *remaining_global_budget =
+                                remaining_global_budget.saturating_sub(actual_added);
+                            inlined_count = inlined_count.saturating_add(1);
+                            i = call_idx.saturating_add(1);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Not inlined: emit remapped `CallArg` (if any) and `Call`.
+            if let Some(ca_i) = call_arg_idx_opt {
+                if let Some(&ca_frame) = caller_nodes.get(ca_i) {
+                    let remapped_ca = remap_frame_operands(
+                        ca_frame,
+                        Some(Opcode::Call),
+                        &old_to_new,
+                        prog_ctx.chan_is_scalar,
+                        ca_i,
+                    )?;
+                    let new_ca_idx = u32::try_from(state.expanded.len()).map_err(|_e| {
+                        OptimizeError::OperandIndexOverflow {
+                            node_idx: ca_i,
+                            reason: "expanded function node count exceeds u32::MAX",
+                        }
+                    })?;
+                    state.expanded.push(remapped_ca);
+                    if let Some(slot) = old_to_new.get_mut(ca_i) {
+                        *slot = new_ca_idx;
+                    }
+                }
+            }
+            if let Some(&call_frame) = caller_nodes.get(call_idx) {
+                let next_op = caller_nodes.get(call_idx + 1).map(|f| f.opcode);
+                let remapped_call = remap_frame_operands(
+                    call_frame,
+                    next_op,
+                    &old_to_new,
+                    prog_ctx.chan_is_scalar,
+                    call_idx,
+                )?;
+                let new_call_idx = u32::try_from(state.expanded.len()).map_err(|_e| {
+                    OptimizeError::OperandIndexOverflow {
+                        node_idx: call_idx,
+                        reason: "expanded function node count exceeds u32::MAX",
+                    }
+                })?;
+                state.expanded.push(remapped_call);
+                if let Some(slot) = old_to_new.get_mut(call_idx) {
+                    *slot = new_call_idx;
+                }
+            }
+            i = call_idx.saturating_add(1);
+            continue;
+        }
+
+        // Standard non-Call node: update reachability, remap operands, and emit.
+        if i > 0 && i + 1 < n {
+            update_caller_reachability(frame, &mut caller_reachable, &mut ctrl_stack);
+        }
+        let next_op = caller_nodes.get(i + 1).map(|f| f.opcode);
+        let remapped =
+            remap_frame_operands(frame, next_op, &old_to_new, prog_ctx.chan_is_scalar, i)?;
+        let new_idx = u32::try_from(state.expanded.len()).map_err(|_e| {
+            OptimizeError::OperandIndexOverflow {
+                node_idx: i,
+                reason: "expanded function node count exceeds u32::MAX",
+            }
+        })?;
+        state.expanded.push(remapped);
+        if let Some(slot) = old_to_new.get_mut(i) {
+            *slot = new_idx;
+        }
+        i = i.saturating_add(1);
+    }
+
+    if inlined_count == 0 {
+        Ok(None)
+    } else {
+        Ok(Some((state.expanded, inlined_count)))
+    }
 }
 
 fn count_consts(nodes: &[NodeFrame]) -> (usize, usize) {
@@ -1669,12 +2984,15 @@ fn optimize_verified_impl(
     let mut total_pooled = 0usize;
     let mut total_dead = 0usize;
     let mut total_sunk = 0usize;
+    let mut total_inlined = 0usize;
+    let mut total_forwarded = 0usize;
     let mut scratch = UnitOptScratch::default();
 
     let (optimized_nodes, optimized_proofs, optimized_output_node) = if has_func_nodes {
-        // Partition into top-level `Func ..= End` units and optimize each function independently.
-        let mut out_nodes: Vec<NodeFrame> = Vec::with_capacity(original_nodes);
-        let mut global_old_to_new: Vec<u32> = vec![u32::MAX; original_nodes];
+        // Partition into top-level `Func ..= End` units.
+        let mut unit_spans: Vec<(u16, usize, usize)> = Vec::new();
+        let mut all_in_func_units = true;
+        let mut max_fid: usize = 0;
 
         let mut i = 0usize;
         while i < original_nodes {
@@ -1683,6 +3001,8 @@ fn optimize_verified_impl(
             };
             if hdr.opcode == Opcode::Func {
                 let start = i;
+                let fid = u16::try_from(hdr.in_a).unwrap_or(u16::MAX);
+                max_fid = max_fid.max(usize::from(fid));
                 let mut depth = 1usize;
                 i += 1;
                 while i < original_nodes && depth > 0 {
@@ -1699,49 +3019,222 @@ fn optimize_verified_impl(
                     }
                     i += 1;
                 }
-                let end_excl = i;
+                unit_spans.push((fid, start, i));
+            } else {
+                all_in_func_units = false;
+                break;
+            }
+        }
+
+        if all_in_func_units && verified_mode != VerifyMode::Module && !unit_spans.is_empty() {
+            // Whole-program bottom-up O(N) leaf/wrapper inlining + per-function peephole pipeline.
+            let num_units = unit_spans.len();
+            let mut fid_to_unit: Vec<Option<usize>> = vec![None; max_fid.saturating_add(1)];
+            for (u, &(fid, _, _)) in unit_spans.iter().enumerate() {
+                if let Some(slot) = fid_to_unit.get_mut(usize::from(fid)) {
+                    *slot = Some(u);
+                }
+            }
+
+            let func_sigs = collect_func_sigs(program);
+            let call_tables = collect_call_tables(program);
+            let mut edges: Vec<Vec<usize>> = vec![Vec::new(); num_units];
+
+            for (u, &(_, start, end_excl)) in unit_spans.iter().enumerate() {
                 let unit_slice = program.nodes.get(start..end_excl).unwrap_or(&[]);
-                let map_slice = global_old_to_new
-                    .get_mut(start..end_excl)
-                    .unwrap_or(&mut []);
+                let Some(adj) = edges.get_mut(u) else {
+                    continue;
+                };
+                for &f in unit_slice {
+                    match f.opcode {
+                        Opcode::Call => {
+                            if let Some(Some(cu)) = fid_to_unit.get(f.in_a as usize).copied() {
+                                adj.push(cu);
+                            }
+                        }
+                        Opcode::CallIndirect => {
+                            let (table_id, _) = f.decode_in_a_u16_pair();
+                            if let Ok(tid) = u16::try_from(table_id) {
+                                if let Some(targets) = call_tables.get(&tid) {
+                                    for &tfid in targets {
+                                        if let Some(Some(cu)) =
+                                            fid_to_unit.get(usize::from(tfid)).copied()
+                                        {
+                                            adj.push(cu);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let (in_cycle, topo_bottom_up) = tarjan_scc_bottom_up(num_units, &edges);
+            let reaches_cycle =
+                compute_reaches_cycle(num_units, &edges, &in_cycle, &topo_bottom_up);
+
+            let mut opt_units: Vec<Vec<NodeFrame>> = vec![Vec::new(); num_units];
+            let mut callee_infos: Vec<Option<CalleeInfo>> = vec![None; num_units];
+            let mut remaining_global_budget = original_nodes.max(MIN_GLOBAL_INLINE_BUDGET);
+            let mut dummy_map: Vec<u32> = Vec::new();
+
+            for &u in &topo_bottom_up {
+                let Some(&(fid, start, end_excl)) = unit_spans.get(u) else {
+                    continue;
+                };
+                let orig_slice = program.nodes.get(start..end_excl).unwrap_or(&[]);
+                let caller_sig = func_sigs.get(&fid).copied();
+                let caller_arity = caller_sig.map_or(0, |s| s.arity);
+
+                let prog_ctx = InlineProgramCtx {
+                    fid_to_unit: &fid_to_unit,
+                    opt_units: &opt_units,
+                    callee_infos: &callee_infos,
+                    chan_is_scalar: &chan_is_scalar,
+                };
+                let expanded_opt = if !reaches_cycle.get(u).copied().unwrap_or(true) {
+                    inline_calls_in_caller(
+                        orig_slice,
+                        fid,
+                        caller_arity,
+                        &prog_ctx,
+                        &mut remaining_global_budget,
+                    )?
+                } else {
+                    None
+                };
+
+                let (input_slice, unit_inlined) = match expanded_opt.as_ref() {
+                    Some((exp, cnt)) => (exp.as_slice(), *cnt),
+                    None => (orig_slice, 0),
+                };
+                total_inlined = total_inlined.saturating_add(unit_inlined);
+
+                let mut unit_out: Vec<NodeFrame> = Vec::with_capacity(input_slice.len());
+                dummy_map.clear();
+                dummy_map.resize(input_slice.len(), u32::MAX);
                 let stats = optimize_ssa_unit(
-                    unit_slice,
+                    input_slice,
                     &unit_ctx,
                     true,
                     None,
                     &mut scratch,
-                    &mut out_nodes,
-                    map_slice,
+                    &mut unit_out,
+                    &mut dummy_map,
                 )?;
                 total_pooled = total_pooled.saturating_add(stats.pooled_constants);
                 total_dead = total_dead.saturating_add(stats.eliminated_dead_nodes);
                 total_sunk = total_sunk.saturating_add(stats.sunk_branch_cmps);
-            } else {
-                // Defensive pass-through for any unexpected non-Func node.
-                let new_idx = u32::try_from(out_nodes.len()).map_err(|_e| {
-                    OptimizeError::OperandIndexOverflow {
-                        node_idx: i,
-                        reason: "optimized program node count exceeds u32::MAX",
-                    }
-                })?;
-                if let Some(slot) = global_old_to_new.get_mut(i) {
-                    *slot = new_idx;
-                }
-                out_nodes.push(hdr);
-                i += 1;
-            }
-        }
+                total_forwarded = total_forwarded.saturating_add(stats.forwarded_locals);
 
-        let new_output_node = if original_nodes == 0 {
-            program.output_node
+                if !in_cycle.get(u).copied().unwrap_or(true) {
+                    if let Some(sig) = caller_sig {
+                        let info = analyze_callee_for_inlining(&unit_out, sig);
+                        if let Some(slot) = callee_infos.get_mut(u) {
+                            *slot = Some(info);
+                        }
+                    }
+                }
+                if let Some(slot) = opt_units.get_mut(u) {
+                    *slot = unit_out;
+                }
+            }
+
+            let total_out_nodes: usize = opt_units.iter().map(Vec::len).sum();
+            let mut out_nodes: Vec<NodeFrame> = Vec::with_capacity(total_out_nodes);
+            let mut new_output_node = program.output_node;
+            let orig_out_idx = program.output_node as usize;
+
+            for (u, &(_, orig_start, _)) in unit_spans.iter().enumerate() {
+                if orig_start == orig_out_idx {
+                    new_output_node = u32::try_from(out_nodes.len()).map_err(|_e| {
+                        OptimizeError::OperandIndexOverflow {
+                            node_idx: orig_out_idx,
+                            reason: "optimized program node count exceeds u32::MAX",
+                        }
+                    })?;
+                }
+                if let Some(u_nodes) = opt_units.get(u) {
+                    out_nodes.extend_from_slice(u_nodes);
+                }
+            }
+
+            (out_nodes, program.proofs.clone(), new_output_node)
         } else {
-            global_old_to_new
-                .get(program.output_node as usize)
-                .copied()
-                .filter(|&v| v != u32::MAX)
-                .unwrap_or(program.output_node)
-        };
-        (out_nodes, program.proofs.clone(), new_output_node)
+            // Module mode (or rare non-Func interstitial nodes): optimize each function
+            // independently without cross-function code expansion.
+            let mut out_nodes: Vec<NodeFrame> = Vec::with_capacity(original_nodes);
+            let mut global_old_to_new: Vec<u32> = vec![u32::MAX; original_nodes];
+
+            let mut j = 0usize;
+            while j < original_nodes {
+                let Some(&hdr) = program.nodes.get(j) else {
+                    break;
+                };
+                if hdr.opcode == Opcode::Func {
+                    let start = j;
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < original_nodes && depth > 0 {
+                        if let Some(&f) = program.nodes.get(j) {
+                            match f.opcode {
+                                Opcode::Block | Opcode::Loop | Opcode::If | Opcode::Func => {
+                                    depth = depth.saturating_add(1);
+                                }
+                                Opcode::End => {
+                                    depth = depth.saturating_sub(1);
+                                }
+                                _ => {}
+                            }
+                        }
+                        j += 1;
+                    }
+                    let end_excl = j;
+                    let unit_slice = program.nodes.get(start..end_excl).unwrap_or(&[]);
+                    let map_slice = global_old_to_new
+                        .get_mut(start..end_excl)
+                        .unwrap_or(&mut []);
+                    let stats = optimize_ssa_unit(
+                        unit_slice,
+                        &unit_ctx,
+                        true,
+                        None,
+                        &mut scratch,
+                        &mut out_nodes,
+                        map_slice,
+                    )?;
+                    total_pooled = total_pooled.saturating_add(stats.pooled_constants);
+                    total_dead = total_dead.saturating_add(stats.eliminated_dead_nodes);
+                    total_sunk = total_sunk.saturating_add(stats.sunk_branch_cmps);
+                    total_forwarded = total_forwarded.saturating_add(stats.forwarded_locals);
+                } else {
+                    let new_idx = u32::try_from(out_nodes.len()).map_err(|_e| {
+                        OptimizeError::OperandIndexOverflow {
+                            node_idx: j,
+                            reason: "optimized program node count exceeds u32::MAX",
+                        }
+                    })?;
+                    if let Some(slot) = global_old_to_new.get_mut(j) {
+                        *slot = new_idx;
+                    }
+                    out_nodes.push(hdr);
+                    j += 1;
+                }
+            }
+
+            let new_output_node = if original_nodes == 0 {
+                program.output_node
+            } else {
+                global_old_to_new
+                    .get(program.output_node as usize)
+                    .copied()
+                    .filter(|&v| v != u32::MAX)
+                    .unwrap_or(program.output_node)
+            };
+            (out_nodes, program.proofs.clone(), new_output_node)
+        }
     } else {
         // Non-Func program (columnar arena DAG or top-level scalar structured graph).
         let root_opt = if original_nodes > 0 {
@@ -1763,6 +3256,7 @@ fn optimize_verified_impl(
         total_pooled = stats.pooled_constants;
         total_dead = stats.eliminated_dead_nodes;
         total_sunk = stats.sunk_branch_cmps;
+        total_forwarded = stats.forwarded_locals;
 
         let new_output_node = if original_nodes == 0 {
             program.output_node
@@ -1820,6 +3314,8 @@ fn optimize_verified_impl(
         pooled_constants: total_pooled,
         eliminated_dead_nodes: total_dead,
         sunk_branch_cmps: total_sunk,
+        inlined_calls: total_inlined,
+        forwarded_locals: total_forwarded,
         elapsed_ns,
     };
 
