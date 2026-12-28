@@ -2345,6 +2345,7 @@ fn try_plan_inline_site(
     callee_info: &CalleeInfo,
     arg_nodes: &[u32; 4],
     caller_uses_result: bool,
+    remaining_caller_nodes: usize,
     remaining_global_budget: usize,
     state: &mut InlineCallerScratch,
 ) -> Option<InlinePlan> {
@@ -2393,9 +2394,23 @@ fn try_plan_inline_site(
     }
 
     // Estimate worst-case emitted nodes for budget enforcement before mutating slot pools.
-    let est_added = callee_nodes.len().saturating_add(arity).saturating_add(8);
+    // `MultiExit` can expand each `Return` into `LocalSet` + `Br` plus wrapper `Block`/`End`.
+    let est_added = if callee_info.shape == InlineCalleeShape::MultiExit {
+        callee_nodes
+            .len()
+            .saturating_mul(2)
+            .saturating_add(arity)
+            .saturating_add(4)
+    } else {
+        callee_nodes.len().saturating_add(arity).saturating_add(8)
+    };
+    let projected_final_len = state
+        .expanded
+        .len()
+        .saturating_add(remaining_caller_nodes)
+        .saturating_add(est_added);
     if state.caller_added.saturating_add(est_added) > MAX_CALLER_INLINE_GROWTH
-        || state.expanded.len().saturating_add(est_added) > MAX_CALLER_NODES_AFTER_INLINE
+        || projected_final_len > MAX_CALLER_NODES_AFTER_INLINE
         || est_added > remaining_global_budget
     {
         return None;
@@ -2694,7 +2709,7 @@ fn inline_calls_in_caller(
     remaining_global_budget: &mut usize,
 ) -> Result<Option<(Vec<NodeFrame>, usize)>, OptimizeError> {
     let n = caller_nodes.len();
-    if n < 2 || *remaining_global_budget == 0 {
+    if !(2..MAX_CALLER_NODES_AFTER_INLINE).contains(&n) || *remaining_global_budget == 0 {
         return Ok(None);
     }
 
@@ -2825,12 +2840,14 @@ fn inline_calls_in_caller(
 
                     let caller_uses_result =
                         caller_use_count.get(call_idx).copied().unwrap_or(0) > 0;
+                    let remaining_caller_nodes = n.saturating_sub(call_idx.saturating_add(1));
                     if args_valid {
                         if let Some(plan) = try_plan_inline_site(
                             callee_nodes,
                             callee_info,
                             &arg_nodes,
                             caller_uses_result,
+                            remaining_caller_nodes,
                             *remaining_global_budget,
                             &mut state,
                         ) {

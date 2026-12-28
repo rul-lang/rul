@@ -48,7 +48,7 @@ use crate::bytecode::{ElemType, Opcode, RulProgram};
 use crate::engine::{
     execute_tier0_interpreter, execute_tier0_with_io, ExecError, RuntimeValue, Tier0IoEnv,
 };
-use crate::optimizer::{optimize_program, OptimizeError};
+use crate::optimizer::{optimize_executable_program, optimize_program, OptimizeError};
 use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_program, verify_shared_library, VerifyErrorKind};
 
@@ -1138,6 +1138,330 @@ output $main
     )?;
     assert_eq!(inl_bt_hit, 1);
     assert_eq!(count_calls_in_func(&opt_bt_hit, 1), 0);
+
+    Ok(())
+}
+
+fn count_nodes_in_func(prog: &RulProgram, target_fid: u32) -> usize {
+    let mut in_target = false;
+    let mut depth = 0usize;
+    let mut count = 0usize;
+    for f in &prog.nodes {
+        if !in_target {
+            if f.opcode == Opcode::Func && f.in_a == target_fid {
+                in_target = true;
+                depth = 1;
+                count = 1;
+            }
+            continue;
+        }
+        count += 1;
+        match f.opcode {
+            Opcode::Block | Opcode::Loop | Opcode::If | Opcode::Func => depth += 1,
+            Opcode::End => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+#[test]
+fn leaf_inline_near_max_func_nodes_guards_function_too_large() -> Result<(), String> {
+    // Valid 64,984-node caller (`<= MAX_FUNC_NODES = 65,535`): 30 early calls to a 30-node leaf
+    // followed by 64,950 live `Add` nodes. Inlining must account for the remaining un-emitted tail
+    // and skip expansion instead of exceeding `MAX_FUNC_NODES` (`FunctionTooLarge`).
+    let mut rul = String::with_capacity(2_400_000);
+    rul.push_str(
+        "\
+cap NONE
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $p0 = LocalGet i64x1 a=0 b=0
+node $f0_one = ConstI64 i64x1 const_i64=1
+",
+    );
+    // 26 live Adds -> 1 (Func) + 1 (LocalGet) + 1 (ConstI64) + 26 (Add) + 1 (End) = 30 nodes.
+    for i in 1..=26usize {
+        let prev = if i == 1 {
+            "$p0".to_owned()
+        } else {
+            format!("$l{}", i - 1)
+        };
+        let _ = writeln!(rul, "node $l{i} = Add i64x1 a={prev} b=$f0_one");
+    }
+    rul.push_str(
+        "\
+node $ef0 = End i64x1 a=$l26 b=1
+node $main = Func i64x1 a=1 b=0
+node $v0 = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+",
+    );
+    for i in 1..=30usize {
+        let prev = format!("$v{}", i - 1);
+        let _ = writeln!(rul, "node $v{i} = Call i64x1 a=0 b={prev} c=none");
+    }
+    for i in 1..=64_950usize {
+        let prev = if i == 1 {
+            "$v30".to_owned()
+        } else {
+            format!("$a{}", i - 1)
+        };
+        let _ = writeln!(rul, "node $a{i} = Add i64x1 a={prev} b=$one");
+    }
+    rul.push_str("node $em = End i64x1 a=$a64950 b=1\noutput $main\n");
+
+    let plain = assemble_rul(&rul).map_err(|e| format!("max_nodes assemble: {e}"))?;
+    verify_program(&plain).map_err(|e| format!("max_nodes verify plain: {e}"))?;
+    assert_eq!(count_nodes_in_func(&plain, 1), 64_984);
+
+    let (opt, rep, _summary) =
+        optimize_executable_program(&plain).map_err(|e| format!("max_nodes optimize: {e}"))?;
+    verify_program(&opt).map_err(|e| format!("max_nodes verify opt: {e}"))?;
+    assert_eq!(
+        rep.inlined_calls, 0,
+        "caller already above MAX_CALLER_NODES_AFTER_INLINE must not inline"
+    );
+    assert_eq!(count_calls_in_func(&opt, 1), 30);
+    assert!(
+        count_nodes_in_func(&opt, 1) <= 65_535,
+        "optimized caller exceeded MAX_FUNC_NODES"
+    );
+
+    let expected = 30 * 26 + 64_950;
+    let t0_plain = eval_tier0_i64(&plain, "max_nodes_plain")?;
+    let t0_opt = eval_tier0_i64(&opt, "max_nodes_opt")?;
+    assert_eq!(t0_plain, expected);
+    assert_eq!(t0_opt, expected);
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let raw = run_native_bytes(&opt, "max_nodes_opt_aot")?
+            .map_err(|e| format!("max_nodes native trap: {e}"))?;
+        let bytes: [u8; 8] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|e| format!("max_nodes native bytes: {e}"))?;
+        assert_eq!(i64::from_le_bytes(bytes), expected);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn leaf_inline_packed_u16_tail_and_ceiling_boundary_regression() -> Result<(), String> {
+    // 1. Valid 64,985-node caller with 30 early calls to a 30-node leaf, 64,950 live Adds, and
+    //    a non-inlineable oversized `Call` (packed 16-bit SSA operand) at the very tail.
+    //    Must optimize and verify without `OperandIndexOverflow` (`0xFFFF` sentinel) or
+    //    `FunctionTooLarge`, preserving bit-exact `Tier 0 == Native AOT` parity.
+    let mut big_tail_rul = String::with_capacity(2_400_000);
+    big_tail_rul.push_str(
+        "\
+cap NONE
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof 3 rule=func_sig target=2 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $p0 = LocalGet i64x1 a=0 b=0
+node $f0_one = ConstI64 i64x1 const_i64=1
+",
+    );
+    for i in 1..=26usize {
+        let prev = if i == 1 {
+            "$p0".to_owned()
+        } else {
+            format!("$l{}", i - 1)
+        };
+        let _ = writeln!(big_tail_rul, "node $l{i} = Add i64x1 a={prev} b=$f0_one");
+    }
+    big_tail_rul.push_str(
+        "\
+node $ef0 = End i64x1 a=$l26 b=1
+node $f1 = Func i64x1 a=1 b=0
+node $p1 = LocalGet i64x1 a=0 b=0
+node $f1_one = ConstI64 i64x1 const_i64=1
+",
+    );
+    // 41 live Adds -> 45 nodes (> MAX_INLINE_LEAF_NODES = 40), so tail `Call f1` stays uninlined.
+    for i in 1..=41usize {
+        let prev = if i == 1 {
+            "$p1".to_owned()
+        } else {
+            format!("$big{}", i - 1)
+        };
+        let _ = writeln!(big_tail_rul, "node $big{i} = Add i64x1 a={prev} b=$f1_one");
+    }
+    big_tail_rul.push_str(
+        "\
+node $ef1 = End i64x1 a=$big41 b=1
+node $main = Func i64x1 a=2 b=0
+node $v0 = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+",
+    );
+    for i in 1..=30usize {
+        let prev = format!("$v{}", i - 1);
+        let _ = writeln!(big_tail_rul, "node $v{i} = Call i64x1 a=0 b={prev} c=none");
+    }
+    for i in 1..=64_950usize {
+        let prev = if i == 1 {
+            "$v30".to_owned()
+        } else {
+            format!("$a{}", i - 1)
+        };
+        let _ = writeln!(big_tail_rul, "node $a{i} = Add i64x1 a={prev} b=$one");
+    }
+    big_tail_rul.push_str(
+        "\
+node $tail_call = Call i64x1 a=1 b=$a64950 c=none
+node $em = End i64x1 a=$tail_call b=1
+output $main
+",
+    );
+
+    let plain_big = assemble_rul(&big_tail_rul).map_err(|e| format!("u16_tail assemble: {e}"))?;
+    verify_program(&plain_big).map_err(|e| format!("u16_tail verify plain: {e}"))?;
+    assert_eq!(count_nodes_in_func(&plain_big, 2), 64_985);
+
+    let (opt_big, rep_big, _summary) =
+        optimize_executable_program(&plain_big).map_err(|e| format!("u16_tail optimize: {e}"))?;
+    verify_program(&opt_big).map_err(|e| format!("u16_tail verify opt: {e}"))?;
+    assert_eq!(rep_big.inlined_calls, 0);
+    assert_eq!(count_calls_in_func(&opt_big, 2), 31);
+
+    let expected_big = 30 * 26 + 64_950 + 41;
+    assert_eq!(eval_tier0_i64(&plain_big, "u16_tail_plain")?, expected_big);
+    assert_eq!(eval_tier0_i64(&opt_big, "u16_tail_opt")?, expected_big);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let raw = run_native_bytes(&opt_big, "u16_tail_opt_aot")?
+            .map_err(|e| format!("u16_tail native trap: {e}"))?;
+        let bytes: [u8; 8] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|e| format!("u16_tail native bytes: {e}"))?;
+        assert_eq!(i64::from_le_bytes(bytes), expected_big);
+    }
+
+    // 2. Ceiling boundary right below `MAX_CALLER_NODES_AFTER_INLINE` (59,950 nodes) with 10 early
+    //    calls to a `MultiExit` leaf (10 nodes; conservative `est_added = 25`, actual growth = +11)
+    //    plus a tail packed-16-bit `Call` to oversized `f1`: must inline the exact prefix that fits
+    //    within 60,000 projected nodes and stop cleanly before crossing the ceiling.
+    let mut boundary_rul = String::with_capacity(2_200_000);
+    boundary_rul.push_str(
+        "\
+cap NONE
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof 3 rule=func_sig target=2 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $p0 = LocalGet i64x1 a=0 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $lt = CmpLt maskx1 a=$p0 b=$z
+node $if0 = If i64x1 a=$lt b=0
+node $r0 = Return i64x1 a=$z b=0
+node $eif0 = End i64x1 a=0 b=0
+node $k5 = ConstI64 i64x1 const_i64=5
+node $s0 = Add i64x1 a=$p0 b=$k5
+node $ef0 = End i64x1 a=$s0 b=1
+node $f1 = Func i64x1 a=1 b=0
+node $p1 = LocalGet i64x1 a=0 b=0
+node $f1_one = ConstI64 i64x1 const_i64=1
+",
+    );
+    for i in 1..=41usize {
+        let prev = if i == 1 {
+            "$p1".to_owned()
+        } else {
+            format!("$big{}", i - 1)
+        };
+        let _ = writeln!(boundary_rul, "node $big{i} = Add i64x1 a={prev} b=$f1_one");
+    }
+    boundary_rul.push_str(
+        "\
+node $ef1 = End i64x1 a=$big41 b=1
+node $main = Func i64x1 a=2 b=0
+node $v0 = ConstI64 i64x1 const_i64=0
+node $one = ConstI64 i64x1 const_i64=1
+",
+    );
+    for i in 1..=10usize {
+        let prev = format!("$v{}", i - 1);
+        let _ = writeln!(boundary_rul, "node $v{i} = Call i64x1 a=0 b={prev} c=none");
+    }
+    for i in 1..=59_935usize {
+        let prev = if i == 1 {
+            "$v10".to_owned()
+        } else {
+            format!("$a{}", i - 1)
+        };
+        let _ = writeln!(boundary_rul, "node $a{i} = Add i64x1 a={prev} b=$one");
+    }
+    boundary_rul.push_str(
+        "\
+node $tail_call = Call i64x1 a=1 b=$a59935 c=none
+node $em = End i64x1 a=$tail_call b=1
+output $main
+",
+    );
+
+    let plain_bound =
+        assemble_rul(&boundary_rul).map_err(|e| format!("ceiling_bound assemble: {e}"))?;
+    verify_program(&plain_bound).map_err(|e| format!("ceiling_bound verify plain: {e}"))?;
+    assert_eq!(count_nodes_in_func(&plain_bound, 2), 59_950);
+
+    let (opt_bound, rep_bound, _summary) = optimize_executable_program(&plain_bound)
+        .map_err(|e| format!("ceiling_bound optimize: {e}"))?;
+    verify_program(&opt_bound).map_err(|e| format!("ceiling_bound verify opt: {e}"))?;
+    assert!(
+        rep_bound.inlined_calls > 0 && rep_bound.inlined_calls < 10,
+        "expected partial MultiExit inlining up to ceiling (inlined={})",
+        rep_bound.inlined_calls
+    );
+    let final_main_nodes = count_nodes_in_func(&opt_bound, 2);
+    assert!(
+        final_main_nodes <= 60_000,
+        "optimized caller exceeded MAX_CALLER_NODES_AFTER_INLINE: {final_main_nodes}"
+    );
+    assert_eq!(
+        count_calls_in_func(&opt_bound, 2),
+        11 - rep_bound.inlined_calls
+    );
+
+    let expected_bound = 10 * 5 + 59_935 + 41;
+    assert_eq!(
+        eval_tier0_i64(&plain_bound, "ceiling_bound_plain")?,
+        expected_bound
+    );
+    assert_eq!(
+        eval_tier0_i64(&opt_bound, "ceiling_bound_opt")?,
+        expected_bound
+    );
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let raw = run_native_bytes(&opt_bound, "ceiling_bound_opt_aot")?
+            .map_err(|e| format!("ceiling_bound native trap: {e}"))?;
+        let bytes: [u8; 8] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|e| format!("ceiling_bound native bytes: {e}"))?;
+        assert_eq!(i64::from_le_bytes(bytes), expected_bound);
+    }
 
     Ok(())
 }
