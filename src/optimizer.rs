@@ -2978,7 +2978,7 @@ fn lint_ssa_unit(
                                 let recommendation = if eligible {
                                     "Loop matches AOT's canonical bulk-u8 copy, compare or scan fast path (8-byte/SIMD lowering); for higher-level string/span operations consider reusing `stdlib/str_buf` helpers (`str::eq_span`, `str::find_substr`, `str::append_input_span`).".to_owned()
                                 } else if pattern == "byte_copy" {
-                                    "Restructure byte copy into canonical bulk-copy shape (<= 40 nodes: `CmpLt(i, limit) -> MaskNot -> BrIf 1 -> RegionLoad/ConstDataLoad u8x1 -> RegionStore u8x1 -> Add(i, 1) -> LocalSet(i) -> Br 0`) so AOT lowers to the 8-byte/SIMD bulk-copy fast path, or delegate to `stdlib/str_buf` (`str::append_input_span`).".to_owned()
+                                    "Restructure byte copy into canonical bulk-copy shape (<= 64 nodes: `CmpLt(i, limit) -> MaskNot -> BrIf 1 -> RegionLoad/ConstDataLoad u8x1 -> RegionStore u8x1 -> Add(i, 1) -> LocalSet(i) -> Br 0`) so AOT lowers to the 8-byte/SIMD bulk-copy fast path, or delegate to `stdlib/str_buf` (`str::append_input_span`).".to_owned()
                                 } else if pattern == "byte_compare" {
                                     "Restructure byte compare into canonical bulk-eq shape or call `stdlib/str_buf` (`str::eq_span`, `str::find_substr`) to leverage AOT bulk-compare lowering.".to_owned()
                                 } else {
