@@ -11,9 +11,10 @@
 //!   priority order).
 //! - Issue #124 `inherited_lease` (`pre=leased, post=leased`) positive and negative enforcement.
 //! - Negative safety guards: direct recursion, mutual recursion, `CallIndirect` cycles, oversized
-//!   leaves (`> 64` nodes), loop-bearing leaves, proof-carrying leaves, region-typestate-mutating
-//!   leaves, unreachable call sites, `RLFX` `c_export` ABI preservation, idempotence, and `O(N)`
-//!   compile-time / global growth budget bounds.
+//!   leaves (`> 40` nodes), medium leaves (`33..=40` nodes) with fan-out `> 3`, loop-bearing
+//!   leaves, proof-carrying leaves, region-typestate-mutating leaves, unreachable call sites,
+//!   `RLFX` `c_export` ABI preservation, idempotence, and `O(N)` compile-time / global growth
+//!   budget bounds.
 //! - Synergy with `Form R` (`ror`) rotate lowering after inlining a 32-bit rotate helper.
 
 use std::fmt::Write as _;
@@ -655,7 +656,7 @@ output $main
     );
     assert_eq!(count_calls_in_func(&opt_rec, 1), 2);
 
-    // 2. Oversized leaf (> 64 nodes) must NOT be inlined.
+    // 2. Oversized leaf (> 40 nodes) must NOT be inlined.
     let mut big_rul = String::from(
         "\
 cap NONE
@@ -666,7 +667,7 @@ node $x0 = LocalGet i64x1 a=0 b=0
 node $one = ConstI64 i64x1 const_i64=1
 ",
     );
-    for i in 1..=70usize {
+    for i in 1..=40usize {
         let prev = if i == 1 {
             "$x0".to_owned()
         } else {
@@ -676,7 +677,7 @@ node $one = ConstI64 i64x1 const_i64=1
     }
     big_rul.push_str(
         "\
-node $ef0 = End i64x1 a=$a70 b=1
+node $ef0 = End i64x1 a=$a40 b=1
 node $main = Func i64x1 a=1 b=0
 node $k5 = ConstI64 i64x1 const_i64=5
 node $res = Call i64x1 a=0 b=$k5 c=none
@@ -684,8 +685,8 @@ node $em = End i64x1 a=$res b=1
 output $main
 ",
     );
-    let (opt_big, inl_big) = assert_differential_i64("oversized_leaf", &big_rul, 75, 0)?;
-    assert_eq!(inl_big, 0, "leaf > 64 nodes must not be inlined");
+    let (opt_big, inl_big) = assert_differential_i64("oversized_leaf", &big_rul, 45, 0)?;
+    assert_eq!(inl_big, 0, "leaf > 40 nodes must not be inlined");
     assert_eq!(count_calls_in_func(&opt_big, 1), 1);
 
     // 3. Unreachable multi-exit call after Return must NOT cause UninitializedLocalRead.
@@ -831,5 +832,69 @@ node $acc0 = ConstI64 i64x1 const_i64=1
     let t0_plain = eval_tier0_i64(&prog, "budget_plain")?;
     let t0_opt = eval_tier0_i64(&opt, "budget_opt")?;
     assert_eq!(t0_plain, t0_opt);
+    Ok(())
+}
+
+#[test]
+fn leaf_inline_medium_leaf_fanout_cap_prevents_code_bloat() -> Result<(), String> {
+    // Helper generating a leaf with `add_steps` sequential Adds (total Func..=End nodes =
+    // add_steps + 4) called `call_sites` times from `main`.
+    let build_fanout_prog = |add_steps: usize, call_sites: usize| -> String {
+        let mut s = String::from(
+            "\
+cap NONE
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $x0 = LocalGet i64x1 a=0 b=0
+node $one = ConstI64 i64x1 const_i64=1
+",
+        );
+        for i in 1..=add_steps {
+            let prev = if i == 1 {
+                "$x0".to_owned()
+            } else {
+                format!("$a{}", i - 1)
+            };
+            let _ = writeln!(s, "node $a{i} = Add i64x1 a={prev} b=$one");
+        }
+        let _ = writeln!(s, "node $ef0 = End i64x1 a=$a{add_steps} b=1");
+        s.push_str(
+            "\
+node $main = Func i64x1 a=1 b=0
+node $v0 = ConstI64 i64x1 const_i64=0
+",
+        );
+        for i in 1..=call_sites {
+            let prev = format!("$v{}", i - 1);
+            let _ = writeln!(s, "node $v{i} = Call i64x1 a=0 b={prev} c=none");
+        }
+        let _ = writeln!(s, "node $em = End i64x1 a=$v{call_sites} b=1\noutput $main");
+        s
+    };
+
+    // 1. Medium leaf (36 nodes: 32 Adds + 4 framing) with 2 call sites (<= 3) IS inlined.
+    let med_low = build_fanout_prog(32, 2);
+    let (opt_med_low, inl_med_low) = assert_differential_i64("med_fanout_low", &med_low, 64, 2)?;
+    assert_eq!(inl_med_low, 2);
+    assert_eq!(count_calls_in_func(&opt_med_low, 1), 0);
+
+    // 2. Identical medium leaf (36 nodes) with 4 call sites (> 3) is NOT inlined.
+    let med_high = build_fanout_prog(32, 4);
+    let (opt_med_high, inl_med_high) =
+        assert_differential_i64("med_fanout_high", &med_high, 128, 0)?;
+    assert_eq!(
+        inl_med_high, 0,
+        "medium leaf (33..=40 nodes) with > 3 call sites must not be duplicated"
+    );
+    assert_eq!(count_calls_in_func(&opt_med_high, 1), 4);
+
+    // 3. Hot small leaf (20 nodes: 16 Adds + 4 framing, <= 32) with 6 call sites (> 3) IS inlined.
+    let hot_high = build_fanout_prog(16, 6);
+    let (opt_hot_high, inl_hot_high) =
+        assert_differential_i64("hot_fanout_high", &hot_high, 96, 6)?;
+    assert_eq!(inl_hot_high, 6);
+    assert_eq!(count_calls_in_func(&opt_hot_high, 1), 0);
+
     Ok(())
 }

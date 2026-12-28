@@ -1701,9 +1701,18 @@ fn optimize_ssa_unit(
 // Lightweight O(N) Bottom-Up Leaf/Wrapper Function Inlining
 // ============================================================================
 
-/// Maximum `NodeFrame` count (including `Func` and `End`) of a leaf callee (`0` calls) eligible
-/// for inlining.
-const MAX_INLINE_LEAF_NODES: usize = 64;
+/// Maximum `NodeFrame` count (including `Func` and `End`) of a small leaf callee (`0` calls)
+/// unconditionally eligible for inlining regardless of static call-site fan-out.
+const MAX_INLINE_HOT_LEAF_NODES: usize = 32;
+
+/// Maximum `NodeFrame` count (including `Func` and `End`) of a medium leaf callee (`0` calls)
+/// eligible for inlining when its static call-site fan-out is bounded by
+/// [`MAX_MEDIUM_LEAF_CALL_SITES`].
+const MAX_INLINE_LEAF_NODES: usize = 40;
+
+/// Maximum static direct call sites targeting a medium leaf (`MAX_INLINE_HOT_LEAF_NODES < len <=
+/// MAX_INLINE_LEAF_NODES`) before inlining is suppressed to prevent code-size and L1i bloat.
+const MAX_MEDIUM_LEAF_CALL_SITES: usize = 3;
 
 /// Maximum `NodeFrame` count of a tiny non-leaf forwarding wrapper (`1..=2` calls) eligible for
 /// inlining.
@@ -1718,7 +1727,7 @@ const MAX_CALLER_INLINE_GROWTH: usize = 2_048;
 /// Hard per-function node ceiling after inlining (well below the 65,535 packed `u16` limit).
 const MAX_CALLER_NODES_AFTER_INLINE: usize = 60_000;
 
-/// Minimum global node-growth budget for small programs (`total_added <= max(orig_nodes, this)`).
+/// Minimum global node-growth budget for small programs (`total_added <= max(orig_nodes / 2, this)`).
 const MIN_GLOBAL_INLINE_BUDGET: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1929,7 +1938,11 @@ fn compute_reaches_cycle(
 /// callers without altering traps, proofs, region typestate, or stack-budget parity.
 ///
 /// Exhaustive over all 105 [`Opcode`] variants (zero wildcards).
-fn analyze_callee_for_inlining(unit: &[NodeFrame], sig: FuncSigInfo) -> CalleeInfo {
+fn analyze_callee_for_inlining(
+    unit: &[NodeFrame],
+    sig: FuncSigInfo,
+    direct_call_sites: usize,
+) -> CalleeInfo {
     let len = unit.len();
     if !(2..=MAX_INLINE_LEAF_NODES).contains(&len) {
         return CalleeInfo::ineligible(sig);
@@ -2127,7 +2140,8 @@ fn analyze_callee_for_inlining(unit: &[NodeFrame], sig: FuncSigInfo) -> CalleeIn
     }
 
     let size_ok = if call_count == 0 {
-        len <= MAX_INLINE_LEAF_NODES
+        len <= MAX_INLINE_HOT_LEAF_NODES
+            || (len <= MAX_INLINE_LEAF_NODES && direct_call_sites <= MAX_MEDIUM_LEAF_CALL_SITES)
     } else if call_count <= MAX_INLINE_WRAPPER_CALLS {
         len <= MAX_INLINE_WRAPPER_NODES
     } else {
@@ -3042,6 +3056,7 @@ fn optimize_verified_impl(
             let func_sigs = collect_func_sigs(program);
             let call_tables = collect_call_tables(program);
             let mut edges: Vec<Vec<usize>> = vec![Vec::new(); num_units];
+            let mut direct_call_sites: Vec<usize> = vec![0; num_units];
 
             for (u, &(_, start, end_excl)) in unit_spans.iter().enumerate() {
                 let unit_slice = program.nodes.get(start..end_excl).unwrap_or(&[]);
@@ -3053,6 +3068,9 @@ fn optimize_verified_impl(
                         Opcode::Call => {
                             if let Some(Some(cu)) = fid_to_unit.get(f.in_a as usize).copied() {
                                 adj.push(cu);
+                                if let Some(cnt) = direct_call_sites.get_mut(cu) {
+                                    *cnt = cnt.saturating_add(1);
+                                }
                             }
                         }
                         Opcode::CallIndirect => {
@@ -3080,7 +3098,7 @@ fn optimize_verified_impl(
 
             let mut opt_units: Vec<Vec<NodeFrame>> = vec![Vec::new(); num_units];
             let mut callee_infos: Vec<Option<CalleeInfo>> = vec![None; num_units];
-            let mut remaining_global_budget = original_nodes.max(MIN_GLOBAL_INLINE_BUDGET);
+            let mut remaining_global_budget = (original_nodes / 2).max(MIN_GLOBAL_INLINE_BUDGET);
             let mut dummy_map: Vec<u32> = Vec::new();
 
             for &u in &topo_bottom_up {
@@ -3134,7 +3152,8 @@ fn optimize_verified_impl(
 
                 if !in_cycle.get(u).copied().unwrap_or(true) {
                     if let Some(sig) = caller_sig {
-                        let info = analyze_callee_for_inlining(&unit_out, sig);
+                        let sites = direct_call_sites.get(u).copied().unwrap_or(0);
+                        let info = analyze_callee_for_inlining(&unit_out, sig, sites);
                         if let Some(slot) = callee_infos.get_mut(u) {
                             *slot = Some(info);
                         }
