@@ -2886,6 +2886,12 @@ fn count_consts(nodes: &[NodeFrame]) -> (usize, usize) {
     (ci64, cf64)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlinePolicy {
+    Enabled,
+    Disabled,
+}
+
 /// Optimizes a verified executable, module, or `RLFX` shared-library [`RulProgram`] in $O(N)$ time
 /// without introducing any new opcodes.
 ///
@@ -2899,7 +2905,8 @@ pub fn optimize_program(
     let t0 = Instant::now();
     // Fail-closed upfront verification BEFORE DCE so dead invalid nodes are never silently stripped.
     let verified_mode = verify_input_program(program)?;
-    let (optimized, report, _summary) = optimize_verified_impl(program, verified_mode, t0)?;
+    let (optimized, report, _summary) =
+        optimize_verified_impl(program, verified_mode, InlinePolicy::Enabled, t0)?;
     Ok((optimized, report))
 }
 
@@ -2915,12 +2922,13 @@ pub fn optimize_executable_program(
 ) -> Result<(RulProgram, OptimizeReport, VerifiedSummary), OptimizeError> {
     let t0 = Instant::now();
     let _ = verify_program(program).map_err(OptimizeError::InputVerifyFailed)?;
-    optimize_verified_impl(program, VerifyMode::Executable, t0)
+    optimize_verified_impl(program, VerifyMode::Executable, InlinePolicy::Enabled, t0)
 }
 
 /// Verifies `program` strictly under `mode` ([`VerifyMode::Executable`], [`VerifyMode::Module`],
-/// or [`VerifyMode::SharedLibrary`]), optimizes it in $O(N)$ time, and re-verifies the optimized
-/// output under the exact same `mode`, returning the final [`VerifiedSummary`].
+/// or [`VerifyMode::SharedLibrary`]), optimizes it in $O(N)$ time for compact source/binary
+/// rewriting (without cross-function code expansion), and re-verifies the optimized output under
+/// the exact same `mode`, returning the final [`VerifiedSummary`].
 ///
 /// # Errors
 /// Returns [`OptimizeError::InputVerifyFailed`] if `program` fails verification under `mode`,
@@ -2932,7 +2940,7 @@ pub(crate) fn optimize_program_with_mode(
 ) -> Result<(RulProgram, OptimizeReport, VerifiedSummary), OptimizeError> {
     let t0 = Instant::now();
     let _ = verify_with_mode(program, mode).map_err(OptimizeError::InputVerifyFailed)?;
-    optimize_verified_impl(program, mode, t0)
+    optimize_verified_impl(program, mode, InlinePolicy::Disabled, t0)
 }
 
 /// Verifies `program` strictly as an `RLFX` shared library ([`verify_shared_library`]), optimizes
@@ -2948,12 +2956,18 @@ pub fn optimize_shared_library_program(
 ) -> Result<(RulProgram, OptimizeReport, VerifiedSummary), OptimizeError> {
     let t0 = Instant::now();
     let _ = verify_shared_library(program).map_err(OptimizeError::InputVerifyFailed)?;
-    optimize_verified_impl(program, VerifyMode::SharedLibrary, t0)
+    optimize_verified_impl(
+        program,
+        VerifyMode::SharedLibrary,
+        InlinePolicy::Enabled,
+        t0,
+    )
 }
 
 fn optimize_verified_impl(
     program: &RulProgram,
     verified_mode: VerifyMode,
+    inline_policy: InlinePolicy,
     t0: Instant,
 ) -> Result<(RulProgram, OptimizeReport, VerifiedSummary), OptimizeError> {
     let original_nodes = program.nodes.len();
@@ -3011,7 +3025,11 @@ fn optimize_verified_impl(
             }
         }
 
-        if all_in_func_units && verified_mode != VerifyMode::Module && !unit_spans.is_empty() {
+        if all_in_func_units
+            && inline_policy == InlinePolicy::Enabled
+            && verified_mode != VerifyMode::Module
+            && !unit_spans.is_empty()
+        {
             // Whole-program bottom-up O(N) leaf/wrapper inlining + per-function peephole pipeline.
             let num_units = unit_spans.len();
             let mut fid_to_unit: Vec<Option<usize>> = vec![None; max_fid.saturating_add(1)];
