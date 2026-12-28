@@ -1,22 +1,29 @@
-//! Single-pass $O(N)$ SSA peephole optimizer for Rul (`.rl`) programs.
+//! Single-pass $O(N)$ SSA peephole optimizer and lightweight leaf/wrapper inliner for Rul (`.rl`) programs.
 //!
 //! Performs deterministic, zero-new-opcode optimizations while preserving 100% of the frozen
 //! 105-opcode `.rl` v1.0/v1.1 binary ISA and exact trap semantics:
-//! 1. **Backward bitset dead-code elimination (DCE)**: eliminates unreferenced `tok=pure`,
+//! 1. **Bottom-up leaf/wrapper function inlining**: uses iterative $O(V + E)$ Tarjan SCC over
+//!    `Call` and `CallIndirect` (`CallTable`) edges to exclude cyclic/cycle-reaching callers,
+//!    inlines acyclic small/medium leaf callees (bounded two-tier thresholds with fan-out and
+//!    node-growth caps) and tiny forwarding wrappers while tracking verifier-exact reachability.
+//! 2. **Intra-block `LocalGet` forwarding (Pass 0.5)**: forwards `LocalSet -> LocalGet` values
+//!    and deduplicates repeated `LocalGet` reads within straight-line blocks while preserving
+//!    canonical Form C/F/S bulk-`u8` loops and Form R 32-bit rotate patterns.
+//! 3. **Backward bitset dead-code elimination (DCE)**: eliminates unreferenced `tok=pure`,
 //!    non-trapping SSA definitions while preserving all control-flow markers, calls,
 //!    `LocalSet`, region/arena mutations & leases, syscalls, channel/task ops,
 //!    `AssertContract`, and `FfiBuf`/`FfiCall`.
-//! 2. **Intra-function constant pooling**: deduplicates `ConstI64` and bit-identical
+//! 4. **Intra-function constant pooling**: deduplicates `ConstI64` and bit-identical
 //!    `ConstF64` (`to_bits()`, preserving `-0.0` vs `+0.0` and NaN payloads) into dominating
 //!    function-entry (or depth-0) constant definitions.
-//! 3. **Basic-block branch comparison sinking**: sinks single-use `Cmp*` or `MaskNot(Cmp*)`
+//! 5. **Basic-block branch comparison sinking**: sinks single-use `Cmp*` or `MaskNot(Cmp*)`
 //!    nodes adjacent to their consuming `If`/`BrIf` within the same basic block when separated
 //!    only by pure `ConstI64`/`ConstF64`/`LocalGet` nodes.
-//! 4. **Built-in postcondition verification**: re-verifies the optimized [`RulProgram`] via
+//! 6. **Built-in postcondition verification**: re-verifies the optimized [`RulProgram`] via
 //!    [`verify_program`], [`verify_module`], or [`verify_shared_library`] matching the input
 //!    verification mode.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
@@ -1815,7 +1822,32 @@ fn collect_call_tables(program: &RulProgram) -> HashMap<u16, Vec<u16>> {
                 entries.push(fid);
             }
         }
+        entries.sort_unstable();
+        entries.dedup();
         tables.insert(proof.target_arena, entries);
+    }
+    tables
+}
+
+fn collect_br_table_depths(program: &RulProgram) -> HashMap<u32, Vec<u32>> {
+    let mut tables = HashMap::new();
+    for proof in &program.proofs {
+        if proof.rule_kind != ProofRuleKind::BrTableSpec {
+            continue;
+        }
+        let lo = proof.bound_lo as usize;
+        let byte_len = (proof.bound_hi as usize).saturating_mul(4);
+        let Some(slice) = program.const_data.get(lo..lo.saturating_add(byte_len)) else {
+            continue;
+        };
+        let mut depths = Vec::with_capacity((proof.bound_hi as usize).saturating_add(1));
+        for chunk in slice.as_chunks::<4>().0 {
+            depths.push(u32::from_le_bytes(*chunk));
+        }
+        depths.push(u32::from(proof.target_arena));
+        depths.sort_unstable();
+        depths.dedup();
+        tables.insert(proof.witness_node, depths);
     }
     tables
 }
@@ -2186,6 +2218,7 @@ fn update_caller_reachability(
     frame: NodeFrame,
     reachable: &mut bool,
     ctrl_stack: &mut Vec<ReachFrame>,
+    br_table_depths: &HashMap<u32, Vec<u32>>,
 ) {
     match frame.opcode {
         Opcode::Block | Opcode::Loop | Opcode::If => {
@@ -2210,8 +2243,11 @@ fn update_caller_reachability(
         Opcode::Br => {
             if *reachable {
                 let d = frame.in_a as usize;
-                if d < ctrl_stack.len() {
-                    let target_idx = ctrl_stack.len() - 1 - d;
+                if let Some(target_idx) = ctrl_stack
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|top| top.checked_sub(d))
+                {
                     if let Some(target) = ctrl_stack.get_mut(target_idx) {
                         if matches!(target.kind, Opcode::Block | Opcode::If) {
                             target.has_exit = true;
@@ -2224,8 +2260,11 @@ fn update_caller_reachability(
         Opcode::BrIf => {
             if *reachable {
                 let d = frame.in_b as usize;
-                if d < ctrl_stack.len() {
-                    let target_idx = ctrl_stack.len() - 1 - d;
+                if let Some(target_idx) = ctrl_stack
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|top| top.checked_sub(d))
+                {
                     if let Some(target) = ctrl_stack.get_mut(target_idx) {
                         if matches!(target.kind, Opcode::Block | Opcode::If) {
                             target.has_exit = true;
@@ -2236,15 +2275,25 @@ fn update_caller_reachability(
         }
         Opcode::BrTable => {
             if *reachable {
-                for target in ctrl_stack.iter_mut() {
-                    if matches!(target.kind, Opcode::Block | Opcode::If) {
-                        target.has_exit = true;
+                if let Some(depths) = br_table_depths.get(&frame.in_b) {
+                    let stack_len = ctrl_stack.len();
+                    for &d_u32 in depths {
+                        let d = d_u32 as usize;
+                        if let Some(target_idx) =
+                            stack_len.checked_sub(1).and_then(|top| top.checked_sub(d))
+                        {
+                            if let Some(target) = ctrl_stack.get_mut(target_idx) {
+                                if matches!(target.kind, Opcode::Block | Opcode::If) {
+                                    target.has_exit = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
             *reachable = false;
         }
-        Opcode::Return => {
+        Opcode::Return | Opcode::SysExit => {
             *reachable = false;
         }
         Opcode::End => {
@@ -2273,7 +2322,6 @@ struct InlinePlan {
     local_remap: [u8; RUL_MAX_LOCAL_SLOTS],
     ret_slot: Option<u8>,
     need_ret_val: bool,
-    est_added: usize,
 }
 
 struct InlineCallerScratch {
@@ -2289,6 +2337,7 @@ struct InlineProgramCtx<'a> {
     opt_units: &'a [Vec<NodeFrame>],
     callee_infos: &'a [Option<CalleeInfo>],
     chan_is_scalar: &'a [bool; MAX_CHAN_SLOTS],
+    br_table_depths: &'a HashMap<u32, Vec<u32>>,
 }
 
 fn try_plan_inline_site(
@@ -2423,7 +2472,6 @@ fn try_plan_inline_site(
         local_remap,
         ret_slot,
         need_ret_val,
-        est_added,
     })
 }
 
@@ -2798,11 +2846,7 @@ fn inline_calls_in_caller(
                             if let Some(slot) = old_to_new.get_mut(call_idx) {
                                 *slot = res_idx;
                             }
-                            let actual_added = state
-                                .expanded
-                                .len()
-                                .saturating_sub(before_len)
-                                .min(plan.est_added);
+                            let actual_added = state.expanded.len().saturating_sub(before_len);
                             state.caller_added = state.caller_added.saturating_add(actual_added);
                             *remaining_global_budget =
                                 remaining_global_budget.saturating_sub(actual_added);
@@ -2862,7 +2906,12 @@ fn inline_calls_in_caller(
 
         // Standard non-Call node: update reachability, remap operands, and emit.
         if i > 0 && i + 1 < n {
-            update_caller_reachability(frame, &mut caller_reachable, &mut ctrl_stack);
+            update_caller_reachability(
+                frame,
+                &mut caller_reachable,
+                &mut ctrl_stack,
+                prog_ctx.br_table_depths,
+            );
         }
         let next_op = caller_nodes.get(i + 1).map(|f| f.opcode);
         let remapped =
@@ -3055,14 +3104,17 @@ fn optimize_verified_impl(
 
             let func_sigs = collect_func_sigs(program);
             let call_tables = collect_call_tables(program);
+            let br_table_depths = collect_br_table_depths(program);
             let mut edges: Vec<Vec<usize>> = vec![Vec::new(); num_units];
             let mut direct_call_sites: Vec<usize> = vec![0; num_units];
+            let mut seen_call_tables: HashSet<u16> = HashSet::new();
 
             for (u, &(_, start, end_excl)) in unit_spans.iter().enumerate() {
                 let unit_slice = program.nodes.get(start..end_excl).unwrap_or(&[]);
                 let Some(adj) = edges.get_mut(u) else {
                     continue;
                 };
+                seen_call_tables.clear();
                 for &f in unit_slice {
                     match f.opcode {
                         Opcode::Call => {
@@ -3076,12 +3128,14 @@ fn optimize_verified_impl(
                         Opcode::CallIndirect => {
                             let (table_id, _) = f.decode_in_a_u16_pair();
                             if let Ok(tid) = u16::try_from(table_id) {
-                                if let Some(targets) = call_tables.get(&tid) {
-                                    for &tfid in targets {
-                                        if let Some(Some(cu)) =
-                                            fid_to_unit.get(usize::from(tfid)).copied()
-                                        {
-                                            adj.push(cu);
+                                if seen_call_tables.insert(tid) {
+                                    if let Some(targets) = call_tables.get(&tid) {
+                                        for &tfid in targets {
+                                            if let Some(Some(cu)) =
+                                                fid_to_unit.get(usize::from(tfid)).copied()
+                                            {
+                                                adj.push(cu);
+                                            }
                                         }
                                     }
                                 }
@@ -3114,6 +3168,7 @@ fn optimize_verified_impl(
                     opt_units: &opt_units,
                     callee_infos: &callee_infos,
                     chan_is_scalar: &chan_is_scalar,
+                    br_table_depths: &br_table_depths,
                 };
                 let expanded_opt = if !reaches_cycle.get(u).copied().unwrap_or(true) {
                     inline_calls_in_caller(

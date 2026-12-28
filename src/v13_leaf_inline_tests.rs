@@ -40,11 +40,14 @@ use std::time::Instant;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use crate::aot::{
-    compile_rl_to_executable_for_target, run_compiled_structured_executable, AotError,
+    compile_rl_to_executable_for_target, run_compiled_executable_with_io,
+    run_compiled_structured_executable, AotError,
 };
 use crate::aot::{compile_to_elf64_bytes_for_target, AotTarget};
 use crate::bytecode::{ElemType, Opcode, RulProgram};
-use crate::engine::{execute_tier0_interpreter, ExecError, RuntimeValue};
+use crate::engine::{
+    execute_tier0_interpreter, execute_tier0_with_io, ExecError, RuntimeValue, Tier0IoEnv,
+};
 use crate::optimizer::{optimize_program, OptimizeError};
 use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_program, verify_shared_library, VerifyErrorKind};
@@ -895,6 +898,246 @@ node $v0 = ConstI64 i64x1 const_i64=0
         assert_differential_i64("hot_fanout_high", &hot_high, 96, 6)?;
     assert_eq!(inl_hot_high, 6);
     assert_eq!(count_calls_in_func(&opt_hot_high, 1), 0);
+
+    Ok(())
+}
+
+fn assert_differential_sysexit(
+    tag: &str,
+    rul: &str,
+    expected_exit_code: i32,
+    expected_inlined: usize,
+) -> Result<RulProgram, String> {
+    let plain = assemble_rul(rul).map_err(|e| format!("{tag}: assemble: {e}"))?;
+    verify_program(&plain).map_err(|e| format!("{tag}: verify plain: {e}"))?;
+
+    let (opt, rep) = optimize_program(&plain).map_err(|e| format!("{tag}: optimize: {e}"))?;
+    verify_program(&opt).map_err(|e| format!("{tag}: verify opt: {e}"))?;
+    assert_eq!(
+        rep.inlined_calls, expected_inlined,
+        "{tag}: unexpected inlined_calls"
+    );
+
+    // Ensure both x86_64 and AArch64 AOT backends emit cleanly on every platform.
+    let _ = compile_to_elf64_bytes_for_target(&opt, AotTarget::X86_64Linux)
+        .map_err(|e| format!("{tag}: x86_64 codegen: {e}"))?;
+    let _ = compile_to_elf64_bytes_for_target(&opt, AotTarget::AArch64Linux)
+        .map_err(|e| format!("{tag}: aarch64 codegen: {e}"))?;
+
+    let io_env = Tier0IoEnv {
+        args: &[],
+        stdin: &[],
+        cwd: None,
+    };
+    for (mode_lbl, prog) in [("plain", &plain), ("opt", &opt)] {
+        let t0 = execute_tier0_with_io(prog, &[], &io_env)
+            .map_err(|e| format!("{tag} ({mode_lbl}): tier0 failed: {e}"))?;
+        if t0.exit_code != expected_exit_code || t0.report.is_some() {
+            return Err(format!(
+                "{tag} ({mode_lbl}): expected SysExit({expected_exit_code}), got exit_code={} report={:?}",
+                t0.exit_code, t0.report
+            ));
+        }
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let exe = tmp_bin_path(&format!("{tag}_{mode_lbl}"));
+            let _rep = compile_rl_to_executable_for_target(prog, &exe, AotTarget::host())
+                .map_err(|e| format!("{tag} ({mode_lbl}): compile native: {e}"))?;
+            let aot_res = run_compiled_executable_with_io(&exe, &[], &[], None);
+            let _ = fs::remove_file(&exe);
+            let aot = aot_res.map_err(|e| format!("{tag} ({mode_lbl}): native exec: {e}"))?;
+            if aot.exit_code != t0.exit_code || aot.stdout != t0.stdout || aot.stderr != t0.stderr {
+                return Err(format!(
+                    "{tag} ({mode_lbl}): Tier0 vs AOT mismatch: exit=({} vs {}), stdout=({:?} vs {:?}), stderr=({:?} vs {:?})",
+                    t0.exit_code, aot.exit_code, t0.stdout, aot.stdout, t0.stderr, aot.stderr
+                ));
+            }
+        }
+    }
+
+    // Idempotence check.
+    let (opt2, rep2) = optimize_program(&opt).map_err(|e| format!("{tag}: optimize2: {e}"))?;
+    assert_eq!(rep2.inlined_calls, 0);
+    assert_eq!(opt2.nodes.len(), opt.nodes.len());
+
+    Ok(opt)
+}
+
+#[test]
+fn leaf_inline_unreachable_sysexit_and_brtable_multi_exit_regression() -> Result<(), String> {
+    // 1. PoC 1: Direct `SysExit; Call multi_exit` — SysExit marks fallthrough unreachable, so
+    //    `Call f0` must not be inlined (otherwise postcondition verification fails with
+    //    `UninitializedLocalRead`).
+    let sysexit_direct_rul = "\
+cap STDIO
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $p0 = LocalGet i64x1 a=0 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $lt = CmpLt maskx1 a=$p0 b=$z
+node $if0 = If i64x1 a=$lt b=0
+node $r0 = Return i64x1 a=$z b=0
+node $eif0 = End i64x1 a=0 b=0
+node $ef0 = End i64x1 a=$p0 b=1
+node $main = Func i64x1 a=1 b=0
+node $k7 = ConstI64 i64x1 const_i64=7
+node $exit = SysExit i64x1 a=$k7 b=0
+node $dead_call = Call i64x1 a=0 b=$k7 c=none
+node $em = End i64x1 a=$dead_call b=1
+output $main
+";
+    let opt_direct =
+        assert_differential_sysexit("sysexit_direct_multi_exit", sysexit_direct_rul, 7, 0)?;
+    assert_eq!(count_calls_in_func(&opt_direct, 1), 1);
+
+    // 2a. PoC 2 (Return path): `If { SysExit } Else { Return } End; Call multi_exit` — both arms
+    //     diverge, so the join after `End` is unreachable and `Call f0` must not be inlined.
+    let if_sysexit_else_ret_return_path = "\
+cap STDIO
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $p0 = LocalGet i64x1 a=0 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $lt = CmpLt maskx1 a=$p0 b=$z
+node $if0 = If i64x1 a=$lt b=0
+node $r0 = Return i64x1 a=$z b=0
+node $eif0 = End i64x1 a=0 b=0
+node $ef0 = End i64x1 a=$p0 b=1
+node $main = Func i64x1 a=1 b=0
+node $k0 = ConstI64 i64x1 const_i64=0
+node $k42 = ConstI64 i64x1 const_i64=42
+node $cond = CmpLt maskx1 a=$k0 b=$k0
+node $ifm = If i64x1 a=$cond b=0
+node $ex = SysExit i64x1 a=$k0 b=0
+node $elsem = Else i64x1 a=0 b=0
+node $rm = Return i64x1 a=$k42 b=0
+node $eifm = End i64x1 a=0 b=0
+node $dead_call = Call i64x1 a=0 b=$k42 c=none
+node $em = End i64x1 a=$dead_call b=1
+output $main
+";
+    let (opt_if_ret, inl_if_ret) = assert_differential_i64(
+        "if_sysexit_else_return_ret_path",
+        if_sysexit_else_ret_return_path,
+        42,
+        0,
+    )?;
+    assert_eq!(inl_if_ret, 0);
+    assert_eq!(count_calls_in_func(&opt_if_ret, 1), 1);
+
+    // 2b. PoC 2 (SysExit path): same unreachable join when the `Then` arm executes `SysExit(5)`.
+    let if_sysexit_else_ret_exit_path = "\
+cap STDIO
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $p0 = LocalGet i64x1 a=0 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $lt = CmpLt maskx1 a=$p0 b=$z
+node $if0 = If i64x1 a=$lt b=0
+node $r0 = Return i64x1 a=$z b=0
+node $eif0 = End i64x1 a=0 b=0
+node $ef0 = End i64x1 a=$p0 b=1
+node $main = Func i64x1 a=1 b=0
+node $k5 = ConstI64 i64x1 const_i64=5
+node $k42 = ConstI64 i64x1 const_i64=42
+node $cond = CmpEq maskx1 a=$k5 b=$k5
+node $ifm = If i64x1 a=$cond b=0
+node $ex = SysExit i64x1 a=$k5 b=0
+node $elsem = Else i64x1 a=0 b=0
+node $rm = Return i64x1 a=$k42 b=0
+node $eifm = End i64x1 a=0 b=0
+node $dead_call = Call i64x1 a=0 b=$k42 c=none
+node $em = End i64x1 a=$dead_call b=1
+output $main
+";
+    let opt_if_exit = assert_differential_sysexit(
+        "if_sysexit_else_return_exit_path",
+        if_sysexit_else_ret_exit_path,
+        5,
+        0,
+    )?;
+    assert_eq!(count_calls_in_func(&opt_if_exit, 1), 1);
+
+    // 3a. PoC 3: `BrTable` bypassing an inner `Block` (`default=1 targets=1`) — the inner `End`
+    //     remains unreachable, so `Call f0` after `$eb_in` must not be inlined.
+    let brtable_bypass_rul = "\
+cap NONE
+br_table 0 default=1 targets=1
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $p0 = LocalGet i64x1 a=0 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $lt = CmpLt maskx1 a=$p0 b=$z
+node $if0 = If i64x1 a=$lt b=0
+node $r0 = Return i64x1 a=$z b=0
+node $eif0 = End i64x1 a=0 b=0
+node $ef0 = End i64x1 a=$p0 b=1
+node $main = Func i64x1 a=1 b=0
+node $k0 = ConstI64 i64x1 const_i64=0
+node $k42 = ConstI64 i64x1 const_i64=42
+node $b_out = Block i64x1 a=0 b=0
+node $b_in = Block i64x1 a=0 b=0
+node $bt = BrTable i64x1 a=$k0 b=0
+node $eb_in = End i64x1 a=0 b=0
+node $dead_call = Call i64x1 a=0 b=$k0 c=none
+node $r_dead = Return i64x1 a=$dead_call b=0
+node $eb_out = End i64x1 a=0 b=0
+node $em = End i64x1 a=$k42 b=1
+output $main
+";
+    let (opt_bt_bypass, inl_bt_bypass) = assert_differential_i64(
+        "brtable_bypass_inner_block_multi_exit",
+        brtable_bypass_rul,
+        42,
+        0,
+    )?;
+    assert_eq!(inl_bt_bypass, 0);
+    assert_eq!(count_calls_in_func(&opt_bt_bypass, 1), 1);
+
+    // 3b. Positive companion: when `BrTable` DOES target the inner `Block` (`default=0 targets=0,1`),
+    //     the call after `$eb_in` IS reachable and gets inlined cleanly with Tier 0 == AOT parity.
+    let brtable_hit_inner_rul = "\
+cap NONE
+br_table 0 default=0 targets=0,1
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=none witness=i64
+node $f0 = Func i64x1 a=0 b=0
+node $p0 = LocalGet i64x1 a=0 b=0
+node $z = ConstI64 i64x1 const_i64=0
+node $lt = CmpLt maskx1 a=$p0 b=$z
+node $if0 = If i64x1 a=$lt b=0
+node $r0 = Return i64x1 a=$z b=0
+node $eif0 = End i64x1 a=0 b=0
+node $ef0 = End i64x1 a=$p0 b=1
+node $main = Func i64x1 a=1 b=0
+node $k0 = ConstI64 i64x1 const_i64=0
+node $k19 = ConstI64 i64x1 const_i64=19
+node $b_out = Block i64x1 a=0 b=0
+node $b_in = Block i64x1 a=0 b=0
+node $bt = BrTable i64x1 a=$k0 b=0
+node $eb_in = End i64x1 a=0 b=0
+node $live_call = Call i64x1 a=0 b=$k19 c=none
+node $r_live = Return i64x1 a=$live_call b=0
+node $eb_out = End i64x1 a=0 b=0
+node $em = End i64x1 a=$k0 b=1
+output $main
+";
+    let (opt_bt_hit, inl_bt_hit) = assert_differential_i64(
+        "brtable_hit_inner_block_multi_exit",
+        brtable_hit_inner_rul,
+        19,
+        1,
+    )?;
+    assert_eq!(inl_bt_hit, 1);
+    assert_eq!(count_calls_in_func(&opt_bt_hit, 1), 0);
 
     Ok(())
 }
