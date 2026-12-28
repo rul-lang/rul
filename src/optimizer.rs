@@ -1946,7 +1946,7 @@ fn compute_reaches_cycle(
 /// Exhaustive over all 105 [`Opcode`] variants (zero wildcards).
 fn analyze_callee_for_inlining(unit: &[NodeFrame], sig: FuncSigInfo) -> CalleeInfo {
     let len = unit.len();
-    if len < 2 || len > MAX_INLINE_LEAF_NODES {
+    if !(2..=MAX_INLINE_LEAF_NODES).contains(&len) {
         return CalleeInfo::ineligible(sig);
     }
     let Some(&first) = unit.first() else {

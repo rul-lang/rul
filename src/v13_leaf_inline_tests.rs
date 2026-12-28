@@ -43,7 +43,7 @@ use crate::aot::{
 };
 use crate::aot::{compile_to_elf64_bytes_for_target, AotTarget};
 use crate::bytecode::{ElemType, Opcode, RulProgram};
-use crate::engine::{execute_tier0_interpreter, EngineError, RuntimeValue};
+use crate::engine::{execute_tier0_interpreter, ExecError, RuntimeValue};
 use crate::optimizer::{optimize_program, OptimizeError};
 use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_program, verify_shared_library, VerifyErrorKind};
@@ -114,7 +114,7 @@ fn assert_differential_i64(
     // Compile both x86_64 and AArch64 ELF images on every platform to ensure backend parity.
     let _ = compile_to_elf64_bytes_for_target(&opt, AotTarget::X86_64Linux)
         .map_err(|e| format!("{tag}: x86_64 codegen: {e}"))?;
-    let _ = compile_to_elf64_bytes_for_target(&opt, AotTarget::Aarch64Linux)
+    let _ = compile_to_elf64_bytes_for_target(&opt, AotTarget::AArch64Linux)
         .map_err(|e| format!("{tag}: aarch64 codegen: {e}"))?;
 
     let t0_plain = eval_tier0_i64(&plain, &format!("{tag}_plain"))?;
@@ -484,11 +484,11 @@ output $main
     assert!(oob_rep.inlined_calls >= 1);
     assert!(matches!(
         execute_tier0_interpreter(&oob_plain, &[]),
-        Err(EngineError::RegionIndexOutOfBounds { .. })
+        Err(ExecError::RegionBoundsOutOfRange { .. })
     ));
     assert!(matches!(
         execute_tier0_interpreter(&oob_opt, &[]),
-        Err(EngineError::RegionIndexOutOfBounds { .. })
+        Err(ExecError::RegionBoundsOutOfRange { .. })
     ));
 
     // Case 2: region_len=10, limit=6 -> hits LoopBound (4) -> trap 70!
@@ -498,11 +498,11 @@ output $main
     assert!(lb_rep.inlined_calls >= 1);
     assert!(matches!(
         execute_tier0_interpreter(&lb_plain, &[]),
-        Err(EngineError::LoopBoundExceeded { .. })
+        Err(ExecError::LoopBoundExceeded { .. })
     ));
     assert!(matches!(
         execute_tier0_interpreter(&lb_opt, &[]),
-        Err(EngineError::LoopBoundExceeded { .. })
+        Err(ExecError::LoopBoundExceeded { .. })
     ));
 
     #[cfg(all(
@@ -513,15 +513,15 @@ output $main
         for (lbl, prog) in [("oob_plain", &oob_plain), ("oob_opt", &oob_opt)] {
             let res = run_native_bytes(prog, lbl)?;
             assert!(
-                matches!(res, Err(AotError::RegionOutOfBoundsTrap)),
-                "{lbl}: expected trap 71 (RegionOutOfBoundsTrap), got {res:?}"
+                matches!(res, Err(AotError::GatherOutOfBounds)),
+                "{lbl}: expected trap 71 (GatherOutOfBounds), got {res:?}"
             );
         }
         for (lbl, prog) in [("lb_plain", &lb_plain), ("lb_opt", &lb_opt)] {
             let res = run_native_bytes(prog, lbl)?;
             assert!(
-                matches!(res, Err(AotError::LoopBoundExceededTrap)),
-                "{lbl}: expected trap 70 (LoopBoundExceededTrap), got {res:?}"
+                matches!(res, Err(AotError::ContractAssertionFailed)),
+                "{lbl}: expected trap 70 (ContractAssertionFailed), got {res:?}"
             );
         }
     }
