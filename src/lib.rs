@@ -118,6 +118,10 @@ mod v13_inherited_lease_tests;
 #[cfg(test)]
 mod v13_multicolumn_zonemap_tests;
 #[cfg(test)]
+mod v13_nohugepage_tests;
+#[cfg(test)]
+mod v13_rotate_lowering_tests;
+#[cfg(test)]
 mod v13_tile_decode_provider_tests;
 #[cfg(test)]
 mod v13_verified_program_tests;

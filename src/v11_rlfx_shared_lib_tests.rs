@@ -2307,6 +2307,7 @@ fn test_rlfx_shared_lib_context_pool_dlclose_zero_vma_leak() -> Result<(), Strin
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include "cap_none_pool.h"
 
 #define CHECK(cond, msg) do { \
@@ -2324,9 +2325,16 @@ typedef struct {
 
 static maps_stats_t read_maps_stats(void) {
     maps_stats_t st = {0, 0, 0};
+    struct rlimit rl = {0, 0};
+    unsigned long long rlim_stack = 0;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        rlim_stack = (unsigned long long)rl.rlim_cur;
+    }
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return st;
     char line[512];
+    int prev_is_4k_guard = 0;
+    unsigned long long prev_hi = 0;
     while (fgets(line, sizeof(line), f)) {
         st.total_maps++;
         unsigned long long lo = 0, hi = 0;
@@ -2339,10 +2347,24 @@ static maps_stats_t read_maps_stats(void) {
         if (n == 7 && inode == 0 && strchr(line, '/') == NULL && strchr(line, '[') == NULL) {
             st.anon_maps++;
             unsigned long long len = hi - lo;
-            /* Private guarded execution stack is exactly 8 MiB (8388608 B) rw-p above its 4 KiB ---p guard. */
-            if (len == 8388608ULL && perms[0] == 'r' && perms[1] == 'w') {
+            /* Private guarded execution stack has an intact 4 KiB ---p guard page directly below
+             * its 8 MiB (8388608 B) rw-p body. On Linux 6.13+ / glibc 2.41+ (MADV_GUARD_INSTALL +
+             * MADV_NOHUGEPAGE on pthread stacks), the kernel may merge our rw-p nh stack top with
+             * an adjacent glibc rw-p gu nh pthread stack above it, yielding a single rw-p VMA
+             * >= 8388608 B directly above our 4 KiB ---p guard VMA. */
+            int is_nondefault_pthread_stack =
+                (rlim_stack > 8388608ULL && len == rlim_stack - 4096ULL);
+            if (prev_is_4k_guard && lo == prev_hi &&
+                perms[0] == 'r' && perms[1] == 'w' &&
+                len >= 8388608ULL && !is_nondefault_pthread_stack) {
                 st.guarded_8m_stacks++;
             }
+            prev_is_4k_guard =
+                (len == 4096ULL && perms[0] == '-' && perms[1] == '-' && perms[2] == '-');
+            prev_hi = hi;
+        } else {
+            prev_is_4k_guard = 0;
+            prev_hi = 0;
         }
     }
     fclose(f);
@@ -2603,6 +2625,7 @@ fn test_rlfx_shared_lib_context_pool_multithread_scaling_and_overflow() -> Resul
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 #include "cap_none_mt.h"
@@ -2621,10 +2644,17 @@ static double now_sec(void) {{
 }}
 
 static int count_8m_stacks(void) {{
+    struct rlimit rl = {{0, 0}};
+    unsigned long long rlim_stack = 0;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {{
+        rlim_stack = (unsigned long long)rl.rlim_cur;
+    }}
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return -1;
     int stacks = 0;
     char line[512];
+    int prev_is_4k_guard = 0;
+    unsigned long long prev_hi = 0;
     while (fgets(line, sizeof(line), f)) {{
         unsigned long long lo = 0, hi = 0;
         char perms[8] = {{0}};
@@ -2633,9 +2663,21 @@ static int count_8m_stacks(void) {{
         unsigned long long inode = 0;
         if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu",
                    &lo, &hi, perms, &off, &dev_maj, &dev_min, &inode) == 7 &&
-            inode == 0 && strchr(line, '/') == NULL && strchr(line, '[') == NULL &&
-            (hi - lo) == 8388608ULL && perms[0] == 'r' && perms[1] == 'w') {{
-            stacks++;
+            inode == 0 && strchr(line, '/') == NULL && strchr(line, '[') == NULL) {{
+            unsigned long long len = hi - lo;
+            int is_nondefault_pthread_stack =
+                (rlim_stack > 8388608ULL && len == rlim_stack - 4096ULL);
+            if (prev_is_4k_guard && lo == prev_hi &&
+                perms[0] == 'r' && perms[1] == 'w' &&
+                len >= 8388608ULL && !is_nondefault_pthread_stack) {{
+                stacks++;
+            }}
+            prev_is_4k_guard =
+                (len == 4096ULL && perms[0] == '-' && perms[1] == '-' && perms[2] == '-');
+            prev_hi = hi;
+        }} else {{
+            prev_is_4k_guard = 0;
+            prev_hi = 0;
         }}
     }}
     fclose(f);

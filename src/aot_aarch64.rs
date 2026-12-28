@@ -37,8 +37,9 @@ use crate::aot::{
     MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO, MATH_LOG2_E, MATH_MANT_MASK,
     MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF, MATH_TWO52_BITS, MATH_TWO52_PLUS_1022,
     MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO, SC_CALLER_PINNED_MASK_OFF, SC_INIT_RSP_OFF,
-    SC_LANDING_IP_OFF, SC_LANDING_SP_OFF, SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_SCRATCH_IO_OFF,
-    SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF, SC_WORKER_SLOT_PTR_OFF,
+    SC_LANDING_IP_OFF, SC_LANDING_SP_OFF, SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_ROT_DEAD,
+    SC_ROT_JOIN, SC_SCRATCH_IO_OFF, SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF,
+    SC_WORKER_SLOT_PTR_OFF,
 };
 use crate::aot_macos::{
     align_up_16384, build_macho64_image, DarwinSym, Macho64BuildInput, DARWIN_AF_INET6,
@@ -99,7 +100,10 @@ const SYS_MREMAP: u64 = 216;
 const SYS_CLONE: u64 = 220;
 const SYS_MMAP: u64 = 222;
 const SYS_MPROTECT: u64 = 226;
+const SYS_MADVISE: u64 = 233;
 const SYS_ACCEPT4: u64 = 242;
+/// Linux `MADV_NOHUGEPAGE` advice constant (`<asm-generic/mman-common.h>`).
+const LINUX_MADV_NOHUGEPAGE: u16 = 15;
 
 const AT_FDCWD_U64: u64 = (-100_i64).cast_unsigned();
 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -883,6 +887,19 @@ impl Arm64Asm {
     fn and_low_bits(&mut self, rd: u8, rn: u8, bits: u8) {
         let imms = u32::from(bits.saturating_sub(1) & 63);
         self.emit(0x9240_0000 | (imms << 10) | (u32::from(rn & 31) << 5) | u32::from(rd & 31));
+    }
+
+    /// `ROR Wd, Wn, #shift` (`EXTR Wd, Wn, Wn, #shift`); clears bits `32..64` of `Xd`.
+    #[inline]
+    fn ror_w_imm(&mut self, rd: u8, rn: u8, shift: u8) {
+        let rn_bits = u32::from(rn & 31);
+        self.emit(
+            0x1380_0000
+                | (rn_bits << 16)
+                | (u32::from(shift & 31) << 10)
+                | (rn_bits << 5)
+                | u32::from(rd & 31),
+        );
     }
 
     /// `AND Xd, Xn, #-4096` (`~0xFFF`).
@@ -2043,8 +2060,22 @@ impl Arm64Asm {
         self.svc0();
     }
 
+    /// Best-effort Linux `madvise(x0=addr, x1=len, MADV_NOHUGEPAGE)` when `x1 >= 2 MiB`.
+    /// Preserves `x0` (mapped base) and `x1` (length) unconditionally, ignoring kernel errors.
+    fn sys_madvise_nohugepage_if_large_x0_x1(&mut self) {
+        self.movz(X3, 0x20, 1); // x3 = 0x20_0000 (2 MiB)
+        self.cmp_x(X1, X3);
+        self.b_cond_insns(CC_LO, 6); // skip 5 insns if len < 2 MiB
+        self.mov_x(X3, X0); // save mapped base across SYS_madvise
+        self.movz(X2, LINUX_MADV_NOHUGEPAGE, 0);
+        self.movz(X8, SYS_MADVISE as u16, 0);
+        self.svc0();
+        self.mov_x(X0, X3); // restore mapped base unconditionally
+    }
+
     /// Emits `mmap(NULL, x1=len, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON, -1, 0)`
     /// and traps with exit `74` (`AOT_EXIT_REGION_OOM`) on error.
+    /// On Linux, advises `MADV_NOHUGEPAGE` (best-effort) whenever `x1 >= 2 MiB`.
     fn sys_mmap_anon_x1(&mut self) {
         self.movz(X0, 0, 0);
         self.movz(X2, 3, 0);
@@ -2065,6 +2096,7 @@ impl Arm64Asm {
             self.cmn_imm(X0, 4095);
             self.b_cond_insns(CC_LO, 4); // skip 3-insn exit(74)
             self.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+            self.sys_madvise_nohugepage_if_large_x0_x1();
         }
     }
 
@@ -2087,6 +2119,7 @@ impl Arm64Asm {
             self.svc0();
             self.cmn_imm(X0, 4095);
             fail_patches.push((self.b_cond_placeholder(CC_HS), true));
+            self.sys_madvise_nohugepage_if_large_x0_x1();
         }
     }
 
@@ -2122,6 +2155,8 @@ impl Arm64Asm {
             self.cmn_imm(X0, 4095);
             self.b_cond_insns(CC_LO, 4);
             self.sys_exit_group(AOT_EXIT_REGION_OOM as u32);
+            self.mov_x(X1, X2); // x1 = new_size
+            self.sys_madvise_nohugepage_if_large_x0_x1();
         }
     }
 
@@ -13678,6 +13713,25 @@ fn sc_emit_unit_aarch64(
                 )?;
                 scratch.set_home(idx, dst)?;
             }
+            Opcode::BitOr if scratch.rot.get(idx) == Some(&SC_ROT_JOIN) => {
+                if uc > 0 {
+                    // The paired `ShrU` already holds the rotated value.
+                    let (src, src_idx) = if scratch.rot.get(a_idx) == Some(&SC_ROT_DEAD) {
+                        (home_b, b_idx)
+                    } else {
+                        (home_a, a_idx)
+                    };
+                    let dst = alloc
+                        .try_reuse_gpr(src_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
+                        .unwrap_or_else(|| {
+                            alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch)
+                        });
+                    let dr = dst.gpr_reg().unwrap_or(X16);
+                    a64_load_home_gpr(&mut body, dr, src, spill_base_slot);
+                    a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    scratch.set_home(idx, dst)?;
+                }
+            }
             Opcode::BitAnd | Opcode::BitOr | Opcode::BitXor | Opcode::MaskAnd | Opcode::MaskOr => {
                 if uc > 0 {
                     let elem = scratch.node_elem(idx);
@@ -13700,20 +13754,32 @@ fn sc_emit_unit_aarch64(
                 }
             }
             Opcode::Shl | Opcode::ShrU | Opcode::ShrS => {
-                if uc > 0 {
+                let rot = scratch.rot.get(idx).copied().unwrap_or(0);
+                if uc > 0 && rot != SC_ROT_DEAD {
                     let elem_a = scratch.node_elem(a_idx);
                     let dst = alloc
                         .try_reuse_gpr(a_idx, idx, eff_lu, spans_bar, scratch, unit_nodes)
                         .unwrap_or_else(|| alloc.alloc_home(elem_a, eff_lu, spans_bar, scratch));
-                    emit_a64_shift(
-                        &mut body,
-                        frame.opcode,
-                        elem_a,
-                        home_a,
-                        home_b,
-                        dst,
-                        spill_base_slot,
-                    );
+                    if rot == 0 {
+                        emit_a64_shift(
+                            &mut body,
+                            frame.opcode,
+                            elem_a,
+                            home_a,
+                            home_b,
+                            dst,
+                            spill_base_slot,
+                        );
+                    } else {
+                        let dr = dst.gpr_reg().unwrap_or(X16);
+                        if let Some(ra) = home_a.gpr_reg() {
+                            body.ror_w_imm(dr, ra, rot);
+                        } else {
+                            a64_load_home_gpr(&mut body, dr, home_a, spill_base_slot);
+                            body.ror_w_imm(dr, dr, rot);
+                        }
+                        a64_store_gpr_home(&mut body, dst, dr, spill_base_slot);
+                    }
                     scratch.set_home(idx, dst)?;
                 }
             }
