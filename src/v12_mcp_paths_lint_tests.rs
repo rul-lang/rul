@@ -9,6 +9,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::aot::{
+    detect_bulk_u8_loop, sc_analyze_unit, AotConstSeg, AotDispatchTables, AotRegionDecl,
+    BulkU8LoopKind, ScProgramFlags, ScUnitScratch,
+};
+use crate::bytecode::{
+    FfiMetadata, FuncSigInfo, Opcode, ProofEntry, ProofRuleKind, RulProgram, MAX_REGION_SLOTS,
+};
 use crate::mcp::{
     escape_json_string, resolve_canonical_workspace_root_with_env, RulMcpServer,
     MAX_MCP_RUL_FILE_BYTES,
@@ -1564,6 +1571,119 @@ output $f0
 // Regression: `scalar_byte_loop` AOT bulk-u8 eligibility matches `detect_bulk_u8_loop`
 // ============================================================================
 
+fn detect_program_bulk_u8_loops(
+    program: &RulProgram,
+) -> Result<BTreeMap<usize, Option<BulkU8LoopKind>>, String> {
+    let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
+    let mut func_sigs_raw: Vec<FuncSigInfo> = Vec::new();
+    let mut raw_const_segs: Vec<(usize, AotConstSeg)> = Vec::new();
+    let mut raw_func_proof_windows: Vec<(u16, (u32, u32))> = Vec::new();
+
+    for proof in &program.proofs {
+        match proof.rule_kind {
+            ProofRuleKind::RegionDecl => {
+                if let Some((elem, role)) =
+                    ProofEntry::decode_region_decl_witness(proof.witness_node)
+                {
+                    if let Some(entry) = regions.get_mut(usize::from(proof.target_arena)) {
+                        *entry = Some(AotRegionDecl {
+                            min_len: u64::from(proof.bound_lo),
+                            max_len: u64::from(proof.bound_hi),
+                            elem,
+                            role,
+                        });
+                    }
+                }
+            }
+            ProofRuleKind::FuncSig => {
+                if let Some(sig) = proof.decode_func_sig() {
+                    func_sigs_raw.push(sig);
+                }
+            }
+            ProofRuleKind::FuncProofBase => {
+                raw_func_proof_windows.push((proof.target_arena, (proof.bound_lo, proof.bound_hi)));
+            }
+            ProofRuleKind::ConstDataSeg => {
+                raw_const_segs.push((
+                    usize::from(proof.target_arena),
+                    AotConstSeg {
+                        offset: proof.bound_lo,
+                        len: proof.bound_hi,
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let func_count = func_sigs_raw.len();
+    let mut func_sigs: Vec<Option<FuncSigInfo>> = vec![None; func_count];
+    for sig in func_sigs_raw {
+        if let Some(slot) = func_sigs.get_mut(usize::from(sig.func_id)) {
+            *slot = Some(sig);
+        }
+    }
+    let mut const_segs = vec![AotConstSeg { offset: 0, len: 0 }; raw_const_segs.len()];
+    for (id, seg) in raw_const_segs {
+        if let Some(slot) = const_segs.get_mut(id) {
+            *slot = seg;
+        }
+    }
+    let proof_count = u32::try_from(program.proofs.len()).unwrap_or(u32::MAX);
+    let mut func_proof_windows = vec![(0, proof_count.min(255)); func_count];
+    for (fid, window) in raw_func_proof_windows {
+        if let Some(slot) = func_proof_windows.get_mut(usize::from(fid)) {
+            *slot = window;
+        }
+    }
+    let tables = AotDispatchTables {
+        const_segs,
+        br_tables: Vec::new(),
+        call_tables: Vec::new(),
+        chans: [None; 64],
+        task_table_offset: 0,
+        shared_trap_code_offset: 0,
+        has_task_table: false,
+        total_chan_bytes: 0,
+        ffi_meta: FfiMetadata::default(),
+        pthread_create_got_id: None,
+        pthread_join_got_id: None,
+        shared_lib: false,
+        func_proof_windows,
+    };
+
+    let scan = ScProgramFlags::scan_program(program).map_err(|e| format!("scan program: {e}"))?;
+    let mut scratch = ScUnitScratch::new(scan.flags);
+    let mut detected = BTreeMap::new();
+    for &(fid, fn_start, fn_end, _) in &scan.func_spans {
+        let Some(unit) = program.nodes.get(fn_start..=fn_end) else {
+            continue;
+        };
+        let cur_sig = func_sigs.get(fid).copied().flatten();
+        sc_analyze_unit(
+            unit,
+            &regions,
+            &func_sigs,
+            &tables,
+            cur_sig,
+            None,
+            &mut scratch,
+        )
+        .map_err(|e| format!("sc_analyze_unit func {fid}: {e}"))?;
+        for (i, frame) in unit.iter().enumerate() {
+            if frame.opcode == Opcode::Loop {
+                let loop_end = scratch.nodes.get(i).map_or(0, |n| n.aux as usize);
+                let kind = detect_bulk_u8_loop(
+                    unit, &scratch, &regions, program, &tables, cur_sig, i, loop_end,
+                )
+                .map(|info| info.kind);
+                detected.insert(fn_start + i, kind);
+            }
+        }
+    }
+    Ok(detected)
+}
+
 #[test]
 fn mcp_lint_scalar_byte_loop_matches_aot_bulk_eligibility() -> Result<(), String> {
     let rul = "\
@@ -1707,9 +1827,18 @@ output $f0
         "Loop D (CmpLt byte-counting loop) must NOT be AOT bulk-eligible"
     );
 
-    // Also validate against real `stdlib/http.rul`: its `http::parse_req` lookup-table validator
-    // loops must NOT be falsely marked `aot_bulk_fast_path_eligible: true`.
+    // Also validate against real `stdlib/http.rul`: `rul_lint_and_optimize`
+    // (`aot_bulk_fast_path_eligible`) must match AOT's `detect_bulk_u8_loop` on every
+    // `u8x1` loop in the module — in `http::parse_req`, canonical Form S CRLF scan loops
+    // are `true` while scalar/lookup-table validator loops stay `false`.
     let http_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("stdlib/http.rul");
+    let http_src =
+        fs::read_to_string(&http_path).map_err(|e| format!("read {}: {e}", http_path.display()))?;
+    let http_prog =
+        assemble_rul(&http_src).map_err(|e| format!("assemble stdlib/http.rul: {e}"))?;
+    let _ = verify_module(&http_prog).map_err(|d| format!("verify stdlib/http.rul: {d}"))?;
+    let http_aot_loops = detect_program_bulk_u8_loops(&http_prog)?;
+
     let server = RulMcpServer::new();
     let (http_err, http_json) = mcp_call_json(
         &server,
@@ -1730,14 +1859,48 @@ output $f0
         !http_loops.is_empty(),
         "expected scalar_byte_loop findings in stdlib/http.rul"
     );
+    let mut parse_req_eligible = 0usize;
+    let mut parse_req_ineligible = 0usize;
     for lp in http_loops {
+        let loop_idx = usize::try_from(lp.field("loop_node_idx")?.as_i64()?)
+            .map_err(|e| format!("invalid loop_node_idx: {e}"))?;
+        let lint_eligible = lp.field("aot_bulk_fast_path_eligible")?.as_bool()?;
+        let pattern = lp.field("pattern")?.as_str()?;
+        assert!(
+            matches!(
+                pattern,
+                "byte_copy" | "byte_compare" | "byte_scan_or_transform"
+            ),
+            "unexpected scalar_byte_loop pattern '{pattern}': {lp:?}"
+        );
+        let aot_kind = http_aot_loops.get(&loop_idx).copied().ok_or_else(|| {
+            format!("missing AOT loop entry for loop_node_idx={loop_idx}: {lp:?}")
+        })?;
+        assert_eq!(
+            lint_eligible,
+            aot_kind.is_some(),
+            "lint aot_bulk_fast_path_eligible diverged from AOT detect_bulk_u8_loop at loop_node_idx={loop_idx}: lint={lp:?}, aot={aot_kind:?}"
+        );
         if lp.field("func_name").and_then(JsonVal::as_str).ok() == Some("http::parse_req") {
-            assert!(
-                !lp.field("aot_bulk_fast_path_eligible")?.as_bool()?,
-                "http::parse_req scalar/lookup loop must NOT be falsely marked AOT bulk-eligible: {lp:?}"
-            );
+            if lint_eligible {
+                assert!(
+                    matches!(aot_kind, Some(BulkU8LoopKind::Scan { .. })),
+                    "expected http::parse_req bulk-eligible loop to be Form S/F Scan, got {aot_kind:?}: {lp:?}"
+                );
+                parse_req_eligible += 1;
+            } else {
+                parse_req_ineligible += 1;
+            }
         }
     }
+    assert!(
+        parse_req_eligible > 0,
+        "expected at least one canonical Form S CRLF scan loop in http::parse_req"
+    );
+    assert!(
+        parse_req_ineligible > 0,
+        "expected scalar/lookup-table loops in http::parse_req to stay ineligible"
+    );
 
     Ok(())
 }

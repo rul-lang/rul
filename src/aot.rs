@@ -2244,9 +2244,13 @@ enum RuntimeStubKind {
     BulkCopyConstRegU8 = 16,
     BulkEqRegU8 = 17,
     BulkEqConstRegU8 = 18,
+    BulkScanU8x1 = 19,
+    BulkScanU8x2 = 20,
+    BulkScanU8x3 = 21,
+    BulkScanU8x4 = 22,
 }
 
-const RUNTIME_STUB_COUNT: usize = 19;
+const RUNTIME_STUB_COUNT: usize = 23;
 
 struct AotPatchLists {
     call_patches: Vec<(usize, usize)>,
@@ -3332,6 +3336,9 @@ pub(crate) enum BulkByteSrc {
     ConstData(usize),
 }
 
+/// Largest `Loop..End` span (in nodes) either matcher inspects.
+pub(crate) const BULK_LOOP_MAX_NODES: usize = 64;
+
 /// Recognized canonical bounded `u8x1` bulk loop kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BulkU8LoopKind {
@@ -3349,6 +3356,103 @@ pub(crate) enum BulkU8LoopKind {
         src_b: BulkByteSrc,
         b_base: BulkLoopVal,
     },
+    /// Byte scan: `if src[base + i] <test> { <exit> }` for `i in i_init..limit`, one to
+    /// [`BULK_SCAN_MAX_TESTS`] tests on the same byte.
+    Scan {
+        src: BulkByteSrc,
+        base: BulkLoopVal,
+        tests: [BulkScanTest; BULK_SCAN_MAX_TESTS],
+        count: u8,
+    },
+}
+
+/// Most byte tests one scan loop may carry.
+pub(crate) const BULK_SCAN_MAX_TESTS: usize = 4;
+
+/// One "stop here" test of a byte scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BulkScanTest {
+    /// Matches bytes in `lo..=lo + span` (`span <= 254`).
+    Range { lo: u8, span: u8 },
+    /// Matches a byte equal to a loop-invariant `I64`; values outside `0..=255` never match.
+    Needle(BulkLoopVal),
+}
+
+/// Classification of a constant byte comparison `byte <op> k` (byte zero-extended to `I64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstScanTest {
+    /// Matches bytes in the returned [`BulkScanTest::Range`].
+    Range(BulkScanTest),
+    /// No byte in `0..=255` can satisfy the comparison.
+    Never,
+    /// Every byte in `0..=255` satisfies the comparison (exits on iteration 0).
+    Always,
+}
+
+impl BulkScanTest {
+    /// Classifies `byte <op> k`, with the byte zero-extended to `I64`.
+    ///
+    /// Returns `None` only when `op` is not one of `CmpEq`, `CmpLt`, `CmpGt`.
+    pub(crate) fn from_const(op: Opcode, k: i64, byte_on_left: bool) -> Option<ConstScanTest> {
+        match (op, byte_on_left) {
+            (Opcode::CmpEq, _) => match u8::try_from(k) {
+                Ok(b) => Some(ConstScanTest::Range(Self::Range { lo: b, span: 0 })),
+                Err(_) => Some(ConstScanTest::Never),
+            },
+            (Opcode::CmpLt, true) | (Opcode::CmpGt, false) => {
+                if k <= 0 {
+                    Some(ConstScanTest::Never)
+                } else if k > i64::from(u8::MAX) {
+                    Some(ConstScanTest::Always)
+                } else {
+                    let hi = u8::try_from(k - 1).ok()?;
+                    Some(ConstScanTest::Range(Self::Range { lo: 0, span: hi }))
+                }
+            }
+            (Opcode::CmpGt, true) | (Opcode::CmpLt, false) => {
+                if k < 0 {
+                    Some(ConstScanTest::Always)
+                } else if k >= i64::from(u8::MAX) {
+                    Some(ConstScanTest::Never)
+                } else {
+                    let lo = u8::try_from(k + 1).ok()?;
+                    Some(ConstScanTest::Range(Self::Range {
+                        lo,
+                        span: u8::MAX - lo,
+                    }))
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Resolves the value of a byte store through a redundant `u8 -> i64 -> u8` cast pair.
+pub(crate) fn peel_u8_cast_pair(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    loop_idx: usize,
+    val_node: usize,
+    elem_of: impl Fn(usize) -> Option<ElemType>,
+    used_once: impl Fn(usize) -> bool,
+) -> usize {
+    let cast_to = |idx: usize, elem: ElemType| {
+        unit_nodes
+            .get(idx)
+            .filter(|f| idx > loop_idx && f.opcode == Opcode::Cast && f.type_lane.elem == elem)
+    };
+    let Some(narrow) = cast_to(val_node, ElemType::U8) else {
+        return val_node;
+    };
+    let mid = narrow.in_a as usize;
+    let Some(wide) = cast_to(mid, ElemType::I64) else {
+        return val_node;
+    };
+    let src = wide.in_a as usize;
+    if used_once(mid) && elem_of(src) == Some(ElemType::U8) {
+        src
+    } else {
+        val_node
+    }
 }
 
 /// Metadata extracted in $O(1)$ per loop for a canonical `u8x1` bulk copy or equality loop.
@@ -3370,7 +3474,7 @@ pub(crate) struct BulkU8LoopInfo {
 )]
 #[expect(
     clippy::too_many_lines,
-    reason = "exhaustive structural matcher for canonical copy and equality u8x1 loop idioms"
+    reason = "exhaustive structural matcher for canonical copy, equality and scan u8x1 loop idioms"
 )]
 pub(crate) fn detect_bulk_u8_loop(
     unit_nodes: &[crate::bytecode::NodeFrame],
@@ -3382,8 +3486,10 @@ pub(crate) fn detect_bulk_u8_loop(
     loop_idx: usize,
     end_idx: usize,
 ) -> Option<BulkU8LoopInfo> {
-    // Strictly O(1) per loop: canonical copy/eq loops are tiny (<= 40 nodes).
-    if end_idx <= loop_idx.saturating_add(5) || end_idx.saturating_sub(loop_idx) > 40 {
+    // Strictly O(1) per loop: canonical loops are tiny (<= BULK_LOOP_MAX_NODES).
+    if end_idx <= loop_idx.saturating_add(5)
+        || end_idx.saturating_sub(loop_idx) > BULK_LOOP_MAX_NODES
+    {
         return None;
     }
     let loop_frame = unit_nodes.get(loop_idx)?;
@@ -3544,13 +3650,17 @@ pub(crate) fn detect_bulk_u8_loop(
         return None;
     }
 
-    // Classify body `(brif_idx + 1)..lset_idx` into either Copy or Eq idiom.
+    // Classify body `(brif_idx + 1)..lset_idx` into a Copy, Eq or Scan idiom.
     let mut load1: Option<(usize, BulkByteSrc, BulkLoopVal)> = None;
     let mut load2: Option<(usize, BulkByteSrc, BulkLoopVal)> = None;
     let mut store: Option<(usize, BulkLoopVal, usize)> = None;
-    let mut cmp_eq_node: Option<(usize, usize, usize)> = None;
+    let mut cmps = [None::<(usize, Opcode, usize, usize)>; BULK_SCAN_MAX_TESTS];
+    let mut cmp_count = 0usize;
     let mut mask_not_eq: Option<(usize, usize)> = None;
-    let mut if_span: Option<(usize, usize, usize)> = None; // (if_idx, cond_idx, if_end_idx)
+    let mut if_conds = [None::<usize>; BULK_SCAN_MAX_TESTS];
+    let mut if_count = 0usize;
+    let mut casts = 0usize;
+    let mut widen: Option<(usize, usize)> = None; // (cast_idx, src_idx) of `Cast i64x1`
 
     let mut cur = brif_idx + 1;
     while cur < lset_idx {
@@ -3607,11 +3717,25 @@ pub(crate) fn detect_bulk_u8_loop(
                 store = Some((slot, dst_base, val_node as usize));
                 cur += 1;
             }
-            Opcode::CmpEq => {
-                if cmp_eq_node.is_some() {
+            Opcode::Cast => {
+                // Only the integer casts, which can never trap, may be skipped over.
+                if !matches!(
+                    scratch.node_elem(f.in_a as usize),
+                    ElemType::U8 | ElemType::I64
+                ) {
                     return None;
                 }
-                cmp_eq_node = Some((cur, f.in_a as usize, f.in_b as usize));
+                if f.type_lane.elem == ElemType::I64 {
+                    widen = Some((cur, f.in_a as usize));
+                } else if f.type_lane.elem != ElemType::U8 {
+                    return None;
+                }
+                casts += 1;
+                cur += 1;
+            }
+            Opcode::CmpEq | Opcode::CmpLt | Opcode::CmpGt => {
+                *cmps.get_mut(cmp_count)? = Some((cur, f.opcode, f.in_a as usize, f.in_b as usize));
+                cmp_count += 1;
                 cur += 1;
             }
             Opcode::MaskNot => {
@@ -3622,9 +3746,6 @@ pub(crate) fn detect_bulk_u8_loop(
                 cur += 1;
             }
             Opcode::If => {
-                if if_span.is_some() {
-                    return None;
-                }
                 let if_info = scratch.nodes.get(cur)?;
                 if (if_info.elem_flags & FLAG_SCOPE_HAS_RESULT) != 0 {
                     return None;
@@ -3684,19 +3805,28 @@ pub(crate) fn detect_bulk_u8_loop(
                 if !unconditionally_exits_loop {
                     return None;
                 }
-                if_span = Some((cur, f.in_a as usize, if_end));
+                *if_conds.get_mut(if_count)? = Some(f.in_a as usize);
+                if_count += 1;
                 cur = if_end + 1;
             }
             _ => return None,
         }
     }
 
-    // Match Pattern A: Copy (`load1 -> RegionStore`).
+    // Pattern A: Copy (`load1 -> [Cast i64 -> Cast u8] -> RegionStore`).
     if let (Some((ld_idx, src, src_base)), None, Some((dst_slot, dst_base, val_node))) =
         (load1, load2, store)
     {
-        if cmp_eq_node.is_none() && mask_not_eq.is_none() && if_span.is_none() && val_node == ld_idx
-        {
+        let peeled = peel_u8_cast_pair(
+            unit_nodes,
+            loop_idx,
+            val_node,
+            |n| Some(scratch.node_elem(n)),
+            |n| scratch.nodes.get(n).is_some_and(|i| i.use_count() == 1),
+        );
+        let casts_ok = (peeled == val_node && casts == 0) || (peeled != val_node && casts == 2);
+        let plain = cmp_count == 0 && mask_not_eq.is_none() && if_count == 0;
+        if plain && casts_ok && peeled == ld_idx {
             return Some(BulkU8LoopInfo {
                 i_slot,
                 limit,
@@ -3709,20 +3839,28 @@ pub(crate) fn detect_bulk_u8_loop(
                 },
             });
         }
+        return None;
     }
 
-    // Match Pattern B: Byte equality (`load1`, `load2`, `CmpEq`, `MaskNot`, `If(!eq) { ... }`).
+    // Pattern B: Byte equality (`load1`, `load2`, `CmpEq`, `MaskNot`, `If(!eq) { ... }`).
     if let (
         Some((ld_a, src_a, a_base)),
         Some((ld_b, src_b, b_base)),
         None,
-        Some((eq_idx, eq_a, eq_b)),
+        Some((eq_idx, Opcode::CmpEq, eq_a, eq_b)),
         Some((neq_idx, neq_in)),
-        Some((_if_idx, if_cond, _if_end)),
-    ) = (load1, load2, store, cmp_eq_node, mask_not_eq, if_span)
-    {
+        Some(if_cond),
+    ) = (
+        load1,
+        load2,
+        store,
+        cmps.first().copied().flatten(),
+        mask_not_eq,
+        if_conds.first().copied().flatten(),
+    ) {
         let operands_match = (eq_a == ld_a && eq_b == ld_b) || (eq_a == ld_b && eq_b == ld_a);
-        if operands_match && neq_in == eq_idx && if_cond == neq_idx {
+        let single = cmp_count == 1 && if_count == 1 && casts == 0;
+        if single && operands_match && neq_in == eq_idx && if_cond == neq_idx {
             return Some(BulkU8LoopInfo {
                 i_slot,
                 limit,
@@ -3735,9 +3873,63 @@ pub(crate) fn detect_bulk_u8_loop(
                 },
             });
         }
+        return None;
     }
 
-    None
+    // Pattern C: Byte scan (`load`, `Cast i64`, then 1..=4 x { `Cmp*`, `If(cmp) { ... }` }).
+    let (Some((ld_idx, src, base)), None, None, None, Some((cast_idx, cast_src))) =
+        (load1, load2, store, mask_not_eq, widen)
+    else {
+        return None;
+    };
+    if casts != 1 || cast_src != ld_idx || cmp_count == 0 || cmp_count != if_count {
+        return None;
+    }
+    let mut tests = [BulkScanTest::Range { lo: 0, span: 0 }; BULK_SCAN_MAX_TESTS];
+    let mut count = 0usize;
+    for (cmp, if_cond) in cmps.iter().zip(if_conds.iter()).take(cmp_count) {
+        let (cmp_at, op, a, b) = (*cmp)?;
+        if *if_cond != Some(cmp_at) {
+            return None;
+        }
+        let (other, byte_on_left) = if a == cast_idx {
+            (b, true)
+        } else if b == cast_idx {
+            (a, false)
+        } else {
+            return None;
+        };
+        let other_val = resolve_bulk_val(other)?;
+        match other_val {
+            BulkLoopVal::ConstI64(k) => match BulkScanTest::from_const(op, k, byte_on_left)? {
+                ConstScanTest::Range(t) => {
+                    *tests.get_mut(count)? = t;
+                    count += 1;
+                }
+                ConstScanTest::Never => {}
+                ConstScanTest::Always => return None,
+            },
+            BulkLoopVal::Local(_) | BulkLoopVal::PreNode(_) if op == Opcode::CmpEq => {
+                *tests.get_mut(count)? = BulkScanTest::Needle(other_val);
+                count += 1;
+            }
+            _ => return None,
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(BulkU8LoopInfo {
+        i_slot,
+        limit,
+        loop_bound,
+        kind: BulkU8LoopKind::Scan {
+            src,
+            base,
+            tests,
+            count: u8::try_from(count).ok()?,
+        },
+    })
 }
 
 fn sc_load_bulk_val_rax(
@@ -4096,6 +4288,304 @@ fn emit_sc_bulk_const_reg_wrapper(out: &mut Vec<u8>, core_off: usize) -> Result<
     Ok(())
 }
 
+/// Below this many remaining iterations a scan stays in the scalar loop: the call and its
+/// vector setup would cost more than they save.
+pub(crate) const BULK_SCAN_MIN_TRIPS: u8 = 16;
+
+/// `SSE2` register-register instruction `66 [REX] 0F op /r` (`dst` in `ModRM.reg`).
+fn emit_sse2_rr(out: &mut Vec<u8>, op: u8, dst: u8, src: u8) {
+    out.push(0x66);
+    if dst >= 8 || src >= 8 {
+        out.push(0x40 | ((dst >> 3) << 2) | (src >> 3));
+    }
+    out.extend_from_slice(&[0x0F, op, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+/// `movdqu` between `xmm` and `[rsp + disp]` (`op` `0x6F` loads, `0x7F` stores).
+fn emit_movdqu_rsp(out: &mut Vec<u8>, op: u8, xmm: u8, disp: u32) {
+    out.push(0xF3);
+    if xmm >= 8 {
+        out.push(0x44);
+    }
+    out.extend_from_slice(&[0x0F, op, 0x84 | ((xmm & 7) << 3), 0x24]);
+    out.extend_from_slice(&disp.to_le_bytes());
+}
+
+/// Emits a `rel32` jump (`opcode` is `E9` or `0F 8x`) and returns the displacement position.
+fn emit_jump32(out: &mut Vec<u8>, opcode: &[u8]) -> usize {
+    out.extend_from_slice(opcode);
+    out.extend_from_slice(&[0; 4]);
+    out.len() - 4
+}
+
+/// Shared out-of-line `x86_64` `SSE2` byte scan over 16-byte chunks, specialised by test count.
+///
+/// The stub only moves the induction variable forward; the original scalar loop then runs the
+/// matching (or exiting) iteration itself, so it keeps every trap and every side effect. Whenever
+/// the scalar loop would trap before matching, `i_init` is returned unchanged. It never reads
+/// outside the region: the final partial chunk is taken from the region's last 16 bytes.
+///
+/// - Inputs: `rdi = i_init`, `rcx = limit`, `rsi = base`, `r10 = src_ptr`, `r11 = src_len`,
+///   `rax = bound_hi` (`u64::MAX` when unbounded), `rdx` = `lo` bytes (bits `8t`) and `span`
+///   bytes (bits `32 + 8t`) of each test `t`.
+/// - Returns `rax` = new `i`. Clobbers `rcx`, `rdx`, `rsi`, `r10`, `r11`, `xmm0`, `xmm1`; every
+///   other vector register it touches is restored.
+fn emit_sc_bulk_scan_u8_stub(out: &mut Vec<u8>, tests: u8) -> Result<(), AotError> {
+    const DATA: u8 = 0;
+    const TMP: u8 = 1;
+    const ACC: u8 = 2;
+    const HIT: u8 = 3;
+    const FIRST_LO: u8 = 4;
+    let first_span = FIRST_LO + tests;
+    let saved = 2 + 2 * u32::from(tests);
+    let mut keep_patches = Vec::new();
+
+    out.extend_from_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x8D])); // jge keep
+    out.extend_from_slice(&[0x48, 0x29, 0xF9]); // sub rcx, rdi (trips)
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x80])); // jo keep
+    out.extend_from_slice(&[0x48, 0x01, 0xFE]); // add rsi, rdi (start)
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x80])); // jo keep
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x88])); // js keep
+    out.extend_from_slice(&[0x49, 0x83, 0xFB, 16]); // cmp r11, 16
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x82])); // jb keep
+    out.extend_from_slice(&[0x4C, 0x39, 0xDE]); // cmp rsi, r11
+    keep_patches.push(emit_jump32(out, &[0x0F, 0x83])); // jae keep
+
+    out.extend_from_slice(&[0x4C, 0x01, 0xD6]); // add rsi, r10 (cursor)
+    out.extend_from_slice(&[0x4F, 0x8D, 0x54, 0x1A, 0xF0]); // lea r10, [r10 + r11 - 16] (last chunk)
+    out.extend_from_slice(&[0x4D, 0x8D, 0x5A, 0x10]); // lea r11, [r10 + 16]
+    out.extend_from_slice(&[0x49, 0x29, 0xF3]); // sub r11, rsi (bytes left)
+    out.extend_from_slice(&[0x49, 0x39, 0xC3]); // cmp r11, rax
+    out.extend_from_slice(&[0x4C, 0x0F, 0x47, 0xD8]); // cmova r11, rax (bound_hi)
+    out.extend_from_slice(&[0x49, 0x39, 0xCB]); // cmp r11, rcx
+    out.extend_from_slice(&[0x4C, 0x0F, 0x47, 0xD9]); // cmova r11, rcx (n_cap)
+                                                      // Result when nothing matches: `limit` if every iteration is in range, else `i_init`.
+    out.extend_from_slice(&[0x48, 0x8D, 0x04, 0x0F]); // lea rax, [rdi + rcx]
+    out.extend_from_slice(&[0x49, 0x39, 0xCB]); // cmp r11, rcx
+    out.extend_from_slice(&[0x48, 0x0F, 0x45, 0xC7]); // cmovne rax, rdi
+    out.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+
+    out.extend_from_slice(&[0x48, 0x81, 0xEC]); // sub rsp, imm32
+    out.extend_from_slice(&(16 * saved).to_le_bytes());
+    for (xmm, slot) in (ACC..).zip(0..saved) {
+        emit_movdqu_rsp(out, 0x7F, xmm, 16 * slot);
+    }
+    for first in [FIRST_LO, first_span] {
+        out.extend_from_slice(&[0x66, 0x0F, 0x6E, 0xCA]); // movd xmm1, edx
+        emit_sse2_rr(out, 0x60, TMP, TMP); // punpcklbw
+        emit_sse2_rr(out, 0x61, TMP, TMP); // punpcklwd: dword t = byte t x4
+        for t in 0..tests {
+            emit_sse2_rr(out, 0x70, first + t, TMP); // pshufd
+            out.push(t * 0x55);
+        }
+        out.extend_from_slice(&[0x48, 0xC1, 0xEA, 32]); // shr rdx, 32
+    }
+    out.extend_from_slice(&[0x4C, 0x89, 0xDA]); // mov rdx, r11 (n_cap)
+    out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (k)
+
+    // `mask` bit `j` of r11d is set when chunk byte `j` satisfies any test.
+    let emit_match_mask = |buf: &mut Vec<u8>| {
+        for t in 0..tests {
+            let dst = if t == 0 { ACC } else { HIT };
+            emit_sse2_rr(buf, 0x6F, TMP, DATA); // movdqa
+            emit_sse2_rr(buf, 0xF8, TMP, FIRST_LO + t); // psubb (byte - lo)
+            emit_sse2_rr(buf, 0x6F, dst, TMP);
+            emit_sse2_rr(buf, 0xDA, dst, first_span + t); // pminub
+            emit_sse2_rr(buf, 0x74, dst, TMP); // pcmpeqb: (byte - lo) <=u span
+            if t != 0 {
+                emit_sse2_rr(buf, 0xEB, ACC, HIT); // por
+            }
+        }
+        emit_sse2_rr(buf, 0xD7, REG_R11, ACC); // pmovmskb r11d
+    };
+
+    let loop_pos = out.len();
+    out.extend_from_slice(&[0x4C, 0x39, 0xD6]); // cmp rsi, r10
+    let tail_patch = emit_jump32(out, &[0x0F, 0x87]); // ja tail
+    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x06]); // movdqu xmm0, [rsi]
+    emit_match_mask(out);
+    out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+    let found_patch = emit_jump32(out, &[0x0F, 0x85]); // jnz found
+    out.extend_from_slice(&[0x48, 0x83, 0xC6, 16]); // add rsi, 16
+    out.extend_from_slice(&[0x48, 0x83, 0xC0, 16]); // add rax, 16
+    out.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+    let again_patch = emit_jump32(out, &[0x0F, 0x82]); // jb loop
+    patch_rel32(out, again_patch, loop_pos)?;
+    let mut nomatch_patches = vec![emit_jump32(out, &[0xE9])];
+
+    let tail_pos = out.len();
+    patch_rel32(out, tail_patch, tail_pos)?;
+    out.extend_from_slice(&[0xF3, 0x41, 0x0F, 0x6F, 0x02]); // movdqu xmm0, [r10]
+    emit_match_mask(out);
+    out.push(0x51); // push rcx
+    out.extend_from_slice(&[0x89, 0xF1]); // mov ecx, esi
+    out.extend_from_slice(&[0x44, 0x29, 0xD1]); // sub ecx, r10d (1..=15)
+    out.extend_from_slice(&[0x41, 0xD3, 0xEB]); // shr r11d, cl
+    out.push(0x59); // pop rcx
+    out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+    nomatch_patches.push(emit_jump32(out, &[0x0F, 0x84])); // jz nomatch
+
+    let found_pos = out.len();
+    patch_rel32(out, found_patch, found_pos)?;
+    out.extend_from_slice(&[0x45, 0x0F, 0xBC, 0xDB]); // bsf r11d, r11d
+    out.extend_from_slice(&[0x4C, 0x01, 0xD8]); // add rax, r11
+    out.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+    nomatch_patches.push(emit_jump32(out, &[0x0F, 0x83])); // jae nomatch
+    out.extend_from_slice(&[0x48, 0x01, 0xF8]); // add rax, rdi
+    let done_patch = emit_jump32(out, &[0xE9]);
+
+    let nomatch_pos = out.len();
+    for p in nomatch_patches {
+        patch_rel32(out, p, nomatch_pos)?;
+    }
+    out.extend_from_slice(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+
+    let done_pos = out.len();
+    patch_rel32(out, done_patch, done_pos)?;
+    for (xmm, slot) in (ACC..).zip(0..saved) {
+        emit_movdqu_rsp(out, 0x6F, xmm, 16 * slot);
+    }
+    out.extend_from_slice(&[0x48, 0x81, 0xC4]); // add rsp, imm32
+    out.extend_from_slice(&(16 * saved).to_le_bytes());
+    out.push(0xC3);
+
+    let keep_pos = out.len();
+    for p in keep_patches {
+        patch_rel32(out, p, keep_pos)?;
+    }
+    out.extend_from_slice(&[0x48, 0x89, 0xF8, 0xC3]); // mov rax, rdi; ret
+    Ok(())
+}
+
+/// Emits the call to the shared byte scan in front of a scalar scan `Loop`. Clobbers only `rax`
+/// and `r11`; short segments skip the call altogether.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "x86_64 bulk scan emitter needs code buffer, tables, homes, patches and the kernel"
+)]
+fn emit_sc_bulk_scan_u8(
+    out: &mut Vec<u8>,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    scratch: &ScUnitScratch,
+    local_home: &[ScLocalHome; 64],
+    tables: &AotDispatchTables,
+    spill_base_slot: u32,
+    patches: &mut AotPatchLists,
+    info: BulkU8LoopInfo,
+    src: BulkByteSrc,
+    base: BulkLoopVal,
+    tests: &[BulkScanTest],
+) -> Result<(), AotError> {
+    let count = u8::try_from(tests.len()).unwrap_or(u8::MAX);
+    let kind = match count {
+        1 => RuntimeStubKind::BulkScanU8x1,
+        2 => RuntimeStubKind::BulkScanU8x2,
+        3 => RuntimeStubKind::BulkScanU8x3,
+        4 => RuntimeStubKind::BulkScanU8x4,
+        _ => return Ok(()),
+    };
+    let const_seg = match src {
+        BulkByteSrc::ConstData(seg_id) => {
+            let seg = tables
+                .const_segs
+                .get(seg_id)
+                .copied()
+                .ok_or(AotError::UnsupportedGraph("unknown bulk ConstData segment"))?;
+            if seg.len < u32::from(BULK_SCAN_MIN_TRIPS) {
+                return Ok(());
+            }
+            Some(seg)
+        }
+        BulkByteSrc::Region(_) => None,
+    };
+    let load_rax = |buf: &mut Vec<u8>, val: BulkLoopVal| {
+        sc_load_bulk_val_rax(buf, val, unit_nodes, scratch, local_home, spill_base_slot);
+    };
+    let mut skip_patches = Vec::new();
+
+    load_rax(out, BulkLoopVal::Local(info.i_slot));
+    emit_mov_gpr_gpr(out, REG_R11, REG_RAX);
+    load_rax(out, info.limit);
+    out.extend_from_slice(&[0x4C, 0x29, 0xD8]); // sub rax, r11
+    out.extend_from_slice(&[0x48, 0x83, 0xF8, BULK_SCAN_MIN_TRIPS]); // cmp rax, 16
+    skip_patches.push(emit_jump32(out, &[0x0F, 0x8C])); // jl skip
+                                                        // A needle outside `0..=255` never matches: leave the whole loop to the scalar code.
+    for test in tests {
+        if let BulkScanTest::Needle(val) = *test {
+            load_rax(out, val);
+            out.extend_from_slice(&[0x48, 0x3D, 0xFF, 0, 0, 0]); // cmp rax, 255
+            skip_patches.push(emit_jump32(out, &[0x0F, 0x87])); // ja skip
+        }
+    }
+
+    for reg in [REG_RSI, REG_RDI, REG_RCX, REG_RDX, REG_R10] {
+        emit_push_gpr(out, reg);
+    }
+    out.extend_from_slice(&[0x48, 0x83, 0xEC, 8]); // sub rsp, 8 (keep 16-byte alignment)
+    for val in [BulkLoopVal::Local(info.i_slot), info.limit, base] {
+        load_rax(out, val);
+        emit_push_gpr(out, REG_RAX);
+    }
+    let mut pack = 0u64;
+    let mut needle_shifts = Vec::new();
+    for (shift, test) in (0u8..).step_by(8).zip(tests) {
+        match *test {
+            BulkScanTest::Range { lo, span } => {
+                pack |= (u64::from(lo) << shift) | (u64::from(span) << (32 + shift));
+            }
+            BulkScanTest::Needle(val) => {
+                load_rax(out, val);
+                emit_push_gpr(out, REG_RAX);
+                needle_shifts.push(shift);
+            }
+        }
+    }
+    emit_mov_gpr_imm64(out, REG_RDX, pack);
+    for shift in needle_shifts.into_iter().rev() {
+        emit_pop_gpr(out, REG_RAX);
+        out.extend_from_slice(&[0x48, 0xC1, 0xE0, shift]); // shl rax, shift
+        out.extend_from_slice(&[0x48, 0x09, 0xC2]); // or rdx, rax
+    }
+    emit_pop_gpr(out, REG_RSI);
+    emit_pop_gpr(out, REG_RCX);
+    emit_pop_gpr(out, REG_RDI);
+
+    if let (Some(seg), BulkByteSrc::ConstData(_)) = (const_seg, src) {
+        out.extend_from_slice(&[0x4C, 0x8D, 0x15, 0, 0, 0, 0]); // lea r10, [rip+disp32]
+        patches.rodata_patches.push((out.len() - 4, seg.offset));
+        emit_mov_gpr_imm64(out, REG_R11, u64::from(seg.len));
+    } else if let BulkByteSrc::Region(slot) = src {
+        let disp = u32::try_from(slot.saturating_mul(32))
+            .map_err(|_e| AotError::UnsupportedGraph("region slot out of range"))?;
+        out.extend_from_slice(&[0x4D, 0x8B, 0x97]); // mov r10, [r15 + disp32]
+        out.extend_from_slice(&disp.to_le_bytes());
+        out.extend_from_slice(&[0x4D, 0x8B, 0x9F]); // mov r11, [r15 + disp32 + 8]
+        out.extend_from_slice(&disp.saturating_add(8).to_le_bytes());
+    }
+    if let Some(bound) = info.loop_bound {
+        emit_mov_gpr_imm64(out, REG_RAX, u64::from(bound));
+    } else {
+        out.extend_from_slice(&[0x48, 0x83, 0xC8, 0xFF]); // or rax, -1
+    }
+    emit_call_runtime_stub(out, patches, kind);
+
+    out.extend_from_slice(&[0x48, 0x83, 0xC4, 8]); // add rsp, 8
+    for reg in [REG_R10, REG_RDX, REG_RCX, REG_RDI, REG_RSI] {
+        emit_pop_gpr(out, reg);
+    }
+    let i_lh = local_home
+        .get(info.i_slot)
+        .copied()
+        .unwrap_or(ScLocalHome::Unused);
+    sc_store_rax_into_local(out, i_lh);
+    let skip_pos = out.len();
+    for p in skip_patches {
+        patch_rel32(out, p, skip_pos)?;
+    }
+    Ok(())
+}
+
 /// Emits a compact `x86_64` call to the shared out-of-line bulk `u8x1` copy/eq stub right before
 /// the original scalar `Loop`. Never clobbers allocated registers (including `r10`), and any trap
 /// (`LoopBound` / `OOB`), overflow, forward same-slot overlap, or equality mismatch falls through
@@ -4124,6 +4614,29 @@ fn emit_sc_bulk_u8_loop(
     if !matches!(i_lh, ScLocalHome::Gpr(_) | ScLocalHome::Slot(_)) {
         return Ok((Vec::new(), false));
     }
+    if let BulkU8LoopKind::Scan {
+        src,
+        base,
+        tests,
+        count,
+    } = info.kind
+    {
+        let tests = tests.get(..usize::from(count)).unwrap_or_default();
+        emit_sc_bulk_scan_u8(
+            out,
+            unit_nodes,
+            scratch,
+            local_home,
+            tables,
+            spill_base_slot,
+            patches,
+            info,
+            src,
+            base,
+            tests,
+        )?;
+        return Ok((Vec::new(), false));
+    }
 
     let (mut base_a, mut base_b, mut src_a_kind, mut src_b_kind, is_copy) = match info.kind {
         BulkU8LoopKind::Copy {
@@ -4143,6 +4656,7 @@ fn emit_sc_bulk_u8_loop(
             }
             (a_base, b_base, src_a, src_b, false)
         }
+        BulkU8LoopKind::Scan { .. } => return Ok((Vec::new(), false)),
     };
 
     // For symmetric `Eq`, normalize `(Region, ConstData)` to `(ConstData, Region)`.
@@ -16782,6 +17296,10 @@ fn emit_x86_64_scalar_control_flow(
             RuntimeStubKind::BulkCopyConstRegU8,
             RuntimeStubKind::BulkEqRegU8,
             RuntimeStubKind::BulkEqConstRegU8,
+            RuntimeStubKind::BulkScanU8x1,
+            RuntimeStubKind::BulkScanU8x2,
+            RuntimeStubKind::BulkScanU8x3,
+            RuntimeStubKind::BulkScanU8x4,
         ];
         for kind in all_kinds {
             if !used.get(kind as usize).copied().unwrap_or(false) {
@@ -16880,6 +17398,10 @@ fn emit_x86_64_scalar_control_flow(
                         .ok_or(AotError::UnsupportedGraph("missing BulkEq core stub"))?;
                     emit_sc_bulk_const_reg_wrapper(&mut code, core)?;
                 }
+                RuntimeStubKind::BulkScanU8x1 => emit_sc_bulk_scan_u8_stub(&mut code, 1)?,
+                RuntimeStubKind::BulkScanU8x2 => emit_sc_bulk_scan_u8_stub(&mut code, 2)?,
+                RuntimeStubKind::BulkScanU8x3 => emit_sc_bulk_scan_u8_stub(&mut code, 3)?,
+                RuntimeStubKind::BulkScanU8x4 => emit_sc_bulk_scan_u8_stub(&mut code, 4)?,
             }
         }
         for (patch_pos, kind) in patches.stub_patches {
