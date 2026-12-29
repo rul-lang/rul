@@ -2475,8 +2475,8 @@ output $f0
                 .map_err(|e| format!("compile http_kv_server aarch64: {e}"))?;
         assert_eq!(report.target, AotTarget::AArch64Linux);
         assert!(
-            elf.len() <= 65_536,
-            "http_kv_server AArch64 static ELF64 {} B exceeds 65,536 B (64 KiB)",
+            elf.len() <= 98_304,
+            "http_kv_server AArch64 static ELF64 {} B exceeds 98,304 B (96 KiB)",
             elf.len()
         );
         let disasm = verify_aarch64_elf_and_objdump(
@@ -2512,8 +2512,8 @@ output $f0
                 .map_err(|e| format!("compile sqlite_service aarch64: {e}"))?;
         assert_eq!(report.target, AotTarget::AArch64Linux);
         assert!(
-            elf.len() <= 65_536,
-            "sqlite_service AArch64 dynamic ELF64 {} B exceeds 65,536 B (64 KiB)",
+            elf.len() <= 98_304,
+            "sqlite_service AArch64 dynamic ELF64 {} B exceeds 98,304 B (96 KiB)",
             elf.len()
         );
         let svc_ffi = linked

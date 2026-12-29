@@ -898,7 +898,7 @@ fn test_v09_sqlite_http_service_tier0_vs_aot_vs_rust() -> Result<(), String> {
     let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
-        65_536
+        98_304 // 64 KiB base + Linux io_uring runtime bundle
     };
     assert!(
         rep.elf_bytes <= max_bin_bytes,
@@ -2338,7 +2338,7 @@ fn test_v09_linear_verify_link_codegen() -> Result<(), String> {
     let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
-        65_536
+        98_304 // 64 KiB base + Linux io_uring runtime bundle
     };
     let mut failures = Vec::new();
     if svc_elf_bytes > max_bin_bytes {
