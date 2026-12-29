@@ -1712,7 +1712,15 @@ output $f
         static_cost: None,
     };
     assert!(matches!(
-        compile_structured_to_elf64_bytes(&oow_loop, &dummy_summary, 0, Instant::now()),
+        compile_structured_to_elf64_bytes(
+            &oow_loop,
+            &dummy_summary,
+            0,
+            Instant::now(),
+            crate::aot::TargetCpu::Baseline,
+            crate::aot::AotCpuFeatures::baseline(),
+            [0u8; 32],
+        ),
         Err(AotError::UnsupportedGraph("missing LoopBound proof"))
     ));
     assert!(matches!(
@@ -1722,6 +1730,9 @@ output $f
             0,
             Instant::now(),
             crate::aot::AotTarget::AArch64Linux,
+            crate::aot::TargetCpu::Baseline,
+            crate::aot::AotCpuFeatures::baseline(),
+            [0u8; 32],
         ),
         Err(AotError::UnsupportedGraph("missing LoopBound proof"))
     ));

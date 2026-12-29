@@ -16,6 +16,7 @@
 
 pub mod aot;
 mod aot_aarch64;
+pub mod aot_cpu;
 mod aot_macos;
 mod aot_windows;
 mod aot_windows_rt;
@@ -37,7 +38,7 @@ pub mod suite10;
 pub mod transpiler;
 pub mod verifier;
 
-pub use crate::aot::AotTarget;
+pub use crate::aot::{AotCompileOptions, AotCpuFeatures, AotTarget, TargetCpu};
 
 #[cfg(test)]
 mod compact_rul_tests;
@@ -129,6 +130,8 @@ mod v13_nohugepage_tests;
 mod v13_rotate_lowering_tests;
 #[cfg(test)]
 mod v13_sha256_hw_tests;
+#[cfg(test)]
+mod v13_target_cpu_native_tests;
 #[cfg(test)]
 mod v13_tile_decode_provider_tests;
 #[cfg(test)]

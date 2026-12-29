@@ -20,6 +20,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use crate::aot_cpu::format_sha256_hex;
+pub use crate::aot_cpu::{AotCompileOptions, AotCpuFeatures, TargetCpu};
 use crate::bytecode::{
     chan_block_bytes, columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
     ChanKind, ElemType, ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode,
@@ -174,6 +176,18 @@ impl AotTarget {
         matches!(self, Self::X86_64Windows)
     }
 
+    /// Returns `true` when this target uses the `x86_64` instruction set.
+    #[must_use]
+    pub const fn is_x86_64(self) -> bool {
+        matches!(self, Self::X86_64Linux | Self::X86_64Windows)
+    }
+
+    /// Returns `true` when this target uses the `AArch64` instruction set.
+    #[must_use]
+    pub const fn is_aarch64(self) -> bool {
+        matches!(self, Self::AArch64Linux | Self::AArch64Macos)
+    }
+
     /// Returns the ELF64 `e_machine` constant (`EM_X86_64 = 62`, `EM_AARCH64 = 183`).
     #[must_use]
     pub const fn elf_machine(self) -> u16 {
@@ -224,6 +238,20 @@ pub struct AotCompileReport {
     pub codegen_ns: u64,
     /// Total compile latency (`verify_ns + codegen_ns`) in nanoseconds.
     pub total_compile_ns: u64,
+    /// Deterministic SHA-256 digest of the canonical `.rl` program bytes compiled into this artifact.
+    pub rl_sha256: [u8; 32],
+    /// Requested target CPU specialization profile (`baseline`, `native`, or explicit profile).
+    pub target_cpu: TargetCpu,
+    /// Resolved static CPU ISA features assumed during code generation.
+    pub cpu_features: AotCpuFeatures,
+}
+
+impl AotCompileReport {
+    /// Returns [`Self::rl_sha256`] formatted as a 64-character lowercase hex string.
+    #[must_use]
+    pub fn rl_sha256_hex(&self) -> String {
+        format_sha256_hex(&self.rl_sha256)
+    }
 }
 
 /// Errors that can occur during AOT compilation or standalone native execution.
@@ -231,6 +259,8 @@ pub struct AotCompileReport {
 pub enum AotError {
     /// Static $O(N)$ verification failed prior to codegen.
     VerificationFailed(VerifyDiagnostic),
+    /// Invalid or target-incompatible `--target-cpu` profile or feature override.
+    InvalidTargetCpu(String),
     /// Program structure is invalid or unsupported for AOT emission.
     UnsupportedGraph(&'static str),
     /// File or process I/O error.
@@ -257,6 +287,7 @@ impl fmt::Display for AotError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::VerificationFailed(d) => write!(f, "AOT verification failed: {d}"),
+            Self::InvalidTargetCpu(msg) => write!(f, "invalid target CPU: {msg}"),
             Self::UnsupportedGraph(msg) => write!(f, "unsupported AOT graph: {msg}"),
             Self::Io(e) => write!(f, "AOT I/O error: {e}"),
             Self::ContractAssertionFailed => {
@@ -377,15 +408,42 @@ pub fn compile_to_elf64_bytes_for_target(
     program: &RulProgram,
     target: AotTarget,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    compile_to_elf64_bytes_with_options(program, AotCompileOptions::for_target(target))
+}
+
+/// Compiles a verified [`RulProgram`] into an in-memory native executable image using explicit
+/// target and deploy-time CPU specialization [`AotCompileOptions`].
+///
+/// # Errors
+/// Returns [`AotError`] if `options` fail validation (fail-closed), $O(N)$ verification fails,
+/// or the graph structure is unsupported on `options.target`.
+pub fn compile_to_elf64_bytes_with_options(
+    program: &RulProgram,
+    options: AotCompileOptions,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    let cpu_features = options
+        .resolve_features()
+        .map_err(AotError::InvalidTargetCpu)?;
+    let target = options.target;
+    let target_cpu = options.target_cpu;
     let t_ver = Instant::now();
     let summary = verify_program(program).map_err(AotError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let rl_sha256 = crate::aot_macos::sha256_digest(&program.to_rl_bytes());
 
     let t_cg = Instant::now();
     match target {
         AotTarget::X86_64Linux => {
             if program.uses_structured_control_or_locals() {
-                return compile_structured_to_elf64_bytes(program, &summary, verify_ns, t_cg);
+                return compile_structured_to_elf64_bytes(
+                    program,
+                    &summary,
+                    verify_ns,
+                    t_cg,
+                    target_cpu,
+                    cpu_features,
+                    rl_sha256,
+                );
             }
             let analysis = analyze_columnar_program(program)?;
             let avx2_vectorized = !analysis.has_gather
@@ -427,13 +485,24 @@ pub fn compile_to_elf64_bytes_for_target(
                 verify_ns,
                 codegen_ns,
                 total_compile_ns: verify_ns.saturating_add(codegen_ns),
+                rl_sha256,
+                target_cpu,
+                cpu_features,
             };
 
             Ok((elf, report))
         }
         AotTarget::X86_64Windows => {
             if program.uses_structured_control_or_locals() {
-                return compile_structured_to_pe64_bytes(program, &summary, verify_ns, t_cg);
+                return compile_structured_to_pe64_bytes(
+                    program,
+                    &summary,
+                    verify_ns,
+                    t_cg,
+                    target_cpu,
+                    cpu_features,
+                    rl_sha256,
+                );
             }
             let analysis = analyze_columnar_program(program)?;
             let avx2_vectorized = !analysis.has_gather
@@ -487,12 +556,22 @@ pub fn compile_to_elf64_bytes_for_target(
                 verify_ns,
                 codegen_ns,
                 total_compile_ns: verify_ns.saturating_add(codegen_ns),
+                rl_sha256,
+                target_cpu,
+                cpu_features,
             };
             Ok((pe, report))
         }
         AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
             crate::aot_aarch64::compile_aarch64_to_elf64_bytes(
-                program, &summary, verify_ns, t_cg, target,
+                program,
+                &summary,
+                verify_ns,
+                t_cg,
+                target,
+                target_cpu,
+                cpu_features,
+                rl_sha256,
             )
         }
     }
@@ -694,17 +773,36 @@ pub fn compile_shared_lib_elf64_bytes_for_target(
     program: &RulProgram,
     target: AotTarget,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
-    compile_shared_lib_elf64_bytes_for_target_with_id(program, target, None)
+    compile_shared_lib_elf64_bytes_with_options(program, AotCompileOptions::for_target(target))
 }
 
-fn compile_shared_lib_elf64_bytes_for_target_with_id(
+/// Compiles a verified shared-library [`RulProgram`] (`Section 5d RLFX` v1) into an in-memory
+/// position-independent shared library image using explicit [`AotCompileOptions`].
+///
+/// # Errors
+/// Returns [`AotError`] if `options` fail validation, verification fails, `export_meta` is
+/// empty/invalid, or the graph uses `SysExit`.
+pub fn compile_shared_lib_elf64_bytes_with_options(
     program: &RulProgram,
-    target: AotTarget,
+    options: AotCompileOptions,
+) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    compile_shared_lib_elf64_bytes_with_options_and_id(program, options, None)
+}
+
+fn compile_shared_lib_elf64_bytes_with_options_and_id(
+    program: &RulProgram,
+    options: AotCompileOptions,
     dylib_id: Option<&str>,
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
+    let cpu_features = options
+        .resolve_features()
+        .map_err(AotError::InvalidTargetCpu)?;
+    let target = options.target;
+    let target_cpu = options.target_cpu;
     let t_ver = Instant::now();
     let summary = verify_shared_library(program).map_err(AotError::VerificationFailed)?;
     let verify_ns = u64::try_from(t_ver.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let rl_sha256 = crate::aot_macos::sha256_digest(&program.to_rl_bytes());
 
     for frame in &program.nodes {
         if frame.opcode == Opcode::SysExit {
@@ -723,6 +821,9 @@ fn compile_shared_lib_elf64_bytes_for_target_with_id(
             t_cg,
             AotTarget::X86_64Linux,
             None,
+            target_cpu,
+            cpu_features,
+            rl_sha256,
         ),
         AotTarget::X86_64Windows => compile_shared_lib_x86_64_bytes(
             program,
@@ -731,10 +832,21 @@ fn compile_shared_lib_elf64_bytes_for_target_with_id(
             t_cg,
             AotTarget::X86_64Windows,
             dylib_id,
+            target_cpu,
+            cpu_features,
+            rl_sha256,
         ),
         AotTarget::AArch64Linux | AotTarget::AArch64Macos => {
             crate::aot_aarch64::compile_shared_lib_aarch64_elf64_bytes(
-                program, &summary, verify_ns, t_cg, target, dylib_id,
+                program,
+                &summary,
+                verify_ns,
+                t_cg,
+                target,
+                dylib_id,
+                target_cpu,
+                cpu_features,
+                rl_sha256,
             )
         }
     }
@@ -750,6 +862,23 @@ pub fn compile_shared_lib_elf64_for_target(
     output_path: &Path,
     target: AotTarget,
 ) -> Result<AotCompileReport, AotError> {
+    compile_shared_lib_elf64_with_options(
+        program,
+        output_path,
+        AotCompileOptions::for_target(target),
+    )
+}
+
+/// Compiles a verified shared-library [`RulProgram`] to disk using explicit [`AotCompileOptions`].
+///
+/// # Errors
+/// Returns [`AotError`] if `options` fail validation, verification/codegen fails, or writing fails.
+pub fn compile_shared_lib_elf64_with_options(
+    program: &RulProgram,
+    output_path: &Path,
+    options: AotCompileOptions,
+) -> Result<AotCompileReport, AotError> {
+    let target = options.target;
     let dylib_id = if target.is_macho() {
         output_path
             .file_name()
@@ -766,7 +895,7 @@ pub fn compile_shared_lib_elf64_for_target(
         None
     };
     let (elf_bytes, report) =
-        compile_shared_lib_elf64_bytes_for_target_with_id(program, target, dylib_id.as_deref())?;
+        compile_shared_lib_elf64_bytes_with_options_and_id(program, options, dylib_id.as_deref())?;
     let mut file = File::create(output_path).map_err(AotError::Io)?;
     file.write_all(&elf_bytes).map_err(AotError::Io)?;
     file.sync_all().map_err(AotError::Io)?;
@@ -779,6 +908,10 @@ pub fn compile_shared_lib_elf64_for_target(
     Ok(report)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal x86_64 shared-library entrypoint threads target, CPU features, and rl_sha256"
+)]
 fn compile_shared_lib_x86_64_bytes(
     program: &RulProgram,
     summary: &VerifiedSummary,
@@ -786,6 +919,9 @@ fn compile_shared_lib_x86_64_bytes(
     t_cg: Instant,
     target: AotTarget,
     dll_name: Option<&str>,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if !program.arenas.is_empty() {
         return Err(AotError::UnsupportedGraph(
@@ -821,6 +957,7 @@ fn compile_shared_lib_x86_64_bytes(
         &scan.func_spans,
         Some(&export_meta),
         dll_name,
+        cpu_features,
     )?;
 
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
@@ -834,6 +971,9 @@ fn compile_shared_lib_x86_64_bytes(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }
@@ -1523,7 +1663,24 @@ pub fn compile_rl_to_executable_for_target(
     output_path: impl AsRef<Path>,
     target: AotTarget,
 ) -> Result<AotCompileReport, AotError> {
-    let (elf_bytes, report) = compile_to_elf64_bytes_for_target(program, target)?;
+    compile_rl_to_executable_with_options(
+        program,
+        output_path,
+        AotCompileOptions::for_target(target),
+    )
+}
+
+/// Compiles a `.rl` program using explicit [`AotCompileOptions`] and writes the standalone
+/// executable (`chmod 0755` on Unix) atomically to `output_path`.
+///
+/// # Errors
+/// Returns [`AotError`] if `options` fail validation, verification/codegen fails, or writing fails.
+pub fn compile_rl_to_executable_with_options(
+    program: &RulProgram,
+    output_path: impl AsRef<Path>,
+    options: AotCompileOptions,
+) -> Result<AotCompileReport, AotError> {
+    let (elf_bytes, report) = compile_to_elf64_bytes_with_options(program, options)?;
     let path = output_path.as_ref();
 
     // Write to a temporary sibling file first and atomically rename to avoid `ETXTBSY` on Linux.
@@ -2745,6 +2902,9 @@ pub(crate) fn compile_structured_to_elf64_bytes(
     summary: &VerifiedSummary,
     verify_ns: u64,
     t_cg: Instant,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if !program.arenas.is_empty() {
         return Err(AotError::UnsupportedGraph(
@@ -2774,7 +2934,14 @@ pub(crate) fn compile_structured_to_elf64_bytes(
         rodata_segment,
         headers_written,
         avx2_vectorized,
-    } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans, None, None)?;
+    } = emit_x86_64_scalar_control_flow(
+        program,
+        flags,
+        &scan.func_spans,
+        None,
+        None,
+        cpu_features,
+    )?;
     let total_elf_size = elf.len();
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
     if !headers_written {
@@ -2800,6 +2967,9 @@ pub(crate) fn compile_structured_to_elf64_bytes(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }
@@ -2809,6 +2979,9 @@ fn compile_structured_to_pe64_bytes(
     summary: &VerifiedSummary,
     verify_ns: u64,
     t_cg: Instant,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if !program.arenas.is_empty() {
         return Err(AotError::UnsupportedGraph(
@@ -2838,7 +3011,14 @@ fn compile_structured_to_pe64_bytes(
         rodata_segment: _,
         headers_written: _,
         avx2_vectorized,
-    } = emit_x86_64_scalar_control_flow(program, flags, &scan.func_spans, None, None)?;
+    } = emit_x86_64_scalar_control_flow(
+        program,
+        flags,
+        &scan.func_spans,
+        None,
+        None,
+        cpu_features,
+    )?;
 
     let machine_code_bytes = text_end_offset.saturating_sub(code_offset);
     let codegen_ns = u64::try_from(t_cg.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -2851,6 +3031,9 @@ fn compile_structured_to_pe64_bytes(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }
@@ -4108,9 +4291,110 @@ fn patch_rel8(out: &mut [u8], disp_pos: usize, target_pos: usize) -> Result<(), 
     Ok(())
 }
 
-/// Shared out-of-line `x86_64` SSE2 32B/8B/1B bulk `u8x1` copy helper stub.
+/// Emits `vzeroupper` (`0xC5 0xF8 0x77`) to clear the upper 128 bits of all `YMM` registers
+/// before transitioning back to legacy `SSE2` / `SHA-NI` code.
+#[inline]
+fn emit_vzeroupper(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0xC5, 0xF8, 0x77]);
+}
+
+/// Emits 3-byte VEX `66 0F op /r` (`vpsubb`/`vpminub`/`vpcmpeqb`/`vpor`) over `XMM` (`l256=false`)
+/// or `YMM` (`l256=true`) registers (`dst = src1 op src2`).
+#[inline]
+fn emit_avx2_rrr(out: &mut Vec<u8>, op: u8, dst: u8, src1: u8, src2: u8, l256: bool) {
+    let r_bit = (!(dst >> 3) & 1) << 7;
+    let b_bit = (!(src2 >> 3) & 1) << 5;
+    let vvvv = ((!src1) & 0x0F) << 3;
+    let l_bit = u8::from(l256) << 2;
+    out.extend_from_slice(&[
+        0xC4,
+        r_bit | 0x40 | b_bit | 0x01,
+        vvvv | l_bit | 0x01,
+        op,
+        0xC0 | ((dst & 7) << 3) | (src2 & 7),
+    ]);
+}
+
+/// Emits `vpbroadcastb ymm(dst), xmm(src)` (`VEX.256.66.0F38.W0 78 /r`).
+#[inline]
+fn emit_avx2_vpbroadcastb_ymm_xmm(out: &mut Vec<u8>, dst: u8, src: u8) {
+    let r_bit = (!(dst >> 3) & 1) << 7;
+    let b_bit = (!(src >> 3) & 1) << 5;
+    out.extend_from_slice(&[
+        0xC4,
+        r_bit | 0x40 | b_bit | 0x02,
+        0x7D,
+        0x78,
+        0xC0 | ((dst & 7) << 3) | (src & 7),
+    ]);
+}
+
+/// Emits 128-bit VEX `vmovdqu` between `xmm` and `[rsp + disp32]` (`op = 0x6F` load, `0x7F` store).
+#[inline]
+fn emit_vex_vmovdqu_xmm_rsp(out: &mut Vec<u8>, op: u8, xmm: u8, disp: u32) {
+    let r_bit = (!(xmm >> 3) & 1) << 7;
+    out.extend_from_slice(&[0xC4, r_bit | 0x61, 0x7A, op, 0x84 | ((xmm & 7) << 3), 0x24]);
+    out.extend_from_slice(&disp.to_le_bytes());
+}
+
+/// Emits `vpmovmskb r11d, xmm/ymm(src)` (`VEX.{128|256}.66.0F.WIG D7 /r`).
+#[inline]
+fn emit_avx2_vpmovmskb_r11(out: &mut Vec<u8>, src: u8, l256: bool) {
+    let b_bit = (!(src >> 3) & 1) << 5;
+    let l_bit = u8::from(l256) << 2;
+    out.extend_from_slice(&[
+        0xC4,
+        0x40 | b_bit | 0x01,
+        0x78 | l_bit | 0x01,
+        0xD7,
+        0xC0 | ((REG_R11 & 7) << 3) | (src & 7),
+    ]);
+}
+
+/// Emits `BMI2` `rorx r32(dst), r32(src), imm8` (`VEX.LZ.F2.0F3A.W0 F0 /r ib`).
 ///
-/// Self-contained: handles 0-trips (`CF=1`), normal non-overlapping 32B SSE2 + 8B + 1B copy
+/// Non-destructive 3-operand 32-bit rotate right (zero-extends to 64 bits, preserves `RFLAGS`).
+#[inline]
+fn emit_bmi2_rorx32_rri(out: &mut Vec<u8>, dst: u8, src: u8, imm8: u8) {
+    let r_bit = (!(dst >> 3) & 1) << 7;
+    let b_bit = (!(src >> 3) & 1) << 5;
+    out.extend_from_slice(&[
+        0xC4,
+        r_bit | 0x40 | b_bit | 0x03,
+        0x7B,
+        0xF0,
+        0xC0 | ((dst & 7) << 3) | (src & 7),
+        imm8,
+    ]);
+}
+
+/// Emits `BMI2` flag-free variable shift `shlx` / `shrx` / `sarx` (`VEX.LZ.{66|F2|F3}.0F38.W{0|1} F7 /r`).
+///
+/// Computes `dst = val <op> (cnt & (31|63))` without using `rcx` or modifying `RFLAGS`.
+#[inline]
+fn emit_bmi2_shift_rrr(out: &mut Vec<u8>, opcode: Opcode, is_64: bool, dst: u8, val: u8, cnt: u8) {
+    let r_bit = (!(dst >> 3) & 1) << 7;
+    let b_bit = (!(val >> 3) & 1) << 5;
+    let w_bit = u8::from(is_64) << 7;
+    let vvvv = ((!cnt) & 0x0F) << 3;
+    let pp = match opcode {
+        Opcode::Shl => 0x01,  // 66 -> shlx
+        Opcode::ShrU => 0x03, // F2 -> shrx
+        _ => 0x02,            // F3 -> sarx
+    };
+    out.extend_from_slice(&[
+        0xC4,
+        r_bit | 0x40 | b_bit | 0x02,
+        w_bit | vvvv | pp,
+        0xF7,
+        0xC0 | ((dst & 7) << 3) | (val & 7),
+    ]);
+}
+
+/// Shared out-of-line `x86_64` bulk `u8x1` copy helper stub (32B SSE2 baseline or 64B/32B `AVX2`
+/// with `vzeroupper` when `use_avx2` is statically enabled).
+///
+/// Self-contained: handles 0-trips (`CF=1`), normal non-overlapping vector + 8B + 1B copy
 /// (`CF=0, rax=limit`), same-slot forward-overlapping 1B copy (`CF=0, rax=limit`), and exact
 /// `Tier 0` traps, allowing callers to omit the scalar loop. A trapping copy first writes the same
 /// prefix the scalar loop would, then raises `71` (OOB) or `70` (`LoopBound`), because library
@@ -4121,7 +4405,7 @@ fn patch_rel8(out: &mut [u8], disp_pos: usize, target_pos: usize) -> Result<(), 
 ///   `r11 = src_len`, `rax = bound_hi` (`u64::MAX` when unbounded), `[rsp + 8] = dst_base_ptr`,
 ///   `[rsp + 16] = dst_len`.
 /// - Returns: `CF = 0, rax = limit` if copy completed; `CF = 1` if 0 trips (`i_init >= limit`).
-fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
+fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>, use_avx2: bool) -> Result<(), AotError> {
     // 1. i_init >= limit -> 0 trips, return CF=1 immediately.
     out.extend_from_slice(&[0x48, 0x39, 0xCF]); // cmp rdi, rcx
     out.extend_from_slice(&[0x7C, 0x02]); // jl +2 (has_trips)
@@ -4186,22 +4470,54 @@ fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     let fast_copy_pos = out.len();
     patch_rel8(out, no_overlap_patch, fast_copy_pos)?;
 
-    // 8. 32-byte unrolled SSE2 copy loop (`xmm0`/`xmm1` are reserved scratch registers).
+    // 8. Vector copy loop (`ymm0`/`ymm1` 64B/32B AVX2 + `vzeroupper`, or `xmm0`/`xmm1` 32B SSE2).
     out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
     out.extend_from_slice(&[0x72, 0x00]); // jb skip32
     let skip32_patch = out.len() - 1;
-    let loop32_pos = out.len();
-    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x06]); // movdqu xmm0, [rsi]
-    out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x4E, 0x10]); // movdqu xmm1, [rsi + 16]
-    out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x07]); // movdqu [rdi], xmm0
-    out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x4F, 0x10]); // movdqu [rdi + 16], xmm1
-    out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
-    out.extend_from_slice(&[0x48, 0x83, 0xC7, 32]); // add rdi, 32
-    out.extend_from_slice(&[0x48, 0x83, 0xE9, 32]); // sub rcx, 32
-    out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
-    out.extend_from_slice(&[0x73, 0x00]); // jae loop32
-    let back32_patch = out.len() - 1;
-    patch_rel8(out, back32_patch, loop32_pos)?;
+    if use_avx2 {
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 64]); // cmp rcx, 64
+        out.extend_from_slice(&[0x72, 0x00]); // jb tail32
+        let skip64_patch = out.len() - 1;
+        let loop64_pos = out.len();
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x06]); // vmovdqu ymm0, [rsi]
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x4E, 0x20]); // vmovdqu ymm1, [rsi + 32]
+        out.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x07]); // vmovdqu [rdi], ymm0
+        out.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x4F, 0x20]); // vmovdqu [rdi + 32], ymm1
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 64]); // add rsi, 64
+        out.extend_from_slice(&[0x48, 0x83, 0xC7, 64]); // add rdi, 64
+        out.extend_from_slice(&[0x48, 0x83, 0xE9, 64]); // sub rcx, 64
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 64]); // cmp rcx, 64
+        out.extend_from_slice(&[0x73, 0x00]); // jae loop64
+        let back64_patch = out.len() - 1;
+        patch_rel8(out, back64_patch, loop64_pos)?;
+        let tail32_pos = out.len();
+        patch_rel8(out, skip64_patch, tail32_pos)?;
+
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+        out.extend_from_slice(&[0x72, 0x00]); // jb after_tail32
+        let skip_tail32_patch = out.len() - 1;
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x06]); // vmovdqu ymm0, [rsi]
+        out.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x07]); // vmovdqu [rdi], ymm0
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC7, 32]); // add rdi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xE9, 32]); // sub rcx, 32
+        let after_tail32_pos = out.len();
+        patch_rel8(out, skip_tail32_patch, after_tail32_pos)?;
+        emit_vzeroupper(out);
+    } else {
+        let loop32_pos = out.len();
+        out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x06]); // movdqu xmm0, [rsi]
+        out.extend_from_slice(&[0xF3, 0x0F, 0x6F, 0x4E, 0x10]); // movdqu xmm1, [rsi + 16]
+        out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x07]); // movdqu [rdi], xmm0
+        out.extend_from_slice(&[0xF3, 0x0F, 0x7F, 0x4F, 0x10]); // movdqu [rdi + 16], xmm1
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC7, 32]); // add rdi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xE9, 32]); // sub rcx, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+        out.extend_from_slice(&[0x73, 0x00]); // jae loop32
+        let back32_patch = out.len() - 1;
+        patch_rel8(out, back32_patch, loop32_pos)?;
+    }
     let skip32_pos = out.len();
     patch_rel8(out, skip32_patch, skip32_pos)?;
 
@@ -4253,12 +4569,15 @@ fn emit_sc_bulk_copy_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     Ok(())
 }
 
-/// Shared out-of-line `x86_64` 8B/1B bulk `u8x1` equality helper stub (`RuntimeStubKind::BulkEqU8`).
+/// Shared out-of-line `x86_64` bulk `u8x1` equality helper stub (`RuntimeStubKind::BulkEq*`).
+///
+/// Uses 8B/1B portable compare by default, or adds a 32-byte `AVX2` (`vmovdqu`/`vpcmpeqb`/
+/// `vpmovmskb` + `vzeroupper` at every exit) main loop when `use_avx2` is statically enabled.
 ///
 /// Same input convention as [`emit_sc_bulk_copy_u8_stub`].
 /// - Returns: `CF=0, ZF=1, rax=limit` if all bytes equal; `CF=0, ZF=0, rax=chunk_start` on mismatch;
 ///   `CF=1` on guard/0-trip fallback (caller leaves `local[i]` untouched and enters scalar loop).
-fn emit_sc_bulk_eq_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
+fn emit_sc_bulk_eq_u8_stub(out: &mut Vec<u8>, use_avx2: bool) -> Result<(), AotError> {
     let mut fail_patches: Vec<usize> = Vec::new();
     let mut mismatch_patches: Vec<usize> = Vec::new();
     let emit_jcc8 = |buf: &mut Vec<u8>, cc: u8, list: &mut Vec<usize>| {
@@ -4312,6 +4631,34 @@ fn emit_sc_bulk_eq_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     out.extend_from_slice(&[0x48, 0x87, 0xFA]); // xchg rdi, rdx (rdx = i_init, rdi = b_start)
     out.extend_from_slice(&[0x48, 0x03, 0x7C, 0x24, 0x08]); // add rdi, [rsp + 8] (ptr_b)
 
+    // 5b. Optional 32-byte AVX2 compare loop (`vzeroupper` emitted on both completion and mismatch).
+    let avx_mismatch_patch = if use_avx2 {
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+        out.extend_from_slice(&[0x72, 0x00]); // jb skip32
+        let skip32_patch = out.len() - 1;
+        let loop32_pos = out.len();
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x06]); // vmovdqu ymm0, [rsi]
+        out.extend_from_slice(&[0xC5, 0xFD, 0x74, 0x07]); // vpcmpeqb ymm0, ymm0, [rdi]
+        emit_avx2_vpmovmskb_r11(out, 0, true); // vpmovmskb r11d, ymm0
+        out.extend_from_slice(&[0x41, 0x83, 0xFB, 0xFF]); // cmp r11d, -1
+        out.extend_from_slice(&[0x75, 0x00]); // jne mismatch_avx
+        let mismatch_avx_p = out.len() - 1;
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC7, 32]); // add rdi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC2, 32]); // add rdx, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xE9, 32]); // sub rcx, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xF9, 32]); // cmp rcx, 32
+        out.extend_from_slice(&[0x73, 0x00]); // jae loop32
+        let back32_patch = out.len() - 1;
+        patch_rel8(out, back32_patch, loop32_pos)?;
+        emit_vzeroupper(out);
+        let skip32_pos = out.len();
+        patch_rel8(out, skip32_patch, skip32_pos)?;
+        Some(mismatch_avx_p)
+    } else {
+        None
+    };
+
     // 6. 8-byte word compare loop.
     out.extend_from_slice(&[0x48, 0x83, 0xF9, 8]); // cmp rcx, 8
     out.extend_from_slice(&[0x72, 0x00]); // jb skip8
@@ -4352,7 +4699,17 @@ fn emit_sc_bulk_eq_u8_stub(out: &mut Vec<u8>) -> Result<(), AotError> {
     // All equal: CF=0, ZF=1, rax=limit.
     out.extend_from_slice(&[0x45, 0x31, 0xDB, 0xC3]); // xor r11d, r11d; ret
 
-    // Mismatch: CF=0, ZF=0, rax=rdx (chunk start).
+    // AVX2 mismatch exit: resolve exact first differing byte and clear upper YMM before returning.
+    if let Some(p) = avx_mismatch_patch {
+        let mismatch_avx_pos = out.len();
+        patch_rel8(out, p, mismatch_avx_pos)?;
+        out.extend_from_slice(&[0x41, 0xF7, 0xD3]); // not r11d
+        out.extend_from_slice(&[0x45, 0x0F, 0xBC, 0xDB]); // bsf r11d, r11d
+        out.extend_from_slice(&[0x4C, 0x01, 0xDA]); // add rdx, r11
+        emit_vzeroupper(out);
+    }
+
+    // Mismatch: CF=0, ZF=0, rax=rdx (chunk start or exact byte index).
     let mismatch_pos = out.len();
     for p in mismatch_patches {
         patch_rel8(out, p, mismatch_pos)?;
@@ -4435,19 +4792,24 @@ fn emit_jump32(out: &mut Vec<u8>, opcode: &[u8]) -> usize {
     out.len() - 4
 }
 
-/// Shared out-of-line `x86_64` `SSE2` byte scan over 16-byte chunks, specialised by test count.
+/// Shared out-of-line `x86_64` byte scan stub, specialised by test count (`SSE2` 16B portable or
+/// `AVX2` 32B main loop + 16B sub-32B path + `vzeroupper` when `use_avx2` is statically enabled).
 ///
 /// The stub only moves the induction variable forward; the original scalar loop then runs the
 /// matching (or exiting) iteration itself, so it keeps every trap and every side effect. Whenever
 /// the scalar loop would trap before matching, `i_init` is returned unchanged. It never reads
-/// outside the region: the final partial chunk is taken from the region's last 16 bytes.
+/// outside the region: the final partial chunk is taken from the region's last 16/32 bytes.
 ///
 /// - Inputs: `rdi = i_init`, `rcx = limit`, `rsi = base`, `r10 = src_ptr`, `r11 = src_len`,
 ///   `rax = bound_hi` (`u64::MAX` when unbounded), `rdx` = `lo` bytes (bits `8t`) and `span`
 ///   bytes (bits `32 + 8t`) of each test `t`.
 /// - Returns `rax` = new `i`. Clobbers `rcx`, `rdx`, `rsi`, `r10`, `r11`, `xmm0`, `xmm1`; every
-///   other vector register it touches is restored.
-fn emit_sc_bulk_scan_u8_stub(out: &mut Vec<u8>, tests: u8) -> Result<(), AotError> {
+///   other vector register it touches is restored (preserving Win64 non-volatile `xmm6..xmm15`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "emits both the portable SSE2 16B scanner and the static AVX2 32B/16B scanner with vzeroupper"
+)]
+fn emit_sc_bulk_scan_u8_stub(out: &mut Vec<u8>, tests: u8, use_avx2: bool) -> Result<(), AotError> {
     const DATA: u8 = 0;
     const TMP: u8 = 1;
     const ACC: u8 = 2;
@@ -4468,6 +4830,153 @@ fn emit_sc_bulk_scan_u8_stub(out: &mut Vec<u8>, tests: u8) -> Result<(), AotErro
     keep_patches.push(emit_jump32(out, &[0x0F, 0x82])); // jb keep
     out.extend_from_slice(&[0x4C, 0x39, 0xDE]); // cmp rsi, r11
     keep_patches.push(emit_jump32(out, &[0x0F, 0x83])); // jae keep
+
+    if use_avx2 {
+        out.extend_from_slice(&[0x48, 0x81, 0xEC]); // sub rsp, imm32
+        out.extend_from_slice(&(16 * saved).to_le_bytes());
+        for (xmm, slot) in (ACC..).zip(0..saved) {
+            emit_vex_vmovdqu_xmm_rsp(out, 0x7F, xmm, 16 * slot);
+        }
+        // Broadcast `lo[0..tests]` and `span[0..tests]` into `ymm4..ymm(4+2*tests)` via `vpbroadcastb`.
+        for (group_idx, first) in [FIRST_LO, first_span].into_iter().enumerate() {
+            for t in 0..tests {
+                out.extend_from_slice(&[0xC5, 0xF9, 0x6E, 0xCA]); // vmovd xmm1, edx
+                emit_avx2_vpbroadcastb_ymm_xmm(out, first + t, TMP);
+                if t + 1 < tests {
+                    out.extend_from_slice(&[0x48, 0xC1, 0xEA, 8]); // shr rdx, 8
+                }
+            }
+            if group_idx == 0 {
+                let rem_shift = 40u8.saturating_sub(8 * tests);
+                out.extend_from_slice(&[0x48, 0xC1, 0xEA, rem_shift]); // shr rdx, 40 - 8*tests
+            }
+        }
+
+        // Compute `rsi = cursor`, `r10 = src_end`, `rdx = n_cap`, `rcx = no_match_result`, `rax = 0`;
+        // `r11` still holds `src_len` (`>= 16`).
+        out.extend_from_slice(&[0x4C, 0x01, 0xD6]); // add rsi, r10 (cursor)
+        out.extend_from_slice(&[0x4F, 0x8D, 0x14, 0x1A]); // lea r10, [r10 + r11] (src_end)
+        out.extend_from_slice(&[0x4C, 0x89, 0xD2]); // mov rdx, r10
+        out.extend_from_slice(&[0x48, 0x29, 0xF2]); // sub rdx, rsi (bytes left)
+        out.extend_from_slice(&[0x48, 0x39, 0xC2]); // cmp rdx, rax
+        out.extend_from_slice(&[0x48, 0x0F, 0x47, 0xD0]); // cmova rdx, rax (bound_hi)
+        out.extend_from_slice(&[0x48, 0x39, 0xCA]); // cmp rdx, rcx
+        out.extend_from_slice(&[0x48, 0x0F, 0x47, 0xD1]); // cmova rdx, rcx (n_cap)
+        out.extend_from_slice(&[0x48, 0x8D, 0x04, 0x0F]); // lea rax, [rdi + rcx]
+        out.extend_from_slice(&[0x48, 0x39, 0xCA]); // cmp rdx, rcx
+        out.extend_from_slice(&[0x48, 0x0F, 0x45, 0xC7]); // cmovne rax, rdi
+        out.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+        out.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (k)
+
+        let emit_avx2_match_mask = |buf: &mut Vec<u8>, l256: bool| {
+            for t in 0..tests {
+                let dst = if t == 0 { ACC } else { HIT };
+                emit_avx2_rrr(buf, 0xF8, TMP, DATA, FIRST_LO + t, l256); // vpsubb
+                emit_avx2_rrr(buf, 0xDA, dst, TMP, first_span + t, l256); // vpminub
+                emit_avx2_rrr(buf, 0x74, dst, dst, TMP, l256); // vpcmpeqb
+                if t != 0 {
+                    emit_avx2_rrr(buf, 0xEB, ACC, ACC, HIT, l256); // vpor
+                }
+            }
+            emit_avx2_vpmovmskb_r11(buf, ACC, l256); // vpmovmskb r11d, ymm2/xmm2
+        };
+
+        out.extend_from_slice(&[0x49, 0x83, 0xFB, 32]); // cmp r11, 32
+        let path16_patch = emit_jump32(out, &[0x0F, 0x82]); // jb path16
+
+        // 32-byte AVX2 main loop (`src_len >= 32`).
+        out.extend_from_slice(&[0x49, 0x83, 0xEA, 32]); // sub r10, 32 (last32)
+        let loop32_pos = out.len();
+        out.extend_from_slice(&[0x4C, 0x39, 0xD6]); // cmp rsi, r10
+        let tail32_patch = emit_jump32(out, &[0x0F, 0x87]); // ja tail32
+        out.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x06]); // vmovdqu ymm0, [rsi]
+        emit_avx2_match_mask(out, true);
+        out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+        let mut found_patches = vec![emit_jump32(out, &[0x0F, 0x85])]; // jnz found
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 32]); // add rsi, 32
+        out.extend_from_slice(&[0x48, 0x83, 0xC0, 32]); // add rax, 32
+        out.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+        let again32_patch = emit_jump32(out, &[0x0F, 0x82]); // jb loop32
+        patch_rel32(out, again32_patch, loop32_pos)?;
+        let mut nomatch_patches = vec![emit_jump32(out, &[0xE9])];
+
+        let tail32_pos = out.len();
+        patch_rel32(out, tail32_patch, tail32_pos)?;
+        out.extend_from_slice(&[0xC4, 0xC1, 0x7E, 0x6F, 0x02]); // vmovdqu ymm0, [r10]
+        emit_avx2_match_mask(out, true);
+        out.push(0x51); // push rcx
+        out.extend_from_slice(&[0x89, 0xF1]); // mov ecx, esi
+        out.extend_from_slice(&[0x44, 0x29, 0xD1]); // sub ecx, r10d (1..=31)
+        out.extend_from_slice(&[0x41, 0xD3, 0xEB]); // shr r11d, cl
+        out.push(0x59); // pop rcx
+        out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+        nomatch_patches.push(emit_jump32(out, &[0x0F, 0x84])); // jz nomatch
+        found_patches.push(emit_jump32(out, &[0xE9])); // jmp found
+
+        // 16-byte VEX-128 path (`16 <= src_len < 32`).
+        let path16_pos = out.len();
+        patch_rel32(out, path16_patch, path16_pos)?;
+        out.extend_from_slice(&[0x49, 0x83, 0xEA, 16]); // sub r10, 16 (last16)
+        let loop16_pos = out.len();
+        out.extend_from_slice(&[0x4C, 0x39, 0xD6]); // cmp rsi, r10
+        let tail16_patch = emit_jump32(out, &[0x0F, 0x87]); // ja tail16
+        out.extend_from_slice(&[0xC5, 0xFA, 0x6F, 0x06]); // vmovdqu xmm0, [rsi]
+        emit_avx2_match_mask(out, false);
+        out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+        found_patches.push(emit_jump32(out, &[0x0F, 0x85])); // jnz found
+        out.extend_from_slice(&[0x48, 0x83, 0xC6, 16]); // add rsi, 16
+        out.extend_from_slice(&[0x48, 0x83, 0xC0, 16]); // add rax, 16
+        out.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+        let again16_patch = emit_jump32(out, &[0x0F, 0x82]); // jb loop16
+        patch_rel32(out, again16_patch, loop16_pos)?;
+        nomatch_patches.push(emit_jump32(out, &[0xE9]));
+
+        let tail16_pos = out.len();
+        patch_rel32(out, tail16_patch, tail16_pos)?;
+        out.extend_from_slice(&[0xC4, 0xC1, 0x7A, 0x6F, 0x02]); // vmovdqu xmm0, [r10]
+        emit_avx2_match_mask(out, false);
+        out.push(0x51); // push rcx
+        out.extend_from_slice(&[0x89, 0xF1]); // mov ecx, esi
+        out.extend_from_slice(&[0x44, 0x29, 0xD1]); // sub ecx, r10d (1..=15)
+        out.extend_from_slice(&[0x41, 0xD3, 0xEB]); // shr r11d, cl
+        out.push(0x59); // pop rcx
+        out.extend_from_slice(&[0x45, 0x85, 0xDB]); // test r11d, r11d
+        nomatch_patches.push(emit_jump32(out, &[0x0F, 0x84])); // jz nomatch
+
+        let found_pos = out.len();
+        for p in found_patches {
+            patch_rel32(out, p, found_pos)?;
+        }
+        out.extend_from_slice(&[0x45, 0x0F, 0xBC, 0xDB]); // bsf r11d, r11d
+        out.extend_from_slice(&[0x4C, 0x01, 0xD8]); // add rax, r11
+        out.extend_from_slice(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+        nomatch_patches.push(emit_jump32(out, &[0x0F, 0x83])); // jae nomatch
+        out.extend_from_slice(&[0x48, 0x01, 0xF8]); // add rax, rdi
+        let done_patch = emit_jump32(out, &[0xE9]);
+
+        let nomatch_pos = out.len();
+        for p in nomatch_patches {
+            patch_rel32(out, p, nomatch_pos)?;
+        }
+        out.extend_from_slice(&[0x48, 0x89, 0xC8]); // mov rax, rcx
+
+        let done_pos = out.len();
+        patch_rel32(out, done_patch, done_pos)?;
+        for (xmm, slot) in (ACC..).zip(0..saved) {
+            emit_vex_vmovdqu_xmm_rsp(out, 0x6F, xmm, 16 * slot);
+        }
+        out.extend_from_slice(&[0x48, 0x81, 0xC4]); // add rsp, imm32
+        out.extend_from_slice(&(16 * saved).to_le_bytes());
+        emit_vzeroupper(out);
+        out.push(0xC3);
+
+        let keep_pos = out.len();
+        for p in keep_patches {
+            patch_rel32(out, p, keep_pos)?;
+        }
+        out.extend_from_slice(&[0x48, 0x89, 0xF8, 0xC3]); // mov rax, rdi; ret
+        return Ok(());
+    }
 
     out.extend_from_slice(&[0x4C, 0x01, 0xD6]); // add rsi, r10 (cursor)
     out.extend_from_slice(&[0x4F, 0x8D, 0x54, 0x1A, 0xF0]); // lea r10, [r10 + r11 - 16] (last chunk)
@@ -8390,6 +8899,7 @@ fn emit_add32_r_mem(code: &mut Vec<u8>, dst: u8, base: u8, disp: i32) {
 ///   Windows x64 `xmm6..xmm9` callee-save compliance, and
 /// - Compact 64-round scalar loop fallback sharing the 256-byte `SHA256_K` rodata table.
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "self-contained x86_64 SHA-NI fast path, lazy CPUID probe, and compact scalar fallback"
 )]
@@ -8401,6 +8911,7 @@ fn emit_sc_sha256_compress_func(
     stack_overflow_stub: usize,
     depth_dominates_stack_units: bool,
     patches: &mut AotPatchLists,
+    static_sha_ni: bool,
 ) -> Result<(), AotError> {
     let fn_frame_units = func_frame_units(unit_nodes.len());
     let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
@@ -8475,22 +8986,33 @@ fn emit_sc_sha256_compress_func(
         }
     }
 
-    // 3. Runtime CPUID feature check (with cold lazy probe for `rlfx` shared libs).
-    emit_load_reg_r15(code, REG_RAX, SC_CPU_FEATURES_OFF);
-    code.extend_from_slice(&[0xA8, SC_CPU_FEAT_PROBED as u8]); // test al, 1
-    code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz .lazy_probe
-    let lazy_probe_patch = code.len() - 4;
+    let direct_hw = static_sha_ni && !test_force_sha256_scalar_fallback();
+    // 3. Runtime CPUID feature check (omitted entirely when `sha_ni` is statically guaranteed).
+    let (lazy_probe_patch, after_probe_pos, fallback_patch) = if direct_hw {
+        // Load RIP-relative pointer to shared 256-byte `SHA256_K` table in `.rodata`/`.rdata`.
+        code.extend_from_slice(&[0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00]); // lea rdx, [rip + K]
+        patches
+            .rodata_patches
+            .push((code.len() - 4, sha256_k_rodata_off));
+        (None, 0usize, None)
+    } else {
+        emit_load_reg_r15(code, REG_RAX, SC_CPU_FEATURES_OFF);
+        code.extend_from_slice(&[0xA8, SC_CPU_FEAT_PROBED as u8]); // test al, 1
+        code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz .lazy_probe
+        let lp_patch = code.len() - 4;
 
-    let after_probe_pos = code.len();
-    // Load RIP-relative pointer to shared 256-byte `SHA256_K` table in `.rodata`/`.rdata`.
-    code.extend_from_slice(&[0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00]); // lea rdx, [rip + K]
-    patches
-        .rodata_patches
-        .push((code.len() - 4, sha256_k_rodata_off));
+        let ap_pos = code.len();
+        // Load RIP-relative pointer to shared 256-byte `SHA256_K` table in `.rodata`/`.rdata`.
+        code.extend_from_slice(&[0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00]); // lea rdx, [rip + K]
+        patches
+            .rodata_patches
+            .push((code.len() - 4, sha256_k_rodata_off));
 
-    code.extend_from_slice(&[0xA8, SC_CPU_FEAT_SHA256 as u8]); // test al, 2
-    code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz .scalar_fallback
-    let fallback_patch = code.len() - 4;
+        code.extend_from_slice(&[0xA8, SC_CPU_FEAT_SHA256 as u8]); // test al, 2
+        code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz .scalar_fallback
+        let fb_patch = code.len() - 4;
+        (Some(lp_patch), ap_pos, Some(fb_patch))
+    };
 
     // 4. Hardware `SHA-NI` fast path (`xmm0..xmm9`).
     //    Register map:
@@ -8585,6 +9107,11 @@ fn emit_sc_sha256_compress_func(
     code.extend_from_slice(&[0x49, 0x81, 0xC6]); // add r14, budget_delta_u32
     code.extend_from_slice(&budget_delta_u32.to_le_bytes());
     code.push(0xC3); // ret
+
+    // When `sha_ni` is statically guaranteed, omit both the lazy CPUID probe and scalar fallback.
+    let (Some(lazy_probe_patch), Some(fallback_patch)) = (lazy_probe_patch, fallback_patch) else {
+        return Ok(());
+    };
 
     // 5. Cold lazy CPUID probe (executed at most once per `r15` context, e.g. `rlfx`).
     let lazy_probe_pos = code.len();
@@ -13577,7 +14104,7 @@ fn emit_sc_int_binary(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "self-contained shift emitter handling immediate and dynamic shift counts"
+    reason = "self-contained shift emitter handling immediate, dynamic, and BMI2 shift counts"
 )]
 fn emit_sc_shift(
     code: &mut Vec<u8>,
@@ -13588,6 +14115,7 @@ fn emit_sc_shift(
     dst_home: ScHome,
     rcx_live: bool,
     spill_base_slot: u32,
+    use_bmi2: bool,
 ) {
     let is_u8 = elem == ElemType::U8;
     // Constant shift amount fast path (zero `rcx` traffic).
@@ -13614,6 +14142,54 @@ fn emit_sc_shift(
                 _ => 7,
             };
             emit_shift64_ri(code, ext, dst_r, cnt);
+        }
+        emit_store_gpr_into_home(code, dst_home, dst_r, spill_base_slot);
+        return;
+    }
+
+    // Static `BMI2` path: emit flag-free `shlx`/`shrx`/`sarx` with zero `rcx` constraint or spills.
+    if use_bmi2 {
+        let dst_r = dst_home.gpr_reg().unwrap_or(REG_RAX);
+        if is_u8 {
+            emit_load_home_into_gpr(code, REG_R11, home_b, spill_base_slot);
+            emit_alu32_ri(code, 4, REG_R11, 7); // and r11d, 7
+            let val_r = if let Some(r) = home_a.gpr_reg() {
+                r
+            } else {
+                emit_load_home_into_gpr(code, REG_RAX, home_a, spill_base_slot);
+                REG_RAX
+            };
+            let shift_op = if opcode == Opcode::Shl {
+                Opcode::Shl
+            } else {
+                Opcode::ShrU
+            };
+            emit_bmi2_shift_rrr(code, shift_op, false, dst_r, val_r, REG_R11);
+            if opcode == Opcode::Shl {
+                emit_alu32_ri(code, 4, dst_r, 0xFF);
+            }
+        } else {
+            let (val_r, cnt_r) = if home_a.gpr_reg().is_none() && home_b.gpr_reg() == Some(REG_RAX)
+            {
+                emit_mov_gpr_gpr(code, REG_R11, REG_RAX);
+                emit_load_home_into_gpr(code, REG_RAX, home_a, spill_base_slot);
+                (REG_RAX, REG_R11)
+            } else {
+                let vr = if let Some(r) = home_a.gpr_reg() {
+                    r
+                } else {
+                    emit_load_home_into_gpr(code, REG_RAX, home_a, spill_base_slot);
+                    REG_RAX
+                };
+                let cr = if let Some(r) = home_b.gpr_reg() {
+                    r
+                } else {
+                    emit_load_home_into_gpr(code, REG_R11, home_b, spill_base_slot);
+                    REG_R11
+                };
+                (vr, cr)
+            };
+            emit_bmi2_shift_rrr(code, opcode, true, dst_r, val_r, cnt_r);
         }
         emit_store_gpr_into_home(code, dst_home, dst_r, spill_base_slot);
         return;
@@ -16523,6 +17099,7 @@ fn sc_emit_unit(
     depth_dominates_stack_units: bool,
     patches: &mut AotPatchLists,
     scratch: &mut ScUnitScratch,
+    cpu_features: AotCpuFeatures,
 ) -> Result<(), AotError> {
     let func_mode = cur_sig.is_some();
     let len = unit_nodes.len();
@@ -17258,7 +17835,18 @@ fn sc_emit_unit(
                                 dst,
                                 rcx_live,
                                 spill_base_slot,
+                                cpu_features.bmi2,
                             );
+                        } else if cpu_features.bmi2 {
+                            let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
+                            let src_r = if let Some(r) = home_a.gpr_reg() {
+                                r
+                            } else {
+                                emit_load_home_into_gpr(out, dst_r, home_a, spill_base_slot);
+                                dst_r
+                            };
+                            emit_bmi2_rorx32_rri(out, dst_r, src_r, rot); // rorx r32, r32, k
+                            emit_store_gpr_into_home(out, dst, dst_r, spill_base_slot);
                         } else {
                             let dst_r = dst.gpr_reg().unwrap_or(REG_RAX);
                             emit_load_home_into_gpr(out, dst_r, home_a, spill_base_slot);
@@ -19652,6 +20240,7 @@ fn emit_x86_64_scalar_control_flow(
     func_spans: &[(usize, usize, usize, bool)],
     export_meta: Option<&ExportMetadata>,
     dll_name: Option<&str>,
+    cpu_features: AotCpuFeatures,
 ) -> Result<ScalarElfLayout, AotError> {
     let is_windows = is_win64_target();
     let shared_lib = export_meta.is_some();
@@ -20087,7 +20676,9 @@ fn emit_x86_64_scalar_control_flow(
                     emit_sc_resolve_vdso_clock_gettime(&mut code)?;
                 }
             }
-            if has_any_sha256 {
+            if has_any_sha256
+                && !(cpu_features.static_x86_sha_ni() && !test_force_sha256_scalar_fallback())
+            {
                 emit_sc_probe_cpu_features(&mut code)?;
             }
 
@@ -20271,6 +20862,7 @@ fn emit_x86_64_scalar_control_flow(
                     stack_overflow_stub,
                     depth_dominates_stack_units,
                     &mut patches,
+                    cpu_features.static_x86_sha_ni(),
                 )?;
             } else {
                 sc_emit_unit(
@@ -20286,6 +20878,7 @@ fn emit_x86_64_scalar_control_flow(
                     depth_dominates_stack_units,
                     &mut patches,
                     scratch,
+                    cpu_features,
                 )?;
             }
             covered_nodes = fn_end + 1;
@@ -20352,6 +20945,7 @@ fn emit_x86_64_scalar_control_flow(
             false,
             &mut patches,
             scratch,
+            cpu_features,
         )?;
     }
 
@@ -20377,7 +20971,7 @@ fn emit_x86_64_scalar_control_flow(
                 code.push(0x90);
             }
             let off = code.len();
-            emit_sc_bulk_copy_u8_stub(&mut code)?;
+            emit_sc_bulk_copy_u8_stub(&mut code, cpu_features.avx2)?;
             Some(off)
         } else {
             None
@@ -20395,7 +20989,7 @@ fn emit_x86_64_scalar_control_flow(
                 code.push(0x90);
             }
             let off = code.len();
-            emit_sc_bulk_eq_u8_stub(&mut code)?;
+            emit_sc_bulk_eq_u8_stub(&mut code, cpu_features.avx2)?;
             Some(off)
         } else {
             None
@@ -20522,10 +21116,18 @@ fn emit_x86_64_scalar_control_flow(
                         .ok_or(AotError::UnsupportedGraph("missing BulkEq core stub"))?;
                     emit_sc_bulk_const_reg_wrapper(&mut code, core)?;
                 }
-                RuntimeStubKind::BulkScanU8x1 => emit_sc_bulk_scan_u8_stub(&mut code, 1)?,
-                RuntimeStubKind::BulkScanU8x2 => emit_sc_bulk_scan_u8_stub(&mut code, 2)?,
-                RuntimeStubKind::BulkScanU8x3 => emit_sc_bulk_scan_u8_stub(&mut code, 3)?,
-                RuntimeStubKind::BulkScanU8x4 => emit_sc_bulk_scan_u8_stub(&mut code, 4)?,
+                RuntimeStubKind::BulkScanU8x1 => {
+                    emit_sc_bulk_scan_u8_stub(&mut code, 1, cpu_features.avx2)?
+                }
+                RuntimeStubKind::BulkScanU8x2 => {
+                    emit_sc_bulk_scan_u8_stub(&mut code, 2, cpu_features.avx2)?
+                }
+                RuntimeStubKind::BulkScanU8x3 => {
+                    emit_sc_bulk_scan_u8_stub(&mut code, 3, cpu_features.avx2)?
+                }
+                RuntimeStubKind::BulkScanU8x4 => {
+                    emit_sc_bulk_scan_u8_stub(&mut code, 4, cpu_features.avx2)?
+                }
             }
         }
         for (patch_pos, kind) in patches.stub_patches {

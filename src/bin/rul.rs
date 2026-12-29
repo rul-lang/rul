@@ -32,9 +32,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use rul::aot::{
-    compile_rl_to_executable_for_target, compile_shared_lib_elf64_for_target, generate_c_header,
-    run_compiled_executable, run_compiled_executable_with_io, run_compiled_scalar_executable,
-    run_compiled_structured_executable, write_arena_data_file, AotTarget,
+    compile_rl_to_executable_with_options, compile_shared_lib_elf64_with_options,
+    generate_c_header, run_compiled_executable, run_compiled_executable_with_io,
+    run_compiled_scalar_executable, run_compiled_structured_executable, write_arena_data_file,
+    AotCompileOptions, AotTarget, TargetCpu,
 };
 use rul::bytecode::{
     ElemType, RulProgram, CAP_CLOCK, CAP_DIVERGE, CAP_FFI, CAP_FS_READ, CAP_FS_WRITE,
@@ -114,9 +115,9 @@ COMMANDS:
                           Verify and link modular .rul/.rl files into a single verified .rl executable
     optimize <in.rul|in.rl> [-o <out.rl|out.rul>] [--compact] [--json]
                           Run the single-pass O(N) SSA peephole optimizer (const pooling, DCE, cmp sinking)
-    build [--optimize|-O] [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [file]
-                        Pack .rul -> build/*.rl and compile standalone native binary (defaults to host OS/CPU)
-    run [--tier0 | --diff-ro] [file] [-- <args...>]
+    build [--optimize|-O] [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [--target-cpu baseline|native|x86-64-v3|x86-64-v3+sha|x86-64-v4|armv8.2-a+crypto] [file]
+                        Pack .rul -> build/*.rl and compile standalone native binary (defaults to host OS/CPU, portable baseline)
+    run [--tier0 | --diff-ro] [--target-cpu <profile>] [file] [-- <args...>]
                         Verify and execute (.rul/.rl); defaults to dual Tier 0 == AOT for pure compute or single native AOT for OS I/O
     autotune [file]     Autotune hardware ScheduleHint (AutoL1Tile, SimdStream, MultiCore)
     trace [file]        Execute in white-box trace mode (inspect per-node min/max/sum/NaN/samples)
@@ -834,6 +835,7 @@ fn cmd_link(args: &[String]) -> Result<ExitCode, String> {
 struct ParsedBuildArgs<'a> {
     file_arg: Option<&'a str>,
     target: AotTarget,
+    target_cpu: TargetCpu,
     shared: bool,
     optimize: bool,
     header_path: Option<PathBuf>,
@@ -843,6 +845,7 @@ struct ParsedBuildArgs<'a> {
 fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
     let mut file_arg: Option<&str> = None;
     let mut target = AotTarget::host();
+    let mut target_cpu = TargetCpu::Baseline;
     let mut shared = false;
     let mut optimize = false;
     let mut header_path: Option<PathBuf> = None;
@@ -861,6 +864,16 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
             i += 2;
         } else if let Some(val) = arg.strip_prefix("--target=") {
             target = AotTarget::parse(val)?;
+            i += 1;
+        } else if arg == "--target-cpu" {
+            let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+                "missing value after `--target-cpu` (expected `baseline`/`portable`, `native`, `x86-64-v3`, `x86-64-v3+sha`, `x86-64-v4`, `x86-64-v4+sha`, or `armv8.2-a+crypto`)"
+                    .to_owned()
+            })?;
+            target_cpu = TargetCpu::parse(val)?;
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--target-cpu=") {
+            target_cpu = TargetCpu::parse(val)?;
             i += 1;
         } else if arg == "--shared" {
             shared = true;
@@ -893,23 +906,25 @@ fn parse_build_args(args: &[String]) -> Result<ParsedBuildArgs<'_>, String> {
             i += 1;
         } else if arg.starts_with('-') {
             return Err(format!(
-                "unknown flag `{arg}` for `rul build` (supported: `--optimize`/`-O`, `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64|aarch64-macos|x86_64-windows`)"
+                "unknown flag `{arg}` for `rul build` (supported: `--optimize`/`-O`, `--shared`, `--header <path.h>`, `-o <out>`, `--target x86_64|aarch64|aarch64-macos|x86_64-windows`, `--target-cpu baseline|native|x86-64-v3|x86-64-v3+sha|x86-64-v4|armv8.2-a+crypto`)"
             ));
         } else if file_arg.is_none() {
             file_arg = Some(arg);
             i += 1;
         } else {
             return Err(format!(
-                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--optimize|-O] [--shared] [--header <path.h>] [-o <out>] [--target x86_64|aarch64|aarch64-macos|x86_64-windows] [file]`)"
+                "unexpected extra argument `{arg}` for `rul build` (usage: `rul build [--optimize|-O] [--shared] [--header <path.h>] [-o <out>] [--target <target>] [--target-cpu <profile>] [file]`)"
             ));
         }
     }
     if header_path.is_some() && !shared {
         return Err("`--header <path.h>` requires `--shared` for `rul build`".to_owned());
     }
+    let _ = target_cpu.resolve_features(target)?;
     Ok(ParsedBuildArgs {
         file_arg,
         target,
+        target_cpu,
         shared,
         optimize,
         header_path,
@@ -923,6 +938,7 @@ fn cmd_build(args: &[String]) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedS
         build_shared_library_for_target(
             parsed.file_arg,
             parsed.target,
+            parsed.target_cpu,
             parsed.output_path,
             parsed.header_path,
             parsed.optimize,
@@ -931,6 +947,7 @@ fn cmd_build(args: &[String]) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedS
         build_program_for_target_with_out(
             parsed.file_arg,
             parsed.target,
+            parsed.target_cpu,
             parsed.output_path,
             false,
             parsed.optimize,
@@ -941,6 +958,7 @@ fn cmd_build(args: &[String]) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedS
 fn build_shared_library_for_target(
     arg: Option<&str>,
     target: AotTarget,
+    target_cpu: TargetCpu,
     output_path: Option<PathBuf>,
     header_path: Option<PathBuf>,
     optimize: bool,
@@ -991,8 +1009,12 @@ fn build_shared_library_for_target(
         (rl_path, build_dir.join(format!("{prefix}{stem}.{ext}")))
     };
 
-    let aot_rep =
-        compile_shared_lib_elf64_for_target(&prog, &so_out, target).map_err(|e| e.to_string())?;
+    let aot_rep = compile_shared_lib_elf64_with_options(
+        &prog,
+        &so_out,
+        AotCompileOptions::with_target_cpu(target, target_cpu),
+    )
+    .map_err(|e| e.to_string())?;
 
     let header_note = if let Some(ref h_path) = header_path {
         if let Some(parent) = h_path.parent() {
@@ -1019,13 +1041,16 @@ fn build_shared_library_for_target(
         "ELF64 ET_DYN"
     };
     println!(
-        "[RUL BUILD SHARED OK] {} -> {} ({} B {fmt_label} {}, Exports={export_count}, SIMD={}, AVX2={}){header_note} | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+        "[RUL BUILD SHARED OK] {} -> {} ({} B {fmt_label} {}, Exports={export_count}, SIMD={}, AVX2={}){header_note} | TargetCpu={} | CpuFeatures={} | RlSha256={} | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
         entry.display(),
         so_out.display(),
         aot_rep.elf_bytes,
         aot_rep.target,
         aot_rep.simd_vectorized,
         aot_rep.avx2_vectorized,
+        aot_rep.target_cpu,
+        aot_rep.cpu_features,
+        aot_rep.rl_sha256_hex(),
         summary.node_count,
         aot_rep.verify_ns,
         aot_rep.codegen_ns
@@ -1035,14 +1060,23 @@ fn build_shared_library_for_target(
 
 fn build_program(
     arg: Option<&str>,
+    target_cpu: TargetCpu,
     status_to_stderr: bool,
 ) -> Result<(PathBuf, PathBuf, RulProgram, VerifiedSummary), String> {
-    build_program_for_target_with_out(arg, AotTarget::host(), None, status_to_stderr, false)
+    build_program_for_target_with_out(
+        arg,
+        AotTarget::host(),
+        target_cpu,
+        None,
+        status_to_stderr,
+        false,
+    )
 }
 
 fn build_program_for_target_with_out(
     arg: Option<&str>,
     target: AotTarget,
+    target_cpu: TargetCpu,
     output_path: Option<PathBuf>,
     status_to_stderr: bool,
     optimize: bool,
@@ -1087,8 +1121,12 @@ fn build_program_for_target_with_out(
         };
         (rl_path, build_dir.join(exe_name), n)
     };
-    let aot_rep =
-        compile_rl_to_executable_for_target(&prog, &exe_out, target).map_err(|e| e.to_string())?;
+    let aot_rep = compile_rl_to_executable_with_options(
+        &prog,
+        &exe_out,
+        AotCompileOptions::with_target_cpu(target, target_cpu),
+    )
+    .map_err(|e| e.to_string())?;
     let total_us = t0.elapsed().as_secs_f64() * 1e6;
     let fmt_label = if aot_rep.target.is_pe() {
         "PE32+"
@@ -1100,7 +1138,7 @@ fn build_program_for_target_with_out(
 
     if status_to_stderr {
         eprintln!(
-            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B {fmt_label} {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B {fmt_label} {}, SIMD={}, AVX2={}) | TargetCpu={} | CpuFeatures={} | RlSha256={} | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
             entry.display(),
             rl_out.display(),
             exe_out.display(),
@@ -1108,13 +1146,16 @@ fn build_program_for_target_with_out(
             aot_rep.target,
             aot_rep.simd_vectorized,
             aot_rep.avx2_vectorized,
+            aot_rep.target_cpu,
+            aot_rep.cpu_features,
+            aot_rep.rl_sha256_hex(),
             summary.node_count,
             aot_rep.verify_ns,
             aot_rep.codegen_ns
         );
     } else {
         println!(
-            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B {fmt_label} {}, SIMD={}, AVX2={}) | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
+            "[RUL BUILD OK] {} -> {} ({rl_bytes} B) + {} ({} B {fmt_label} {}, SIMD={}, AVX2={}) | TargetCpu={} | CpuFeatures={} | RlSha256={} | Nodes={} | Verify={} ns | Codegen={} ns | Total={total_us:.1} us",
             entry.display(),
             rl_out.display(),
             exe_out.display(),
@@ -1122,6 +1163,9 @@ fn build_program_for_target_with_out(
             aot_rep.target,
             aot_rep.simd_vectorized,
             aot_rep.avx2_vectorized,
+            aot_rep.target_cpu,
+            aot_rep.cpu_features,
+            aot_rep.rl_sha256_hex(),
             summary.node_count,
             aot_rep.verify_ns,
             aot_rep.codegen_ns
@@ -1239,6 +1283,7 @@ enum RunMode {
 
 struct ParsedRunArgs<'a> {
     mode: RunMode,
+    target_cpu: TargetCpu,
     file_arg: Option<&'a str>,
     has_user_args: bool,
     user_args: Vec<Vec<u8>>,
@@ -1246,6 +1291,7 @@ struct ParsedRunArgs<'a> {
 
 fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs<'_>, String> {
     let mut mode = RunMode::Default;
+    let mut target_cpu = TargetCpu::Baseline;
     let mut file_arg: Option<&str> = None;
     let mut has_user_args = false;
     let mut user_args: Vec<Vec<u8>> = Vec::new();
@@ -1261,6 +1307,20 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs<'_>, String> {
                 user_args.push(raw.as_bytes().to_vec());
             }
             break;
+        }
+        if tok == "--target-cpu" {
+            let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+                "missing value after `--target-cpu` (expected `baseline`/`portable`, `native`, `x86-64-v3`, `x86-64-v3+sha`, `x86-64-v4`, `x86-64-v4+sha`, or `armv8.2-a+crypto`)"
+                    .to_owned()
+            })?;
+            target_cpu = TargetCpu::parse(val)?;
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--target-cpu=") {
+            target_cpu = TargetCpu::parse(val)?;
+            i += 1;
+            continue;
         }
         match tok {
             "--tier0" => {
@@ -1291,8 +1351,10 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs<'_>, String> {
         i += 1;
     }
 
+    let _ = target_cpu.resolve_features(AotTarget::host())?;
     Ok(ParsedRunArgs {
         mode,
+        target_cpu,
         file_arg,
         has_user_args,
         user_args,
@@ -1385,7 +1447,8 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
                 prog.capability_mask
             ));
         }
-        let (_rl_path, exe_path, prog, summary) = build_program(parsed.file_arg, true)?;
+        let (_rl_path, exe_path, prog, summary) =
+            build_program(parsed.file_arg, parsed.target_cpu, true)?;
         let (cols, _is_synthetic) = load_or_synthesize_arenas(&prog)?;
         let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
         let stdin_bytes = read_stdin_for_program(&prog)?;
@@ -1523,14 +1586,15 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     // Default mode with OS I/O capabilities or explicit `-- <args...>`:
     // build and execute the native ELF64 binary ONCE with streaming stdio & exit-code propagation.
     if has_os_io || parsed.has_user_args {
-        let (_rl_path, exe_path, _prog, _summary) = build_program(parsed.file_arg, true)?;
+        let (_rl_path, exe_path, _prog, _summary) =
+            build_program(parsed.file_arg, parsed.target_cpu, true)?;
         return spawn_native_streaming(&exe_path, &parsed.user_args);
     }
 
     // Pure compute default mode (`(cap & CAP_OS_IO_MASK) == 0` and no `-- <args...>`):
     // preserve v0.6 automatic dual Tier 0 == ELF64 AOT (and Tier 2 for columnar) execution.
     let (_rl_path, exe_path, prog, summary) =
-        build_program(parsed.file_arg, prog.has_output_region())?;
+        build_program(parsed.file_arg, parsed.target_cpu, prog.has_output_region())?;
     let (cols, is_synthetic) = load_or_synthesize_arenas(&prog)?;
     let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
 

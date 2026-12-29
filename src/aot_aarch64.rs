@@ -26,23 +26,23 @@ use crate::aot::{
     build_pthread_augmented_ffi_meta, build_sysv_dt_hash, detect_bulk_u8_loop,
     detect_sha256_compress_func, sc_analyze_unit, sc_region_off, test_force_sha256_scalar_fallback,
     AotBrTable, AotCallTable, AotChanDecl, AotColMeta, AotCompileReport, AotConstSeg,
-    AotDispatchTables, AotError, AotNodePhase, AotReduction, AotRegionDecl, AotTarget, BulkByteSrc,
-    BulkLoopVal, BulkScanTest, BulkU8LoopInfo, BulkU8LoopKind, ColumnarAnalysis, LoopCacheSet,
-    LoopCachedLocal, ScHome, ScLocalHome, ScProgramFlags, ScUnitMeta, ScUnitScratch,
-    Sha256CompressPlan, AOT_EXIT_CAST_ERR, AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB,
-    AOT_EXIT_INDIRECT_CALL_OOB, AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW,
-    BULK_SCAN_MIN_TRIPS, ELF_BASE_VADDR, ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE,
-    FLAG_SCOPE_HAS_RESULT, MATH_CONST_TABLE, MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11,
-    MATH_EXP_C12, MATH_EXP_C3, MATH_EXP_C4, MATH_EXP_C5, MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8,
-    MATH_EXP_C9, MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO, MATH_EXP_MASK, MATH_FIFTY_FOUR,
-    MATH_HALF_EXP, MATH_LG1, MATH_LG2, MATH_LG3, MATH_LG4, MATH_LG5, MATH_LG6, MATH_LG7,
-    MATH_LN2_HI, MATH_LN2_LO, MATH_LOG2_E, MATH_MANT_MASK, MATH_NEG_INF, MATH_ONE, MATH_QNAN,
-    MATH_SQRT_HALF, MATH_TWO52_BITS, MATH_TWO52_PLUS_1022, MATH_TWO52_PLUS_1023, MATH_TWO54,
-    MATH_ZERO, MAX_LOOP_CACHE_REGS, SC_CALLER_PINNED_MASK_OFF, SC_CPU_FEATURES_OFF,
-    SC_CPU_FEAT_PROBED, SC_CPU_FEAT_SHA256, SC_INIT_RSP_OFF, SC_LANDING_IP_OFF, SC_LANDING_SP_OFF,
-    SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_ROT_DEAD, SC_ROT_JOIN, SC_SCRATCH_IO_OFF,
-    SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF, SC_VDSO_CLOCK_GETTIME_OFF, SC_WORKER_SLOT_PTR_OFF,
-    SHA256_K,
+    AotCpuFeatures, AotDispatchTables, AotError, AotNodePhase, AotReduction, AotRegionDecl,
+    AotTarget, BulkByteSrc, BulkLoopVal, BulkScanTest, BulkU8LoopInfo, BulkU8LoopKind,
+    ColumnarAnalysis, LoopCacheSet, LoopCachedLocal, ScHome, ScLocalHome, ScProgramFlags,
+    ScUnitMeta, ScUnitScratch, Sha256CompressPlan, TargetCpu, AOT_EXIT_CAST_ERR,
+    AOT_EXIT_CONTRACT_FAILED, AOT_EXIT_GATHER_OOB, AOT_EXIT_INDIRECT_CALL_OOB,
+    AOT_EXIT_INT_DIV_ERR, AOT_EXIT_REGION_OOM, AOT_EXIT_STACK_OVERFLOW, BULK_SCAN_MIN_TRIPS,
+    ELF_BASE_VADDR, ELF_CODE_OFFSET, ELF_EHDR_SIZE, ELF_PHDR_SIZE, FLAG_SCOPE_HAS_RESULT,
+    MATH_CONST_TABLE, MATH_DBL_MIN, MATH_EXP_C10, MATH_EXP_C11, MATH_EXP_C12, MATH_EXP_C3,
+    MATH_EXP_C4, MATH_EXP_C5, MATH_EXP_C6, MATH_EXP_C7, MATH_EXP_C8, MATH_EXP_C9,
+    MATH_EXP_CLAMP_HI, MATH_EXP_CLAMP_LO, MATH_EXP_MASK, MATH_FIFTY_FOUR, MATH_HALF_EXP, MATH_LG1,
+    MATH_LG2, MATH_LG3, MATH_LG4, MATH_LG5, MATH_LG6, MATH_LG7, MATH_LN2_HI, MATH_LN2_LO,
+    MATH_LOG2_E, MATH_MANT_MASK, MATH_NEG_INF, MATH_ONE, MATH_QNAN, MATH_SQRT_HALF,
+    MATH_TWO52_BITS, MATH_TWO52_PLUS_1022, MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO,
+    MAX_LOOP_CACHE_REGS, SC_CALLER_PINNED_MASK_OFF, SC_CPU_FEATURES_OFF, SC_CPU_FEAT_PROBED,
+    SC_CPU_FEAT_SHA256, SC_INIT_RSP_OFF, SC_LANDING_IP_OFF, SC_LANDING_SP_OFF, SC_META_BYTES_OFF,
+    SC_R15_SAVE_OFF, SC_ROT_DEAD, SC_ROT_JOIN, SC_SCRATCH_IO_OFF, SC_SHARED_ZERO_ARGC_OFF,
+    SC_STACK_BASE_OFF, SC_VDSO_CLOCK_GETTIME_OFF, SC_WORKER_SLOT_PTR_OFF, SHA256_K,
 };
 use crate::aot_macos::{
     align_up_16384, build_macho64_image, DarwinSym, Macho64BuildInput, DARWIN_AF_INET6,
@@ -2831,19 +2831,49 @@ fn emit_neon_exp_subroutine(asm: &mut Arm64Asm) -> usize {
 // Top-Level AArch64 Entry Point
 // =========================================================================
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal AArch64 entrypoint threads target, CPU features, and rl_sha256 metadata"
+)]
 pub(crate) fn compile_aarch64_to_elf64_bytes(
     program: &RulProgram,
     summary: &VerifiedSummary,
     verify_ns: u64,
     t_cg: Instant,
     target: AotTarget,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     if program.uses_structured_control_or_locals() {
-        return compile_aarch64_structured(program, summary, verify_ns, t_cg, None, target, None);
+        return compile_aarch64_structured(
+            program,
+            summary,
+            verify_ns,
+            t_cg,
+            None,
+            target,
+            None,
+            target_cpu,
+            cpu_features,
+            rl_sha256,
+        );
     }
-    compile_aarch64_columnar(program, verify_ns, t_cg, target)
+    compile_aarch64_columnar(
+        program,
+        verify_ns,
+        t_cg,
+        target,
+        target_cpu,
+        cpu_features,
+        rl_sha256,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal AArch64 shared-library entrypoint threads target, CPU features, and rl_sha256"
+)]
 pub(crate) fn compile_shared_lib_aarch64_elf64_bytes(
     program: &RulProgram,
     summary: &VerifiedSummary,
@@ -2851,6 +2881,9 @@ pub(crate) fn compile_shared_lib_aarch64_elf64_bytes(
     t_cg: Instant,
     target: AotTarget,
     dylib_id: Option<&str>,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     let export_meta = program
         .decode_export_meta()
@@ -2863,6 +2896,9 @@ pub(crate) fn compile_shared_lib_aarch64_elf64_bytes(
         Some(&export_meta),
         target,
         dylib_id,
+        target_cpu,
+        cpu_features,
+        rl_sha256,
     )
 }
 
@@ -2940,6 +2976,9 @@ fn compile_aarch64_columnar(
     verify_ns: u64,
     t_cg: Instant,
     target: AotTarget,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     let is_macos = target.is_macho();
     let ColumnarAnalysis {
@@ -4010,6 +4049,9 @@ fn compile_aarch64_columnar(
             verify_ns,
             codegen_ns,
             total_compile_ns: verify_ns.saturating_add(codegen_ns),
+            rl_sha256,
+            target_cpu,
+            cpu_features,
         };
         return Ok((macho, report));
     }
@@ -4058,6 +4100,9 @@ fn compile_aarch64_columnar(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }
@@ -8334,6 +8379,7 @@ fn emit_a64_sha256_compress_func(
     unit_nodes: &[NodeFrame],
     plan: Sha256CompressPlan,
     patches: &mut A64PatchLists,
+    static_arm_sha2: bool,
 ) -> Result<(), AotError> {
     let fn_frame_units = func_frame_units(unit_nodes.len());
     let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
@@ -8403,23 +8449,28 @@ fn emit_a64_sha256_compress_func(
     let adrp_k = asm.adrp_add_placeholder(X2);
     patches.sha256_k_adrp_patches.push(adrp_k);
 
-    // 3. Runtime hardware SHA2 feature dispatch.
-    if asm.is_macos {
-        // Apple Silicon (`arm64` Darwin) guarantees ARMv8.2+ SHA2 Crypto extensions.
-        let feat = if test_force_sha256_scalar_fallback() {
-            SC_CPU_FEAT_PROBED as u16
-        } else {
-            (SC_CPU_FEAT_PROBED | SC_CPU_FEAT_SHA256) as u16
-        };
-        asm.movz(X9, feat, 0);
+    let direct_hw = static_arm_sha2 && !test_force_sha256_scalar_fallback();
+    // 3. Runtime hardware SHA2 feature dispatch (omitted when `arm_sha2` is guaranteed statically).
+    let fallback_p = if direct_hw {
+        None
     } else {
-        asm.ldr_x_uoff(X9, X28_META, SC_CPU_FEATURES_OFF as u32);
-        if test_force_sha256_scalar_fallback() {
-            asm.and_low_bits(X9, X9, 1);
+        if asm.is_macos {
+            // Apple Silicon (`arm64` Darwin) guarantees ARMv8.2+ SHA2 Crypto extensions.
+            let feat = if test_force_sha256_scalar_fallback() {
+                SC_CPU_FEAT_PROBED as u16
+            } else {
+                (SC_CPU_FEAT_PROBED | SC_CPU_FEAT_SHA256) as u16
+            };
+            asm.movz(X9, feat, 0);
+        } else {
+            asm.ldr_x_uoff(X9, X28_META, SC_CPU_FEATURES_OFF as u32);
+            if test_force_sha256_scalar_fallback() {
+                asm.and_low_bits(X9, X9, 1);
+            }
         }
-    }
-    asm.tst_bit(X9, 1); // SC_CPU_FEAT_SHA256
-    let fallback_p = asm.b_cond_placeholder(CC_EQ);
+        asm.tst_bit(X9, 1); // SC_CPU_FEAT_SHA256
+        Some(asm.b_cond_placeholder(CC_EQ))
+    };
 
     // 4. Hardware `ARMv8 Crypto` fast path.
     //    Uses ONLY caller-saved vector registers `v0..v7` and `v16..v18` (zero `v8..v15` touches):
@@ -8481,6 +8532,11 @@ fn emit_a64_sha256_compress_func(
     asm.mov_imm64(X16, u64::from(budget_delta_u32));
     asm.add_x(X27_BUDGET, X27_BUDGET, X16);
     asm.ret();
+
+    // When `arm_sha2` is statically guaranteed, omit the unreachable scalar fallback loop.
+    let Some(fallback_p) = fallback_p else {
+        return Ok(());
+    };
 
     // 5. Compact 64-round scalar loop fallback (for Linux AArch64 CPUs without `HWCAP_SHA2`
     //    or `rlfx` shared libraries where `auxv` is unavailable).
@@ -19302,6 +19358,7 @@ fn emit_sc_columnar_func_aarch64(
 // =========================================================================
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single-pass AArch64 structured/function/bridged ELF64 compiler with PF_R rodata"
 )]
@@ -19313,6 +19370,9 @@ fn compile_aarch64_structured(
     export_meta: Option<&ExportMetadata>,
     target: AotTarget,
     dylib_id: Option<&str>,
+    target_cpu: TargetCpu,
+    cpu_features: AotCpuFeatures,
+    rl_sha256: [u8; 32],
 ) -> Result<(Vec<u8>, AotCompileReport), AotError> {
     let is_macos = target.is_macho();
     let shared_lib = export_meta.is_some();
@@ -19735,8 +19795,10 @@ fn compile_aarch64_structured(
             }
             emit_a64_map_x28(&mut asm, flags.needs_path_scratch, flags.needs_vfd_table);
             asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
+            let need_runtime_sha_probe =
+                has_any_sha256 && !(cpu_features.arm_sha2 && !test_force_sha256_scalar_fallback());
             if is_macos {
-                if has_any_sha256 {
+                if need_runtime_sha_probe {
                     let feat = if test_force_sha256_scalar_fallback() {
                         SC_CPU_FEAT_PROBED as u16
                     } else {
@@ -19750,8 +19812,8 @@ fn compile_aarch64_structured(
                     .nodes
                     .iter()
                     .any(|n| n.opcode == Opcode::SysClockGettime);
-                if need_vdso || has_any_sha256 {
-                    emit_a64_resolve_startup_auxv(&mut asm, need_vdso, has_any_sha256)?;
+                if need_vdso || need_runtime_sha_probe {
+                    emit_a64_resolve_startup_auxv(&mut asm, need_vdso, need_runtime_sha_probe)?;
                 }
             }
 
@@ -19854,7 +19916,13 @@ fn compile_aarch64_structured(
                     any_simd_vectorized = true;
                 }
             } else if let Some(plan) = sha256_plans.get(func_id).copied().flatten() {
-                emit_a64_sha256_compress_func(&mut asm, unit_slice, plan, &mut patches)?;
+                emit_a64_sha256_compress_func(
+                    &mut asm,
+                    unit_slice,
+                    plan,
+                    &mut patches,
+                    cpu_features.arm_sha2,
+                )?;
             } else {
                 sc_emit_unit_aarch64(
                     &mut asm,
@@ -20220,6 +20288,9 @@ fn compile_aarch64_structured(
             verify_ns,
             codegen_ns,
             total_compile_ns: verify_ns.saturating_add(codegen_ns),
+            rl_sha256,
+            target_cpu,
+            cpu_features,
         };
         return Ok((macho, report));
     }
@@ -20457,6 +20528,9 @@ fn compile_aarch64_structured(
         verify_ns,
         codegen_ns,
         total_compile_ns: verify_ns.saturating_add(codegen_ns),
+        rl_sha256,
+        target_cpu,
+        cpu_features,
     };
     Ok((elf, report))
 }
