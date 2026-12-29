@@ -147,14 +147,20 @@ output $w
         .map(|o| o.status.success())
         .unwrap_or(false);
     if has_objdump {
-        for (tag, bytes, triple) in [
-            ("x64_elf", &x64_elf, "x86_64-unknown-linux-gnu"),
-            ("a64_elf", &a64_elf, "aarch64-unknown-linux-gnu"),
+        for (tag, bytes, arch) in [
+            ("x64_elf", &x64_elf, "x86_64"),
+            ("a64_elf", &a64_elf, "aarch64"),
         ] {
+            let entry_bytes: [u8; 8] = bytes
+                .get(24..32)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| format!("{tag} ELF too short"))?;
+            let entry = u64::from_le_bytes(entry_bytes);
             let p = tmp_path(tag);
             fs::write(&p, bytes).map_err(|e| format!("write {tag}: {e}"))?;
             let out = Command::new("llvm-objdump")
-                .args(["-d", "--triple", triple])
+                .args([&format!("--arch={arch}"), "-d"])
+                .arg(format!("--start-address={entry:#x}"))
                 .arg(&p)
                 .output()
                 .map_err(|e| format!("llvm-objdump {tag}: {e}"))?;

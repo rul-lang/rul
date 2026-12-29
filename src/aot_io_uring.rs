@@ -36,7 +36,6 @@ pub(crate) const IOURING_FALLTHROUGH: u64 = i64::MIN.cast_unsigned();
 
 // Linux io_uring_params / SQE / CQE constants (verified against <linux/io_uring.h>)
 const IORING_SETUP_CQSIZE: u32 = 1 << 3;
-const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
 const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
 const IORING_FEAT_REQUIRED: u32 = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_EXT_ARG;
@@ -737,6 +736,20 @@ impl<'a> X64Buf<'a> {
     }
 }
 
+/// Core ring & bitmap helper offsets inside the x86_64 `io_uring` bundle.
+struct X64CoreHelpers {
+    lock_inst: usize,
+    unlock_inst: usize,
+    flush_sq: usize,
+    alloc_sqe: usize,
+    enqueue_ready: usize,
+    enqueue_rearm: usize,
+    alloc_rd_slot: usize,
+    free_rd_slot: usize,
+    alloc_wr_slot: usize,
+    free_wr_slot: usize,
+}
+
 /// Internal helper offsets inside the x86_64 `io_uring` bundle.
 struct X64Helpers {
     lock_inst: usize,
@@ -760,15 +773,52 @@ struct X64Helpers {
 
 /// Emits the complete Linux `x86_64` `io_uring` runtime helper bundle into `code`
 /// and returns the entry offsets of the 7 public hooks.
-#[expect(
-    clippy::too_many_lines,
-    reason = "complete self-contained x86_64 io_uring runtime bundle"
-)]
 pub(crate) fn emit_x86_64_io_uring_bundle(
     code: &mut Vec<u8>,
 ) -> Result<IoUringStubOffsets, AotError> {
     let mut a = X64Buf::new(code);
+    let c = emit_x64_core_helpers(&mut a)?;
+    let (queue_poll_in, queue_poll_out, queue_read, queue_send) = emit_x64_op_helpers(&mut a, &c)?;
+    let reap_cqes = emit_x64_reap_cqes(&mut a, &c, queue_poll_out, queue_send)?;
+    let (cancel_and_drain, probe_env, flush_all) =
+        emit_x64_cancel_env_flush(&mut a, &c, reap_cqes)?;
+    let h = X64Helpers {
+        lock_inst: c.lock_inst,
+        unlock_inst: c.unlock_inst,
+        flush_sq: c.flush_sq,
+        alloc_sqe: c.alloc_sqe,
+        enqueue_ready: c.enqueue_ready,
+        enqueue_rearm: c.enqueue_rearm,
+        free_rd_slot: c.free_rd_slot,
+        alloc_wr_slot: c.alloc_wr_slot,
+        free_wr_slot: c.free_wr_slot,
+        queue_poll_in,
+        queue_poll_out,
+        queue_read,
+        queue_send,
+        reap_cqes,
+        cancel_and_drain,
+        probe_env,
+        flush_all,
+    };
+    let create = emit_x64_stub_create(&mut a, &h)?;
+    let ctl = emit_x64_stub_ctl(&mut a, &h)?;
+    let wait = emit_x64_stub_wait(&mut a, &h)?;
+    let read = emit_x64_stub_read(&mut a, &h)?;
+    let write = emit_x64_stub_write(&mut a, &h)?;
+    let close = emit_x64_stub_close(&mut a, &h)?;
+    Ok(IoUringStubOffsets {
+        create,
+        ctl,
+        wait,
+        read,
+        write,
+        close,
+        flush_all,
+    })
+}
 
+fn emit_x64_core_helpers(a: &mut X64Buf<'_>) -> Result<X64CoreHelpers, AotError> {
     // ---------------------------------------------------------------------
     // Helper 1: lock_inst (rbx = inst). Preserves rbx, r12..r15, rdi, rsi, r8..r10. Clobbers rax, rcx, rdx.
     // ---------------------------------------------------------------------
@@ -1017,6 +1067,27 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.patch(fw_skip2, fw_done)?;
     a.ret();
 
+    Ok(X64CoreHelpers {
+        lock_inst,
+        unlock_inst,
+        flush_sq,
+        alloc_sqe,
+        enqueue_ready,
+        enqueue_rearm,
+        alloc_rd_slot,
+        free_rd_slot,
+        alloc_wr_slot,
+        free_wr_slot,
+    })
+}
+
+fn emit_x64_op_helpers(
+    a: &mut X64Buf<'_>,
+    c: &X64CoreHelpers,
+) -> Result<(usize, usize, usize, usize), AotError> {
+    let alloc_sqe = c.alloc_sqe;
+    let alloc_rd_slot = c.alloc_rd_slot;
+
     // ---------------------------------------------------------------------
     // Helper 11: queue_poll_in (rbx = inst, rdi = vfd, rsi = entry_ptr, r15 = meta).
     // Preserves rbx, rbp, r12..r15, rdi, rsi.
@@ -1207,6 +1278,19 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.mov_ri32(RCX, 1);
     a.lock_xadd32(RDX, VFD_HDR_WR_PENDING_OFF, RCX);
     a.ret();
+
+    Ok((queue_poll_in, queue_poll_out, queue_read, queue_send))
+}
+
+fn emit_x64_reap_cqes(
+    a: &mut X64Buf<'_>,
+    c: &X64CoreHelpers,
+    queue_poll_out: usize,
+    queue_send: usize,
+) -> Result<usize, AotError> {
+    let enqueue_ready = c.enqueue_ready;
+    let enqueue_rearm = c.enqueue_rearm;
+    let free_wr_slot = c.free_wr_slot;
 
     // ---------------------------------------------------------------------
     // Helper 15: reap_cqes (rbx = inst, r15 = meta; caller holds inst.lock).
@@ -1437,11 +1521,13 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
     a.test32_ri(RCX, FDF_CLOSING);
     a.jcc_to(Jcc::Jne, reap_lp)?;
+    a.alu64_ri(7, R13, -125); // -ECANCELED
+    a.jcc_to(Jcc::Je, reap_lp)?;
     a.alu64_rr(0x85, R13, R13);
-    a.jcc_to(Jcc::Jle, reap_lp)?;
+    let pin_rearm1 = a.jcc_fwd(Jcc::Jle);
     a.alu32_ri(4, R13, 0x1D);
     a.alu32_rr(0x85, R13, R13);
-    a.jcc_to(Jcc::Je, reap_lp)?;
+    let pin_rearm2 = a.jcc_fwd(Jcc::Je);
     a.mov_rm32(RCX, RSI, FDE_READY_EVENTS_OFF);
     a.alu32_rr(0x09, RCX, R13);
     a.mov_mr32(RSI, FDE_READY_EVENTS_OFF, RCX);
@@ -1453,6 +1539,24 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.alu32_rr(0x85, RCX, RDX);
     a.jcc_to(Jcc::Je, reap_lp)?;
     a.call_to(enqueue_ready)?;
+    a.jmp_to(reap_lp)?;
+    // Spurious/non-0x1D POLL_IN completion: re-arm if still watching EPOLLIN or events==0.
+    let pin_rearm_pos = a.pos();
+    a.patch(pin_rearm1, pin_rearm_pos)?;
+    a.patch(pin_rearm2, pin_rearm_pos)?;
+    a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
+    a.test32_ri(RDX, FDE_REG_REGISTERED);
+    a.jcc_to(Jcc::Je, reap_lp)?;
+    a.test32_ri(RDX, 1);
+    let pin_do_rearm = a.jcc_fwd(Jcc::Jne);
+    a.test32_ri(RDX, 5);
+    a.jcc_to(Jcc::Jne, reap_lp)?;
+    let pin_do_rearm_pos = a.pos();
+    a.patch(pin_do_rearm, pin_do_rearm_pos)?;
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.alu32_ri(1, RCX, FDF_NEED_REARM_POLL_IN as i32);
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    a.call_to(enqueue_rearm)?;
     a.jmp_to(reap_lp)?;
 
     // --- CQE: OP_KIND_POLL_OUT ---
@@ -1468,19 +1572,23 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
     a.test32_ri(RCX, FDF_CLOSING);
     a.jcc_to(Jcc::Jne, reap_lp)?;
+    a.alu64_ri(7, R13, -125); // -ECANCELED
+    a.jcc_to(Jcc::Je, reap_lp)?;
     a.alu64_rr(0x85, R13, R13);
-    a.jcc_to(Jcc::Jle, reap_lp)?;
+    let po_rearm1 = a.jcc_fwd(Jcc::Jle);
     // Internal staged write waiting for POLLOUT?
     a.test32_ri(RCX, FDF_WR_WAITING_POLLOUT);
     let po_user = a.jcc_fwd(Jcc::Je);
     a.movzx_rm16(RAX, RSI, FDE_WR_LEN_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let po_user2 = a.jcc_fwd(Jcc::Je);
-    a.alu32_ri(4, RCX, !(FDF_WR_WAITING_POLLOUT as i32));
-    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
-    // If POLLERR|POLLHUP without POLLOUT -> fail staged write
+    // If POLLOUT -> resubmit staged write; if POLLERR|POLLHUP -> fail with -EPIPE; else re-arm poll_out!
     a.test32_ri(R13, 0x04);
     let po_resubmit = a.jcc_fwd(Jcc::Jne);
+    a.test32_ri(R13, 0x18);
+    let po_rearm_wr = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(4, RCX, !(FDF_WR_WAITING_POLLOUT as i32));
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
     a.mov_mi32(RSI, FDE_WR_OFF_OFF, 0);
     a.push(RDI);
     a.movsx_rm16(RDI, RSI, FDE_WR_SLOT_OFF);
@@ -1500,6 +1608,8 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.jmp_to(reap_lp)?;
     let po_resubmit_pos = a.pos();
     a.patch(po_resubmit, po_resubmit_pos)?;
+    a.alu32_ri(4, RCX, !(FDF_WR_WAITING_POLLOUT as i32));
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
     a.call_to(queue_send)?;
     a.jmp_to(reap_lp)?;
     // Normal user EPOLLOUT completion
@@ -1507,12 +1617,17 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.patch(po_user, po_user_pos)?;
     a.patch(po_user2, po_user_pos)?;
     a.alu32_ri(4, R13, 0x1D);
+    a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
+    a.test32_ri(RDX, 4);
+    let po_keep_out_bit = a.jcc_fwd(Jcc::Jne);
+    a.alu32_ri(4, R13, 0x18);
+    let po_keep_out_bit_pos = a.pos();
+    a.patch(po_keep_out_bit, po_keep_out_bit_pos)?;
     a.alu32_rr(0x85, R13, R13);
-    a.jcc_to(Jcc::Je, reap_lp)?;
+    let po_rearm2 = a.jcc_fwd(Jcc::Je);
     a.mov_rm32(RCX, RSI, FDE_READY_EVENTS_OFF);
     a.alu32_rr(0x09, RCX, R13);
     a.mov_mr32(RSI, FDE_READY_EVENTS_OFF, RCX);
-    a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
     a.test32_ri(RDX, FDE_REG_REGISTERED);
     a.jcc_to(Jcc::Je, reap_lp)?;
     a.alu32_ri(4, RDX, 0x1D);
@@ -1521,6 +1636,35 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.jcc_to(Jcc::Je, reap_lp)?;
     a.call_to(enqueue_ready)?;
     a.jmp_to(reap_lp)?;
+    // Spurious/non-0x1D POLL_OUT completion: re-arm staged write poll or user EPOLLOUT.
+    let po_rearm_pos = a.pos();
+    a.patch(po_rearm1, po_rearm_pos)?;
+    a.patch(po_rearm2, po_rearm_pos)?;
+    a.patch(po_rearm_wr, po_rearm_pos)?;
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.test32_ri(RCX, FDF_WR_WAITING_POLLOUT);
+    let po_ra_chk_usr = a.jcc_fwd(Jcc::Je);
+    a.movzx_rm16(RAX, RSI, FDE_WR_LEN_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let po_ra_chk_usr2 = a.jcc_fwd(Jcc::Je);
+    a.call_to(queue_poll_out)?;
+    a.jmp_to(reap_lp)?;
+    let po_ra_chk_usr_pos = a.pos();
+    a.patch(po_ra_chk_usr, po_ra_chk_usr_pos)?;
+    a.patch(po_ra_chk_usr2, po_ra_chk_usr_pos)?;
+    a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
+    a.alu32_ri(4, RDX, (FDE_REG_REGISTERED | 4) as i32);
+    a.alu32_ri(7, RDX, (FDE_REG_REGISTERED | 4) as i32);
+    a.jcc_to(Jcc::Jne, reap_lp)?;
+    a.movzx_rm16(RAX, RSI, FDE_WR_LEN_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    a.jcc_to(Jcc::Jne, reap_lp)?;
+    a.test32_ri(RCX, FDF_WR_INFLIGHT);
+    a.jcc_to(Jcc::Jne, reap_lp)?;
+    a.alu32_ri(1, RCX, FDF_NEED_REARM_POLL_OUT as i32);
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    a.call_to(enqueue_rearm)?;
+    a.jmp_to(reap_lp)?;
 
     let reap_done_pos = a.pos();
     a.patch(reap_done, reap_done_pos)?;
@@ -1528,6 +1672,19 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.pop(R13);
     a.pop(R12);
     a.ret();
+
+    Ok(reap_cqes)
+}
+
+fn emit_x64_cancel_env_flush(
+    a: &mut X64Buf<'_>,
+    c: &X64CoreHelpers,
+    reap_cqes: usize,
+) -> Result<(usize, usize, usize), AotError> {
+    let lock_inst = c.lock_inst;
+    let unlock_inst = c.unlock_inst;
+    let flush_sq = c.flush_sq;
+    let alloc_sqe = c.alloc_sqe;
 
     // ---------------------------------------------------------------------
     // Helper 16: cancel_and_drain (rbx = inst, rdi = vfd, rsi = entry_ptr, edx = flush_wr_first, r15 = meta).
@@ -1598,28 +1755,28 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
         Ok(())
     };
     cd_emit_cancel(
-        &mut a,
+        a,
         FDF_RD_INFLIGHT,
         UD_OP_READ,
         FDE_RD_UD_GEN_OFF,
         Some(FDE_RD_SLOT_OFF),
     )?;
     cd_emit_cancel(
-        &mut a,
+        a,
         FDF_WR_INFLIGHT,
         UD_OP_WRITE,
         FDE_WR_UD_GEN_OFF,
         Some(FDE_WR_SLOT_OFF),
     )?;
     cd_emit_cancel(
-        &mut a,
+        a,
         FDF_POLL_IN_INFLIGHT,
         UD_OP_POLL_IN,
         FDE_PIN_UD_GEN_OFF,
         None,
     )?;
     cd_emit_cancel(
-        &mut a,
+        a,
         FDF_POLL_OUT_INFLIGHT,
         UD_OP_POLL_OUT,
         FDE_POUT_UD_GEN_OFF,
@@ -1822,26 +1979,10 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.patch(fa_ret1, fa_ret_pos)?;
     a.ret();
 
-    let h = X64Helpers {
-        lock_inst,
-        unlock_inst,
-        flush_sq,
-        alloc_sqe,
-        enqueue_ready,
-        enqueue_rearm,
-        free_rd_slot,
-        alloc_wr_slot,
-        free_wr_slot,
-        queue_poll_in,
-        queue_poll_out,
-        queue_read,
-        queue_send,
-        reap_cqes,
-        cancel_and_drain,
-        probe_env,
-        flush_all,
-    };
+    Ok((cancel_and_drain, probe_env, flush_all))
+}
 
+fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 1: IoUringCreate
     // In: rdi = epfd vfd (3..1023), r15 = meta.
@@ -1868,33 +2009,15 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     let cr_fail_early2 = a.jcc_fwd(Jcc::Jae);
     a.mov_rr(RBX, RAX); // rbx = inst
 
-    // 3. Call SYS_io_uring_setup(256, &inst.params) trying CQSIZE|COOP_TASKRUN, then CQSIZE
+    // 3. Call SYS_io_uring_setup(256, &inst.params) with IORING_SETUP_CQSIZE
     a.lea_disp(RSI, RBX, INST_PARAMS_OFF);
     a.mov_mi32(RSI, 4, IORING_CQ_ENTRIES); // cq_entries
-    a.mov_mi32(RSI, 8, IORING_SETUP_CQSIZE | IORING_SETUP_COOP_TASKRUN); // flags
+    a.mov_mi32(RSI, 8, IORING_SETUP_CQSIZE); // flags
     a.mov_ri32(RDI, IORING_SQ_ENTRIES);
     a.mov_ri32(RAX, SYS_IO_URING_SETUP);
     a.syscall();
     a.alu64_rr(0x85, RAX, RAX);
-    let cr_setup_ok1 = a.jcc_fwd(Jcc::Jns);
-    // Retry without COOP_TASKRUN if -EINVAL (-22)
-    a.alu64_ri(7, RAX, -22);
-    let cr_fail_unmap_inst1 = a.jcc_fwd(Jcc::Jne);
-    a.lea_disp(RSI, RBX, INST_PARAMS_OFF);
-    a.xor_rr32(RCX, RCX);
-    for off in (0..120).step_by(8) {
-        a.mov_mr64(RSI, off, RCX);
-    }
-    a.mov_mi32(RSI, 4, IORING_CQ_ENTRIES);
-    a.mov_mi32(RSI, 8, IORING_SETUP_CQSIZE);
-    a.mov_ri32(RDI, IORING_SQ_ENTRIES);
-    a.mov_ri32(RAX, SYS_IO_URING_SETUP);
-    a.syscall();
-    a.alu64_rr(0x85, RAX, RAX);
-    let cr_fail_unmap_inst2 = a.jcc_fwd(Jcc::Js);
-
-    let cr_setup_ok_pos = a.pos();
-    a.patch(cr_setup_ok1, cr_setup_ok_pos)?;
+    let cr_fail_unmap_inst1 = a.jcc_fwd(Jcc::Js);
     a.mov_rr(R13, RAX); // r13 = ring_fd
 
     // Relocate ring_fd >= 3 if 0..=2 (same safety invariant as SysEpollCreate)
@@ -2110,7 +2233,6 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.syscall();
     let cr_fail_unmap_inst_pos = a.pos();
     a.patch(cr_fail_unmap_inst1, cr_fail_unmap_inst_pos)?;
-    a.patch(cr_fail_unmap_inst2, cr_fail_unmap_inst_pos)?;
     a.patch(cr_fail_unmap_inst3, cr_fail_unmap_inst_pos)?;
     a.mov_rr(RDI, RBX);
     a.mov_ri32(RSI, INST_MMAP_BYTES);
@@ -2127,7 +2249,10 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
         a.pop(r);
     }
     a.ret();
+    Ok(create)
+}
 
+fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 2: IoUringCtl
     // In: rdi=epfd, rsi=op(1..3), rdx=target_vfd, rcx=os_target_fd, r8=events, r9=token, r10=target_tag_flags, r15=meta.
@@ -2445,7 +2570,10 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
         a.pop(r);
     }
     a.ret();
+    Ok(ctl)
+}
 
+fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 3: IoUringWait
     // In: rdi=epfd, rsi=out_ptr, rdx=max_events(1..=1024), rcx=timeout_ms([-1, i32::MAX]), r15=meta.
@@ -2568,6 +2696,10 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     let wt_no_pre_flush2 = a.jcc_fwd(Jcc::Je);
     a.call_to(h.flush_sq)?;
     a.call_to(h.reap_cqes)?;
+    a.mov_rm32(RAX, RBX, INST_REARM_HEAD_OFF);
+    a.mov_rm32(RCX, RBX, INST_REARM_TAIL_OFF);
+    a.alu32_rr(0x39, RAX, RCX);
+    a.jcc_to(Jcc::Jne, rearm_lp)?;
     let wt_no_pre_flush_pos = a.pos();
     a.patch(wt_no_pre_flush, wt_no_pre_flush_pos)?;
     a.patch(wt_no_pre_flush2, wt_no_pre_flush_pos)?;
@@ -2839,7 +2971,10 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
         a.pop(r);
     }
     a.ret();
+    Ok(wait)
+}
 
+fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 4: IoUringRead
     // In: rdi=vfd, rsi=dst_ptr, rdx=len, rcx=vfd_tag_flags, r15=meta.
@@ -3050,7 +3185,10 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.patch(rd_fast_ft2, rd_fast_ft_pos)?;
     a.mov_ri64(RAX, IOURING_FALLTHROUGH);
     a.ret();
+    Ok(read)
+}
 
+fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 5: IoUringWrite
     // In: rdi=vfd, rsi=src_ptr, rdx=len, rcx=vfd_tag_flags, r15=meta.
@@ -3194,7 +3332,10 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.patch(wr_fast_ft2, wr_fast_ft_pos)?;
     a.mov_ri64(RAX, IOURING_FALLTHROUGH);
     a.ret();
+    Ok(write)
+}
 
+fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 6: IoUringClose
     // In: rdi = guest vfd (already claimed with VFD_TAG_CLAIMING), rsi = old tag_flags, r15 = meta.
@@ -3358,15 +3499,7 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     a.xor_rr32(RAX, RAX);
     a.ret();
 
-    Ok(IoUringStubOffsets {
-        create,
-        ctl,
-        wait,
-        read,
-        write,
-        close,
-        flush_all,
-    })
+    Ok(close)
 }
 
 // =========================================================================
@@ -4106,20 +4239,92 @@ impl<'a> A64Buf<'a> {
     }
 }
 
+/// Core ring & bitmap helper offsets inside the AArch64 `io_uring` bundle.
+struct A64CoreHelpers {
+    lock_inst: usize,
+    unlock_inst: usize,
+    flush_sq: usize,
+    alloc_sqe: usize,
+    enqueue_ready: usize,
+    enqueue_rearm: usize,
+    alloc_rd_slot: usize,
+    free_rd_slot: usize,
+    alloc_wr_slot: usize,
+    free_wr_slot: usize,
+}
+
+/// Internal helper offsets inside the AArch64 `io_uring` bundle.
+struct A64Helpers {
+    lock_inst: usize,
+    unlock_inst: usize,
+    flush_sq: usize,
+    alloc_sqe: usize,
+    enqueue_ready: usize,
+    enqueue_rearm: usize,
+    free_rd_slot: usize,
+    alloc_wr_slot: usize,
+    free_wr_slot: usize,
+    queue_poll_in: usize,
+    queue_poll_out: usize,
+    queue_read: usize,
+    queue_send: usize,
+    reap_cqes: usize,
+    cancel_and_drain: usize,
+    probe_env: usize,
+    flush_all: usize,
+}
+
 /// Emits the complete Linux `AArch64` `io_uring` runtime helper bundle into `code`
 /// and returns the entry offsets of the 7 public hooks.
 ///
 /// Mirrors the exact state machine, DMA/CQE lifetime invariants, and fallback rules
 /// of [`emit_x86_64_io_uring_bundle`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "complete self-contained AArch64 Linux io_uring runtime bundle"
-)]
 pub(crate) fn emit_aarch64_io_uring_bundle(
     code: &mut Vec<u8>,
 ) -> Result<IoUringStubOffsets, AotError> {
     let mut a = A64Buf::new(code);
+    let c = emit_a64_core_helpers(&mut a)?;
+    let (queue_poll_in, queue_poll_out, queue_read, queue_send) = emit_a64_op_helpers(&mut a, &c)?;
+    let reap_cqes = emit_a64_reap_cqes(&mut a, &c, queue_poll_out, queue_send)?;
+    let (cancel_and_drain, probe_env, flush_all) =
+        emit_a64_cancel_env_flush(&mut a, &c, reap_cqes)?;
+    let h = A64Helpers {
+        lock_inst: c.lock_inst,
+        unlock_inst: c.unlock_inst,
+        flush_sq: c.flush_sq,
+        alloc_sqe: c.alloc_sqe,
+        enqueue_ready: c.enqueue_ready,
+        enqueue_rearm: c.enqueue_rearm,
+        free_rd_slot: c.free_rd_slot,
+        alloc_wr_slot: c.alloc_wr_slot,
+        free_wr_slot: c.free_wr_slot,
+        queue_poll_in,
+        queue_poll_out,
+        queue_read,
+        queue_send,
+        reap_cqes,
+        cancel_and_drain,
+        probe_env,
+        flush_all,
+    };
+    let create = emit_a64_stub_create(&mut a, &h)?;
+    let ctl = emit_a64_stub_ctl(&mut a, &h)?;
+    let wait = emit_a64_stub_wait(&mut a, &h)?;
+    let read = emit_a64_stub_read(&mut a, &h)?;
+    let write = emit_a64_stub_write(&mut a, &h)?;
+    let close = emit_a64_stub_close(&mut a, &h)?;
+    Ok(IoUringStubOffsets {
+        create,
+        ctl,
+        wait,
+        read,
+        write,
+        close,
+        flush_all,
+    })
+}
 
+fn emit_a64_core_helpers(a: &mut A64Buf<'_>) -> Result<A64CoreHelpers, AotError> {
     // ---------------------------------------------------------------------
     // Helper 1: lock_inst (X19 = inst). Clobbers X9, X10, X11.
     // ---------------------------------------------------------------------
@@ -4337,26 +4542,33 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
             Ok(entry)
         };
 
-    let alloc_rd_slot = emit_alloc_slot(
-        &mut a,
-        INST_RD_FREE_BM0_OFF as u32,
-        INST_RD_FREE_BM1_OFF as u32,
-    )?;
-    let free_rd_slot = emit_free_slot(
-        &mut a,
-        INST_RD_FREE_BM0_OFF as u32,
-        INST_RD_FREE_BM1_OFF as u32,
-    )?;
-    let alloc_wr_slot = emit_alloc_slot(
-        &mut a,
-        INST_WR_FREE_BM0_OFF as u32,
-        INST_WR_FREE_BM1_OFF as u32,
-    )?;
-    let free_wr_slot = emit_free_slot(
-        &mut a,
-        INST_WR_FREE_BM0_OFF as u32,
-        INST_WR_FREE_BM1_OFF as u32,
-    )?;
+    let alloc_rd_slot =
+        emit_alloc_slot(a, INST_RD_FREE_BM0_OFF as u32, INST_RD_FREE_BM1_OFF as u32)?;
+    let free_rd_slot = emit_free_slot(a, INST_RD_FREE_BM0_OFF as u32, INST_RD_FREE_BM1_OFF as u32)?;
+    let alloc_wr_slot =
+        emit_alloc_slot(a, INST_WR_FREE_BM0_OFF as u32, INST_WR_FREE_BM1_OFF as u32)?;
+    let free_wr_slot = emit_free_slot(a, INST_WR_FREE_BM0_OFF as u32, INST_WR_FREE_BM1_OFF as u32)?;
+
+    Ok(A64CoreHelpers {
+        lock_inst,
+        unlock_inst,
+        flush_sq,
+        alloc_sqe,
+        enqueue_ready,
+        enqueue_rearm,
+        alloc_rd_slot,
+        free_rd_slot,
+        alloc_wr_slot,
+        free_wr_slot,
+    })
+}
+
+fn emit_a64_op_helpers(
+    a: &mut A64Buf<'_>,
+    c: &A64CoreHelpers,
+) -> Result<(usize, usize, usize, usize), AotError> {
+    let alloc_sqe = c.alloc_sqe;
+    let alloc_rd_slot = c.alloc_rd_slot;
 
     // ---------------------------------------------------------------------
     // Helper 11: queue_poll_in (X19 = inst, X0 = vfd, X1 = entry). Preserves X0, X1, X19..X26.
@@ -4577,6 +4789,19 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.ldr_x(X30, SP, 16);
     a.add_imm(SP, SP, 32);
     a.ret();
+
+    Ok((queue_poll_in, queue_poll_out, queue_read, queue_send))
+}
+
+fn emit_a64_reap_cqes(
+    a: &mut A64Buf<'_>,
+    c: &A64CoreHelpers,
+    queue_poll_out: usize,
+    queue_send: usize,
+) -> Result<usize, AotError> {
+    let enqueue_ready = c.enqueue_ready;
+    let enqueue_rearm = c.enqueue_rearm;
+    let free_wr_slot = c.free_wr_slot;
 
     // ---------------------------------------------------------------------
     // Helper 15: reap_cqes (X19 = inst, X28 = meta). Preserves X19..X26.
@@ -4807,11 +5032,13 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.movz(X10, FDF_CLOSING as u16, 0);
     a.tst_x(X9, X10);
     a.b_cond_to(CC_NE, reap_lp)?;
+    a.cmn_imm(X21, 125); // -ECANCELED
+    a.b_cond_to(CC_EQ, reap_lp)?;
     a.cmp_imm(X21, 0);
-    a.b_cond_to(CC_LE, reap_lp)?;
+    let pin_ra1 = a.b_cond_fwd(CC_LE);
     a.movz(X10, 0x1D, 0);
     a.and_x(X21, X21, X10);
-    a.cbz_to(X21, reap_lp)?;
+    let pin_ra2 = a.cbz_fwd(X21);
     a.ldr_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
     a.orr_x(X9, X9, X21);
     a.str_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
@@ -4826,6 +5053,28 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.b_cond_to(CC_EQ, reap_lp)?;
     a.mov_x(X0, X22);
     a.bl_to(enqueue_ready)?;
+    a.b_to(reap_lp)?;
+    // Spurious/non-0x1D POLL_IN completion: re-arm if still watching EPOLLIN or events==0.
+    let pin_ra_pos = a.pos();
+    a.patch_all_cond(&[pin_ra1, pin_ra2], pin_ra_pos)?;
+    a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
+    a.mov_imm64(X12, u64::from(FDE_REG_REGISTERED));
+    a.tst_x(X11, X12);
+    a.b_cond_to(CC_EQ, reap_lp)?;
+    a.movz(X12, 1, 0);
+    a.tst_x(X11, X12);
+    let pin_do_ra = a.b_cond_fwd(CC_NE);
+    a.movz(X12, 5, 0);
+    a.tst_x(X11, X12);
+    a.b_cond_to(CC_NE, reap_lp)?;
+    let pin_do_ra_pos = a.pos();
+    a.patch_cond(pin_do_ra, pin_do_ra_pos)?;
+    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_NEED_REARM_POLL_IN as u16, 0);
+    a.orr_x(X9, X9, X10);
+    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.mov_x(X0, X22);
+    a.bl_to(enqueue_rearm)?;
     a.b_to(reap_lp)?;
 
     // POLL_OUT CQE
@@ -4843,18 +5092,23 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.movz(X10, FDF_CLOSING as u16, 0);
     a.tst_x(X9, X10);
     a.b_cond_to(CC_NE, reap_lp)?;
+    a.cmn_imm(X21, 125); // -ECANCELED
+    a.b_cond_to(CC_EQ, reap_lp)?;
     a.cmp_imm(X21, 0);
-    a.b_cond_to(CC_LE, reap_lp)?;
+    let po_ra1 = a.b_cond_fwd(CC_LE);
     a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
     a.tst_x(X9, X10);
     let po_user = a.b_cond_fwd(CC_EQ);
     a.ldrh(X11, X23, FDE_WR_LEN_OFF as u32);
     let po_user2 = a.cbz_fwd(X11);
+    a.movz(X12, 4, 0);
+    a.tst_x(X21, X12);
+    let po_resub = a.b_cond_fwd(CC_NE);
+    a.movz(X12, 0x18, 0);
+    a.tst_x(X21, X12);
+    let po_ra_wr = a.b_cond_fwd(CC_EQ);
     a.bic_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
-    a.movz(X10, 4, 0);
-    a.tst_x(X21, X10);
-    let po_resub = a.b_cond_fwd(CC_NE);
     a.str_w(XZR, X23, FDE_WR_OFF_OFF as u32);
     a.ldrsh_x(X0, X23, FDE_WR_SLOT_OFF as u32);
     a.movz(X9, 0xFFFF, 0);
@@ -4876,6 +5130,8 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.b_to(reap_lp)?;
     let po_resub_pos = a.pos();
     a.patch_cond(po_resub, po_resub_pos)?;
+    a.bic_x(X9, X9, X10);
+    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.mov_x(X0, X22);
     a.mov_x(X1, X23);
     a.bl_to(queue_send)?;
@@ -4885,11 +5141,18 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.patch_cond(po_user2, po_user_pos)?;
     a.movz(X10, 0x1D, 0);
     a.and_x(X21, X21, X10);
-    a.cbz_to(X21, reap_lp)?;
+    a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
+    a.movz(X12, 4, 0);
+    a.tst_x(X11, X12);
+    let po_keep_out = a.b_cond_fwd(CC_NE);
+    a.movz(X12, 0x18, 0);
+    a.and_x(X21, X21, X12);
+    let po_keep_out_pos = a.pos();
+    a.patch_cond(po_keep_out, po_keep_out_pos)?;
+    let po_ra2 = a.cbz_fwd(X21);
     a.ldr_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
     a.orr_x(X9, X9, X21);
     a.str_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
-    a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
     a.mov_imm64(X12, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X11, X12);
     a.b_cond_to(CC_EQ, reap_lp)?;
@@ -4901,6 +5164,37 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.mov_x(X0, X22);
     a.bl_to(enqueue_ready)?;
     a.b_to(reap_lp)?;
+    // Spurious/non-0x1D POLL_OUT completion: re-arm staged write poll or user EPOLLOUT.
+    let po_ra_pos = a.pos();
+    a.patch_all_cond(&[po_ra1, po_ra2, po_ra_wr], po_ra_pos)?;
+    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
+    a.tst_x(X9, X10);
+    let po_ra_u1 = a.b_cond_fwd(CC_EQ);
+    a.ldrh(X11, X23, FDE_WR_LEN_OFF as u32);
+    let po_ra_u2 = a.cbz_fwd(X11);
+    a.mov_x(X0, X22);
+    a.mov_x(X1, X23);
+    a.bl_to(queue_poll_out)?;
+    a.b_to(reap_lp)?;
+    let po_ra_u_pos = a.pos();
+    a.patch_all_cond(&[po_ra_u1, po_ra_u2], po_ra_u_pos)?;
+    a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
+    a.mov_imm64(X12, u64::from(FDE_REG_REGISTERED | 4));
+    a.and_x(X11, X11, X12);
+    a.cmp_x(X11, X12);
+    a.b_cond_to(CC_NE, reap_lp)?;
+    a.ldrh(X10, X23, FDE_WR_LEN_OFF as u32);
+    a.cbnz_to(X10, reap_lp)?;
+    a.movz(X10, FDF_WR_INFLIGHT as u16, 0);
+    a.tst_x(X9, X10);
+    a.b_cond_to(CC_NE, reap_lp)?;
+    a.movz(X10, FDF_NEED_REARM_POLL_OUT as u16, 0);
+    a.orr_x(X9, X9, X10);
+    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.mov_x(X0, X22);
+    a.bl_to(enqueue_rearm)?;
+    a.b_to(reap_lp)?;
 
     let reap_done_pos = a.pos();
     a.patch_cond(reap_done, reap_done_pos)?;
@@ -4909,6 +5203,19 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.ldp_x(X24, X30, SP, 32);
     a.add_imm(SP, SP, 48);
     a.ret();
+
+    Ok(reap_cqes)
+}
+
+fn emit_a64_cancel_env_flush(
+    a: &mut A64Buf<'_>,
+    c: &A64CoreHelpers,
+    reap_cqes: usize,
+) -> Result<(usize, usize, usize), AotError> {
+    let lock_inst = c.lock_inst;
+    let unlock_inst = c.unlock_inst;
+    let flush_sq = c.flush_sq;
+    let alloc_sqe = c.alloc_sqe;
 
     // ---------------------------------------------------------------------
     // Helper 16: cancel_and_drain (X19 = inst, X0 = vfd, X1 = entry, X2 = flush_wr_first).
@@ -4972,28 +5279,28 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
         Ok(())
     };
     emit_a64_cancel(
-        &mut a,
+        a,
         FDF_RD_INFLIGHT,
         UD_OP_READ,
         FDE_RD_UD_GEN_OFF as u32,
         Some(FDE_RD_SLOT_OFF as u32),
     )?;
     emit_a64_cancel(
-        &mut a,
+        a,
         FDF_WR_INFLIGHT,
         UD_OP_WRITE,
         FDE_WR_UD_GEN_OFF as u32,
         Some(FDE_WR_SLOT_OFF as u32),
     )?;
     emit_a64_cancel(
-        &mut a,
+        a,
         FDF_POLL_IN_INFLIGHT,
         UD_OP_POLL_IN,
         FDE_PIN_UD_GEN_OFF as u32,
         None,
     )?;
     emit_a64_cancel(
-        &mut a,
+        a,
         FDF_POLL_OUT_INFLIGHT,
         UD_OP_POLL_OUT,
         FDE_POUT_UD_GEN_OFF as u32,
@@ -5156,6 +5463,12 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.patch_cond(fa_ret1, fa_ret_pos)?;
     a.ret();
 
+    Ok((cancel_and_drain, probe_env, flush_all))
+}
+
+fn emit_a64_stub_create(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotError> {
+    let probe_env = h.probe_env;
+
     // =====================================================================
     // Public Stub 1: IoUringCreate (X0 = epfd vfd, X28 = meta) -> X0 = ring_fd >= 3 or -1
     // =====================================================================
@@ -5173,27 +5486,8 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     let cr_fail_early2 = a.b_cond_fwd(CC_HS);
     a.mov_x(X19, X0); // inst
 
-    // io_uring_setup(256, &inst.params)
+    // io_uring_setup(256, &inst.params) with IORING_SETUP_CQSIZE
     a.add_imm(X22, X19, INST_PARAMS_OFF as u16);
-    a.movz(X9, IORING_CQ_ENTRIES as u16, 0);
-    a.str_w(X9, X22, 4);
-    a.movz(
-        X9,
-        (IORING_SETUP_CQSIZE | IORING_SETUP_COOP_TASKRUN) as u16,
-        0,
-    );
-    a.str_w(X9, X22, 8);
-    a.movz(X0, IORING_SQ_ENTRIES as u16, 0);
-    a.mov_x(X1, X22);
-    a.movz(X8, SYS_IO_URING_SETUP as u16, 0);
-    a.svc0();
-    a.cmp_imm(X0, 0);
-    let cr_ok1 = a.b_cond_fwd(CC_GE);
-    a.cmn_imm(X0, 22);
-    let cr_fail_inst1 = a.b_cond_fwd(CC_NE);
-    for off in (0..120u32).step_by(8) {
-        a.str_x(XZR, X22, off);
-    }
     a.movz(X9, IORING_CQ_ENTRIES as u16, 0);
     a.str_w(X9, X22, 4);
     a.movz(X9, IORING_SETUP_CQSIZE as u16, 0);
@@ -5203,9 +5497,7 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.movz(X8, SYS_IO_URING_SETUP as u16, 0);
     a.svc0();
     a.cmp_imm(X0, 0);
-    let cr_fail_inst2 = a.b_cond_fwd(CC_LT);
-    let cr_ok1_pos = a.pos();
-    a.patch_cond(cr_ok1, cr_ok1_pos)?;
+    let cr_fail_inst1 = a.b_cond_fwd(CC_LT);
     a.mov_x(X21, X0); // ring_fd
 
     // Relocate ring_fd >= 3
@@ -5414,7 +5706,6 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.svc0();
     let cr_fail_inst_pos = a.pos();
     a.patch_cond(cr_fail_inst1, cr_fail_inst_pos)?;
-    a.patch_cond(cr_fail_inst2, cr_fail_inst_pos)?;
     a.patch_cond(cr_fail_inst3, cr_fail_inst_pos)?;
     a.mov_x(X0, X19);
     a.mov_imm64(X1, u64::from(INST_MMAP_BYTES));
@@ -5428,6 +5719,21 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.patch_b(cr_ret_ok, cr_ret_pos)?;
     a.restore_callee();
     a.ret();
+    Ok(create)
+}
+
+fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotError> {
+    let lock_inst = h.lock_inst;
+    let unlock_inst = h.unlock_inst;
+    let alloc_sqe = h.alloc_sqe;
+    let enqueue_ready = h.enqueue_ready;
+    let free_rd_slot = h.free_rd_slot;
+    let free_wr_slot = h.free_wr_slot;
+    let queue_poll_in = h.queue_poll_in;
+    let queue_poll_out = h.queue_poll_out;
+    let queue_read = h.queue_read;
+    let reap_cqes = h.reap_cqes;
+    let cancel_and_drain = h.cancel_and_drain;
 
     // =====================================================================
     // Public Stub 2: IoUringCtl
@@ -5727,6 +6033,19 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.patch_b(ctl_ret, ctl_ret_pos)?;
     a.restore_callee();
     a.ret();
+    Ok(ctl)
+}
+
+fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotError> {
+    let lock_inst = h.lock_inst;
+    let unlock_inst = h.unlock_inst;
+    let flush_sq = h.flush_sq;
+    let enqueue_ready = h.enqueue_ready;
+    let enqueue_rearm = h.enqueue_rearm;
+    let queue_poll_in = h.queue_poll_in;
+    let queue_poll_out = h.queue_poll_out;
+    let queue_read = h.queue_read;
+    let reap_cqes = h.reap_cqes;
 
     // =====================================================================
     // Public Stub 3: IoUringWait
@@ -5849,6 +6168,10 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     let npf2 = a.cbz_fwd(X9);
     a.bl_to(flush_sq)?;
     a.bl_to(reap_cqes)?;
+    a.ldr_w(X9, X19, INST_REARM_HEAD_OFF as u32);
+    a.ldr_w(X10, X19, INST_REARM_TAIL_OFF as u32);
+    a.cmp_w(X9, X10);
+    a.b_cond_to(CC_NE, ra_lp)?;
     let npf_pos = a.pos();
     a.patch_all_cond(&[npf1, npf2], npf_pos)?;
 
@@ -6106,6 +6429,18 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.patch_b(wt_ret, wt_ret_pos)?;
     a.restore_callee();
     a.ret();
+    Ok(wait)
+}
+
+fn emit_a64_stub_read(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotError> {
+    let lock_inst = h.lock_inst;
+    let unlock_inst = h.unlock_inst;
+    let flush_sq = h.flush_sq;
+    let enqueue_ready = h.enqueue_ready;
+    let free_rd_slot = h.free_rd_slot;
+    let queue_read = h.queue_read;
+    let reap_cqes = h.reap_cqes;
+    let flush_all = h.flush_all;
 
     // =====================================================================
     // Public Stub 4: IoUringRead (X0=vfd, X1=dst, X2=len, X3=tag_flags, X28=meta)
@@ -6287,6 +6622,16 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.patch_all_cond(&[rd_fft, rd_fft2], rd_fft_pos)?;
     a.mov_imm64(X0, IOURING_FALLTHROUGH);
     a.ret();
+    Ok(read)
+}
+
+fn emit_a64_stub_write(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotError> {
+    let lock_inst = h.lock_inst;
+    let unlock_inst = h.unlock_inst;
+    let flush_sq = h.flush_sq;
+    let alloc_wr_slot = h.alloc_wr_slot;
+    let queue_send = h.queue_send;
+    let reap_cqes = h.reap_cqes;
 
     // =====================================================================
     // Public Stub 5: IoUringWrite (X0=vfd, X1=src, X2=len, X3=tag_flags, X28=meta)
@@ -6399,6 +6744,17 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.patch_all_cond(&[wr_fft1, wr_fft2], wr_fft_pos)?;
     a.mov_imm64(X0, IOURING_FALLTHROUGH);
     a.ret();
+    Ok(write)
+}
+
+fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotError> {
+    let lock_inst = h.lock_inst;
+    let unlock_inst = h.unlock_inst;
+    let flush_sq = h.flush_sq;
+    let free_rd_slot = h.free_rd_slot;
+    let free_wr_slot = h.free_wr_slot;
+    let reap_cqes = h.reap_cqes;
+    let cancel_and_drain = h.cancel_and_drain;
 
     // =====================================================================
     // Public Stub 6: IoUringClose (X0=vfd, X1=old_tag_flags, X28=meta) -> X0=1 if already closed, 0 else
@@ -6547,13 +6903,5 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     a.movz(X0, 0, 0);
     a.ret();
 
-    Ok(IoUringStubOffsets {
-        create,
-        ctl,
-        wait,
-        read,
-        write,
-        close,
-        flush_all,
-    })
+    Ok(close)
 }
