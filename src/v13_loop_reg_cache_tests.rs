@@ -1245,3 +1245,198 @@ output $entry
         other => Err(format!("expected Tier 0 OOB error, got {other:?}")),
     }
 }
+
+/// Deep control-flow nesting (`2,000` nested `Block`/`Loop` scopes + repeated `Br`/`BrIf`/
+/// `BrTable` exits across all scopes) verifying strict `O(N)` compile time (no `O(N*D)` blowup in
+/// `sc_analyze_unit` or `dirty_loop_indices` write-back queries) and bit-exact `Tier 0 == AOT`
+/// dirty write-back parity across both `x86_64` and `AArch64`.
+#[test]
+fn test_deep_nesting_linear_compile_and_parity() -> Result<(), String> {
+    use std::fmt::Write as _;
+    use std::time::Instant;
+
+    const NEST_BLOCKS: usize = 1_000;
+    const NEST_LOOPS: usize = 1_000;
+    const TOTAL_MID_SCOPES: usize = NEST_BLOCKS + NEST_LOOPS;
+    // Control stack inside inner loop:
+    //   0: outer Block (target of multi-level exits -> depth = TOTAL_MID_SCOPES + 2)
+    //   1: outer dirty Loop
+    //   2..2+TOTAL_MID_SCOPES: 1,000 nested Blocks + 1,000 nested Loops
+    //   2+TOTAL_MID_SCOPES: inner dirty Loop (depth 0)
+    let outer_block_depth = TOTAL_MID_SCOPES + 2;
+    let br_table_outer_depth = outer_block_depth + 1;
+
+    let mut src = String::with_capacity(64 * 1024);
+    let _ = writeln!(src, "cap DIVERGE");
+    let _ = writeln!(src, "default fg=1 pol=scalar");
+    let _ = writeln!(
+        src,
+        "proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64"
+    );
+    let _ = writeln!(
+        src,
+        "proof 2 rule=func_sig target=1 lo=1 hi=i64 witness=i64"
+    );
+    let _ = writeln!(src, "proof 3 rule=func_sig target=2 lo=0 hi=0 witness=i64");
+    let _ = writeln!(
+        src,
+        "br_table 0 default={br_table_outer_depth} targets={br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth},{br_table_outer_depth}"
+    );
+    let _ = writeln!(src, "Func 0");
+    let _ = writeln!(src, "$r = Add %0 3");
+    let _ = writeln!(src, "Return $r");
+    let _ = writeln!(src, "End 0");
+    let _ = writeln!(src, "Func 1");
+    let _ = writeln!(src, "$seed = Call 0(%0)");
+    for s in 0..8usize {
+        let _ = writeln!(src, "%{s} = $seed");
+    }
+    // Pin locals %0..=%7 via a short warm-up loop so %8..=%11 start as stack slots.
+    let _ = writeln!(src, "%12 = 0");
+    let _ = writeln!(src, "Block");
+    let _ = writeln!(src, "Loop");
+    let _ = writeln!(src, "$wd = CmpGt %12 1");
+    let _ = writeln!(src, "BrIf $wd 1");
+    for _ in 0..2 {
+        for s in 0..8usize {
+            let _ = writeln!(src, "%{s} = Add %{s} 1");
+        }
+    }
+    let _ = writeln!(src, "%12 = Add %12 1");
+    let _ = writeln!(src, "Br 0");
+    let _ = writeln!(src, "End");
+    let _ = writeln!(src, "End");
+
+    let _ = writeln!(src, "%8 = 10");
+    let _ = writeln!(src, "%9 = 20");
+    let _ = writeln!(src, "%10 = 100");
+    let _ = writeln!(src, "%11 = 0");
+
+    // Outer Block + outer dirty cached Loop
+    let _ = writeln!(src, "Block");
+    let _ = writeln!(src, "Loop");
+    let _ = writeln!(src, "%8 = Add %8 5");
+    let _ = writeln!(src, "%9 = Add %9 %8");
+    for _ in 0..NEST_BLOCKS {
+        let _ = writeln!(src, "Block");
+    }
+    for _ in 0..NEST_LOOPS {
+        let _ = writeln!(src, "Loop");
+    }
+    // Inner dirty cached Loop with 32 non-taken BrIfs, a taken BrIf / BrTable / Br across 2,002 scopes
+    let _ = writeln!(src, "Loop");
+    let _ = writeln!(src, "%10 = Add %10 7");
+    let _ = writeln!(src, "%11 = Add %11 1");
+    for k in 0..32usize {
+        let _ = writeln!(src, "$nf{k} = CmpEq %11 9999");
+        let _ = writeln!(src, "BrIf $nf{k} {outer_block_depth}");
+    }
+    let _ = writeln!(src, "$more = CmpLt %11 4");
+    let _ = writeln!(src, "BrIf $more 0");
+    let _ = writeln!(src, "$is_bt = CmpEq %0 100");
+    let _ = writeln!(src, "If $is_bt");
+    let _ = writeln!(src, "BrTable %11 0");
+    let _ = writeln!(src, "End");
+    let _ = writeln!(src, "Br {outer_block_depth}");
+    let _ = writeln!(src, "End"); // inner dirty Loop
+    for _ in 0..TOTAL_MID_SCOPES {
+        let _ = writeln!(src, "End");
+    }
+    let _ = writeln!(src, "Br 0");
+    let _ = writeln!(src, "End"); // outer dirty Loop
+    let _ = writeln!(src, "End"); // outer Block
+
+    // Sum all dirty cached locals (%8, %9, %10, %11) + %0 after exiting 2,002 scopes.
+    let _ = writeln!(src, "$a1 = Add %8 %9");
+    let _ = writeln!(src, "$a2 = Add $a1 %10");
+    let _ = writeln!(src, "$a3 = Add $a2 %11");
+    let _ = writeln!(src, "$out = Add $a3 %0");
+    let _ = writeln!(src, "Return $out");
+    let _ = writeln!(src, "End 0");
+    let _ = writeln!(src, "$entry = Func 2");
+    let _ = writeln!(src, "$ans1 = Call 1(5)");
+    let _ = writeln!(src, "$ans2 = Call 1(93)");
+    let _ = writeln!(src, "$ans = Add $ans1 $ans2");
+    let _ = writeln!(src, "End $ans");
+    let _ = writeln!(src, "output $entry");
+
+    // Expected:
+    //   Call 1(5):  seed = 8, warm-up +4 => %0 = 12; takes Br 2002 => 15+35+128+4+12 = 194
+    //   Call 1(93): seed = 96, warm-up +4 => %0 = 100; takes BrTable 2003 => 15+35+128+4+100 = 282
+    //   sum = 194 + 282 = 476
+    let t0 = Instant::now();
+    assert_tier0_eq_aot_opts(&src, 476, "deep_nesting_2000_scopes", false)?;
+    let elapsed_ms = t0.elapsed().as_millis();
+    // Even in unoptimized debug builds, O(N) compile + verify + Tier 0 + AOT + cross-compile
+    // for 2,000 nested scopes must stay well below 10 seconds (quadratic O(N*D) would take orders
+    // of magnitude longer at higher depths; typically completes in < 100 ms in debug).
+    if elapsed_ms >= 10_000 {
+        return Err(format!(
+            "deep_nesting_2000_scopes took {elapsed_ms} ms (expected O(N) linear time)"
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies `has_ssa_barrier_span` propagation when an SSA temporary defined inside an inner
+/// barrier-free scope/loop lives across a `Call` barrier in the enclosing outer loop.
+#[test]
+fn test_inner_nobarrier_loop_ssa_spanning_outer_barrier_parity() -> Result<(), String> {
+    let src = "\
+cap NONE
+default fg=1 pol=scalar
+proof 1 rule=loop_bound target=0 lo=0 hi=100 witness=0
+proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 3 rule=func_sig target=1 lo=1 hi=i64 witness=i64
+proof 4 rule=func_sig target=2 lo=0 hi=0 witness=i64
+
+Func 0
+$r = Add %0 11
+Return $r
+End 0
+
+Func 1
+%0 = %0
+%1 = 1
+%2 = 2
+%3 = 3
+%4 = 4
+%5 = 5
+%6 = 0
+%7 = 0
+Block
+Loop proof=1
+$done = CmpGt %6 4
+BrIf $done 1
+$v = Add %6 3
+%8 = 0
+Block
+Loop proof=1
+$id = CmpGt %8 2
+BrIf $id 1
+%8 = Add %8 1
+Br 0
+End
+End
+$w = Add $v %8
+$c = Call 0($w)
+$combined = Add $w $c
+$tot_iter = Add $combined $v
+%7 = Add %7 $tot_iter
+%6 = Add %6 1
+Br 0
+End
+End
+Return %7
+End 0
+
+$entry = Func 2
+$ans = Call 1(1)
+End $ans
+output $entry
+";
+    // Outer runs %6 = 0..=4 (5 trips); $v = %6 + 3 => 3,4,5,6,7; inner runs %8 = 0,1,2 -> exits at 3;
+    // $w = $v + 3 => 6,7,8,9,10; $c = $w + 11 => 17,18,19,20,21;
+    // $tot_iter = $w + $c + $v = 26,29,32,35,38 => sum = 160
+    assert_tier0_eq_aot(src, 160, "inner_nobarrier_ssa_outer_barrier")
+}

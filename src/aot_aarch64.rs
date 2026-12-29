@@ -4026,28 +4026,30 @@ struct A64CtrlFrame {
 }
 
 #[inline]
-fn a64_has_dirty_cache(ctrl_stack: &[A64CtrlFrame], from_pos: usize) -> bool {
-    ctrl_stack.get(from_pos..).is_some_and(|slice| {
-        slice
-            .iter()
-            .any(|f| matches!(&f.kind, A64CtrlKind::Loop { cache, .. } if cache.has_dirty))
-    })
+fn a64_has_dirty_cache(dirty_loop_indices: &[usize], from_pos: usize) -> bool {
+    dirty_loop_indices
+        .last()
+        .is_some_and(|&idx| idx >= from_pos)
 }
 
 fn emit_a64_loop_cache_writebacks(
     asm: &mut Arm64Asm,
     ctrl_stack: &[A64CtrlFrame],
+    dirty_loop_indices: &[usize],
     from_pos: usize,
 ) {
-    if let Some(slice) = ctrl_stack.get(from_pos..) {
-        for frame in slice.iter().rev() {
-            if let A64CtrlKind::Loop { cache, .. } = &frame.kind {
-                if cache.has_dirty {
-                    for e in cache.as_slice() {
-                        if e.dirty {
-                            asm.str_x_uoff(e.reg, SP, e.slot_disp.cast_unsigned());
-                        }
-                    }
+    for &idx in dirty_loop_indices.iter().rev() {
+        if idx < from_pos {
+            break;
+        }
+        if let Some(A64CtrlFrame {
+            kind: A64CtrlKind::Loop { cache, .. },
+            ..
+        }) = ctrl_stack.get(idx)
+        {
+            for e in cache.as_slice() {
+                if e.dirty {
+                    asm.str_x_uoff(e.reg, SP, e.slot_disp.cast_unsigned());
                 }
             }
         }
@@ -15052,6 +15054,9 @@ fn sc_emit_unit_aarch64(
                     }
                 }
                 let body_start_offset = body.pos();
+                if cache.has_dirty {
+                    scratch.dirty_loop_indices.push(ctrl_stack.len());
+                }
                 ctrl_stack.push(A64CtrlFrame {
                     kind: A64CtrlKind::Loop {
                         body_start_offset,
@@ -15188,6 +15193,9 @@ fn sc_emit_unit_aarch64(
                             exit_wb_patches,
                             ..
                         } => {
+                            if cache.has_dirty {
+                                let _ = scratch.dirty_loop_indices.pop();
+                            }
                             let prev_terminates = idx > 0
                                 && unit_nodes.get(idx - 1).is_some_and(|pf| {
                                     matches!(
@@ -15373,7 +15381,7 @@ fn sc_emit_unit_aarch64(
                     .get(pos)
                     .is_some_and(|f| !matches!(f.kind, A64CtrlKind::Loop { .. }));
                 let use_shared_wb = target_is_non_loop
-                    && !a64_has_dirty_cache(&ctrl_stack, pos + 2)
+                    && !a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
                     && ctrl_stack.get(pos + 1).is_some_and(
                         |f| matches!(&f.kind, A64CtrlKind::Loop { cache, .. } if cache.has_dirty),
                     );
@@ -15390,7 +15398,12 @@ fn sc_emit_unit_aarch64(
                         exit_wb_patches.push((p, false));
                     }
                 } else {
-                    emit_a64_loop_cache_writebacks(&mut body, &ctrl_stack, pos + 1);
+                    emit_a64_loop_cache_writebacks(
+                        &mut body,
+                        &ctrl_stack,
+                        &scratch.dirty_loop_indices,
+                        pos + 1,
+                    );
                     let target = ctrl_stack
                         .get_mut(pos)
                         .ok_or(AotError::UnsupportedGraph("Br target missing"))?;
@@ -15424,7 +15437,7 @@ fn sc_emit_unit_aarch64(
                     .checked_sub(1 + depth)
                     .ok_or(AotError::UnsupportedGraph("BrIf depth overflow"))?;
 
-                let needs_wb = a64_has_dirty_cache(&ctrl_stack, pos + 1);
+                let needs_wb = a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 1);
                 let target_loop = match ctrl_stack.get(pos).map(|f| &f.kind) {
                     Some(A64CtrlKind::Loop {
                         body_start_offset,
@@ -15456,7 +15469,12 @@ fn sc_emit_unit_aarch64(
                         if bounded || needs_wb {
                             let skip_patch = body.b_cond_placeholder(true_cc ^ 1);
                             if needs_wb {
-                                emit_a64_loop_cache_writebacks(&mut body, &ctrl_stack, pos + 1);
+                                emit_a64_loop_cache_writebacks(
+                                    &mut body,
+                                    &ctrl_stack,
+                                    &scratch.dirty_loop_indices,
+                                    pos + 1,
+                                );
                             }
                             let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
                             emit_a64_loop_backedge_jump(
@@ -15472,7 +15490,7 @@ fn sc_emit_unit_aarch64(
                             body.b_cond_to(true_cc, body_start_offset)?;
                         }
                     } else if needs_wb {
-                        let use_shared_wb = !a64_has_dirty_cache(&ctrl_stack, pos + 2)
+                        let use_shared_wb = !a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
                             && ctrl_stack.get(pos + 1).is_some_and(
                                 |f| matches!(&f.kind, A64CtrlKind::Loop { cache, .. } if cache.has_dirty),
                             );
@@ -15490,7 +15508,12 @@ fn sc_emit_unit_aarch64(
                             }
                         } else {
                             let skip_patch = body.b_cond_placeholder(true_cc ^ 1);
-                            emit_a64_loop_cache_writebacks(&mut body, &ctrl_stack, pos + 1);
+                            emit_a64_loop_cache_writebacks(
+                                &mut body,
+                                &ctrl_stack,
+                                &scratch.dirty_loop_indices,
+                                pos + 1,
+                            );
                             if let Some(target) = ctrl_stack.get_mut(pos) {
                                 let p = body.b_placeholder();
                                 target.end_patches.push((p, false));
@@ -15513,7 +15536,12 @@ fn sc_emit_unit_aarch64(
                         if bounded || needs_wb {
                             let skip_patch = body.cbz_placeholder(rc);
                             if needs_wb {
-                                emit_a64_loop_cache_writebacks(&mut body, &ctrl_stack, pos + 1);
+                                emit_a64_loop_cache_writebacks(
+                                    &mut body,
+                                    &ctrl_stack,
+                                    &scratch.dirty_loop_indices,
+                                    pos + 1,
+                                );
                             }
                             let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
                             emit_a64_loop_backedge_jump(
@@ -15530,7 +15558,7 @@ fn sc_emit_unit_aarch64(
                             body.patch_b_cond(p, body_start_offset)?;
                         }
                     } else if needs_wb {
-                        let use_shared_wb = !a64_has_dirty_cache(&ctrl_stack, pos + 2)
+                        let use_shared_wb = !a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
                             && ctrl_stack.get(pos + 1).is_some_and(
                                 |f| matches!(&f.kind, A64CtrlKind::Loop { cache, .. } if cache.has_dirty),
                             );
@@ -15548,7 +15576,12 @@ fn sc_emit_unit_aarch64(
                             }
                         } else {
                             let skip_patch = body.cbz_placeholder(rc);
-                            emit_a64_loop_cache_writebacks(&mut body, &ctrl_stack, pos + 1);
+                            emit_a64_loop_cache_writebacks(
+                                &mut body,
+                                &ctrl_stack,
+                                &scratch.dirty_loop_indices,
+                                pos + 1,
+                            );
                             if let Some(target) = ctrl_stack.get_mut(pos) {
                                 let p = body.b_placeholder();
                                 target.end_patches.push((p, false));
@@ -15592,7 +15625,7 @@ fn sc_emit_unit_aarch64(
                     .len()
                     .checked_sub(1 + spec.default_depth)
                     .ok_or(AotError::UnsupportedGraph("BrTable default depth overflow"))?;
-                let def_needs_wb = a64_has_dirty_cache(&ctrl_stack, def_pos + 1);
+                let def_needs_wb = a64_has_dirty_cache(&scratch.dirty_loop_indices, def_pos + 1);
                 let def_patch = body.b_cond_placeholder(CC_HS);
                 let mut wb_trampolines: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
                 if def_needs_wb {
@@ -15626,12 +15659,16 @@ fn sc_emit_unit_aarch64(
                         .len()
                         .checked_sub(1 + depth)
                         .ok_or(AotError::UnsupportedGraph("BrTable case depth overflow"))?;
-                    if a64_has_dirty_cache(&ctrl_stack, pos + 1) {
+                    if a64_has_dirty_cache(&scratch.dirty_loop_indices, pos + 1) {
                         entries.push(A64BrTableEntry::Pending);
-                        if let Some((_, _, ent_list)) =
-                            wb_trampolines.iter_mut().find(|(p, _, _)| *p == pos)
-                        {
-                            ent_list.push(ent_idx);
+                        if wb_trampolines.len() <= 32 {
+                            if let Some((_, _, ent_list)) =
+                                wb_trampolines.iter_mut().find(|(p, _, _)| *p == pos)
+                            {
+                                ent_list.push(ent_idx);
+                            } else {
+                                wb_trampolines.push((pos, None, vec![ent_idx]));
+                            }
                         } else {
                             wb_trampolines.push((pos, None, vec![ent_idx]));
                         }
@@ -15669,7 +15706,12 @@ fn sc_emit_unit_aarch64(
                             }
                         }
                     }
-                    emit_a64_loop_cache_writebacks(&mut body, &ctrl_stack, pos + 1);
+                    emit_a64_loop_cache_writebacks(
+                        &mut body,
+                        &ctrl_stack,
+                        &scratch.dirty_loop_indices,
+                        pos + 1,
+                    );
                     let target = ctrl_stack.get_mut(pos).ok_or(AotError::UnsupportedGraph(
                         "BrTable trampoline target missing",
                     ))?;

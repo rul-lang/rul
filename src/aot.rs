@@ -2499,13 +2499,17 @@ pub(crate) struct ScUnitScratch {
     loop_stack: Vec<u32>,
     pub(crate) loop_infos: Vec<ScLoopInfo>,
     loop_info_stack: Vec<usize>,
-    loop_entry_live: Vec<u16>,
+    /// Per-open-loop `(entry_live, peak_cur_live, min_span_bar)` for strict `O(N)` pressure/barrier analysis.
+    loop_live_stack: Vec<(u16, u16, u32)>,
     live_dec: Vec<u16>,
     ctrl_scan: Vec<(Opcode, u32)>,
     pub(crate) spill_expire_head: Vec<u32>,
     pub(crate) spill_entries: Vec<(u32, u32)>,
     pub(crate) free_spill_slots: Vec<u32>,
     ctrl_stack: Vec<AotCtrlFrame>,
+    /// Indices into the active control stack of open `Loop` frames with `cache.has_dirty == true`.
+    /// Bounded statically by the allocatable GPR count (`<= 10` x86_64, `<= 16` AArch64) -> `O(1)` queries.
+    pub(crate) dirty_loop_indices: Vec<usize>,
     epilogue_patches: Vec<usize>,
     fn_body: Vec<u8>,
 }
@@ -2533,13 +2537,14 @@ impl ScUnitScratch {
             loop_stack: Vec::new(),
             loop_infos: Vec::new(),
             loop_info_stack: Vec::new(),
-            loop_entry_live: Vec::new(),
+            loop_live_stack: Vec::new(),
             live_dec: Vec::new(),
             ctrl_scan: Vec::new(),
             spill_expire_head: Vec::new(),
             spill_entries: Vec::new(),
             free_spill_slots: Vec::new(),
             ctrl_stack: Vec::new(),
+            dirty_loop_indices: Vec::new(),
             epilogue_patches: Vec::new(),
             fn_body: Vec::new(),
         }
@@ -2574,13 +2579,14 @@ impl ScUnitScratch {
         self.loop_stack.clear();
         self.loop_infos.clear();
         self.loop_info_stack.clear();
-        self.loop_entry_live.clear();
+        self.loop_live_stack.clear();
         self.live_dec.clear();
         self.ctrl_scan.clear();
         self.spill_expire_head.clear();
         self.spill_entries.clear();
         self.free_spill_slots.clear();
         self.ctrl_stack.clear();
+        self.dirty_loop_indices.clear();
         self.epilogue_patches.clear();
     }
 
@@ -13168,7 +13174,7 @@ pub(crate) fn sc_analyze_unit(
         if has_loops {
             scratch.live_dec.clear();
             scratch.live_dec.resize(len.saturating_add(1), 0);
-            scratch.loop_entry_live.clear();
+            scratch.loop_live_stack.clear();
         }
 
         let mut bar_cur = 0usize;
@@ -13247,17 +13253,11 @@ pub(crate) fn sc_analyze_unit(
                         *dec = dec.saturating_add(1);
                     }
                 }
-                for (&li, &entry_live) in scratch
-                    .loop_info_stack
-                    .iter()
-                    .zip(scratch.loop_entry_live.iter())
+                if let Some((_entry_live, peak_cur_live, _min_bar)) =
+                    scratch.loop_live_stack.last_mut()
                 {
-                    let extra = cur_gpr_live.saturating_sub(entry_live);
-                    let extra_u8 = u8::try_from(extra).unwrap_or(u8::MAX);
-                    if let Some(info) = scratch.loop_infos.get_mut(li) {
-                        if extra_u8 > info.peak_ssa_gprs {
-                            info.peak_ssa_gprs = extra_u8;
-                        }
+                    if cur_gpr_live > *peak_cur_live {
+                        *peak_cur_live = cur_gpr_live;
                     }
                 }
             }
@@ -13268,9 +13268,9 @@ pub(crate) fn sc_analyze_unit(
                 .is_some_and(|l| l.loop_node_idx as usize == i)
             {
                 scratch.loop_info_stack.push(li_cur);
-                if has_loops {
-                    scratch.loop_entry_live.push(cur_gpr_live);
-                }
+                scratch
+                    .loop_live_stack
+                    .push((cur_gpr_live, cur_gpr_live, u32::MAX));
                 li_cur += 1;
             }
             if has_barriers {
@@ -13349,6 +13349,11 @@ pub(crate) fn sc_analyze_unit(
                                 }
                             }
                         }
+                        if let Some((_e, _p, min_bar)) = scratch.loop_live_stack.last_mut() {
+                            if next_bar_u32 < *min_bar {
+                                *min_bar = next_bar_u32;
+                            }
+                        }
                     }
                 }
             }
@@ -13362,15 +13367,30 @@ pub(crate) fn sc_analyze_unit(
                     .get(li)
                     .is_some_and(|info| info.end_node_idx as usize == i)
             }) {
-                let _ = scratch.loop_entry_live.pop();
+                let (entry_live, peak_cur_live, child_min_bar) =
+                    scratch.loop_live_stack.pop().unwrap_or((0, 0, u32::MAX));
                 if let Some(child_li) = scratch.loop_info_stack.pop() {
-                    let child_spans = scratch
-                        .loop_infos
-                        .get(child_li)
-                        .is_some_and(|info| info.has_ssa_barrier_span);
-                    if child_spans {
-                        if let Some(&parent_li) = scratch.loop_info_stack.last() {
-                            if let Some(parent) = scratch.loop_infos.get_mut(parent_li) {
+                    let child_spans = if let Some(info) = scratch.loop_infos.get_mut(child_li) {
+                        let extra = peak_cur_live.saturating_sub(entry_live);
+                        info.peak_ssa_gprs = u8::try_from(extra).unwrap_or(u8::MAX);
+                        info.has_ssa_barrier_span
+                    } else {
+                        false
+                    };
+                    if let Some((_p_entry, p_peak, p_min_bar)) = scratch.loop_live_stack.last_mut()
+                    {
+                        if peak_cur_live > *p_peak {
+                            *p_peak = peak_cur_live;
+                        }
+                        if child_min_bar < *p_min_bar {
+                            *p_min_bar = child_min_bar;
+                        }
+                    }
+                    if let Some(&parent_li) = scratch.loop_info_stack.last() {
+                        if let Some(parent) = scratch.loop_infos.get_mut(parent_li) {
+                            if child_spans
+                                || (child_min_bar as usize) < (parent.end_node_idx as usize)
+                            {
                                 parent.has_ssa_barrier_span = true;
                             }
                         }
@@ -13379,7 +13399,7 @@ pub(crate) fn sc_analyze_unit(
             }
         }
         scratch.loop_info_stack.clear();
-        scratch.loop_entry_live.clear();
+        scratch.loop_live_stack.clear();
     }
 
     Ok(ScUnitMeta {
@@ -13896,17 +13916,31 @@ fn sc_is_direct_call_arg0(
 }
 
 #[inline]
-fn sc_count_dirty_cache(ctrl_stack: &[AotCtrlFrame], from_pos: usize) -> usize {
+fn sc_has_dirty_cache(dirty_loop_indices: &[usize], from_pos: usize) -> bool {
+    dirty_loop_indices
+        .last()
+        .is_some_and(|&idx| idx >= from_pos)
+}
+
+#[inline]
+fn sc_count_dirty_cache(
+    ctrl_stack: &[AotCtrlFrame],
+    dirty_loop_indices: &[usize],
+    from_pos: usize,
+) -> usize {
     let mut total = 0usize;
-    if let Some(slice) = ctrl_stack.get(from_pos..) {
-        for frame in slice {
-            if let AotCtrlKind::Loop { cache, .. } = &frame.kind {
-                if cache.has_dirty {
-                    for e in cache.as_slice() {
-                        if e.dirty {
-                            total += 1;
-                        }
-                    }
+    for &idx in dirty_loop_indices.iter().rev() {
+        if idx < from_pos {
+            break;
+        }
+        if let Some(AotCtrlFrame {
+            kind: AotCtrlKind::Loop { cache, .. },
+            ..
+        }) = ctrl_stack.get(idx)
+        {
+            for e in cache.as_slice() {
+                if e.dirty {
+                    total += 1;
                 }
             }
         }
@@ -13914,16 +13948,24 @@ fn sc_count_dirty_cache(ctrl_stack: &[AotCtrlFrame], from_pos: usize) -> usize {
     total
 }
 
-fn emit_sc_loop_cache_writebacks(out: &mut Vec<u8>, ctrl_stack: &[AotCtrlFrame], from_pos: usize) {
-    if let Some(slice) = ctrl_stack.get(from_pos..) {
-        for frame in slice.iter().rev() {
-            if let AotCtrlKind::Loop { cache, .. } = &frame.kind {
-                if cache.has_dirty {
-                    for e in cache.as_slice() {
-                        if e.dirty {
-                            emit_store_rbp_gpr(out, e.slot_disp, e.reg);
-                        }
-                    }
+fn emit_sc_loop_cache_writebacks(
+    out: &mut Vec<u8>,
+    ctrl_stack: &[AotCtrlFrame],
+    dirty_loop_indices: &[usize],
+    from_pos: usize,
+) {
+    for &idx in dirty_loop_indices.iter().rev() {
+        if idx < from_pos {
+            break;
+        }
+        if let Some(AotCtrlFrame {
+            kind: AotCtrlKind::Loop { cache, .. },
+            ..
+        }) = ctrl_stack.get(idx)
+        {
+            for e in cache.as_slice() {
+                if e.dirty {
+                    emit_store_rbp_gpr(out, e.slot_disp, e.reg);
                 }
             }
         }
@@ -16160,6 +16202,9 @@ fn sc_emit_unit(
                         }
                     }
                     let body_start_offset = out.len();
+                    if cache.has_dirty {
+                        scratch.dirty_loop_indices.push(scratch.ctrl_stack.len());
+                    }
                     scratch.ctrl_stack.push(AotCtrlFrame {
                         kind: AotCtrlKind::Loop {
                             body_start_offset,
@@ -16281,6 +16326,9 @@ fn sc_emit_unit(
                                 exit_wb_patches,
                                 ..
                             } => {
+                                if cache.has_dirty {
+                                    let _ = scratch.dirty_loop_indices.pop();
+                                }
                                 let prev_terminates = idx > 0
                                     && unit_nodes.get(idx - 1).is_some_and(|pf| {
                                         matches!(
@@ -16444,7 +16492,7 @@ fn sc_emit_unit(
                         .get(pos)
                         .is_some_and(|f| !matches!(f.kind, AotCtrlKind::Loop { .. }));
                     let use_shared_wb = target_is_non_loop
-                        && sc_count_dirty_cache(&scratch.ctrl_stack, pos + 2) == 0
+                        && !sc_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
                         && scratch
                             .ctrl_stack
                             .get(pos + 1)
@@ -16463,7 +16511,12 @@ fn sc_emit_unit(
                             exit_wb_patches.push(jp);
                         }
                     } else {
-                        emit_sc_loop_cache_writebacks(out, &scratch.ctrl_stack, pos + 1);
+                        emit_sc_loop_cache_writebacks(
+                            out,
+                            &scratch.ctrl_stack,
+                            &scratch.dirty_loop_indices,
+                            pos + 1,
+                        );
                         let target = scratch
                             .ctrl_stack
                             .get_mut(pos)
@@ -16526,7 +16579,11 @@ fn sc_emit_unit(
                         0x85 // jnz
                     };
 
-                    let dirty_wb_count = sc_count_dirty_cache(&scratch.ctrl_stack, pos + 1);
+                    let dirty_wb_count = sc_count_dirty_cache(
+                        &scratch.ctrl_stack,
+                        &scratch.dirty_loop_indices,
+                        pos + 1,
+                    );
                     let target_kind = match scratch.ctrl_stack.get(pos).map(|f| &f.kind) {
                         Some(AotCtrlKind::Loop {
                             body_start_offset,
@@ -16542,7 +16599,12 @@ fn sc_emit_unit(
                             out.extend_from_slice(&[0x0F, jcc_true ^ 1, 0x00, 0x00, 0x00, 0x00]);
                             let skip_patch = out.len() - 4;
                             if dirty_wb_count > 0 {
-                                emit_sc_loop_cache_writebacks(out, &scratch.ctrl_stack, pos + 1);
+                                emit_sc_loop_cache_writebacks(
+                                    out,
+                                    &scratch.ctrl_stack,
+                                    &scratch.dirty_loop_indices,
+                                    pos + 1,
+                                );
                             }
                             let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
                             emit_loop_backedge_jump(
@@ -16560,7 +16622,7 @@ fn sc_emit_unit(
                             patch_rel32(out, patch_pos, body_start_offset)?;
                         }
                     } else if dirty_wb_count > 0 {
-                        let use_shared_wb = sc_count_dirty_cache(&scratch.ctrl_stack, pos + 2) == 0
+                        let use_shared_wb = !sc_has_dirty_cache(&scratch.dirty_loop_indices, pos + 2)
                             && scratch.ctrl_stack.get(pos + 1).is_some_and(
                                 |f| matches!(&f.kind, AotCtrlKind::Loop { cache, .. } if cache.has_dirty),
                             );
@@ -16593,7 +16655,12 @@ fn sc_emit_unit(
                                 ]);
                                 out.len() - 4
                             };
-                            emit_sc_loop_cache_writebacks(out, &scratch.ctrl_stack, pos + 1);
+                            emit_sc_loop_cache_writebacks(
+                                out,
+                                &scratch.ctrl_stack,
+                                &scratch.dirty_loop_indices,
+                                pos + 1,
+                            );
                             if let Some(target) = scratch.ctrl_stack.get_mut(pos) {
                                 out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
                                 target.end_patches.push(out.len() - 4);
@@ -16644,7 +16711,7 @@ fn sc_emit_unit(
                         .len()
                         .checked_sub(1 + spec.default_depth)
                         .ok_or(AotError::UnsupportedGraph("BrTable default depth overflow"))?;
-                    let def_needs_wb = sc_count_dirty_cache(&scratch.ctrl_stack, def_pos + 1) > 0;
+                    let def_needs_wb = sc_has_dirty_cache(&scratch.dirty_loop_indices, def_pos + 1);
                     out.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae default
                     let def_patch = out.len() - 4;
                     let mut wb_trampolines: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
@@ -16686,11 +16753,15 @@ fn sc_emit_unit(
                             .len()
                             .checked_sub(1 + depth)
                             .ok_or(AotError::UnsupportedGraph("BrTable case depth overflow"))?;
-                        if sc_count_dirty_cache(&scratch.ctrl_stack, pos + 1) > 0 {
-                            if let Some((_, _, slots)) =
-                                wb_trampolines.iter_mut().find(|(p, _, _)| *p == pos)
-                            {
-                                slots.push(slot_pos);
+                        if sc_has_dirty_cache(&scratch.dirty_loop_indices, pos + 1) {
+                            if wb_trampolines.len() <= 32 {
+                                if let Some((_, _, slots)) =
+                                    wb_trampolines.iter_mut().find(|(p, _, _)| *p == pos)
+                                {
+                                    slots.push(slot_pos);
+                                } else {
+                                    wb_trampolines.push((pos, None, vec![slot_pos]));
+                                }
                             } else {
                                 wb_trampolines.push((pos, None, vec![slot_pos]));
                             }
@@ -16726,7 +16797,12 @@ fn sc_emit_unit(
                         for sp in slot_positions {
                             patch_table_rel32(out, sp, table_base, tramp_pos)?;
                         }
-                        emit_sc_loop_cache_writebacks(out, &scratch.ctrl_stack, pos + 1);
+                        emit_sc_loop_cache_writebacks(
+                            out,
+                            &scratch.ctrl_stack,
+                            &scratch.dirty_loop_indices,
+                            pos + 1,
+                        );
                         let target =
                             scratch
                                 .ctrl_stack
