@@ -7877,17 +7877,6 @@ fn emit_a64_vdso_normalize_ptr(
     asm.patch_b_cond(ok_p, ok_pos)
 }
 
-/// Emits fail-safe Linux `AArch64` ELF64 `vDSO` symbol resolution at `_start`.
-///
-/// Walks `init_sp` (`[X28_META + SC_INIT_RSP_OFF]`): `argc -> argv[NULL] -> envp[NULL] -> auxv`
-/// looking for `AT_SYSINFO_EHDR (33)`, validates the mapped `ELF64` header, program headers
-/// (`PT_LOAD`, `PT_DYNAMIC`), `DT_STRTAB`/`DT_SYMTAB` (relative or absolute), and `DT_HASH`
-/// or `DT_GNU_HASH` symbol bounds, then locates `"__kernel_clock_gettime"` and caches its pointer
-/// in `[X28_META + SC_VDSO_CLOCK_GETTIME_OFF]`.
-///
-/// On any missing, disabled, malformed, or out-of-bounds structure, leaves the cache slot as `0`
-/// so `SysClockGettime` transparently falls back to `SYS_clock_gettime (113)`.
-/// Uses only caller-saved registers `X0..X17`; preserves `X19..X30` and `SP`.
 /// Emits a fail-safe Linux `AArch64` startup `auxv` walk (and optional `vDSO` symbol resolver).
 ///
 /// Walks `init_sp` (`[X28_META + SC_INIT_RSP_OFF]`): `argc -> argv[NULL] -> envp[NULL] -> auxv`.

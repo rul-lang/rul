@@ -8596,7 +8596,7 @@ fn emit_sc_sha256_compress_func(
 
     // 6. Compact 64-round scalar loop fallback (for CPUs without `SHA-NI`).
     //    Stack frame: `[rsp+0..256) = u32 W[64]`, `[rsp+256] = saved &H[0]`,
-    //    `[rsp+264] = saved &K[0]`, `[rsp+272..304) = u32 H_init[8]`.
+    //    `[rsp+264..272) = 8-byte alignment pad`, `[rsp+272..304) = u32 H_init[8]`.
     let fallback_pos = code.len();
     patch_rel32(code, fallback_patch, fallback_pos)?;
 
@@ -8607,7 +8607,6 @@ fn emit_sc_sha256_compress_func(
     code.extend_from_slice(&[0x48, 0x81, 0xEC]); // sub rsp, 304
     code.extend_from_slice(&304i32.to_le_bytes());
     emit_store_rsp_gpr(code, 256, REG_RDI); // save &H[0]
-    emit_store_rsp_gpr(code, 264, REG_RDX); // save &K[0]
 
     // Copy `W[0..16]` (low 32 bits of `[rsi + rcx*8]`) into `[rsp + rcx*4]`.
     code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx

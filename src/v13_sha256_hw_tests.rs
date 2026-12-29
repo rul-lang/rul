@@ -8,9 +8,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use crate::aot::compile_shared_lib_elf64_for_target;
 use crate::aot::{
-    compile_rl_to_executable, compile_shared_lib_elf64_for_target,
-    compile_to_elf64_bytes_for_target, detect_sha256_compress_func,
+    compile_rl_to_executable, compile_to_elf64_bytes_for_target, detect_sha256_compress_func,
     run_compiled_executable_with_io, AotRegionDecl, AotTarget, Sha256CompressPlan,
     TestForceSha256FallbackGuard, SHA256_K,
 };
@@ -20,10 +24,19 @@ use crate::bytecode::{
 use crate::engine::{execute_tier0_with_io, RuntimeValue, Tier0IoEnv};
 use crate::optimizer::optimize_executable_program;
 use crate::transpiler::assemble_rul;
-use crate::verifier::{verify_program, verify_shared_library};
+use crate::verifier::verify_program;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use crate::verifier::verify_shared_library;
 
 static SHA256_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 static HAS_CC: OnceLock<bool> = OnceLock::new();
 
 fn tmp_path(tag: &str, ext: &str) -> PathBuf {
@@ -44,7 +57,10 @@ fn has_llvm_objdump() -> bool {
     })
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn has_cc() -> bool {
     *HAS_CC.get_or_init(|| {
         Command::new("cc")
@@ -1404,10 +1420,16 @@ fn test_sha256_disassembly_and_cross_compile_all_targets() -> Result<(), String>
         assert!(dis_win.contains("sha256msg1"), "win64 missing sha256msg1");
         assert!(dis_win.contains("sha256msg2"), "win64 missing sha256msg2");
         assert!(dis_win.contains("cpuid"), "win64 missing cpuid");
-        assert!(
-            dis_win.contains("xmm6") && dis_win.contains("xmm9"),
-            "win64 missing xmm6..9 save/restore"
-        );
+        for xmm in ["xmm6", "xmm7", "xmm8", "xmm9"] {
+            let movdqu_rsp_count = dis_win
+                .lines()
+                .filter(|l| l.contains("movdqu") && l.contains("rsp") && l.contains(xmm))
+                .count();
+            assert!(
+                movdqu_rsp_count >= 2,
+                "win64 missing prologue/epilogue movdqu save+restore for {xmm} (found {movdqu_rsp_count})"
+            );
+        }
         assert!(
             !dis_win.contains("<unknown>"),
             "win64 disassembly contains <unknown>"
