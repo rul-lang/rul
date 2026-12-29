@@ -1143,110 +1143,274 @@ output $entry
     Ok(())
 }
 
-/// Regression test verifying `IORING_OP_POLL_ADD(POLLOUT|POLLERR|POLLHUP)` on a peer `SHUT_WR`
-/// TCP socket with a full send buffer does not return spurious events and wakes cleanly on drain.
+/// Regression test verifying a half-closed (`SHUT_WR`) TCP peer with a full send buffer waiting on
+/// `EPOLLOUT`-only neither busy-spins (Linux 5.x/6.x `POLL_ADD` `EPOLLRDHUP` quirk) nor hangs when
+/// the client later drains, under both `io_uring` active and `RUL_IO_URING=0`.
 #[test]
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn test_v13_io_uring_pollout_after_peer_shut_wr() -> Result<(), String> {
-    let py = r#"
-import ctypes, mmap, os, socket, struct, sys, time
+    let src = r#"
+cap NET|STDIO|DIVERGE
+proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=16384 hi=16384 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=64 hi=64 witness=i64:plain
+proof 4 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 5 rule=func_sig target=1 lo=0 hi=0 witness=i64
 
-libc = ctypes.CDLL("libc.so.6", use_errno=True)
-SYS_io_uring_setup = 425
-SYS_io_uring_enter = 426
+Func 0
+local %port = 0
+local %srv = 1
+local %acc = 2
+local %ep = 3
+local %frame = 4
+local %off = 5
+local %w = 6
+local %i = 7
+local %r = 8
+local %arglen = 9
 
-params = bytearray(120)
-struct.pack_into("<II", params, 4, 512, 8)
-p_buf = (ctypes.c_char * 120).from_buffer(params)
-ring_fd = libc.syscall(SYS_io_uring_setup, 256, ctypes.byref(p_buf))
-if ring_fd < 0:
-    print(f"SKIP: io_uring_setup={ring_fd}")
-    sys.exit(0)
+$one = ConstI64 i64x1 const_i64=1
+$two = ConstI64 i64x1 const_i64=2
+$three = ConstI64 i64x1 const_i64=3
+$four = ConstI64 i64x1 const_i64=4
+$z = ConstI64 i64x1 const_i64=0
+$c16 = ConstI64 i64x1 const_i64=16
+$c32 = ConstI64 i64x1 const_i64=32
+$c64 = ConstI64 i64x1 const_i64=64
+$c16k = ConstI64 i64x1 const_i64=16384
+$nb = ConstI64 i64x1 const_i64=2048
+$c5000 = ConstI64 i64x1 const_i64=5000
 
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", 0))
-srv.listen(4)
-port = srv.getsockname()[1]
+%arglen = SysArgv i64x1 a=$z b=0 c=$c32 d=$c16
+%port = 0
+%i = 0
+Block
+  Loop
+    $lt = CmpLt %i %arglen
+    $nlt = MaskNot $lt
+    BrIf $nlt 1
+    $pos = Add 32 %i
+    $ch = RegionLoad u8x1 0 $pos
+    $chi = Cast $ch
+    $dig = Sub $chi 48
+    $p10 = Mul %port 10
+    %port = Add $p10 $dig
+    %i = Add %i 1
+    Br 0
+  End
+End
 
-cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-cli.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
-cli.connect(("127.0.0.1", port))
-acc, _ = srv.accept()
-acc.setblocking(False)
+$u_af = Cast u8x1 2
+$u_127 = Cast u8x1 127
+$u_1 = Cast u8x1 1
+RegionStore u8x1 0 0 $u_af
+$phi = ShrU %port 8
+$plo = BitAnd %port 255
+$uhi = Cast u8x1 $phi
+$ulo = Cast u8x1 $plo
+RegionStore u8x1 0 2 $uhi
+RegionStore u8x1 0 3 $ulo
+RegionStore u8x1 0 4 $u_127
+RegionStore u8x1 0 7 $u_1
 
-cli.sendall(b"GET / HTTP/1.1\r\n\r\n")
-cli.shutdown(socket.SHUT_WR)
-time.sleep(0.02)
-assert len(acc.recv(4096)) > 0
-assert acc.recv(4096) == b""
+%srv = SysSocket i64x1 a=$two b=$one c=$nb
+$so = SysSetsockopt i64x1 a=%srv b=$one c=$one
+$br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
+$lr = SysListen i64x1 a=%srv b=$c16
 
-chunk = b"X" * 65536
-sent = 0
-while True:
-    try:
-        sent += acc.send(chunk, socket.MSG_NOSIGNAL)
-    except BlockingIOError:
-        break
+%ep = SysEpollCreate i64x1 a=$z b=0
+$ep_v = Add %ep 0
+$srv_v = Add %srv 0
+$ca_s = CallArg i64x1 a=$one b=$one
+$cs = SysEpollCtl i64x1 a=$ep_v b=$one c=$srv_v
+$ca_w = CallArg i64x1 a=$four b=$c5000
+$nw = SysEpollWait i64x1 a=$ep_v b=2 c=$z
 
-sq_entries, cq_entries = struct.unpack_from("<II", params, 0)
-sq_tail_off = struct.unpack_from("<I", params, 44)[0]
-sq_arr_off = struct.unpack_from("<I", params, 64)[0]
-cq_tail_off = struct.unpack_from("<I", params, 84)[0]
-cqes_off = struct.unpack_from("<I", params, 100)[0]
-ring_sz = max(sq_arr_off + sq_entries * 4, cqes_off + cq_entries * 16)
-ring_mm = mmap.mmap(ring_fd, ring_sz, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
-sqes_mm = mmap.mmap(ring_fd, sq_entries * 64, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0x10000000)
-for i in range(sq_entries):
-    struct.pack_into("<I", ring_mm, sq_arr_off + i * 4, i)
+%acc = SysAccept i64x1 a=%srv b=none c=none d=$nb
+$acc_v = Add %acc 0
+$ca_a = CallArg i64x1 a=$one b=$two
+$ca = SysEpollCtl i64x1 a=$ep_v b=$one c=$acc_v
 
-sqe = bytearray(64)
-struct.pack_into("<BBHiQQIIQ", sqe, 0, 6, 0, 0, acc.fileno(), 0, 0, 0, 0x1C, 0x4242)
-sqes_mm[0:64] = sqe
-struct.pack_into("<I", ring_mm, sq_tail_off, 1)
+# Drain client input until peer SHUT_WR EOF (r == 0)
+Block
+  Loop
+    %r = SysRead i64x1 a=%acc b=1 c=$z d=$c64
+    $is_eof = CmpEq %r 0
+    BrIf $is_eof 1
+    $is_reag = CmpEq %r -11
+    If $is_reag
+      $ca_ri = CallArg i64x1 a=$four b=$c5000
+      $nri = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+      Br 1
+    End
+    $is_rneg = CmpLt %r 0
+    If $is_rneg
+      Return -2
+    End
+    Br 0
+  End
+End
 
-r1 = libc.syscall(SYS_io_uring_enter, ring_fd, 1, 0, 1, 0, 0)
-cqt1 = struct.unpack_from("<I", ring_mm, cq_tail_off)[0]
-cqe1 = struct.unpack_from("<QiI", ring_mm, cqes_off) if cqt1 > 0 else None
-if cqt1 != 0:
-    print(f"FAIL_EARLY: sent={sent} r1={r1} cqt1={cqt1} cqe1={cqe1}")
-    sys.exit(2)
+# Switch to EPOLLOUT-only (4) on half-closed socket and stream 400 x 16 KiB = 6.4 MiB
+$ca_mo = CallArg i64x1 a=$four b=$two
+$cmo = SysEpollCtl i64x1 a=$ep_v b=$three c=$acc_v
 
-got = 0
-while got < sent:
-    d = cli.recv(65536)
-    if not d:
-        break
-    got += len(d)
+%frame = 0
+Block
+  Loop
+    $flt = CmpLt %frame 400
+    $fnlt = MaskNot $flt
+    BrIf $fnlt 1
+    $fp = Add %frame 1
+    $fb = BitAnd $fp 255
+    $fu = Cast u8x1 $fb
+    %i = 0
+    Block
+      Loop
+        $ilt = CmpLt %i 16384
+        $inlt = MaskNot $ilt
+        BrIf $inlt 1
+        RegionStore u8x1 1 %i $fu
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %off = 0
+    Block
+      Loop
+        $olt = CmpLt %off 16384
+        $onlt = MaskNot $olt
+        BrIf $onlt 1
+        $rem = Sub 16384 %off
+        %w = SysWrite i64x1 a=%acc b=1 c=%off d=$rem
+        $is_eag = CmpEq %w -11
+        If $is_eag
+          $ca_wo = CallArg i64x1 a=$four b=$c5000
+          $nwo = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+          Br 1
+        End
+        $is_neg = CmpLt %w 0
+        If $is_neg
+          Return -1
+        End
+        %off = Add %off %w
+        Br 0
+      End
+    End
+    %frame = Add %frame 1
+    Br 0
+  End
+End
 
-r2 = libc.syscall(SYS_io_uring_enter, ring_fd, 0, 1, 1, 0, 0)
-cqt2 = struct.unpack_from("<I", ring_mm, cq_tail_off)[0]
-cqe2 = struct.unpack_from("<QiI", ring_mm, cqes_off) if cqt2 > 0 else None
-sqes_mm.close()
-ring_mm.close()
-os.close(ring_fd)
-acc.close()
-cli.close()
-srv.close()
-if cqt2 != 1 or cqe2 is None or (cqe2[1] & 4) == 0:
-    print(f"FAIL_WAKE: sent={sent} got={got} r2={r2} cqt2={cqt2} cqe2={cqe2}")
-    sys.exit(3)
-print(f"OK sent={sent} cqe2={cqe2}")
+$cl1 = SysClose i64x1 a=%acc b=0
+$cl2 = SysClose i64x1 a=%srv b=0
+$cl3 = SysClose i64x1 a=%ep b=0
+Return %frame
+End 0
+
+$entry = Func 1
+$ans = Call 0()
+End $ans
+output $entry
 "#;
-    let out = Command::new("python3")
-        .arg("-c")
-        .arg(py)
-        .output()
-        .map_err(|e| format!("python3 pollout probe: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "pollout probe failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
+    let prog = assemble_rul(src).map_err(|e| e.to_string())?;
+    verify_program(&prog).map_err(|e| e.to_string())?;
+    let exe = tmp_path("pollout_shut_wr");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
+
+    let py = r#"
+import os, socket, subprocess, sys, time
+
+exe, env_val = sys.argv[1], sys.argv[2]
+probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+probe.bind(("127.0.0.1", 0))
+port = probe.getsockname()[1]
+probe.close()
+
+env = os.environ.copy()
+env["RUL_IO_URING"] = env_val
+proc = subprocess.Popen([exe, str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+def read_ticks(pid):
+    with open(f"/proc/{pid}/stat", "r") as f:
+        s = f.read()
+    rest = s[s.rfind(")") + 2:].split()
+    return int(rest[11]) + int(rest[12])
+
+try:
+    cli = None
+    for _ in range(200):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        try:
+            s.connect(("127.0.0.1", port))
+            cli = s
+            break
+        except OSError:
+            s.close()
+            time.sleep(0.01)
+    if cli is None:
+        print("CONNECT_FAILED")
+        sys.exit(2)
+    cli.settimeout(15.0)
+    cli.sendall(b"GO")
+    cli.shutdown(socket.SHUT_WR)
+    time.sleep(0.25)
+    t0 = read_ticks(proc.pid)
+    ts0 = time.monotonic()
+    time.sleep(0.8)
+    t1 = read_ticks(proc.pid)
+    dt = time.monotonic() - ts0
+    rate = (t1 - t0) / max(dt, 0.01)
+    if rate >= 15.0:
+        print(f"BUSY_SPIN rate={rate:.2f} ticks/s")
+        sys.exit(3)
+    got = bytearray()
+    while True:
+        chunk = cli.recv(65536)
+        if not chunk:
+            break
+        got.extend(chunk)
+    cli.close()
+    rc = proc.wait(timeout=10)
+    expected = 400 * 16384
+    if rc != 0 or len(got) != expected:
+        print(f"BAD_RESULT rc={rc} got={len(got)} expected={expected}")
+        sys.exit(4)
+    for frame in range(400):
+        want = (frame + 1) & 0xFF
+        off = frame * 16384
+        if got[off] != want or got[off + 16383] != want:
+            print(f"CORRUPT frame={frame}")
+            sys.exit(5)
+    print(f"OK rate={rate:.2f} bytes={len(got)}")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+"#;
+
+    for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .arg(&exe)
+            .arg(env_val)
+            .output()
+            .map_err(|e| format!("{label}: python3: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&exe);
+            return Err(format!(
+                "{label}: pollout_after_peer_shut_wr failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
     }
+
+    let _ = fs::remove_file(&exe);
     Ok(())
 }
