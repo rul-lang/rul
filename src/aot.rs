@@ -27226,6 +27226,25 @@ fn emit_sc_shared_trap_and_epilogue(
         code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb vfd_loop
         let vfd_back = code.len() - 4;
         patch_rel32(code, vfd_back, vfd_loop)?;
+        // N5: Unmap the 16 KiB `IoUringGlobal` table if lazily allocated during this `ET_DYN` call.
+        if has_epoll_create {
+            emit_load_reg_r15(code, REG_RAX, SC_VFD_BASE_OFF);
+            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]);
+            let skip_iou_g1 = code.len() - 4;
+            code.extend_from_slice(&[0x48, 0x8B, 0x38]); // mov rdi, [rax + 0] (VFD_HDR_GLOBAL_PTR_OFF)
+            code.extend_from_slice(&[0x48, 0x85, 0xFF, 0x0F, 0x84, 0, 0, 0, 0]);
+            let skip_iou_g2 = code.len() - 4;
+            code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword ptr [rax], 0
+            emit_movabs_reg(
+                code,
+                REG_RSI,
+                u64::from(crate::aot_io_uring::GLOBAL_MMAP_BYTES),
+            );
+            emit_sc_sys_munmap(code);
+            let skip_iou_g_pos = code.len();
+            patch_rel32(code, skip_iou_g1, skip_iou_g_pos)?;
+            patch_rel32(code, skip_iou_g2, skip_iou_g_pos)?;
+        }
     }
 
     // 2. Unmap all unpinned regions (`slot = 0..64`, `cap > 0 && ((pinned_mask >> slot) & 1) == 0`).

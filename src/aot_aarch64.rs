@@ -13171,6 +13171,19 @@ fn emit_a64_shared_trap_and_epilogue(
             asm.add_imm(X22, X22, 1);
             asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
             asm.b_cond_to(CC_LO, vfd_loop)?;
+            // N5: Unmap the 16 KiB `IoUringGlobal` table if lazily allocated during this `ET_DYN` call.
+            if has_epoll_create {
+                asm.ldr_x_uoff(X9, X28_META, A64_VFD_BASE_OFF);
+                let skip_iou_g1 = asm.cbz_placeholder(X9);
+                asm.ldr_x_uoff(X0, X9, crate::aot_io_uring::VFD_HDR_GLOBAL_PTR_OFF as u32);
+                let skip_iou_g2 = asm.cbz_placeholder(X0);
+                asm.str_x_uoff(XZR, X9, crate::aot_io_uring::VFD_HDR_GLOBAL_PTR_OFF as u32);
+                asm.mov_imm64(X1, u64::from(crate::aot_io_uring::GLOBAL_MMAP_BYTES));
+                asm.sys_munmap_x0_x1();
+                let skip_iou_g_pos = asm.pos();
+                asm.patch_b_cond(skip_iou_g1, skip_iou_g_pos)?;
+                asm.patch_b_cond(skip_iou_g2, skip_iou_g_pos)?;
+            }
         }
     }
 

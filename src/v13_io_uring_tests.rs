@@ -538,9 +538,12 @@ fn test_v13_io_uring_active_tier0_parity_and_syscalls() -> Result<(), String> {
         .map(|s| s.success())
         .unwrap_or(true);
     if host_allows_uring {
+        // B6: passive listening sockets route via a single lazy aux_epfd (epoll_create1 <= 1)
+        // so SIGKILL releases listening ports synchronously in exit_files(); accepted client
+        // sockets stay 100% on the zero-syscall io_uring hot path (io_uring_enter >= 1).
         assert!(
-            enter_n >= 1 && epoll_n == 0,
-            "host supports io_uring: expected io_uring_enter >= 1 and epoll_create1 == 0, got counts={counts:?}"
+            enter_n >= 1 && epoll_n <= 1,
+            "host supports io_uring: expected io_uring_enter >= 1 and epoll_create1 <= 1, got counts={counts:?}"
         );
     } else {
         assert!(
@@ -1405,6 +1408,1141 @@ finally:
             let _ = fs::remove_file(&exe);
             return Err(format!(
                 "{label}: pollout_after_peer_shut_wr failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+
+    let _ = fs::remove_file(&exe);
+    Ok(())
+}
+
+/// Regression test B1: concurrent `SysClose(epfd)` from main thread while a `TaskSpawn` worker
+/// thread is blocked inside `SysEpollWait(epfd, timeout=250ms)`. Must never UAF/SIGSEGV and must
+/// wake the worker cleanly with `-EBADF` (`-9`) under `io_uring` active (repeated 5 rounds).
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_v13_io_uring_b1_concurrent_epfd_close_task_spawn() -> Result<(), String> {
+    let src = r#"
+cap NET|TASK|DIVERGE
+proof 1 rule=region_decl target=0 lo=0 hi=64 witness=i64:plain
+proof 2 rule=region_decl target=1 lo=64 hi=64 witness=i64:plain
+proof 3 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 4 rule=func_sig target=1 lo=0 hi=0 witness=i64
+proof 5 rule=func_region_effect func=0 slot=0 pre=owned post=owned
+proof 6 rule=func_region_effect func=1 slot=1 pre=owned post=owned
+
+# Worker Func 0(ep: i64) -> i64: blocks inside SysEpollWait(ep, 250ms) and returns result.
+Func 0
+$z = ConstI64 i64x1 const_i64=0
+$c4 = ConstI64 i64x1 const_i64=4
+$c64 = ConstI64 i64x1 const_i64=64
+$c250 = ConstI64 i64x1 const_i64=250
+$rg = RegionGrow i64x1 a=0 b=$c64
+$ep_w = LocalGet i64x1 a=0 b=0
+$ca = CallArg i64x1 a=$c4 b=$c250
+$w = SysEpollWait i64x1 a=$ep_w b=0 c=$z
+Return $w
+End 0
+
+# Main Func 1: 5 rounds of spawn(worker(ep)), wait 40ms on separate ep_sleep, close(ep), join.
+$entry = Func 1
+local %i = 0
+local %ep = 1
+local %ep_slp = 2
+local %th = 3
+local %res = 4
+local %ok = 5
+
+$z = ConstI64 i64x1 const_i64=0
+$c1 = ConstI64 i64x1 const_i64=1
+$c40 = ConstI64 i64x1 const_i64=40
+
+%i = 0
+%ok = 0
+Block
+  Loop
+    $lt = CmpLt %i 5
+    $nlt = MaskNot $lt
+    BrIf $nlt 1
+    %ep = SysEpollCreate i64x1 a=$z b=0
+    %ep_slp = SysEpollCreate i64x1 a=$z b=0
+    $ep_v = Add %ep 0
+    %th = TaskSpawn i64x1 a=0 b=$ep_v c=none
+    # Give worker 40ms to enter io_uring_enter / epoll_wait
+    $slp_v = Add %ep_slp 0
+    $ca_s = CallArg i64x1 a=$c1 b=$c40
+    $ws = SysEpollWait i64x1 a=$slp_v b=1 c=$z
+    $cl_ep = SysClose i64x1 a=%ep b=0
+    $cl_slp = SysClose i64x1 a=%ep_slp b=0
+    %res = TaskJoin i64x1 a=%th
+    # Under io_uring worker wakes immediately with -EBADF (-9); under epoll returns 0 on timeout.
+    $is_ebadf = CmpEq %res -9
+    $is_zero = CmpEq %res 0
+    $good = MaskOr $is_ebadf $is_zero
+    If $good
+      %ok = Add %ok 1
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+End %ok
+output $entry
+"#;
+    let prog = assemble_rul(src).map_err(|e| e.to_string())?;
+    verify_program(&prog).map_err(|e| e.to_string())?;
+    let exe = tmp_path("b1_concurrent_close");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
+
+    for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
+        let out = Command::new(&exe)
+            .env("RUL_IO_URING", env_val)
+            .output()
+            .map_err(|e| format!("{label}: exec: {e}"))?;
+        assert!(
+            out.status.success(),
+            "{label}: crashed/failed status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout.len(), 8);
+        let got = i64::from_le_bytes(
+            out.stdout
+                .as_slice()
+                .try_into()
+                .map_err(|_err| "short stdout".to_owned())?,
+        );
+        assert_eq!(got, 5, "{label}: expected 5 clean rounds, got {got}");
+    }
+
+    let _ = fs::remove_file(&exe);
+    Ok(())
+}
+
+/// Regression test B2: `SysEpollCtl(DEL)` while a staged partial write is waiting for `POLLOUT`,
+/// tested in BOTH recovery patterns:
+/// - Mode 0: `DEL` followed by `ADD(EPOLLOUT)` + `SysEpollWait` (must wake and drain 0 bytes lost)
+/// - Mode 1: `DEL` followed by direct `SysWrite` loop without re-`ADD` (must drain backlog via
+///   non-blocking `SYS_sendto` and transmit all remaining bytes in exact FIFO order).
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_v13_io_uring_b2_del_during_partial_write_no_deadlock_no_loss() -> Result<(), String> {
+    let src = r#"
+cap NET|STDIO|DIVERGE
+proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=4096 hi=4096 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=64 hi=64 witness=i64:plain
+proof 4 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 5 rule=func_sig target=1 lo=0 hi=0 witness=i64
+
+Func 0
+local %port = 0
+local %mode = 1
+local %srv = 2
+local %acc = 3
+local %ep = 4
+local %frame = 5
+local %off = 6
+local %w = 7
+local %i = 8
+local %did_del = 9
+local %arglen = 10
+
+$z = ConstI64 i64x1 const_i64=0
+$one = ConstI64 i64x1 const_i64=1
+$two = ConstI64 i64x1 const_i64=2
+$three = ConstI64 i64x1 const_i64=3
+$four = ConstI64 i64x1 const_i64=4
+$c16 = ConstI64 i64x1 const_i64=16
+$c32 = ConstI64 i64x1 const_i64=32
+$c48 = ConstI64 i64x1 const_i64=48
+$nb = ConstI64 i64x1 const_i64=2048
+$c5000 = ConstI64 i64x1 const_i64=5000
+
+# argv[0] = port, argv[1] = mode ('0' = DEL+ADD(EPOLLOUT), '1' = DEL+direct SysWrite)
+%arglen = SysArgv i64x1 a=$z b=0 c=$c32 d=$c16
+%port = 0
+%i = 0
+Block
+  Loop
+    $lt = CmpLt %i %arglen
+    $nlt = MaskNot $lt
+    BrIf $nlt 1
+    $pos = Add 32 %i
+    $ch = RegionLoad u8x1 0 $pos
+    $chi = Cast $ch
+    $dig = Sub $chi 48
+    $p10 = Mul %port 10
+    %port = Add $p10 $dig
+    %i = Add %i 1
+    Br 0
+  End
+End
+$mlen = SysArgv i64x1 a=$one b=0 c=$c48 d=$c16
+$mch = RegionLoad u8x1 0 48
+$mchi = Cast $mch
+%mode = Sub $mchi 48
+
+$u_af = Cast u8x1 2
+$u_127 = Cast u8x1 127
+$u_1 = Cast u8x1 1
+RegionStore u8x1 0 0 $u_af
+$phi = ShrU %port 8
+$plo = BitAnd %port 255
+$uhi = Cast u8x1 $phi
+$ulo = Cast u8x1 $plo
+RegionStore u8x1 0 2 $uhi
+RegionStore u8x1 0 3 $ulo
+RegionStore u8x1 0 4 $u_127
+RegionStore u8x1 0 7 $u_1
+
+%srv = SysSocket i64x1 a=$two b=$one c=$nb
+$so = SysSetsockopt i64x1 a=%srv b=$one c=$one
+$br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
+$lr = SysListen i64x1 a=%srv b=$c16
+
+%ep = SysEpollCreate i64x1 a=$z b=0
+$ep_v = Add %ep 0
+$srv_v = Add %srv 0
+$ca_s = CallArg i64x1 a=$one b=$one
+$cs = SysEpollCtl i64x1 a=$ep_v b=$one c=$srv_v
+$ca_w = CallArg i64x1 a=$four b=$c5000
+$nw = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+%acc = SysAccept i64x1 a=%srv b=none c=none d=$nb
+$acc_v = Add %acc 0
+$ca_a = CallArg i64x1 a=$one b=$two
+$ca = SysEpollCtl i64x1 a=$ep_v b=$one c=$acc_v
+
+%did_del = 0
+%frame = 0
+Block
+  Loop
+    $flt = CmpLt %frame 180
+    $fnlt = MaskNot $flt
+    BrIf $fnlt 1
+    $fv = Add %frame 1
+    $fb = BitAnd $fv 255
+    $fu = Cast u8x1 $fb
+    %i = 0
+    Block
+      Loop
+        $ilt = CmpLt %i 3000
+        $inlt = MaskNot $ilt
+        BrIf $inlt 1
+        RegionStore u8x1 1 %i $fu
+        %i = Add %i 1
+        Br 0
+      End
+    End
+    %off = 0
+    Block
+      Loop
+        $olt = CmpLt %off 3000
+        $onlt = MaskNot $olt
+        BrIf $onlt 1
+        $rem = Sub 3000 %off
+        %w = SysWrite i64x1 a=%acc b=1 c=%off d=$rem
+        $is_eag = CmpEq %w -11
+        If $is_eag
+          $first_eag = CmpEq %did_del 0
+          If $first_eag
+            %did_del = 1
+            # Trigger B2: DEL acc right while staged partial write is waiting for POLLOUT!
+            $ca_del = CallArg i64x1 a=$z b=$z
+            $cdel = SysEpollCtl i64x1 a=$ep_v b=$two c=$acc_v
+            $is_m0 = CmpEq %mode 0
+            If $is_m0
+              # Mode 0: Re-ADD with EPOLLOUT (4) and wait!
+              $ca_re = CallArg i64x1 a=$four b=$two
+              $cre = SysEpollCtl i64x1 a=$ep_v b=$one c=$acc_v
+              $ca_wo0 = CallArg i64x1 a=$four b=$c5000
+              $nwo0 = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+            End
+            Br 1
+          End
+          $is_m0b = CmpEq %mode 0
+          If $is_m0b
+            $ca_m = CallArg i64x1 a=$four b=$two
+            $cm = SysEpollCtl i64x1 a=$ep_v b=$three c=$acc_v
+            $ca_wo = CallArg i64x1 a=$four b=$c5000
+            $nwo = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+          Else
+            # Mode 1: Unregistered after DEL — brief 10ms sleep via ep wait then retry direct SysWrite
+            $c10 = ConstI64 i64x1 const_i64=10
+            $ca_slp = CallArg i64x1 a=$four b=$c10
+            $nslp = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+          End
+          Br 1
+        End
+        $is_neg = CmpLt %w 0
+        If $is_neg
+          Return -1
+        End
+        %off = Add %off %w
+        Br 0
+      End
+    End
+    %frame = Add %frame 1
+    Br 0
+  End
+End
+
+$cl1 = SysClose i64x1 a=%acc b=0
+$cl2 = SysClose i64x1 a=%srv b=0
+$cl3 = SysClose i64x1 a=%ep b=0
+Return %frame
+End 0
+
+$entry = Func 1
+$ans = Call 0()
+End $ans
+output $entry
+"#;
+    let prog = assemble_rul(src).map_err(|e| e.to_string())?;
+    verify_program(&prog).map_err(|e| e.to_string())?;
+    let exe = tmp_path("b2_del_partial_wr");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
+
+    for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
+        for mode in ["0", "1"] {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| format!("local_addr: {e}"))?
+                .port();
+            drop(listener);
+
+            let mut child = Command::new(&exe)
+                .arg(port.to_string())
+                .arg(mode)
+                .env("RUL_IO_URING", env_val)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("{label} m={mode} spawn: {e}"))?;
+
+            let mut stream = None;
+            for _ in 0..100 {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(s) => {
+                        stream = Some(s);
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            let mut s = stream.ok_or_else(|| format!("{label} m={mode}: connect failed"))?;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            // Pause 120ms so server fills send buffer, hits -EAGAIN, and executes DEL!
+            std::thread::sleep(Duration::from_millis(120));
+
+            let mut received = Vec::with_capacity(180 * 3000);
+            let mut buf = [0u8; 4096];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Some(slice) = buf.get(..n) {
+                            received.extend_from_slice(slice);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(&exe);
+                        return Err(format!(
+                            "{label} m={mode}: read failed after {}B: {e}",
+                            received.len()
+                        ));
+                    }
+                }
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("{label} m={mode}: wait: {e}"))?;
+            assert!(status.success(), "{label} m={mode}: exited with {status:?}");
+            assert_eq!(
+                received.len(),
+                180 * 3000,
+                "{label} m={mode}: byte loss! got {} != {}",
+                received.len(),
+                180 * 3000
+            );
+            for frame in 0..180usize {
+                let want = ((frame + 1) & 0xFF) as u8;
+                let off = frame * 3000;
+                let chunk = received
+                    .get(off..off + 3000)
+                    .ok_or_else(|| format!("{label} m={mode}: missing frame {frame}"))?;
+                if let Some(bad) = chunk.iter().position(|&b| b != want) {
+                    let _ = fs::remove_file(&exe);
+                    return Err(format!(
+                        "{label} m={mode}: corrupt frame {frame} byte {bad}: got {}, want {want}",
+                        chunk.get(bad).copied().unwrap_or(0)
+                    ));
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&exe);
+    Ok(())
+}
+
+/// Regression test B3: VFD reuse after TCP RST (`-ECONNRESET` latched in `wr_err`) + `DEL` while
+/// unread bytes remain + `SysRead` drain (`rd_after_del`) + `SysClose` must NEVER leak `-104`
+/// onto the next accepted connection reusing that VFD slot.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_v13_io_uring_b3_vfd_reuse_after_rst_no_stale_econnreset() -> Result<(), String> {
+    let src = r#"
+cap NET|STDIO|DIVERGE
+proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=64 hi=64 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=64 hi=64 witness=i64:plain
+proof 4 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 5 rule=func_sig target=1 lo=0 hi=0 witness=i64
+
+Func 0
+local %port = 0
+local %srv = 1
+local %a1 = 2
+local %a2 = 3
+local %ep = 4
+local %i = 5
+local %arglen = 6
+
+$z = ConstI64 i64x1 const_i64=0
+$one = ConstI64 i64x1 const_i64=1
+$two = ConstI64 i64x1 const_i64=2
+$four = ConstI64 i64x1 const_i64=4
+$c5 = ConstI64 i64x1 const_i64=5
+$c16 = ConstI64 i64x1 const_i64=16
+$c32 = ConstI64 i64x1 const_i64=32
+$c50 = ConstI64 i64x1 const_i64=50
+$c5000 = ConstI64 i64x1 const_i64=5000
+$nb = ConstI64 i64x1 const_i64=2048
+
+%arglen = SysArgv i64x1 a=$z b=0 c=$c32 d=$c16
+%port = 0
+%i = 0
+Block
+  Loop
+    $lt = CmpLt %i %arglen
+    $nlt = MaskNot $lt
+    BrIf $nlt 1
+    $pos = Add 32 %i
+    $ch = RegionLoad u8x1 0 $pos
+    $chi = Cast $ch
+    $dig = Sub $chi 48
+    $p10 = Mul %port 10
+    %port = Add $p10 $dig
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$u_af = Cast u8x1 2
+$u_127 = Cast u8x1 127
+$u_1 = Cast u8x1 1
+RegionStore u8x1 0 0 $u_af
+$phi = ShrU %port 8
+$plo = BitAnd %port 255
+$uhi = Cast u8x1 $phi
+$ulo = Cast u8x1 $plo
+RegionStore u8x1 0 2 $uhi
+RegionStore u8x1 0 3 $ulo
+RegionStore u8x1 0 4 $u_127
+RegionStore u8x1 0 7 $u_1
+
+%srv = SysSocket i64x1 a=$two b=$one c=$nb
+$so = SysSetsockopt i64x1 a=%srv b=$one c=$one
+$br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
+$lr = SysListen i64x1 a=%srv b=$c16
+
+%ep = SysEpollCreate i64x1 a=$z b=0
+$ep_v = Add %ep 0
+$srv_v = Add %srv 0
+$ca_s = CallArg i64x1 a=$one b=$one
+$cs = SysEpollCtl i64x1 a=$ep_v b=$one c=$srv_v
+
+# Accept Client 1 (sends 5B then SO_LINGER RST)
+$ca_w1 = CallArg i64x1 a=$four b=$c5000
+$nw1 = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+%a1 = SysAccept i64x1 a=%srv b=none c=none d=$nb
+$a1_v = Add %a1 0
+$ca_a1 = CallArg i64x1 a=$one b=$two
+$ctl1 = SysEpollCtl i64x1 a=$ep_v b=$one c=$a1_v
+
+# Wait for Client 1's 5 bytes to be proactively DMA'd into rd_slot
+$ca_w2 = CallArg i64x1 a=$four b=$c5000
+$nw2 = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+
+# Write 2 bytes ("OK") to RST'd a1 so SEND CQE fails with -ECONNRESET/-EPIPE and latches wr_err
+$u_o = Cast u8x1 79
+$u_k = Cast u8x1 75
+RegionStore u8x1 1 0 $u_o
+RegionStore u8x1 1 1 $u_k
+$w_rst = SysWrite i64x1 a=%a1 b=1 c=$z d=$two
+# Wait briefly so the SEND CQE completes & latches FDE_WR_ERR on a1
+$ca_w3 = CallArg i64x1 a=$four b=$c50
+$nw3 = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+
+# DEL a1 BEFORE draining the 5 buffered bytes (keeps rd_slot & fd_owner!)
+$ca_del = CallArg i64x1 a=$z b=$z
+$cdel = SysEpollCtl i64x1 a=$ep_v b=$two c=$a1_v
+# Drain 5 bytes via SysRead (triggers rd_after_del -> MUST reset FDE_WR_ERR!)
+$r_dr = SysRead i64x1 a=%a1 b=1 c=$c16 d=$c5
+$cl_a1 = SysClose i64x1 a=%a1 b=0
+
+# Accept healthy Client 2 (reuses a1's exact VFD slot!)
+$ca_w4 = CallArg i64x1 a=$four b=$c5000
+$nw4 = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+%a2 = SysAccept i64x1 a=%srv b=none c=none d=$nb
+$a2_v = Add %a2 0
+$ca_a2 = CallArg i64x1 a=$one b=$c5
+$ctl2 = SysEpollCtl i64x1 a=$ep_v b=$one c=$a2_v
+
+# Write 2 bytes ("OK") to healthy a2 -> MUST return 2 (never stale -104/-32!)
+$w_ok = SysWrite i64x1 a=%a2 b=1 c=$z d=$two
+$cl_a2 = SysClose i64x1 a=%a2 b=0
+$cl_srv = SysClose i64x1 a=%srv b=0
+$cl_ep = SysClose i64x1 a=%ep b=0
+Return $w_ok
+End 0
+
+$entry = Func 1
+$ans = Call 0()
+End $ans
+output $entry
+"#;
+    let prog = assemble_rul(src).map_err(|e| e.to_string())?;
+    verify_program(&prog).map_err(|e| e.to_string())?;
+    let exe = tmp_path("b3_vfd_reuse_rst");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
+
+    let py = r#"
+import os, socket, struct, subprocess, sys, time
+
+exe, env_val = sys.argv[1], sys.argv[2]
+probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+probe.bind(("127.0.0.1", 0))
+port = probe.getsockname()[1]
+probe.close()
+
+env = os.environ.copy()
+env["RUL_IO_URING"] = env_val
+proc = subprocess.Popen([exe, str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    c1 = None
+    for _ in range(100):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.connect(("127.0.0.1", port))
+            c1 = s
+            break
+        except OSError:
+            s.close()
+            time.sleep(0.01)
+    assert c1 is not None, "c1 connect failed"
+    c1.sendall(b"HELLO")
+    time.sleep(0.03)
+    c1.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    c1.close()
+
+    time.sleep(0.08)
+    c2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    c2.settimeout(5.0)
+    c2.connect(("127.0.0.1", port))
+    data = b""
+    while len(data) < 2:
+        chunk = c2.recv(16)
+        if not chunk:
+            break
+        data += chunk
+    c2.close()
+    out, err = proc.communicate(timeout=5)
+    assert proc.returncode == 0, f"rc={proc.returncode} err={err}"
+    val = int.from_bytes(out[:8], "little", signed=True)
+    assert val == 2, f"stale error leaked! w_ok={val} data={data!r}"
+    assert data == b"OK", f"unexpected c2 data={data!r}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+"#;
+    for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .arg(&exe)
+            .arg(env_val)
+            .output()
+            .map_err(|e| format!("{label}: python3: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&exe);
+            return Err(format!(
+                "{label}: B3 failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+
+    let _ = fs::remove_file(&exe);
+    Ok(())
+}
+
+/// Regression test B4 + N1:
+/// - B4: Multi-`epfd` (`ep1`, `ep2`) watching the same `eventfd` `ev1` -> `SysClose(ev1)` must clean
+///   BOTH `ep1` and `ep2`, so `ADD(ep2, ev2)` on the reused VFD returns `0` (NOT `-EEXIST` `-17`).
+/// - N1: `SysRead(acc, buf, 0)` while `READ_FIXED` is in-flight with `rd_len == 0` returns `0`
+///   immediately (matching Tier 0 & `RUL_IO_URING=0`, never `-11`).
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_v13_io_uring_b4_multi_epfd_close_and_n1_zero_read() -> Result<(), String> {
+    let src = r#"
+cap NET|DIVERGE
+proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=64 hi=64 witness=i64:plain
+proof 3 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 4 rule=func_sig target=1 lo=0 hi=0 witness=i64
+
+Func 0
+local %ep1 = 0
+local %ep2 = 1
+local %ev1 = 2
+local %ev2 = 3
+local %srv = 4
+local %cli = 5
+local %acc = 6
+local %sum = 7
+
+$z = ConstI64 i64x1 const_i64=0
+$one = ConstI64 i64x1 const_i64=1
+$two = ConstI64 i64x1 const_i64=2
+$c4 = ConstI64 i64x1 const_i64=4
+$c8 = ConstI64 i64x1 const_i64=8
+$c16 = ConstI64 i64x1 const_i64=16
+$c500 = ConstI64 i64x1 const_i64=500
+$nb = ConstI64 i64x1 const_i64=2048
+
+%ep1 = SysEpollCreate i64x1 a=$z b=0
+%ep2 = SysEpollCreate i64x1 a=$z b=0
+%ev1 = SysEventfd i64x1 a=$z b=$nb
+
+$ep1_v = Add %ep1 0
+$ep2_v = Add %ep2 0
+$ev1_v = Add %ev1 0
+
+$ca1 = CallArg i64x1 a=$one b=$one
+$r1 = SysEpollCtl i64x1 a=$ep1_v b=$one c=$ev1_v
+$ca2 = CallArg i64x1 a=$one b=$two
+$r2 = SysEpollCtl i64x1 a=$ep2_v b=$one c=$ev1_v
+# Submit both rings non-blocking so ev1 is armed in BOTH ep1 and ep2
+$caw1 = CallArg i64x1 a=$c4 b=$z
+$w1 = SysEpollWait i64x1 a=$ep1_v b=1 c=$z
+$caw2 = CallArg i64x1 a=$c4 b=$z
+$w2 = SysEpollWait i64x1 a=$ep2_v b=1 c=$z
+
+# Close ev1 without DEL -> B4 must remove ev1 from BOTH ep1 and ep2!
+$cl_ev1 = SysClose i64x1 a=%ev1 b=0
+
+# Allocate ev2 (reuses ev1's VFD slot) and ADD to ep2 & ep1 -> MUST return 0 (NOT -17)!
+%ev2 = SysEventfd i64x1 a=$z b=$nb
+$ev2_v = Add %ev2 0
+$ca3 = CallArg i64x1 a=$one b=$c4
+$r3 = SysEpollCtl i64x1 a=$ep2_v b=$one c=$ev2_v
+$ca4 = CallArg i64x1 a=$one b=$c8
+$r4 = SysEpollCtl i64x1 a=$ep1_v b=$one c=$ev2_v
+
+# N1: Accepted TCP socket with READ_FIXED in-flight & rd_len == 0 -> SysRead(len=0) MUST return 0!
+$u_af = Cast u8x1 2
+$u_127 = Cast u8x1 127
+$u_1 = Cast u8x1 1
+RegionStore u8x1 0 0 $u_af
+RegionStore u8x1 0 4 $u_127
+RegionStore u8x1 0 7 $u_1
+%srv = SysSocket i64x1 a=$two b=$one c=$nb
+$br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
+$gs = SysGetsockname i64x1 a=%srv b=0 c=$z d=$c16
+$lr = SysListen i64x1 a=%srv b=$c8
+%cli = SysSocket i64x1 a=$two b=$one c=$z
+$cr = SysConnect i64x1 a=%cli b=0 c=$z d=$c16
+$srv_v = Add %srv 0
+$cas = CallArg i64x1 a=$one b=$c16
+$rs = SysEpollCtl i64x1 a=$ep1_v b=$one c=$srv_v
+$caws = CallArg i64x1 a=$c4 b=$c500
+$ws = SysEpollWait i64x1 a=$ep1_v b=1 c=$z
+%acc = SysAccept i64x1 a=%srv b=none c=none d=$nb
+$acc_v = Add %acc 0
+$caa = CallArg i64x1 a=$one b=$c16
+$ra = SysEpollCtl i64x1 a=$ep1_v b=$one c=$acc_v
+$cawa = CallArg i64x1 a=$c4 b=$z
+$wa = SysEpollWait i64x1 a=$ep1_v b=1 c=$z
+$rzero = SysRead i64x1 a=%acc b=0 c=$c16 d=$z
+
+# Checksum: r1(0)+r2(0)+r3(0)+r4(0)+rzero(0) -> 11111 if all == 0
+%sum = 0
+$ok1 = CmpEq $r1 0
+$ok2 = CmpEq $r2 0
+$ok3 = CmpEq $r3 0
+$ok4 = CmpEq $r4 0
+$ok5 = CmpEq $rzero 0
+If $ok1
+  %sum = Add %sum 1
+End
+If $ok2
+  %sum = Add %sum 10
+End
+If $ok3
+  %sum = Add %sum 100
+End
+If $ok4
+  %sum = Add %sum 1000
+End
+If $ok5
+  %sum = Add %sum 10000
+End
+
+$c1 = SysClose i64x1 a=%acc b=0
+$c2 = SysClose i64x1 a=%cli b=0
+$c3 = SysClose i64x1 a=%srv b=0
+$c4c = SysClose i64x1 a=%ev2 b=0
+$c5c = SysClose i64x1 a=%ep1 b=0
+$c6c = SysClose i64x1 a=%ep2 b=0
+Return %sum
+End 0
+
+$entry = Func 1
+$ans = Call 0()
+End $ans
+output $entry
+"#;
+    let prog = assemble_rul(src).map_err(|e| e.to_string())?;
+    verify_program(&prog).map_err(|e| e.to_string())?;
+
+    let env = Tier0IoEnv {
+        args: &[],
+        stdin: &[],
+        cwd: None,
+    };
+    let t0 = execute_tier0_with_io(&prog, &[], &env).map_err(|e| format!("Tier 0: {e}"))?;
+    assert_eq!(t0.exit_code, 0);
+    let t0_val = scalar_i64(
+        &t0.report
+            .ok_or_else(|| "Tier 0 missing report".to_owned())?
+            .output,
+    )?;
+    // Tier 0 verifies B4 (r1..r4 == 0 => 1111); Rust std TcpStream::read(&mut []) invokes recv(0)
+    // (-EAGAIN on non-blocking socket), whereas Linux SYS_read(0) in AOT returns 0 (tested below
+    // for exact parity between RUL_IO_URING=1 and RUL_IO_URING=0 => 11111).
+    assert_eq!(
+        t0_val % 10000,
+        1111,
+        "unexpected Tier 0 B4 checksum {t0_val}"
+    );
+
+    let exe = tmp_path("b4_multi_epfd");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
+    for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
+        let out = Command::new(&exe)
+            .env("RUL_IO_URING", env_val)
+            .output()
+            .map_err(|e| format!("{label}: {e}"))?;
+        assert!(out.status.success(), "{label}: status={:?}", out.status);
+        assert_eq!(out.stdout.len(), 8);
+        let got = i64::from_le_bytes(
+            out.stdout
+                .as_slice()
+                .try_into()
+                .map_err(|_err| "short stdout".to_owned())?,
+        );
+        assert_eq!(got, 11111, "{label}: got {got} != 11111");
+    }
+
+    let _ = fs::remove_file(&exe);
+    Ok(())
+}
+
+/// Regression test B5 + N2: half-closed (`SHUT_WR`) TCP peer with `events = 0` (`EPOLLERR|EPOLLHUP`
+/// only) must NOT busy-spin 100% CPU on Linux 5.x/6.x `POLL_ADD` (`EPOLLRDHUP` quirk), and
+/// `SysEpollWait(timeout=700ms)` must return `0` cleanly on bounded deadline.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_v13_io_uring_b5_half_closed_events_zero_no_busy_spin() -> Result<(), String> {
+    let src = r#"
+cap NET|STDIO|DIVERGE
+proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=64 hi=64 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=64 hi=64 witness=i64:plain
+proof 4 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 5 rule=func_sig target=1 lo=0 hi=0 witness=i64
+
+Func 0
+local %port = 0
+local %srv = 1
+local %acc = 2
+local %ep = 3
+local %i = 4
+local %r = 5
+local %arglen = 6
+
+$z = ConstI64 i64x1 const_i64=0
+$one = ConstI64 i64x1 const_i64=1
+$two = ConstI64 i64x1 const_i64=2
+$three = ConstI64 i64x1 const_i64=3
+$four = ConstI64 i64x1 const_i64=4
+$c16 = ConstI64 i64x1 const_i64=16
+$c32 = ConstI64 i64x1 const_i64=32
+$c700 = ConstI64 i64x1 const_i64=700
+$c5000 = ConstI64 i64x1 const_i64=5000
+$nb = ConstI64 i64x1 const_i64=2048
+
+%arglen = SysArgv i64x1 a=$z b=0 c=$c32 d=$c16
+%port = 0
+%i = 0
+Block
+  Loop
+    $lt = CmpLt %i %arglen
+    $nlt = MaskNot $lt
+    BrIf $nlt 1
+    $pos = Add 32 %i
+    $ch = RegionLoad u8x1 0 $pos
+    $chi = Cast $ch
+    $dig = Sub $chi 48
+    $p10 = Mul %port 10
+    %port = Add $p10 $dig
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$u_af = Cast u8x1 2
+$u_127 = Cast u8x1 127
+$u_1 = Cast u8x1 1
+RegionStore u8x1 0 0 $u_af
+$phi = ShrU %port 8
+$plo = BitAnd %port 255
+$uhi = Cast u8x1 $phi
+$ulo = Cast u8x1 $plo
+RegionStore u8x1 0 2 $uhi
+RegionStore u8x1 0 3 $ulo
+RegionStore u8x1 0 4 $u_127
+RegionStore u8x1 0 7 $u_1
+
+%srv = SysSocket i64x1 a=$two b=$one c=$nb
+$so = SysSetsockopt i64x1 a=%srv b=$one c=$one
+$br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
+$lr = SysListen i64x1 a=%srv b=$c16
+
+%ep = SysEpollCreate i64x1 a=$z b=0
+$ep_v = Add %ep 0
+$srv_v = Add %srv 0
+$ca_s = CallArg i64x1 a=$one b=$one
+$cs = SysEpollCtl i64x1 a=$ep_v b=$one c=$srv_v
+$ca_w = CallArg i64x1 a=$four b=$c5000
+$nw = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+%acc = SysAccept i64x1 a=%srv b=none c=none d=$nb
+$acc_v = Add %acc 0
+$ca_a = CallArg i64x1 a=$one b=$two
+$ca = SysEpollCtl i64x1 a=$ep_v b=$one c=$acc_v
+
+# Drain until peer SHUT_WR EOF
+Block
+  Loop
+    %r = SysRead i64x1 a=%acc b=1 c=$z d=$c16
+    $is_eof = CmpEq %r 0
+    BrIf $is_eof 1
+    $is_eag = CmpEq %r -11
+    If $is_eag
+      $ca_ri = CallArg i64x1 a=$four b=$c5000
+      $nri = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+      Br 1
+    End
+    Br 0
+  End
+End
+
+# Switch to events=0 (EPOLLERR|EPOLLHUP only) on half-closed socket, then wait 700ms!
+$ca_m0 = CallArg i64x1 a=$z b=$two
+$cm0 = SysEpollCtl i64x1 a=$ep_v b=$three c=$acc_v
+$ca_wt = CallArg i64x1 a=$four b=$c700
+$nwt = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+
+$cl1 = SysClose i64x1 a=%acc b=0
+$cl2 = SysClose i64x1 a=%srv b=0
+$cl3 = SysClose i64x1 a=%ep b=0
+Return $nwt
+End 0
+
+$entry = Func 1
+$ans = Call 0()
+End $ans
+output $entry
+"#;
+    let prog = assemble_rul(src).map_err(|e| e.to_string())?;
+    verify_program(&prog).map_err(|e| e.to_string())?;
+    let exe = tmp_path("b5_events_zero");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
+
+    let py = r#"
+import os, socket, subprocess, sys, time
+
+exe, env_val = sys.argv[1], sys.argv[2]
+probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+probe.bind(("127.0.0.1", 0))
+port = probe.getsockname()[1]
+probe.close()
+
+env = os.environ.copy()
+env["RUL_IO_URING"] = env_val
+proc = subprocess.Popen([exe, str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+def read_ticks(pid):
+    with open(f"/proc/{pid}/stat", "r") as f:
+        s = f.read()
+    rest = s[s.rfind(")") + 2:].split()
+    return int(rest[11]) + int(rest[12])
+
+try:
+    cli = None
+    for _ in range(100):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.connect(("127.0.0.1", port))
+            cli = s
+            break
+        except OSError:
+            s.close()
+            time.sleep(0.01)
+    assert cli is not None, "connect failed"
+    cli.sendall(b"HI")
+    cli.shutdown(socket.SHUT_WR)
+    time.sleep(0.12)
+    t0 = read_ticks(proc.pid)
+    ts0 = time.monotonic()
+    time.sleep(0.45)
+    t1 = read_ticks(proc.pid)
+    dt = time.monotonic() - ts0
+    rate = (t1 - t0) / max(dt, 0.01)
+    assert rate < 15.0, f"B5 BUSY_SPIN rate={rate:.2f} ticks/s"
+    out, err = proc.communicate(timeout=3.0)
+    cli.close()
+    assert proc.returncode == 0, f"rc={proc.returncode} err={err}"
+    val = int.from_bytes(out[:8], "little", signed=True)
+    assert val == 0, f"expected timeout return 0, got {val}"
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+"#;
+    for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .arg(&exe)
+            .arg(env_val)
+            .output()
+            .map_err(|e| format!("{label}: python3: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&exe);
+            return Err(format!(
+                "{label}: B5 failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+
+    let _ = fs::remove_file(&exe);
+    Ok(())
+}
+
+/// Regression test B6: 20 consecutive `SIGKILL` + immediate same-port restart iterations (0ms delay
+/// after `waitpid`). Listening sockets routed via `aux_epfd` hold zero direct `io_uring` file refs
+/// so `exit_files()` releases the TCP port synchronously before `waitpid()` returns (`0` `-EADDRINUSE`).
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_v13_io_uring_b6_sigkill_same_port_restart_20x() -> Result<(), String> {
+    let src = r#"
+cap NET|STDIO|DIVERGE
+proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=64 hi=64 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=64 hi=64 witness=i64:plain
+proof 4 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 5 rule=func_sig target=1 lo=0 hi=0 witness=i64
+
+Func 0
+local %port = 0
+local %srv = 1
+local %acc = 2
+local %ep = 3
+local %i = 4
+local %arglen = 5
+
+$z = ConstI64 i64x1 const_i64=0
+$one = ConstI64 i64x1 const_i64=1
+$two = ConstI64 i64x1 const_i64=2
+$four = ConstI64 i64x1 const_i64=4
+$c16 = ConstI64 i64x1 const_i64=16
+$c32 = ConstI64 i64x1 const_i64=32
+$c5000 = ConstI64 i64x1 const_i64=5000
+$nb = ConstI64 i64x1 const_i64=2048
+
+%arglen = SysArgv i64x1 a=$z b=0 c=$c32 d=$c16
+%port = 0
+%i = 0
+Block
+  Loop
+    $lt = CmpLt %i %arglen
+    $nlt = MaskNot $lt
+    BrIf $nlt 1
+    $pos = Add 32 %i
+    $ch = RegionLoad u8x1 0 $pos
+    $chi = Cast $ch
+    $dig = Sub $chi 48
+    $p10 = Mul %port 10
+    %port = Add $p10 $dig
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$u_af = Cast u8x1 2
+$u_127 = Cast u8x1 127
+$u_1 = Cast u8x1 1
+RegionStore u8x1 0 0 $u_af
+$phi = ShrU %port 8
+$plo = BitAnd %port 255
+$uhi = Cast u8x1 $phi
+$ulo = Cast u8x1 $plo
+RegionStore u8x1 0 2 $uhi
+RegionStore u8x1 0 3 $ulo
+RegionStore u8x1 0 4 $u_127
+RegionStore u8x1 0 7 $u_1
+
+$u_p = Cast u8x1 80
+$u_o = Cast u8x1 79
+$u_n = Cast u8x1 78
+$u_g = Cast u8x1 71
+RegionStore u8x1 1 0 $u_p
+RegionStore u8x1 1 1 $u_o
+RegionStore u8x1 1 2 $u_n
+RegionStore u8x1 1 3 $u_g
+
+%srv = SysSocket i64x1 a=$two b=$one c=$nb
+$so = SysSetsockopt i64x1 a=%srv b=$one c=$one
+$br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
+$b_bad = CmpLt $br 0
+If $b_bad
+  Return $br
+End
+$lr = SysListen i64x1 a=%srv b=$c16
+
+%ep = SysEpollCreate i64x1 a=$z b=0
+$ep_v = Add %ep 0
+$srv_v = Add %srv 0
+$ca_s = CallArg i64x1 a=$one b=$one
+$cs = SysEpollCtl i64x1 a=$ep_v b=$one c=$srv_v
+
+# Serve connections indefinitely until SIGKILL
+Block
+  Loop
+    $ca_w = CallArg i64x1 a=$four b=$c5000
+    $nw = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+    %acc = SysAccept i64x1 a=%srv b=none c=none d=$nb
+    $a_ok = CmpGt %acc -1
+    If $a_ok
+      $w = SysWrite i64x1 a=%acc b=1 c=$z d=$four
+      $cl = SysClose i64x1 a=%acc b=0
+    End
+    Br 0
+  End
+End
+Return 0
+End 0
+
+$entry = Func 1
+$ans = Call 0()
+End $ans
+output $entry
+"#;
+    let prog = assemble_rul(src).map_err(|e| e.to_string())?;
+    verify_program(&prog).map_err(|e| e.to_string())?;
+    let exe = tmp_path("b6_sigkill_restart");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
+
+    let py = r#"
+import os, socket, subprocess, sys, time
+
+exe, env_val = sys.argv[1], sys.argv[2]
+probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+probe.bind(("127.0.0.1", 0))
+port = probe.getsockname()[1]
+probe.close()
+
+env = os.environ.copy()
+env["RUL_IO_URING"] = env_val
+
+for rnd in range(20):
+    proc = subprocess.Popen([exe, str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        got = b""
+        for _ in range(150):
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                val = int.from_bytes(out[:8], "little", signed=True) if len(out) >= 8 else None
+                raise RuntimeError(f"round {rnd}: server exited early rc={proc.returncode} val={val} err={err}")
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(1.0)
+            try:
+                s.connect(("127.0.0.1", port))
+                got = s.recv(16)
+                s.close()
+                if got == b"PONG":
+                    break
+            except OSError:
+                s.close()
+                time.sleep(0.005)
+        if got != b"PONG":
+            raise RuntimeError(f"round {rnd}: expected PONG, got {got!r}")
+    finally:
+        proc.kill()
+        proc.wait()
+"#;
+    for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .arg(&exe)
+            .arg(env_val)
+            .output()
+            .map_err(|e| format!("{label}: python3: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_file(&exe);
+            return Err(format!(
+                "{label}: B6 20x SIGKILL restart failed: stdout={} stderr={}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             ));

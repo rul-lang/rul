@@ -6,7 +6,9 @@
 //! whenever `RUL_IO_URING=0|off|false` is set or kernel setup fails (`-EPERM`, `-ENOSYS`, missing
 //! `IORING_FEAT_SINGLE_MMAP | IORING_FEAT_EXT_ARG`, or restricted sandbox/seccomp).
 
-use crate::aot::{AotError, SC_INIT_RSP_OFF, SC_SHARED_ZERO_ARGC_OFF, SC_VFD_BASE_OFF};
+use crate::aot::{
+    AotError, SC_INIT_RSP_OFF, SC_SHARED_ZERO_ARGC_OFF, SC_VDSO_CLOCK_GETTIME_OFF, SC_VFD_BASE_OFF,
+};
 
 // =========================================================================
 // Linux io_uring UAPI & Runtime Layout Constants (shared x86_64 & AArch64)
@@ -46,6 +48,7 @@ const IORING_REGISTER_BUFFERS: u32 = 0;
 const IORING_OFF_SQ_RING: u64 = 0;
 const IORING_OFF_SQES: u64 = 0x1000_0000;
 
+const IORING_OP_NOP: u8 = 0;
 const IORING_OP_READ_FIXED: u8 = 4;
 const IORING_OP_POLL_ADD: u8 = 6;
 const IORING_OP_ASYNC_CANCEL: u8 = 14;
@@ -66,15 +69,20 @@ const IORING_SLOT_SHIFT: u8 = 12;
 const IORING_RD_POOL_BYTES: u32 = 128 * IORING_SLOT_BYTES; // 512 KiB
 
 // Shared VFD header fields stored in the unused `vfd_table[0..3]` slots (24 bytes at `[vfd_base + 0..24)`):
-const VFD_HDR_GLOBAL_PTR_OFF: i32 = 0; // u64 *IoUringGlobal (0 until first io_uring epfd)
+pub(crate) const VFD_HDR_GLOBAL_PTR_OFF: i32 = 0; // u64 *IoUringGlobal (0 until first io_uring epfd)
 const VFD_HDR_GLOBAL_LOCK_OFF: i32 = 8; // u32 spinlock for lazy IoUringGlobal creation
 const VFD_HDR_ENV_STATE_OFF: i32 = 12; // u32: 0=unprobed, 1=enabled, 2=disabled by RUL_IO_URING
 const VFD_HDR_WR_PENDING_OFF: i32 = 16; // u32 atomic count of unsubmitted SEND SQEs across all rings
 
 // `IoUringGlobal` layout (16 KiB, MADV_NOHUGEPAGE):
-const GLOBAL_MMAP_BYTES: u32 = 16384;
-const GLOBAL_EP_INST_OFF: i32 = 0; // [u64; 1024] epfd -> *IoUringInst
-const GLOBAL_FD_OWNER_OFF: i32 = 8192; // [u64; 1024] target vfd -> *IoUringInst
+// Unused slots `ep_inst[0..3]` (`0..24`, since guest epfd VFD >= 3) store table lock & active-epfd metadata.
+pub(crate) const GLOBAL_MMAP_BYTES: u32 = 16384;
+const GLOBAL_TABLE_LOCK_OFF: i32 = 0; // u32 spinlock protecting ep_inst[], fd_owner[], active_* & refcnt inc
+const GLOBAL_ACTIVE_EP_CNT_OFF: i32 = 4; // u32 count of live io_uring epfd instances
+const GLOBAL_ACTIVE_BM_LO_OFF: i32 = 8; // u64 bitmap of live epfds in 0..64 (O(1) single/few-epfd scan)
+const GLOBAL_ACTIVE_HI_CNT_OFF: i32 = 16; // u32 count of live epfds >= 64
+const GLOBAL_EP_INST_OFF: i32 = 0; // [u64; 1024] epfd (3..1023) -> *IoUringInst
+const GLOBAL_FD_OWNER_OFF: i32 = 8192; // [u64; 1024] target vfd (3..1023) -> *IoUringInst
 
 // `IoUringInst` layout (1,122,304 bytes = 0x112000, MADV_NOHUGEPAGE):
 const INST_RING_FD_OFF: i32 = 0; // i32
@@ -108,11 +116,14 @@ const INST_REARM_TAIL_OFF: i32 = 164; // u32
 const INST_GEN_COUNTER_OFF: i32 = 168; // u32
 const INST_WR_PENDING_OFF: i32 = 172; // u32
 const INST_SQ_TAIL_SHADOW_OFF: i32 = 180; // u32
-const INST_AUX_EPFD_OFF: i32 = 184; // i32 (-1 = uncreated, >= 0 = lazy aux epoll fd for pre-7.x POLL_ADD EPOLLRDHUP quirk)
+const INST_AUX_EPFD_OFF: i32 = 184; // i32 (-1 = uncreated, >= 3 = lazy aux epoll fd)
 const INST_AUX_POLL_INFLIGHT_OFF: i32 = 188; // u32 (0/1: POLL_ADD(aux_epfd, POLLIN) inflight)
-const INST_AUX_COUNT_OFF: i32 = 192; // u32 (active FDF_AUX_POLL_OUT members in aux_epfd)
+const INST_AUX_COUNT_OFF: i32 = 192; // u32 (active FDF_AUX_REGISTERED members in aux_epfd)
+const INST_REFCNT_OFF: i32 = 196; // u32 atomic reference count (initialized to 1; 1->0 frees inst)
+const INST_CLOSING_OFF: i32 = 200; // u32 (0 = live, 1 = closing)
 const INST_IOVEC_OFF: i32 = 232; // 16B iovec scratch during setup
 const INST_PARAMS_OFF: i32 = 256; // 128B io_uring_params scratch during setup
+const INST_AUX_CTL_EV_OFF: i32 = 496; // 16B single epoll_event scratch for aux_sync_fd (496..512)
 const INST_AUX_EV_BUF_OFF: i32 = 512; // 256B scratch for 16 epoll_event structs (512..768)
 
 const INST_READY_Q_OFF: i32 = 2048; // [u16; 1024] = 2048B (2048..4096)
@@ -157,6 +168,8 @@ const FDF_NEED_REARM_POLL_OUT: u32 = 1 << 10;
 const FDF_WR_WAITING_POLLOUT: u32 = 1 << 11;
 const FDF_AUX_POLL_OUT: u32 = 1 << 12;
 const FDF_PEER_RDHUP: u32 = 1 << 13;
+const FDF_AUX_POLL_IN: u32 = 1 << 14;
+const FDF_AUX_REGISTERED: u32 = 1 << 15;
 const FDF_ANY_INFLIGHT: u32 =
     FDF_RD_INFLIGHT | FDF_WR_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_POLL_OUT_INFLIGHT;
 
@@ -175,7 +188,8 @@ const VFD_KIND_EVENTFD: u32 = 4;
 const VFD_SOCK_DGRAM: u32 = 0x80;
 
 // Compile-time layout sanity proofs
-const _IO_URING_LAYOUT_PROOF: [(); 1] = [(); (INST_PARAMS_OFF + 128 <= INST_AUX_EV_BUF_OFF
+const _IO_URING_LAYOUT_PROOF: [(); 1] = [(); (INST_PARAMS_OFF + 128 <= INST_AUX_CTL_EV_OFF
+    && INST_AUX_CTL_EV_OFF + 16 == INST_AUX_EV_BUF_OFF
     && INST_AUX_EV_BUF_OFF + 256 <= INST_READY_Q_OFF
     && INST_READY_Q_OFF + 2048 == INST_REARM_Q_OFF
     && INST_REARM_Q_OFF + 2048 <= INST_ENTRIES_OFF
@@ -621,15 +635,6 @@ impl<'a> X64Buf<'a> {
         self.modrm_mem(src, base, disp);
     }
 
-    /// `lock cmpxchg qword ptr [base + disp], src` (compares against `rax`, swaps with `src`).
-    #[inline]
-    fn lock_cmpxchg64(&mut self, base: u8, disp: i32, src: u8) {
-        self.code.push(0xF0);
-        self.rex(true, src, 0, base);
-        self.code.extend_from_slice(&[0x0F, 0xB1]);
-        self.modrm_mem(src, base, disp);
-    }
-
     /// `lock xadd dword ptr [base + disp], src`.
     #[inline]
     fn lock_xadd32(&mut self, base: u8, disp: i32, src: u8) {
@@ -686,6 +691,13 @@ impl<'a> X64Buf<'a> {
     fn call_to(&mut self, target: usize) -> Result<(), AotError> {
         let p = self.call_fwd();
         self.patch(p, target)
+    }
+
+    fn call_r(&mut self, reg: u8) {
+        if reg >= 8 {
+            self.code.push(0x41);
+        }
+        self.code.extend_from_slice(&[0xFF, 0xD0 | (reg & 7)]);
     }
 
     fn patch(&mut self, patch_pos: usize, target: usize) -> Result<(), AotError> {
@@ -756,6 +768,13 @@ struct X64CoreHelpers {
     free_rd_slot: usize,
     alloc_wr_slot: usize,
     free_wr_slot: usize,
+    lock_global_tbl: usize,
+    unlock_global_tbl: usize,
+    acquire_inst_ep: usize,
+    acquire_inst_fd: usize,
+    release_inst: usize,
+    aux_sync_fd: usize,
+    mono_now_ns: usize,
 }
 
 /// Internal helper offsets inside the x86_64 `io_uring` bundle.
@@ -769,6 +788,13 @@ struct X64Helpers {
     free_rd_slot: usize,
     alloc_wr_slot: usize,
     free_wr_slot: usize,
+    lock_global_tbl: usize,
+    unlock_global_tbl: usize,
+    acquire_inst_ep: usize,
+    acquire_inst_fd: usize,
+    release_inst: usize,
+    aux_sync_fd: usize,
+    mono_now_ns: usize,
     queue_poll_in: usize,
     queue_poll_out: usize,
     queue_read: usize,
@@ -800,6 +826,13 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
         free_rd_slot: c.free_rd_slot,
         alloc_wr_slot: c.alloc_wr_slot,
         free_wr_slot: c.free_wr_slot,
+        lock_global_tbl: c.lock_global_tbl,
+        unlock_global_tbl: c.unlock_global_tbl,
+        acquire_inst_ep: c.acquire_inst_ep,
+        acquire_inst_fd: c.acquire_inst_fd,
+        release_inst: c.release_inst,
+        aux_sync_fd: c.aux_sync_fd,
+        mono_now_ns: c.mono_now_ns,
         queue_poll_in,
         queue_poll_out,
         queue_read,
@@ -1075,6 +1108,8 @@ fn emit_x64_core_helpers(a: &mut X64Buf<'_>) -> Result<X64CoreHelpers, AotError>
     a.patch(fw_skip2, fw_done)?;
     a.ret();
 
+    let ra = emit_x64_ref_aux_helpers(a, alloc_sqe)?;
+
     Ok(X64CoreHelpers {
         lock_inst,
         unlock_inst,
@@ -1086,6 +1121,343 @@ fn emit_x64_core_helpers(a: &mut X64Buf<'_>) -> Result<X64CoreHelpers, AotError>
         free_rd_slot,
         alloc_wr_slot,
         free_wr_slot,
+        lock_global_tbl: ra.lock_global_tbl,
+        unlock_global_tbl: ra.unlock_global_tbl,
+        acquire_inst_ep: ra.acquire_inst_ep,
+        acquire_inst_fd: ra.acquire_inst_fd,
+        release_inst: ra.release_inst,
+        aux_sync_fd: ra.aux_sync_fd,
+        mono_now_ns: ra.mono_now_ns,
+    })
+}
+
+/// Shared refcount, aux-epoll, and monotonic clock helper offsets.
+struct RefAuxHelpers {
+    lock_global_tbl: usize,
+    unlock_global_tbl: usize,
+    acquire_inst_ep: usize,
+    acquire_inst_fd: usize,
+    release_inst: usize,
+    aux_sync_fd: usize,
+    mono_now_ns: usize,
+}
+
+fn emit_x64_ref_aux_helpers(
+    a: &mut X64Buf<'_>,
+    alloc_sqe: usize,
+) -> Result<RefAuxHelpers, AotError> {
+    // Helper 10a: lock_global_tbl (rdi = global). Preserves rbx, rbp, r12..r15, rdi, rsi, rdx, rcx, r8..r11. Clobbers rax.
+    a.align16();
+    let lock_global_tbl = a.pos();
+    a.push(RDX);
+    a.mov_ri32(RDX, 1);
+    let gl_lp = a.pos();
+    a.xor_rr32(RAX, RAX);
+    a.lock_cmpxchg32(RDI, GLOBAL_TABLE_LOCK_OFF, RDX);
+    let gl_ok = a.jcc_fwd(Jcc::Je);
+    a.pause();
+    a.jmp_to(gl_lp)?;
+    let gl_ok_pos = a.pos();
+    a.patch(gl_ok, gl_ok_pos)?;
+    a.pop(RDX);
+    a.ret();
+
+    // Helper 10b: unlock_global_tbl (rdi = global). Preserves all regs.
+    a.align16();
+    let unlock_global_tbl = a.pos();
+    a.mov_mi32(RDI, GLOBAL_TABLE_LOCK_OFF, 0);
+    a.ret();
+
+    // Helper 10c: acquire_inst_ep (rdi = global, rsi = epfd) -> rax = inst (refcnt += 1) or 0.
+    // Preserves rbx, rbp, r12..r15, rdi, rsi, rdx, rcx, r8..r11.
+    a.align16();
+    let acquire_inst_ep = a.pos();
+    a.push(RDX);
+    a.call_to(lock_global_tbl)?;
+    a.mov_rm64_sib(RAX, RDI, RSI, 3, GLOBAL_EP_INST_OFF);
+    a.alu64_rr(0x85, RAX, RAX);
+    let aep_null = a.jcc_fwd(Jcc::Je);
+    a.mov_ri32(RDX, 1);
+    a.lock_xadd32(RAX, INST_REFCNT_OFF, RDX);
+    let aep_null_pos = a.pos();
+    a.patch(aep_null, aep_null_pos)?;
+    a.call_to(unlock_global_tbl)?;
+    a.pop(RDX);
+    a.ret();
+
+    // Helper 10d: acquire_inst_fd (rdi = global, rsi = vfd) -> rax = inst (refcnt += 1) or 0.
+    // Preserves rbx, rbp, r12..r15, rdi, rsi, rdx, rcx, r8..r11.
+    a.align16();
+    let acquire_inst_fd = a.pos();
+    a.push(RDX);
+    a.call_to(lock_global_tbl)?;
+    a.mov_rm64_sib(RAX, RDI, RSI, 3, GLOBAL_FD_OWNER_OFF);
+    a.alu64_rr(0x85, RAX, RAX);
+    let afd_null = a.jcc_fwd(Jcc::Je);
+    a.mov_ri32(RDX, 1);
+    a.lock_xadd32(RAX, INST_REFCNT_OFF, RDX);
+    let afd_null_pos = a.pos();
+    a.patch(afd_null, afd_null_pos)?;
+    a.call_to(unlock_global_tbl)?;
+    a.pop(RDX);
+    a.ret();
+
+    // Helper 10e: release_inst (rbx = inst). Atomically decrements inst.refcnt; on 1->0 frees all
+    // ring resources & unmaps inst. Preserves rax (caller return value), rbp, r12..r15.
+    a.align16();
+    let release_inst = a.pos();
+    a.mov_ri32(RDX, (-1_i32).cast_unsigned());
+    a.lock_xadd32(RBX, INST_REFCNT_OFF, RDX);
+    a.alu32_ri(7, RDX, 1);
+    let rel_alive = a.jcc_fwd(Jcc::Jne);
+    a.push(RAX);
+    a.push(RCX);
+    a.push(RDI);
+    a.push(RSI);
+    a.push(R11);
+    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
+    a.alu64_rr(0x85, RDI, RDI);
+    let rel_no_aux = a.jcc_fwd(Jcc::Js);
+    a.mov_ri32(RAX, 3); // SYS_close(aux_epfd)
+    a.syscall();
+    let rel_no_aux_pos = a.pos();
+    a.patch(rel_no_aux, rel_no_aux_pos)?;
+    a.mov_rm64(RDI, RBX, INST_SQES_PTR_OFF);
+    a.mov_rm64(RSI, RBX, INST_SQES_SZ_OFF);
+    a.mov_ri32(RAX, 11); // SYS_munmap(sqes)
+    a.syscall();
+    a.mov_rm64(RDI, RBX, INST_SQ_RING_PTR_OFF);
+    a.mov_rm64(RSI, RBX, INST_SQ_RING_SZ_OFF);
+    a.mov_ri32(RAX, 11); // SYS_munmap(sq_ring)
+    a.syscall();
+    a.movsx_rm32(RDI, RBX, INST_RING_FD_OFF);
+    a.mov_ri32(RAX, 3); // SYS_close(ring_fd)
+    a.syscall();
+    a.mov_rr(RDI, RBX);
+    a.mov_ri32(RSI, INST_MMAP_BYTES);
+    a.mov_ri32(RAX, 11); // SYS_munmap(inst)
+    a.syscall();
+    a.pop(R11);
+    a.pop(RSI);
+    a.pop(RDI);
+    a.pop(RCX);
+    a.pop(RAX);
+    let rel_alive_pos = a.pos();
+    a.patch(rel_alive, rel_alive_pos)?;
+    a.ret();
+
+    // Helper 10f: aux_sync_fd (rbx = inst, rdi = vfd, rsi = entry, r15 = meta; caller holds inst.lock).
+    // Synchronizes `os_fd` membership in lazy `aux_epfd` from `FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT`.
+    // Relocates `aux_epfd >= 3` via `F_DUPFD_CLOEXEC` (N3) and uses `INST_AUX_CTL_EV_OFF` (no alias
+    // with `INST_AUX_EV_BUF_OFF`). Preserves rbx, rbp, r12..r15, rdi, rsi.
+    a.align16();
+    let aux_sync_fd = a.pos();
+    a.push(RDI); // [rsp+8] = vfd
+    a.push(RSI); // [rsp+0] = entry
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.test32_ri(RCX, FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT);
+    let as_want_some = a.jcc_fwd(Jcc::Jne);
+    // Neither IN nor OUT wanted in aux_epfd -> delete if registered
+    a.test32_ri(RCX, FDF_AUX_REGISTERED);
+    let as_done1 = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(4, RCX, !(FDF_AUX_REGISTERED as i32));
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    a.mov_rm32(RAX, RBX, INST_AUX_COUNT_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let as_cz = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(5, RAX, 1);
+    a.mov_mr32(RBX, INST_AUX_COUNT_OFF, RAX);
+    let as_cz_pos = a.pos();
+    a.patch(as_cz, as_cz_pos)?;
+    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
+    a.alu64_rr(0x85, RDI, RDI);
+    let as_done2 = a.jcc_fwd(Jcc::Js);
+    a.mov_rm32(RDX, RSI, FDE_OS_FD_OFF);
+    a.mov_ri32(RSI, 2); // EPOLL_CTL_DEL
+    a.xor_rr32(R10, R10);
+    a.mov_ri32(RAX, 233);
+    a.syscall();
+    let as_del_done = a.jmp_fwd();
+
+    // Want IN and/or OUT in aux_epfd: lazily open & relocate aux_epfd >= 3
+    let as_want_some_pos = a.pos();
+    a.patch(as_want_some, as_want_some_pos)?;
+    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
+    a.alu64_rr(0x85, RDI, RDI);
+    let as_has_ep = a.jcc_fwd(Jcc::Jns);
+    a.mov_ri32(RDI, 0x80000); // EPOLL_CLOEXEC
+    a.mov_ri32(RAX, 291); // SYS_epoll_create1
+    a.syscall();
+    a.alu64_rr(0x85, RAX, RAX);
+    let as_fail1 = a.jcc_fwd(Jcc::Js);
+    a.alu64_ri(7, RAX, 3);
+    let as_ge3 = a.jcc_fwd(Jcc::Jge);
+    a.push(RAX);
+    a.mov_rr(RDI, RAX);
+    a.mov_ri32(RSI, LINUX_F_DUPFD_CLOEXEC);
+    a.mov_ri32(RDX, 3);
+    a.mov_ri32(RAX, 72); // SYS_fcntl
+    a.syscall();
+    a.pop(RDI); // old fd 0..=2
+    a.push(RAX); // new fd (or -errno)
+    a.mov_ri32(RAX, 3); // SYS_close(old)
+    a.syscall();
+    a.pop(RAX);
+    a.alu64_rr(0x85, RAX, RAX);
+    let as_fail2 = a.jcc_fwd(Jcc::Js);
+    let as_ge3_pos = a.pos();
+    a.patch(as_ge3, as_ge3_pos)?;
+    a.mov_mr32(RBX, INST_AUX_EPFD_OFF, RAX);
+    a.mov_rr(RDI, RAX);
+
+    let as_has_ep_pos = a.pos();
+    a.patch(as_has_ep, as_has_ep_pos)?;
+    // Build packed x86_64 epoll_event at [rbx + INST_AUX_CTL_EV_OFF]
+    a.mov_rm64(RSI, RSP, 0); // entry
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.mov_ri32(R8, 0x4000_0000); // EPOLLONESHOT (kernel implicitly watches EPOLLERR|EPOLLHUP, never EPOLLRDHUP)
+    a.test32_ri(RCX, FDF_AUX_POLL_IN);
+    let as_no_in = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RAX, RSI, FDE_REG_EVENTS_OFF);
+    a.test32_ri(RAX, 1);
+    let as_no_in2 = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(1, R8, 1); // EPOLLIN
+    let as_no_in_pos = a.pos();
+    a.patch(as_no_in, as_no_in_pos)?;
+    a.patch(as_no_in2, as_no_in_pos)?;
+    a.test32_ri(RCX, FDF_AUX_POLL_OUT);
+    let as_no_out = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(1, R8, 4); // EPOLLOUT
+    let as_no_out_pos = a.pos();
+    a.patch(as_no_out, as_no_out_pos)?;
+    a.lea_disp(R10, RBX, INST_AUX_CTL_EV_OFF);
+    a.mov_mr32(R10, 0, R8);
+    a.mov_rm64(RAX, RSP, 8); // vfd
+    a.mov_mr64(R10, 4, RAX);
+    a.mov_rm32(RDX, RSI, FDE_OS_FD_OFF);
+    // If already FDF_AUX_REGISTERED -> MOD (retry ADD on -ENOENT); else ADD (retry MOD on -EEXIST)
+    a.test32_ri(RCX, FDF_AUX_REGISTERED);
+    let as_is_mod = a.jcc_fwd(Jcc::Jne);
+    a.mov_ri32(RSI, 1); // EPOLL_CTL_ADD
+    a.mov_ri32(RAX, 233);
+    a.syscall();
+    a.alu64_ri(7, RAX, -17); // -EEXIST
+    let as_add_done = a.jcc_fwd(Jcc::Jne);
+    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
+    a.mov_ri32(RSI, 3); // EPOLL_CTL_MOD
+    a.mov_rm64(RCX, RSP, 0);
+    a.mov_rm32(RDX, RCX, FDE_OS_FD_OFF);
+    a.lea_disp(R10, RBX, INST_AUX_CTL_EV_OFF);
+    a.mov_ri32(RAX, 233);
+    a.syscall();
+    let as_add_done_pos = a.pos();
+    a.patch(as_add_done, as_add_done_pos)?;
+    a.alu64_rr(0x85, RAX, RAX);
+    let as_fail3 = a.jcc_fwd(Jcc::Js);
+    a.mov_rm64(RSI, RSP, 0);
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.alu32_ri(1, RCX, FDF_AUX_REGISTERED as i32);
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    a.mov_rm32(RCX, RBX, INST_AUX_COUNT_OFF);
+    a.alu32_ri(0, RCX, 1);
+    a.mov_mr32(RBX, INST_AUX_COUNT_OFF, RCX);
+    let as_ctl_ok = a.jmp_fwd();
+
+    let as_is_mod_pos = a.pos();
+    a.patch(as_is_mod, as_is_mod_pos)?;
+    a.mov_ri32(RSI, 3); // EPOLL_CTL_MOD
+    a.mov_ri32(RAX, 233);
+    a.syscall();
+    a.alu64_ri(7, RAX, -2); // -ENOENT
+    let as_mod_done = a.jcc_fwd(Jcc::Jne);
+    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
+    a.mov_ri32(RSI, 1); // EPOLL_CTL_ADD
+    a.mov_rm64(RCX, RSP, 0);
+    a.mov_rm32(RDX, RCX, FDE_OS_FD_OFF);
+    a.lea_disp(R10, RBX, INST_AUX_CTL_EV_OFF);
+    a.mov_ri32(RAX, 233);
+    a.syscall();
+    let as_mod_done_pos = a.pos();
+    a.patch(as_mod_done, as_mod_done_pos)?;
+    a.alu64_rr(0x85, RAX, RAX);
+    let as_fail4 = a.jcc_fwd(Jcc::Js);
+
+    let as_ctl_ok_pos = a.pos();
+    a.patch(as_ctl_ok, as_ctl_ok_pos)?;
+    // Arm POLL_ADD(aux_epfd, POLLIN|POLLERR|POLLHUP) if not already inflight
+    a.mov_rm32(RCX, RBX, INST_AUX_POLL_INFLIGHT_OFF);
+    a.alu32_rr(0x85, RCX, RCX);
+    let as_armed = a.jcc_fwd(Jcc::Jne);
+    a.call_to(alloc_sqe)?;
+    a.mov_mi8(RAX, 0, IORING_OP_POLL_ADD);
+    a.mov_rm32(RCX, RBX, INST_AUX_EPFD_OFF);
+    a.mov_mr32(RAX, 4, RCX);
+    a.mov_mi32(RAX, 28, 0x19);
+    a.mov_ri32(RCX, UD_OP_AUX_EPOLL << 16);
+    a.mov_mr64(RAX, 32, RCX);
+    a.mov_mi32(RBX, INST_AUX_POLL_INFLIGHT_OFF, 1);
+    a.mov_rm32(RCX, RBX, INST_TOTAL_INFLIGHT_OFF);
+    a.alu32_ri(0, RCX, 1);
+    a.mov_mr32(RBX, INST_TOTAL_INFLIGHT_OFF, RCX);
+
+    let as_done_pos = a.pos();
+    a.patch_all(
+        &[
+            as_done1,
+            as_done2,
+            as_del_done,
+            as_fail1,
+            as_fail2,
+            as_fail3,
+            as_fail4,
+            as_armed,
+        ],
+        as_done_pos,
+    )?;
+    a.pop(RSI);
+    a.pop(RDI);
+    a.ret();
+
+    // Helper 10g: mono_now_ns (rdi = &tmp_ts, r15 = meta) -> rax = CLOCK_MONOTONIC nanoseconds.
+    // Uses cached vDSO `__vdso_clock_gettime` (0 syscalls!) when resolved, else SYS_clock_gettime(228).
+    // Preserves rbx, rbp, r12..r15.
+    a.align16();
+    let mono_now_ns = a.pos();
+    a.push(RDI); // [rsp] = &tmp_ts
+    a.mov_rr(RSI, RDI);
+    a.mov_ri32(RDI, 1); // CLOCK_MONOTONIC
+    a.mov_rm64(RAX, R15, SC_VDSO_CLOCK_GETTIME_OFF);
+    a.alu64_rr(0x85, RAX, RAX);
+    let mn_sys = a.jcc_fwd(Jcc::Je);
+    // Align rsp to 16 bytes before SysV AMD64 vDSO call
+    a.mov_rr(R11, RSP);
+    a.alu64_ri(4, RSP, -16);
+    a.alu64_ri(5, RSP, 8);
+    a.push(R11);
+    a.call_r(RAX);
+    a.pop(RSP);
+    let mn_got = a.jmp_fwd();
+    let mn_sys_pos = a.pos();
+    a.patch(mn_sys, mn_sys_pos)?;
+    a.mov_ri32(RAX, 228); // SYS_clock_gettime
+    a.syscall();
+    let mn_got_pos = a.pos();
+    a.patch(mn_got, mn_got_pos)?;
+    a.pop(RDI);
+    a.mov_rm64(RAX, RDI, 0); // tv_sec
+    a.imul64_ri(RAX, RAX, 1_000_000_000);
+    a.mov_rm64(RDX, RDI, 8); // tv_nsec
+    a.alu64_rr(0x01, RAX, RDX);
+    a.ret();
+
+    Ok(RefAuxHelpers {
+        lock_global_tbl,
+        unlock_global_tbl,
+        acquire_inst_ep,
+        acquire_inst_fd,
+        release_inst,
+        aux_sync_fd,
+        mono_now_ns,
     })
 }
 
@@ -1095,16 +1467,24 @@ fn emit_x64_op_helpers(
 ) -> Result<(usize, usize, usize, usize), AotError> {
     let alloc_sqe = c.alloc_sqe;
     let alloc_rd_slot = c.alloc_rd_slot;
+    let aux_sync_fd = c.aux_sync_fd;
 
     // ---------------------------------------------------------------------
     // Helper 11: queue_poll_in (rbx = inst, rdi = vfd, rsi = entry_ptr, r15 = meta).
+    // Routes non-buffered sockets (passive listeners / eventfds — B6 zero direct io_uring file ref
+    // on SIGKILL) and half-closed FDF_PEER_RDHUP sockets (B5 Linux 5.x/6.x EPOLLRDHUP quirk)
+    // through `aux_epfd`; accepted client sockets in pool-full fallback use direct POLL_ADD.
     // Preserves rbx, rbp, r12..r15, rdi, rsi.
     // ---------------------------------------------------------------------
     a.align16();
     let queue_poll_in = a.pos();
     a.mov_rm32(RAX, RSI, FDE_FLAGS_OFF);
-    a.test32_ri(RAX, FDF_POLL_IN_INFLIGHT | FDF_CLOSING);
+    a.test32_ri(RAX, FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN | FDF_CLOSING);
     let qpi_skip = a.jcc_fwd(Jcc::Jne);
+    a.test32_ri(RAX, FDF_CAN_BUF_IO);
+    let qpi_use_aux1 = a.jcc_fwd(Jcc::Je);
+    a.test32_ri(RAX, FDF_PEER_RDHUP);
+    let qpi_use_aux2 = a.jcc_fwd(Jcc::Jne);
     a.call_to(alloc_sqe)?; // rax = sqe
     a.mov_mi8(RAX, 0, IORING_OP_POLL_ADD);
     a.mov_rm32(RCX, RSI, FDE_OS_FD_OFF);
@@ -1131,24 +1511,33 @@ fn emit_x64_op_helpers(
     a.mov_rm32(RCX, RBX, INST_TOTAL_INFLIGHT_OFF);
     a.alu32_ri(0, RCX, 1);
     a.mov_mr32(RBX, INST_TOTAL_INFLIGHT_OFF, RCX);
+    let qpi_done_fast = a.jmp_fwd();
+    let qpi_use_aux_pos = a.pos();
+    a.patch(qpi_use_aux1, qpi_use_aux_pos)?;
+    a.patch(qpi_use_aux2, qpi_use_aux_pos)?;
+    a.alu32_ri(1, RAX, FDF_AUX_POLL_IN as i32);
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RAX);
+    a.call_to(aux_sync_fd)?;
     let qpi_done = a.pos();
     a.patch(qpi_skip, qpi_done)?;
+    a.patch(qpi_done_fast, qpi_done)?;
     a.ret();
 
     // ---------------------------------------------------------------------
     // Helper 12: queue_poll_out (rbx = inst, rdi = vfd, rsi = entry_ptr, r15 = meta).
     // Preserves rbx, rbp, r12..r15, rdi, rsi.
-    // On Linux 5.x/6.x kernels where IORING_OP_POLL_ADD forcibly unmasks EPOLLRDHUP (0x2000),
-    // half-closed sockets (FDF_PEER_RDHUP) route POLLOUT through a lazily created aux epoll fd
-    // monitored inside io_uring via POLL_ADD(aux_epfd, POLLIN) -> 0 busy-spin, 0 hang.
+    // Routes non-buffered sockets (B6) and half-closed FDF_PEER_RDHUP sockets (Linux 5.x/6.x
+    // POLL_ADD EPOLLRDHUP quirk) through `aux_epfd`.
     // ---------------------------------------------------------------------
     a.align16();
     let queue_poll_out = a.pos();
     a.mov_rm32(RAX, RSI, FDE_FLAGS_OFF);
     a.test32_ri(RAX, FDF_POLL_OUT_INFLIGHT | FDF_AUX_POLL_OUT | FDF_CLOSING);
     let qpo_skip = a.jcc_fwd(Jcc::Jne);
+    a.test32_ri(RAX, FDF_CAN_BUF_IO);
+    let qpo_use_aux1 = a.jcc_fwd(Jcc::Je);
     a.test32_ri(RAX, FDF_PEER_RDHUP);
-    let qpo_use_aux = a.jcc_fwd(Jcc::Jne);
+    let qpo_use_aux2 = a.jcc_fwd(Jcc::Jne);
     a.call_to(alloc_sqe)?;
     a.mov_mi8(RAX, 0, IORING_OP_POLL_ADD);
     a.mov_rm32(RCX, RSI, FDE_OS_FD_OFF);
@@ -1170,75 +1559,12 @@ fn emit_x64_op_helpers(
     a.alu32_ri(0, RCX, 1);
     a.mov_mr32(RBX, INST_TOTAL_INFLIGHT_OFF, RCX);
     let qpo_done_fast = a.jmp_fwd();
-
-    // Aux epoll path for half-closed (FDF_PEER_RDHUP) sockets
     let qpo_use_aux_pos = a.pos();
-    a.patch(qpo_use_aux, qpo_use_aux_pos)?;
-    a.push(RDI); // [rsp+8] = vfd
-    a.push(RSI); // [rsp+0] = entry
-    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
-    a.alu64_rr(0x85, RDI, RDI);
-    let qpo_has_aux = a.jcc_fwd(Jcc::Jns);
-    // SYS_epoll_create1(EPOLL_CLOEXEC = 0x80000)
-    a.mov_ri32(RDI, 0x80000);
-    a.mov_ri32(RAX, 291);
-    a.syscall();
-    a.alu64_rr(0x85, RAX, RAX);
-    let qpo_aux_fail1 = a.jcc_fwd(Jcc::Js);
-    a.mov_mr32(RBX, INST_AUX_EPFD_OFF, RAX);
-    a.mov_rr(RDI, RAX);
-    let qpo_has_aux_pos = a.pos();
-    a.patch(qpo_has_aux, qpo_has_aux_pos)?;
-    // Build packed x86_64 epoll_event at [rbx + INST_AUX_EV_BUF_OFF]: events=EPOLLONESHOT|EPOLLOUT, data=vfd
-    a.lea_disp(R10, RBX, INST_AUX_EV_BUF_OFF);
-    a.mov_mi32(R10, 0, 0x4000_0004);
-    a.mov_rm64(RCX, RSP, 8); // vfd
-    a.mov_mr64(R10, 4, RCX);
-    a.mov_rm64(RSI, RSP, 0); // entry
-    a.mov_rm32(RDX, RSI, FDE_OS_FD_OFF);
-    a.mov_ri32(RSI, 1); // EPOLL_CTL_ADD
-    a.mov_ri32(RAX, 233); // SYS_epoll_ctl
-    a.syscall();
-    a.alu64_ri(7, RAX, -17); // -EEXIST -> retry EPOLL_CTL_MOD
-    let qpo_aux_not_eexist = a.jcc_fwd(Jcc::Jne);
-    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
-    a.mov_ri32(RSI, 3); // EPOLL_CTL_MOD
-    a.mov_rm64(RCX, RSP, 0);
-    a.mov_rm32(RDX, RCX, FDE_OS_FD_OFF);
-    a.lea_disp(R10, RBX, INST_AUX_EV_BUF_OFF);
-    a.mov_ri32(RAX, 233);
-    a.syscall();
-    let qpo_aux_not_eexist_pos = a.pos();
-    a.patch(qpo_aux_not_eexist, qpo_aux_not_eexist_pos)?;
-    a.alu64_rr(0x85, RAX, RAX);
-    let qpo_aux_fail2 = a.jcc_fwd(Jcc::Js);
-    a.mov_rm64(RSI, RSP, 0); // entry
-    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
-    a.alu32_ri(1, RCX, FDF_AUX_POLL_OUT as i32);
-    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
-    a.mov_rm32(RCX, RBX, INST_AUX_COUNT_OFF);
-    a.alu32_ri(0, RCX, 1);
-    a.mov_mr32(RBX, INST_AUX_COUNT_OFF, RCX);
-    a.mov_rm32(RCX, RBX, INST_AUX_POLL_INFLIGHT_OFF);
-    a.alu32_rr(0x85, RCX, RCX);
-    let qpo_aux_already_armed = a.jcc_fwd(Jcc::Jne);
-    a.call_to(alloc_sqe)?;
-    a.mov_mi8(RAX, 0, IORING_OP_POLL_ADD);
-    a.mov_rm32(RCX, RBX, INST_AUX_EPFD_OFF);
-    a.mov_mr32(RAX, 4, RCX);
-    a.mov_mi32(RAX, 28, 0x19); // POLLIN | POLLERR | POLLHUP
-    a.mov_ri32(RCX, UD_OP_AUX_EPOLL << 16);
-    a.mov_mr64(RAX, 32, RCX);
-    a.mov_mi32(RBX, INST_AUX_POLL_INFLIGHT_OFF, 1);
-    a.mov_rm32(RCX, RBX, INST_TOTAL_INFLIGHT_OFF);
-    a.alu32_ri(0, RCX, 1);
-    a.mov_mr32(RBX, INST_TOTAL_INFLIGHT_OFF, RCX);
-    let qpo_aux_pop = a.pos();
-    a.patch(qpo_aux_fail1, qpo_aux_pop)?;
-    a.patch(qpo_aux_fail2, qpo_aux_pop)?;
-    a.patch(qpo_aux_already_armed, qpo_aux_pop)?;
-    a.pop(RSI);
-    a.pop(RDI);
+    a.patch(qpo_use_aux1, qpo_use_aux_pos)?;
+    a.patch(qpo_use_aux2, qpo_use_aux_pos)?;
+    a.alu32_ri(1, RAX, FDF_AUX_POLL_OUT as i32);
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RAX);
+    a.call_to(aux_sync_fd)?;
     let qpo_done = a.pos();
     a.patch(qpo_skip, qpo_done)?;
     a.patch(qpo_done_fast, qpo_done)?;
@@ -1617,9 +1943,19 @@ fn emit_x64_reap_cqes(
     let pin_rearm_eagain = a.jcc_fwd(Jcc::Je);
     a.alu64_rr(0x85, R13, R13);
     a.jcc_to(Jcc::Jle, reap_lp)?; // fatal errno (e.g. -EBADF/-EINVAL): never spin
+                                  // B5: Linux 5.x/6.x io_uring POLL_ADD unconditionally unmasks EPOLLRDHUP (0x2000).
+                                  // If an events=0 half-closed socket wakes with EPOLLRDHUP only (no 0x1D bits),
+                                  // latch FDF_PEER_RDHUP and route via aux_epfd instead of spinning raw POLL_ADD.
+    a.test32_ri(R13, 0x1D);
+    let pin_has_ev = a.jcc_fwd(Jcc::Jne);
+    a.test32_ri(R13, 0x2000);
+    a.jcc_to(Jcc::Je, reap_lp)?; // unknown non-0x1D bit: never spin
+    a.alu32_ri(1, RCX, FDF_PEER_RDHUP as i32);
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    let pin_rearm_rdhup = a.jmp_fwd();
+    let pin_has_ev_pos = a.pos();
+    a.patch(pin_has_ev, pin_has_ev_pos)?;
     a.alu32_ri(4, R13, 0x1D);
-    a.alu32_rr(0x85, R13, R13);
-    let pin_rearm2 = a.jcc_fwd(Jcc::Je);
     a.mov_rm32(RCX, RSI, FDE_READY_EVENTS_OFF);
     a.alu32_rr(0x09, RCX, R13);
     a.mov_mr32(RSI, FDE_READY_EVENTS_OFF, RCX);
@@ -1632,11 +1968,11 @@ fn emit_x64_reap_cqes(
     a.jcc_to(Jcc::Je, reap_lp)?;
     a.call_to(enqueue_ready)?;
     a.jmp_to(reap_lp)?;
-    // Spurious/non-0x1D POLL_IN completion: re-arm if still watching EPOLLIN or events==0.
+    // Transient -EINTR/-EAGAIN or EPOLLRDHUP (now FDF_PEER_RDHUP): re-arm via rearm_q.
     let pin_rearm_pos = a.pos();
     a.patch(pin_rearm_eintr, pin_rearm_pos)?;
     a.patch(pin_rearm_eagain, pin_rearm_pos)?;
-    a.patch(pin_rearm2, pin_rearm_pos)?;
+    a.patch(pin_rearm_rdhup, pin_rearm_pos)?;
     a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
     a.test32_ri(RDX, FDE_REG_REGISTERED);
     a.jcc_to(Jcc::Je, reap_lp)?;
@@ -1776,7 +2112,7 @@ fn emit_x64_reap_cqes(
     // --- CQE: UD_OP_AUX_EPOLL ---
     let is_aux_pos = a.pos();
     a.patch(is_aux, is_aux_pos)?;
-    emit_x64_reap_aux_epoll(a, c, queue_send, reap_lp)?;
+    emit_x64_reap_aux_epoll(a, c, queue_poll_out, queue_send, reap_lp)?;
 
     let reap_done_pos = a.pos();
     a.patch(reap_done, reap_done_pos)?;
@@ -1791,11 +2127,13 @@ fn emit_x64_reap_cqes(
 fn emit_x64_reap_aux_epoll(
     a: &mut X64Buf<'_>,
     c: &X64CoreHelpers,
+    queue_poll_out: usize,
     queue_send: usize,
     reap_lp: usize,
 ) -> Result<(), AotError> {
     let alloc_sqe = c.alloc_sqe;
     let enqueue_ready = c.enqueue_ready;
+    let enqueue_rearm = c.enqueue_rearm;
     let free_wr_slot = c.free_wr_slot;
 
     a.mov_mi32(RBX, INST_AUX_POLL_INFLIGHT_OFF, 0);
@@ -1828,10 +2166,16 @@ fn emit_x64_reap_aux_epoll(
     a.alu64_ri(7, RDI, 1024);
     a.jcc_to(Jcc::Jae, aux_ev_lp)?;
     a.lea_fde(RSI, RBX, RDI, RCX);
-    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
-    a.test32_ri(RCX, FDF_AUX_POLL_OUT);
+    a.mov_rm32(R9, RSI, FDE_FLAGS_OFF); // r9d = saved_flags
+    a.test32_ri(R9, FDF_AUX_REGISTERED);
     a.jcc_to(Jcc::Je, aux_ev_lp)?;
-    a.alu32_ri(4, RCX, !(FDF_AUX_POLL_OUT as i32));
+    // Disarm EPOLLONESHOT flags & remove fd from aux_epfd
+    a.mov_rr32(RCX, R9);
+    a.alu32_ri(
+        4,
+        RCX,
+        !((FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT | FDF_AUX_REGISTERED) as i32),
+    );
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
     a.mov_rm32(RAX, RBX, INST_AUX_COUNT_OFF);
     a.alu32_rr(0x85, RAX, RAX);
@@ -1840,8 +2184,6 @@ fn emit_x64_reap_aux_epoll(
     a.mov_mr32(RBX, INST_AUX_COUNT_OFF, RAX);
     let aux_cnt_z_pos = a.pos();
     a.patch(aux_cnt_z, aux_cnt_z_pos)?;
-    // Remove fired oneshot fd from aux_epfd (preserves R8, R12..R14, RDI/RSI saved on stack)
-    a.push(R8);
     a.push(RDI);
     a.push(RSI);
     a.mov_rm32(RDX, RSI, FDE_OS_FD_OFF);
@@ -1852,69 +2194,173 @@ fn emit_x64_reap_aux_epoll(
     a.syscall();
     a.pop(RSI);
     a.pop(RDI);
-    a.pop(R8);
-    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
-    a.test32_ri(RCX, FDF_CLOSING);
+    a.test32_ri(R9, FDF_CLOSING);
     a.jcc_to(Jcc::Jne, aux_ev_lp)?;
-    a.alu32_ri(4, R8, 0x1C);
-    a.alu32_rr(0x85, R8, R8);
-    a.jcc_to(Jcc::Je, aux_ev_lp)?;
-    // Internal staged write waiting for POLLOUT?
-    a.test32_ri(RCX, FDF_WR_WAITING_POLLOUT);
-    let aux_user = a.jcc_fwd(Jcc::Je);
-    a.movzx_rm16(RAX, RSI, FDE_WR_LEN_OFF);
+
+    // Save [rsp+8] = ev_mask, [rsp+0] = saved_flags across Part A (OUT) & Part B (IN)
+    a.push(R8);
+    a.push(R9);
+
+    // --- Part A: was FDF_AUX_POLL_OUT active? ---
+    a.test32_ri(R9, FDF_AUX_POLL_OUT);
+    let aux_skip_out = a.jcc_fwd(Jcc::Je);
+    a.mov_rr32(RAX, R8);
+    a.alu32_ri(4, RAX, 0x1C);
     a.alu32_rr(0x85, RAX, RAX);
-    let aux_user2 = a.jcc_fwd(Jcc::Je);
+    let aux_out_none = a.jcc_fwd(Jcc::Je);
+    // Internal staged write waiting for POLLOUT?
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.test32_ri(RCX, FDF_WR_WAITING_POLLOUT);
+    let aux_user_out = a.jcc_fwd(Jcc::Je);
+    a.movzx_rm16(RDX, RSI, FDE_WR_LEN_OFF);
+    a.alu32_rr(0x85, RDX, RDX);
+    let aux_user_out2 = a.jcc_fwd(Jcc::Je);
     a.alu32_ri(4, RCX, !(FDF_WR_WAITING_POLLOUT as i32));
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
-    a.test32_ri(R8, 0x04);
+    a.test32_ri(RAX, 0x04);
     let aux_resub = a.jcc_fwd(Jcc::Jne);
+    // ERR/HUP on staged write -> fail -EPIPE
     a.mov_mi32(RSI, FDE_WR_OFF_OFF, 0);
-    a.push(R8);
     a.push(RDI);
     a.movsx_rm16(RDI, RSI, FDE_WR_SLOT_OFF);
-    a.mov_ri32(RAX, 0xFFFF);
-    a.mov_mr16(RSI, FDE_WR_SLOT_OFF, RAX);
+    a.mov_ri32(RCX, 0xFFFF);
+    a.mov_mr16(RSI, FDE_WR_SLOT_OFF, RCX);
     a.call_to(free_wr_slot)?;
     a.pop(RDI);
-    a.pop(R8);
     a.mov_mi32(RSI, FDE_WR_ERR_OFF, (-32_i32).cast_unsigned());
-    a.alu32_ri(4, R8, 0x18);
+    a.mov_rm32(RAX, RSP, 8); // reload ev_mask
+    a.alu32_ri(4, RAX, 0x18);
     a.mov_rm32(RCX, RSI, FDE_READY_EVENTS_OFF);
-    a.alu32_rr(0x09, RCX, R8);
+    a.alu32_rr(0x09, RCX, RAX);
     a.mov_mr32(RSI, FDE_READY_EVENTS_OFF, RCX);
     a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
     a.test32_ri(RDX, FDE_REG_REGISTERED);
-    a.jcc_to(Jcc::Je, aux_ev_lp)?;
+    let aux_out_done1 = a.jcc_fwd(Jcc::Je);
     a.call_to(enqueue_ready)?;
-    a.jmp_to(aux_ev_lp)?;
+    let aux_out_done2 = a.jmp_fwd();
     let aux_resub_pos = a.pos();
     a.patch(aux_resub, aux_resub_pos)?;
     a.call_to(queue_send)?;
-    a.jmp_to(aux_ev_lp)?;
+    let aux_out_done3 = a.jmp_fwd();
 
     // User EPOLLOUT completion
-    let aux_user_pos = a.pos();
-    a.patch(aux_user, aux_user_pos)?;
-    a.patch(aux_user2, aux_user_pos)?;
+    let aux_user_out_pos = a.pos();
+    a.patch(aux_user_out, aux_user_out_pos)?;
+    a.patch(aux_user_out2, aux_user_out_pos)?;
     a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
     a.test32_ri(RDX, 4);
     let aux_keep_out = a.jcc_fwd(Jcc::Jne);
-    a.alu32_ri(4, R8, 0x18);
+    a.alu32_ri(4, RAX, 0x18);
     let aux_keep_out_pos = a.pos();
     a.patch(aux_keep_out, aux_keep_out_pos)?;
-    a.alu32_rr(0x85, R8, R8);
-    a.jcc_to(Jcc::Je, aux_ev_lp)?;
+    a.alu32_rr(0x85, RAX, RAX);
+    let aux_out_done4 = a.jcc_fwd(Jcc::Je);
     a.mov_rm32(RCX, RSI, FDE_READY_EVENTS_OFF);
-    a.alu32_rr(0x09, RCX, R8);
+    a.alu32_rr(0x09, RCX, RAX);
     a.mov_mr32(RSI, FDE_READY_EVENTS_OFF, RCX);
     a.test32_ri(RDX, FDE_REG_REGISTERED);
-    a.jcc_to(Jcc::Je, aux_ev_lp)?;
+    let aux_out_done5 = a.jcc_fwd(Jcc::Je);
     a.alu32_ri(4, RDX, 0x1D);
     a.alu32_ri(1, RDX, 0x18);
     a.alu32_rr(0x85, RCX, RDX);
-    a.jcc_to(Jcc::Je, aux_ev_lp)?;
+    let aux_out_done6 = a.jcc_fwd(Jcc::Je);
     a.call_to(enqueue_ready)?;
+    let aux_out_done7 = a.jmp_fwd();
+
+    // OUT did not fire (only IN fired on shared aux fd): re-arm OUT!
+    let aux_out_none_pos = a.pos();
+    a.patch(aux_out_none, aux_out_none_pos)?;
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.test32_ri(RCX, FDF_WR_WAITING_POLLOUT);
+    let aux_on_usr = a.jcc_fwd(Jcc::Je);
+    a.movzx_rm16(RAX, RSI, FDE_WR_LEN_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let aux_on_usr2 = a.jcc_fwd(Jcc::Je);
+    a.call_to(queue_poll_out)?; // safe: uses INST_AUX_CTL_EV_OFF, not EV_BUF
+    let aux_out_done8 = a.jmp_fwd();
+    let aux_on_usr_pos = a.pos();
+    a.patch(aux_on_usr, aux_on_usr_pos)?;
+    a.patch(aux_on_usr2, aux_on_usr_pos)?;
+    a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
+    a.alu32_ri(4, RDX, (FDE_REG_REGISTERED | 4) as i32);
+    a.alu32_ri(7, RDX, (FDE_REG_REGISTERED | 4) as i32);
+    let aux_out_done9 = a.jcc_fwd(Jcc::Jne);
+    a.alu32_ri(1, RCX, FDF_NEED_REARM_POLL_OUT as i32);
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    a.call_to(enqueue_rearm)?;
+
+    let aux_part_b_pos = a.pos();
+    a.patch_all(
+        &[
+            aux_skip_out,
+            aux_out_done1,
+            aux_out_done2,
+            aux_out_done3,
+            aux_out_done4,
+            aux_out_done5,
+            aux_out_done6,
+            aux_out_done7,
+            aux_out_done8,
+            aux_out_done9,
+        ],
+        aux_part_b_pos,
+    )?;
+
+    // --- Part B: was FDF_AUX_POLL_IN active? ---
+    a.mov_rm32(R9, RSP, 0); // saved_flags
+    a.test32_ri(R9, FDF_AUX_POLL_IN);
+    let aux_skip_in = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RAX, RSP, 8); // ev_mask
+    a.alu32_ri(4, RAX, 0x19); // EPOLLIN | EPOLLERR | EPOLLHUP
+    a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
+    a.test32_ri(RDX, 1);
+    let aux_keep_in = a.jcc_fwd(Jcc::Jne);
+    a.alu32_ri(4, RAX, 0x18); // events == 0: only ERR|HUP
+    let aux_keep_in_pos = a.pos();
+    a.patch(aux_keep_in, aux_keep_in_pos)?;
+    a.alu32_rr(0x85, RAX, RAX);
+    let aux_in_none = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RCX, RSI, FDE_READY_EVENTS_OFF);
+    a.alu32_rr(0x09, RCX, RAX);
+    a.mov_mr32(RSI, FDE_READY_EVENTS_OFF, RCX);
+    a.test32_ri(RDX, FDE_REG_REGISTERED);
+    let aux_in_done1 = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(4, RDX, 0x1D);
+    a.alu32_ri(1, RDX, 0x18);
+    a.alu32_rr(0x85, RCX, RDX);
+    let aux_in_done2 = a.jcc_fwd(Jcc::Je);
+    a.call_to(enqueue_ready)?;
+    let aux_in_done3 = a.jmp_fwd();
+    // IN did not fire (only OUT fired on shared aux fd): re-arm IN if still watching IN or events==0
+    let aux_in_none_pos = a.pos();
+    a.patch(aux_in_none, aux_in_none_pos)?;
+    a.test32_ri(RDX, FDE_REG_REGISTERED);
+    let aux_in_done4 = a.jcc_fwd(Jcc::Je);
+    a.test32_ri(RDX, 1);
+    let aux_in_rearm = a.jcc_fwd(Jcc::Jne);
+    a.test32_ri(RDX, 5);
+    let aux_in_done5 = a.jcc_fwd(Jcc::Jne);
+    let aux_in_rearm_pos = a.pos();
+    a.patch(aux_in_rearm, aux_in_rearm_pos)?;
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.alu32_ri(1, RCX, FDF_NEED_REARM_POLL_IN as i32);
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    a.call_to(enqueue_rearm)?;
+
+    let aux_ev_next_pos = a.pos();
+    a.patch_all(
+        &[
+            aux_skip_in,
+            aux_in_done1,
+            aux_in_done2,
+            aux_in_done3,
+            aux_in_done4,
+            aux_in_done5,
+        ],
+        aux_ev_next_pos,
+    )?;
+    a.pop(R9);
+    a.pop(R8);
     a.jmp_to(aux_ev_lp)?;
 
     let aux_batch_done_pos = a.pos();
@@ -1954,6 +2400,9 @@ fn emit_x64_cancel_env_flush(
     let unlock_inst = c.unlock_inst;
     let flush_sq = c.flush_sq;
     let alloc_sqe = c.alloc_sqe;
+    let acquire_inst_ep = c.acquire_inst_ep;
+    let release_inst = c.release_inst;
+    let aux_sync_fd = c.aux_sync_fd;
 
     // ---------------------------------------------------------------------
     // Helper 16: cancel_and_drain (rbx = inst, rdi = vfd, rsi = entry_ptr, edx = flush_wr_first, r15 = meta).
@@ -1982,35 +2431,18 @@ fn emit_x64_cancel_env_flush(
     a.patch(cd_no_fl, cd_no_fl_pos)?;
     a.patch(cd_no_fl2, cd_no_fl_pos)?;
 
-    // Set FDF_CLOSING and remove from aux_epfd if FDF_AUX_POLL_OUT is set
+    // Set FDF_CLOSING and detach from aux_epfd if registered
     a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
     a.alu32_ri(1, RAX, FDF_CLOSING as i32);
-    a.test32_ri(RAX, FDF_AUX_POLL_OUT);
-    let cd_no_aux = a.jcc_fwd(Jcc::Je);
-    a.alu32_ri(4, RAX, !(FDF_AUX_POLL_OUT as i32));
+    a.alu32_ri(4, RAX, !((FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT) as i32));
     a.mov_mr32(R13, FDE_FLAGS_OFF, RAX);
-    a.mov_rm32(RCX, RBX, INST_AUX_COUNT_OFF);
-    a.alu32_rr(0x85, RCX, RCX);
-    let cd_aux_cnt_z = a.jcc_fwd(Jcc::Je);
-    a.alu32_ri(5, RCX, 1);
-    a.mov_mr32(RBX, INST_AUX_COUNT_OFF, RCX);
-    let cd_aux_cnt_z_pos = a.pos();
-    a.patch(cd_aux_cnt_z, cd_aux_cnt_z_pos)?;
-    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
-    a.alu64_rr(0x85, RDI, RDI);
-    let cd_aux_closed = a.jcc_fwd(Jcc::Js);
-    a.mov_ri32(RSI, 2); // EPOLL_CTL_DEL
-    a.mov_rm32(RDX, R13, FDE_OS_FD_OFF);
-    a.xor_rr32(R10, R10);
-    a.mov_ri32(RAX, 233); // SYS_epoll_ctl
-    a.syscall();
-    let cd_aux_done = a.jmp_fwd();
+    a.test32_ri(RAX, FDF_AUX_REGISTERED);
+    let cd_no_aux = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RDI, R12);
+    a.mov_rr(RSI, R13);
+    a.call_to(aux_sync_fd)?;
     let cd_no_aux_pos = a.pos();
     a.patch(cd_no_aux, cd_no_aux_pos)?;
-    a.mov_mr32(R13, FDE_FLAGS_OFF, RAX);
-    let cd_aux_done_pos = a.pos();
-    a.patch(cd_aux_closed, cd_aux_done_pos)?;
-    a.patch(cd_aux_done, cd_aux_done_pos)?;
     // Flush any unsubmitted ops first so kernel knows about them before ASYNC_CANCEL
     a.call_to(flush_sq)?;
     a.call_to(reap_cqes)?;
@@ -2245,12 +2677,21 @@ fn emit_x64_cancel_env_flush(
     let fa_done = a.jcc_fwd(Jcc::Je);
     a.mov_ri32(R13, 3);
     let fa_lp = a.pos();
-    a.mov_rm64_sib(RBX, R12, R13, 3, GLOBAL_EP_INST_OFF);
-    a.alu64_rr(0x85, RBX, RBX);
+    a.mov_rr(RDI, R12);
+    a.mov_rr(RSI, R13);
+    a.call_to(acquire_inst_ep)?;
+    a.alu64_rr(0x85, RAX, RAX);
     let fa_next = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RBX, RAX);
     a.call_to(lock_inst)?;
+    a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let fa_closing = a.jcc_fwd(Jcc::Jne);
     a.call_to(flush_sq)?;
+    let fa_closing_pos = a.pos();
+    a.patch(fa_closing, fa_closing_pos)?;
     a.call_to(unlock_inst)?;
+    a.call_to(release_inst)?;
     let fa_next_pos = a.pos();
     a.patch(fa_next, fa_next_pos)?;
     a.alu32_ri(0, R13, 1);
@@ -2436,8 +2877,9 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
     a.alu64_rr(0x01, RAX, R8);
     a.mov_mr64(RBX, INST_CQES_PTR_OFF, RAX);
 
-    // 8. Initialize free bitmaps = all 1s (128 read slots + 128 write slots), aux_epfd = -1, & all FdEntry slots = -1
+    // 8. Initialize free bitmaps = all 1s (128 read slots + 128 write slots), aux_epfd = -1, refcnt = 1, & all FdEntry slots = -1
     a.mov_mi32(RBX, INST_AUX_EPFD_OFF, (-1_i32).cast_unsigned());
+    a.mov_mi32(RBX, INST_REFCNT_OFF, 1);
     a.mov_ri64(RAX, u64::MAX);
     a.mov_mr64(RBX, INST_RD_FREE_BM0_OFF, RAX);
     a.mov_mr64(RBX, INST_RD_FREE_BM1_OFF, RAX);
@@ -2500,8 +2942,25 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
 
     let cr_has_global_pos = a.pos();
     a.patch(cr_has_global, cr_has_global_pos)?;
-    // Publish global.ep_inst[epfd] = inst
+    // Publish global.ep_inst[epfd] = inst and update active-epfd metadata under global_table_lock
+    a.mov_rr(RDI, R8);
+    a.call_to(h.lock_global_tbl)?;
     a.mov_mr64_sib(R8, R12, 3, GLOBAL_EP_INST_OFF, RBX);
+    a.mov_rm32(RAX, R8, GLOBAL_ACTIVE_EP_CNT_OFF);
+    a.alu32_ri(0, RAX, 1);
+    a.mov_mr32(R8, GLOBAL_ACTIVE_EP_CNT_OFF, RAX);
+    a.alu32_ri(7, R12, 64);
+    let cr_ep_hi = a.jcc_fwd(Jcc::Jae);
+    a.bts64_mr(R8, GLOBAL_ACTIVE_BM_LO_OFF, R12);
+    let cr_ep_bm_done = a.jmp_fwd();
+    let cr_ep_hi_pos = a.pos();
+    a.patch(cr_ep_hi, cr_ep_hi_pos)?;
+    a.mov_rm32(RAX, R8, GLOBAL_ACTIVE_HI_CNT_OFF);
+    a.alu32_ri(0, RAX, 1);
+    a.mov_mr32(R8, GLOBAL_ACTIVE_HI_CNT_OFF, RAX);
+    let cr_ep_bm_done_pos = a.pos();
+    a.patch(cr_ep_bm_done, cr_ep_bm_done_pos)?;
+    a.call_to(h.unlock_global_tbl)?;
     a.mov_rr(RAX, R13); // return ring_fd >= 3
     let cr_ret_ok = a.jmp_fwd();
 
@@ -2562,9 +3021,17 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.mov_rm64(R11, RAX, VFD_HDR_GLOBAL_PTR_OFF);
     a.alu64_rr(0x85, R11, R11);
     let ctl_ft1 = a.jcc_fwd(Jcc::Je);
-    a.mov_rm64_sib(RBX, R11, RDI, 3, GLOBAL_EP_INST_OFF);
-    a.alu64_rr(0x85, RBX, RBX);
+    // B1: acquire owning reference to inst under global_table_lock before using inst
+    a.push(RDI);
+    a.push(RSI);
+    a.mov_rr(RSI, RDI); // epfd
+    a.mov_rr(RDI, R11); // global
+    a.call_to(h.acquire_inst_ep)?;
+    a.pop(RSI);
+    a.pop(RDI);
+    a.alu64_rr(0x85, RAX, RAX);
     let ctl_ft2 = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RBX, RAX);
 
     // Save args on callee-saved / stack:
     // r12 = target_vfd, r13 = entry_ptr, r14 = op; stack: [0]=global, [8]=os_fd, [16]=events, [24]=token, [32]=tag_flags
@@ -2578,6 +3045,9 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.lea_fde(R13, RBX, R12, RAX);
 
     a.call_to(h.lock_inst)?;
+    a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let ctl_ebadf = a.jcc_fwd(Jcc::Jne);
     a.call_to(h.reap_cqes)?;
 
     // Branch on op == 1 (ADD), 2 (DEL), 3 (MOD)
@@ -2623,7 +3093,23 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.patch(mod_no_cancel_pin1, mod_no_cancel_pin_pos)?;
     a.patch(mod_no_cancel_pin2, mod_no_cancel_pin_pos)?;
     a.patch(mod_no_cancel_pin3, mod_no_cancel_pin_pos)?;
-    // Clear stale EPOLLOUT if not requested; detach from aux_epfd if not waiting on staged write
+    // If transitioning !EPOLLIN -> EPOLLIN while FDF_AUX_POLL_IN is set, update aux_epfd mask!
+    a.test32_ri(R8, 1);
+    let mod_no_aux_in_up1 = a.jcc_fwd(Jcc::Jne);
+    a.test32_ri(RDX, 1);
+    let mod_no_aux_in_up2 = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RCX, R13, FDE_FLAGS_OFF);
+    a.test32_ri(RCX, FDF_AUX_POLL_IN);
+    let mod_no_aux_in_up3 = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RDI, R12);
+    a.mov_rr(RSI, R13);
+    a.call_to(h.aux_sync_fd)?;
+    a.mov_rm32(RDX, RSP, 16);
+    let mod_no_aux_in_up_pos = a.pos();
+    a.patch(mod_no_aux_in_up1, mod_no_aux_in_up_pos)?;
+    a.patch(mod_no_aux_in_up2, mod_no_aux_in_up_pos)?;
+    a.patch(mod_no_aux_in_up3, mod_no_aux_in_up_pos)?;
+    // Clear stale EPOLLOUT if not requested; detach FDF_AUX_POLL_OUT if not waiting on staged write
     a.test32_ri(RDX, 4);
     let mod_keep_out = a.jcc_fwd(Jcc::Jne);
     a.mov_rm32(RCX, R13, FDE_READY_EVENTS_OFF);
@@ -2636,29 +3122,31 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     let mod_no_aux_del2 = a.jcc_fwd(Jcc::Jne);
     a.alu32_ri(4, RCX, !(FDF_AUX_POLL_OUT as i32));
     a.mov_mr32(R13, FDE_FLAGS_OFF, RCX);
-    a.mov_rm32(RAX, RBX, INST_AUX_COUNT_OFF);
-    a.alu32_rr(0x85, RAX, RAX);
-    let mod_aux_cz = a.jcc_fwd(Jcc::Je);
-    a.alu32_ri(5, RAX, 1);
-    a.mov_mr32(RBX, INST_AUX_COUNT_OFF, RAX);
-    let mod_aux_cz_pos = a.pos();
-    a.patch(mod_aux_cz, mod_aux_cz_pos)?;
-    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
-    a.alu64_rr(0x85, RDI, RDI);
-    let mod_no_aux_del3 = a.jcc_fwd(Jcc::Js);
-    a.mov_ri32(RSI, 2); // EPOLL_CTL_DEL
-    a.mov_rm32(RDX, R13, FDE_OS_FD_OFF);
-    a.xor_rr32(R10, R10);
-    a.mov_ri32(RAX, 233);
-    a.syscall();
-    a.mov_rm32(RDX, RSP, 16); // reload new_events after syscall
+    a.mov_rr(RDI, R12);
+    a.mov_rr(RSI, R13);
+    a.call_to(h.aux_sync_fd)?;
+    a.mov_rm32(RDX, RSP, 16);
     let mod_keep_out_pos = a.pos();
     a.patch(mod_keep_out, mod_keep_out_pos)?;
     a.patch(mod_no_aux_del, mod_keep_out_pos)?;
     a.patch(mod_no_aux_del2, mod_keep_out_pos)?;
-    a.patch(mod_no_aux_del3, mod_keep_out_pos)?;
     a.test32_ri(RDX, 1);
     let mod_keep_in = a.jcc_fwd(Jcc::Jne);
+    // If switching to EPOLLOUT-only (events & 5 != 0) while FDF_AUX_POLL_IN is set, detach IN from aux_epfd
+    a.test32_ri(RDX, 5);
+    let mod_keep_aux_in1 = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RCX, R13, FDE_FLAGS_OFF);
+    a.test32_ri(RCX, FDF_AUX_POLL_IN);
+    let mod_keep_aux_in2 = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(4, RCX, !(FDF_AUX_POLL_IN as i32));
+    a.mov_mr32(R13, FDE_FLAGS_OFF, RCX);
+    a.mov_rr(RDI, R12);
+    a.mov_rr(RSI, R13);
+    a.call_to(h.aux_sync_fd)?;
+    a.mov_rm32(RDX, RSP, 16);
+    let mod_keep_aux_in_pos = a.pos();
+    a.patch(mod_keep_aux_in1, mod_keep_aux_in_pos)?;
+    a.patch(mod_keep_aux_in2, mod_keep_aux_in_pos)?;
     a.mov_rm32(RCX, R13, FDE_FLAGS_OFF);
     a.test32_ri(RCX, FDF_CAN_BUF_IO);
     let mod_keep_in2 = a.jcc_fwd(Jcc::Jne);
@@ -2691,7 +3179,7 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.mov_rr(RDI, R12);
     a.mov_rr(RSI, R13);
     a.mov_rm32(RDX, R13, FDE_REG_EVENTS_OFF);
-    // If EPOLLIN requested and no buffered data/eof/err and no inflight RD/POLL_IN:
+    // If EPOLLIN requested and no buffered data/eof/err and no inflight RD/POLL_IN/AUX_POLL_IN:
     a.test32_ri(RDX, 1);
     let arm_no_in = a.jcc_fwd(Jcc::Je);
     a.movzx_rm16(RAX, R13, FDE_RD_LEN_OFF);
@@ -2701,7 +3189,10 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.alu32_rr(0x85, RAX, RAX);
     let arm_no_in3 = a.jcc_fwd(Jcc::Jne);
     a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
-    a.test32_ri(RAX, FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_RD_EOF);
+    a.test32_ri(
+        RAX,
+        FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN | FDF_RD_EOF,
+    );
     let arm_no_in4 = a.jcc_fwd(Jcc::Jne);
     a.test32_ri(RAX, FDF_CAN_BUF_IO);
     let arm_poll_in = a.jcc_fwd(Jcc::Je);
@@ -2717,7 +3208,26 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.patch(arm_no_in3, arm_in_done_pos)?;
     a.patch(arm_no_in4, arm_in_done_pos)?;
 
-    // If EPOLLOUT requested and wr_len==0 and no inflight WR/POLL_OUT and EPOLLOUT not already latched:
+    // B2: If a partial staged write (wr_len > 0 && FDF_WR_WAITING_POLLOUT) was paused by DEL,
+    // immediately re-arm queue_poll_out so staged remainder drains and releases wr_slot!
+    a.movzx_rm16(RAX, R13, FDE_WR_LEN_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let arm_no_staged_po1 = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
+    a.test32_ri(RAX, FDF_WR_WAITING_POLLOUT);
+    let arm_no_staged_po2 = a.jcc_fwd(Jcc::Je);
+    a.test32_ri(
+        RAX,
+        FDF_WR_INFLIGHT | FDF_POLL_OUT_INFLIGHT | FDF_AUX_POLL_OUT,
+    );
+    let arm_no_staged_po3 = a.jcc_fwd(Jcc::Jne);
+    a.call_to(h.queue_poll_out)?;
+    let arm_no_staged_po_pos = a.pos();
+    a.patch(arm_no_staged_po1, arm_no_staged_po_pos)?;
+    a.patch(arm_no_staged_po2, arm_no_staged_po_pos)?;
+    a.patch(arm_no_staged_po3, arm_no_staged_po_pos)?;
+
+    // If EPOLLOUT requested and wr_len==0 and no inflight WR/POLL_OUT/AUX_POLL_OUT and EPOLLOUT not already latched:
     a.mov_rm32(RDX, R13, FDE_REG_EVENTS_OFF);
     a.test32_ri(RDX, 4);
     let arm_no_out = a.jcc_fwd(Jcc::Je);
@@ -2740,12 +3250,15 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.patch(arm_no_out3, arm_out_done)?;
     a.patch(arm_no_out4, arm_out_done)?;
 
-    // If events == 0 (neither IN nor OUT) and no RD/POLL_IN inflight: arm POLL_ADD(POLLERR|POLLHUP)
+    // If events == 0 (neither IN nor OUT) and no RD/POLL_IN/AUX_POLL_IN inflight: arm POLL_ADD(POLLERR|POLLHUP)
     a.mov_rm32(RDX, R13, FDE_REG_EVENTS_OFF);
     a.test32_ri(RDX, 5);
     let arm_not_zero = a.jcc_fwd(Jcc::Jne);
     a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
-    a.test32_ri(RAX, FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT);
+    a.test32_ri(
+        RAX,
+        FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN,
+    );
     let arm_not_zero2 = a.jcc_fwd(Jcc::Jne);
     a.call_to(h.queue_poll_in)?;
     let arm_zero_done = a.pos();
@@ -2771,8 +3284,35 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.mov_rm32(RAX, R13, FDE_REG_EVENTS_OFF);
     a.test32_ri(RAX, FDE_REG_REGISTERED);
     let ctl_eexist = a.jcc_fwd(Jcc::Jne);
-    // Preserve any leftover rd_len/wr_len if re-adding same os_fd after DEL without closing;
-    // otherwise ensure clean entry fields.
+    // B3: Reset stale FdEntry fields unconditionally unless this exact (inst, os_fd) kept buffered data across DEL!
+    a.mov_rm64(R8, RSP, 0); // global
+    a.mov_rr(RDI, R8);
+    a.call_to(h.lock_global_tbl)?;
+    a.mov_rm64_sib(RAX, R8, R12, 3, GLOBAL_FD_OWNER_OFF);
+    a.call_to(h.unlock_global_tbl)?;
+    a.alu64_rr(0x39, RAX, RBX);
+    let add_must_reset1 = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm32(RCX, RSP, 8); // new os_fd
+    a.mov_rm32(RDX, R13, FDE_OS_FD_OFF);
+    a.alu32_rr(0x39, RCX, RDX);
+    let add_keep_state = a.jcc_fwd(Jcc::Je);
+    let add_must_reset_pos = a.pos();
+    a.patch(add_must_reset1, add_must_reset_pos)?;
+    a.movsx_rm16(RDI, R13, FDE_RD_SLOT_OFF);
+    a.call_to(h.free_rd_slot)?;
+    a.movsx_rm16(RDI, R13, FDE_WR_SLOT_OFF);
+    a.call_to(h.free_wr_slot)?;
+    a.mov_mi32(R13, FDE_RD_SLOT_OFF, u32::MAX);
+    a.mov_mi32(R13, FDE_RD_OFF_OFF, 0);
+    a.mov_mi32(R13, FDE_WR_OFF_OFF, 0);
+    a.mov_mi32(R13, FDE_RD_ERR_OFF, 0);
+    a.mov_mi32(R13, FDE_WR_ERR_OFF, 0);
+    a.mov_mi32(R13, FDE_READY_EVENTS_OFF, 0);
+    a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
+    a.alu32_ri(4, RAX, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as i32);
+    a.mov_mr32(R13, FDE_FLAGS_OFF, RAX);
+    let add_keep_state_pos = a.pos();
+    a.patch(add_keep_state, add_keep_state_pos)?;
     a.mov_rm32(RCX, RSP, 8); // os_fd
     a.mov_mr32(R13, FDE_OS_FD_OFF, RCX);
     a.mov_rm64(RCX, RSP, 24); // token
@@ -2791,12 +3331,19 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.alu32_ri(4, RAX, VFD_ACCEPTED_NONBLOCK_MASK as i32);
     a.alu32_ri(7, RAX, VFD_ACCEPTED_NONBLOCK_MASK as i32);
     let add_no_buf3 = a.jcc_fwd(Jcc::Jne);
-    // Try claiming global.fd_owner[vfd] (0 -> inst, or already == inst)
+    // Claim global.fd_owner[vfd] under global_table_lock (inst.lock -> global_table_lock order)
     a.mov_rm64(R8, RSP, 0); // global
-    a.lea_sib(R9, R8, R12, 3, GLOBAL_FD_OWNER_OFF);
-    a.xor_rr32(RAX, RAX);
-    a.lock_cmpxchg64(R9, 0, RBX);
-    let add_owner_ok1 = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RDI, R8);
+    a.call_to(h.lock_global_tbl)?;
+    a.mov_rm64_sib(RAX, R8, R12, 3, GLOBAL_FD_OWNER_OFF);
+    a.alu64_rr(0x85, RAX, RAX);
+    let add_chk_same = a.jcc_fwd(Jcc::Jne);
+    a.mov_mr64_sib(R8, R12, 3, GLOBAL_FD_OWNER_OFF, RBX);
+    a.call_to(h.unlock_global_tbl)?;
+    let add_owner_ok1 = a.jmp_fwd();
+    let add_chk_same_pos = a.pos();
+    a.patch(add_chk_same, add_chk_same_pos)?;
+    a.call_to(h.unlock_global_tbl)?;
     a.alu64_rr(0x39, RAX, RBX);
     let add_no_buf4 = a.jcc_fwd(Jcc::Jne);
     let add_owner_ok_pos = a.pos();
@@ -2805,16 +3352,12 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.alu32_ri(1, RAX, FDF_CAN_BUF_IO as i32);
     a.mov_mr32(R13, FDE_FLAGS_OFF, RAX);
     a.jmp_to(ctl_arm_common)?;
-    // Non-buffered socket/eventfd: still try to claim fd_owner[vfd] if 0 so SysClose cancels our POLL_ADD!
+    // Non-buffered socket/eventfd (B6: routed via aux_epfd; B4 cleans all epfds on SysClose)
     let add_no_buf_pos = a.pos();
     a.patch(add_no_buf1, add_no_buf_pos)?;
     a.patch(add_no_buf2, add_no_buf_pos)?;
     a.patch(add_no_buf3, add_no_buf_pos)?;
     a.patch(add_no_buf4, add_no_buf_pos)?;
-    a.mov_rm64(R8, RSP, 0);
-    a.lea_sib(R9, R8, R12, 3, GLOBAL_FD_OWNER_OFF);
-    a.xor_rr32(RAX, RAX);
-    a.lock_cmpxchg64(R9, 0, RBX);
     a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
     a.alu32_ri(4, RAX, !(FDF_CAN_BUF_IO as i32));
     a.mov_mr32(R13, FDE_FLAGS_OFF, RAX);
@@ -2855,10 +3398,16 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.alu32_ri(4, RAX, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as i32);
     a.mov_mr32(R13, FDE_FLAGS_OFF, RAX);
     a.mov_rm64(R8, RSP, 0);
-    a.lea_sib(R9, R8, R12, 3, GLOBAL_FD_OWNER_OFF);
-    a.mov_rr(RAX, RBX);
+    a.mov_rr(RDI, R8);
+    a.call_to(h.lock_global_tbl)?;
+    a.mov_rm64_sib(RAX, R8, R12, 3, GLOBAL_FD_OWNER_OFF);
+    a.alu64_rr(0x39, RAX, RBX);
+    let del_not_owner = a.jcc_fwd(Jcc::Jne);
     a.xor_rr32(RCX, RCX);
-    a.lock_cmpxchg64(R9, 0, RCX);
+    a.mov_mr64_sib(R8, R12, 3, GLOBAL_FD_OWNER_OFF, RCX);
+    let del_not_owner_pos = a.pos();
+    a.patch(del_not_owner, del_not_owner_pos)?;
+    a.call_to(h.unlock_global_tbl)?;
     let del_done = a.pos();
     a.patch(del_keep_rd, del_done)?;
     a.patch(del_keep_wr, del_done)?;
@@ -2866,6 +3415,10 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     let ctl_ok2 = a.jmp_fwd();
 
     // Error returns
+    let ctl_ebadf_pos = a.pos();
+    a.patch(ctl_ebadf, ctl_ebadf_pos)?;
+    a.mov_ri64(RAX, (-9_i64).cast_unsigned()); // -EBADF
+    let ctl_err0 = a.jmp_fwd();
     let ctl_eexist_pos = a.pos();
     a.patch(ctl_eexist, ctl_eexist_pos)?;
     a.mov_ri64(RAX, (-17_i64).cast_unsigned()); // -EEXIST
@@ -2878,8 +3431,10 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     let ctl_unlock_pos = a.pos();
     a.patch(ctl_ok1, ctl_unlock_pos)?;
     a.patch(ctl_ok2, ctl_unlock_pos)?;
+    a.patch(ctl_err0, ctl_unlock_pos)?;
     a.patch(ctl_err1, ctl_unlock_pos)?;
     a.call_to(h.unlock_inst)?;
+    a.call_to(h.release_inst)?;
     a.alu64_ri(0, RSP, 40); // pop 5 stack slots
     let ctl_ret = a.jmp_fwd();
 
@@ -2912,21 +3467,36 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.mov_rm64(R11, RAX, VFD_HDR_GLOBAL_PTR_OFF);
     a.alu64_rr(0x85, R11, R11);
     let wt_ft1 = a.jcc_fwd(Jcc::Je);
-    a.mov_rm64_sib(RBX, R11, RDI, 3, GLOBAL_EP_INST_OFF);
-    a.alu64_rr(0x85, RBX, RBX);
+    // B1: acquire owning reference to inst under global_table_lock
+    a.push(RDI);
+    a.push(RSI);
+    a.mov_rr(RSI, RDI); // epfd
+    a.mov_rr(RDI, R11); // global
+    a.call_to(h.acquire_inst_ep)?;
+    a.pop(RSI);
+    a.pop(RDI);
+    a.alu64_rr(0x85, RAX, RAX);
     let wt_ft2 = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RBX, RAX);
 
-    // Reserve 48B on stack:
+    // Reserve 72B on stack:
     // [rsp+0..24]  = io_uring_getevents_arg (24B)
     // [rsp+24..40] = __kernel_timespec (16B)
-    // [rsp+40..44] = did_enter (u32, for timeout_ms == 0 single-probe guard)
-    a.alu64_ri(5, RSP, 48);
+    // [rsp+40..44] = did_enter (u32, for timeout_ms == 0 / -ETIME final reap)
+    // [rsp+48..56] = deadline_ns (u64, 0 until first timeout_ms > 0 enter; N2)
+    // [rsp+56..72] = tmp_ts (16B for mono_now_ns)
+    a.alu64_ri(5, RSP, 72);
     a.mov_mi32(RSP, 40, 0);
+    a.xor_rr32(RAX, RAX);
+    a.mov_mr64(RSP, 48, RAX);
     a.mov_rr(R12, RSI); // out_ptr
     a.mov_rr(R13, RDX); // max_events
     a.mov_rr(R14, RCX); // timeout_ms
 
     a.call_to(h.lock_inst)?;
+    a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let wt_ebadf0 = a.jcc_fwd(Jcc::Jne);
 
     let wt_outer_lp = a.pos();
     // 1. Reap any already-completed CQEs first so rearm requests queued by reap_cqes
@@ -2958,7 +3528,10 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     let ra_skip_in = a.jcc_fwd(Jcc::Je);
     a.alu32_ri(4, RAX, !(FDF_NEED_REARM_POLL_IN as i32));
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RAX);
-    a.test32_ri(RAX, FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT);
+    a.test32_ri(
+        RAX,
+        FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN,
+    );
     let ra_skip_in2 = a.jcc_fwd(Jcc::Jne);
     a.test32_ri(RDX, 1);
     let ra_in_not_epollin = a.jcc_fwd(Jcc::Je);
@@ -3093,7 +3666,10 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.test32_ri(RCX, 1);
     let dlv_no_ra_in = a.jcc_fwd(Jcc::Je);
     a.mov_rm32(RAX, RSI, FDE_FLAGS_OFF);
-    a.test32_ri(RAX, FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT);
+    a.test32_ri(
+        RAX,
+        FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN,
+    );
     let dlv_no_ra_in2 = a.jcc_fwd(Jcc::Jne);
     a.alu32_ri(1, RAX, FDF_NEED_REARM_POLL_IN as i32);
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RAX);
@@ -3144,7 +3720,10 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.test32_ri(RCX, 5);
     let dlv_no_ra_err2 = a.jcc_fwd(Jcc::Jne);
     a.mov_rm32(RAX, RSI, FDE_FLAGS_OFF);
-    a.test32_ri(RAX, FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT);
+    a.test32_ri(
+        RAX,
+        FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN,
+    );
     let dlv_no_ra_err3 = a.jcc_fwd(Jcc::Jne);
     a.alu32_ri(1, RAX, FDF_NEED_REARM_POLL_IN as i32);
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RAX);
@@ -3207,6 +3786,9 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.syscall();
     a.mov_mi32(RSP, 40, 2); // final check after reap
     a.call_to(h.lock_inst)?;
+    a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let wt_ebadf1 = a.jcc_fwd(Jcc::Jne);
     a.call_to(h.reap_cqes)?;
     a.jmp_to(wt_deliver_entry)?;
 
@@ -3222,24 +3804,45 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.push(RAX);
     a.call_to(h.lock_inst)?;
     a.pop(RAX);
+    a.mov_rm32(RCX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RCX, RCX);
+    let wt_ebadf2 = a.jcc_fwd(Jcc::Jne);
     a.alu64_ri(7, RAX, -4); // -EINTR
     a.jcc_to(Jcc::Je, wt_outer_lp)?;
     a.alu64_rr(0x85, RAX, RAX);
     let wt_err1 = a.jcc_fwd(Jcc::Js);
     a.jmp_to(wt_outer_lp)?;
 
-    // timeout_ms > 0: EXT_ARG with __kernel_timespec on stack
+    // timeout_ms > 0: EXT_ARG with remaining CLOCK_MONOTONIC deadline (N2; vDSO = 0 syscalls)
     let wt_to_pos_pos = a.pos();
     a.patch(wt_to_pos, wt_to_pos_pos)?;
-    a.push(RDI);
-    a.push(RSI);
-    // tv_sec = r14 / 1000, tv_nsec = (r14 % 1000) * 1_000_000
-    a.mov_rr(RAX, R14);
+    a.push(RDI); // [rsp+8] = ring_fd
+    a.push(RSI); // [rsp+0] = to_submit
+    a.lea_disp(RDI, RSP, 56 + 16); // &tmp_ts
+    a.call_to(h.mono_now_ns)?; // rax = now_ns
+    a.mov_rm64(RCX, RSP, 48 + 16); // deadline_ns
+    a.alu64_rr(0x85, RCX, RCX);
+    let wt_has_dl = a.jcc_fwd(Jcc::Jne);
+    // First enter: rem_ns = timeout_ms * 1_000_000; deadline_ns = now_ns + rem_ns
+    a.imul64_ri(RDX, R14, 1_000_000);
+    a.alu64_rr(0x01, RAX, RDX);
+    a.mov_mr64(RSP, 48 + 16, RAX);
+    a.mov_rr(RAX, RDX); // rax = rem_ns
+    let wt_have_rem = a.jmp_fwd();
+    let wt_has_dl_pos = a.pos();
+    a.patch(wt_has_dl, wt_has_dl_pos)?;
+    // Re-enter after internal CQE / -EINTR: check now_ns >= deadline_ns
+    a.alu64_rr(0x39, RAX, RCX);
+    let wt_dl_expired = a.jcc_fwd(Jcc::Jae);
+    a.alu64_rr(0x29, RCX, RAX); // rcx = deadline_ns - now_ns
+    a.mov_rr(RAX, RCX); // rax = rem_ns
+    let wt_have_rem_pos = a.pos();
+    a.patch(wt_have_rem, wt_have_rem_pos)?;
+    // tv_sec = rem_ns / 1_000_000_000, tv_nsec = rem_ns % 1_000_000_000
     a.xor_rr32(RDX, RDX);
-    a.mov_ri32(RCX, 1000);
+    a.mov_ri32(RCX, 1_000_000_000);
     a.div64_r(RCX);
-    a.mov_mr64(RSP, 24 + 16, RAX); // ts.tv_sec (offset +16 for 2 pushes)
-    a.imul64_ri(RDX, RDX, 1_000_000);
+    a.mov_mr64(RSP, 24 + 16, RAX); // ts.tv_sec
     a.mov_mr64(RSP, 32 + 16, RDX); // ts.tv_nsec
                                    // getevents_arg = { 0, 0, 0, &ts }
     a.xor_rr32(RAX, RAX);
@@ -3258,18 +3861,51 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.push(RAX);
     a.call_to(h.lock_inst)?;
     a.pop(RAX);
+    a.mov_rm32(RCX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RCX, RCX);
+    let wt_ebadf3 = a.jcc_fwd(Jcc::Jne);
     a.alu64_ri(7, RAX, -4); // -EINTR
     a.jcc_to(Jcc::Je, wt_outer_lp)?;
     a.alu64_ri(7, RAX, -62); // -ETIME
     let wt_not_etime = a.jcc_fwd(Jcc::Jne);
+    let wt_etime_final = a.pos();
     a.mov_mi32(RSP, 40, 2); // final check after reap -> return 0 if none
     a.call_to(h.reap_cqes)?;
     a.jmp_to(wt_deliver_entry)?;
+    // Deadline already expired on re-enter: pop ring_fd/to_submit, re-lock, check closing, final reap
+    let wt_dl_expired_pos = a.pos();
+    a.patch(wt_dl_expired, wt_dl_expired_pos)?;
+    a.pop(RSI);
+    a.pop(RDI);
+    a.call_to(h.lock_inst)?;
+    a.mov_rm32(RCX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RCX, RCX);
+    let wt_ebadf4 = a.jcc_fwd(Jcc::Jne);
+    a.jmp_to(wt_etime_final)?;
     let wt_not_etime_pos = a.pos();
     a.patch(wt_not_etime, wt_not_etime_pos)?;
     a.alu64_rr(0x85, RAX, RAX);
     let wt_err2 = a.jcc_fwd(Jcc::Js);
     a.jmp_to(wt_outer_lp)?;
+
+    // B1: epfd was closed concurrently -> domino-wake any other sleeper if refcnt > 1, return -EBADF!
+    let wt_ebadf_pos = a.pos();
+    a.patch_all(
+        &[wt_ebadf0, wt_ebadf1, wt_ebadf2, wt_ebadf3, wt_ebadf4],
+        wt_ebadf_pos,
+    )?;
+    a.mov_rm32(RAX, RBX, INST_REFCNT_OFF);
+    a.alu32_ri(7, RAX, 1);
+    let wt_no_domino = a.jcc_fwd(Jcc::Jbe);
+    a.call_to(h.alloc_sqe)?;
+    a.mov_mi8(RAX, 0, IORING_OP_NOP);
+    a.mov_ri32(RCX, UD_OP_CANCEL << 16);
+    a.mov_mr64(RAX, 32, RCX);
+    a.call_to(h.flush_sq)?;
+    let wt_no_domino_pos = a.pos();
+    a.patch(wt_no_domino, wt_no_domino_pos)?;
+    a.mov_ri64(RAX, (-9_i64).cast_unsigned()); // -EBADF
+    let wt_unlock_jmp0 = a.jmp_fwd();
 
     let wt_have_events_pos = a.pos();
     a.patch(wt_have_events, wt_have_events_pos)?;
@@ -3279,11 +3915,13 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.patch(wt_ret_zero, wt_ret_zero_pos)?;
     a.xor_rr32(RAX, RAX);
     let wt_unlock_pos = a.pos();
+    a.patch(wt_unlock_jmp0, wt_unlock_pos)?;
     a.patch(wt_unlock_jmp1, wt_unlock_pos)?;
     a.patch(wt_err1, wt_unlock_pos)?;
     a.patch(wt_err2, wt_unlock_pos)?;
     a.call_to(h.unlock_inst)?;
-    a.alu64_ri(0, RSP, 48);
+    a.call_to(h.release_inst)?;
+    a.alu64_ri(0, RSP, 72);
     let wt_ret = a.jmp_fwd();
 
     let wt_ft_pos = a.pos();
@@ -3313,20 +3951,37 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.mov_rm64(R11, RAX, VFD_HDR_GLOBAL_PTR_OFF);
     a.alu64_rr(0x85, R11, R11);
     let rd_fast_ft = a.jcc_fwd(Jcc::Je);
-    a.mov_rm64_sib(R11, R11, RDI, 3, GLOBAL_FD_OWNER_OFF);
-    a.alu64_rr(0x85, R11, R11);
+    a.mov_rm64_sib(RAX, R11, RDI, 3, GLOBAL_FD_OWNER_OFF);
+    a.alu64_rr(0x85, RAX, RAX);
     let rd_not_owned = a.jcc_fwd(Jcc::Je);
 
     for &r in &[RBX, RBP, R8, R9, R10, R12, R13, R14] {
         a.push(r);
     }
-    a.mov_rr(RBX, R11); // inst
     a.mov_rr(R12, RDI); // vfd
     a.mov_rr(R13, RSI); // dst_ptr
     a.mov_rr(R14, RDX); // len
+                        // B1: acquire owning ref under global_table_lock
+    a.mov_rr(RDI, R11); // global
+    a.mov_rr(RSI, R12); // vfd
+    a.call_to(h.acquire_inst_fd)?;
+    a.alu64_rr(0x85, RAX, RAX);
+    let rd_race_null = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RBX, RAX); // inst
     a.lea_fde(RBP, RBX, R12, RAX); // rbp = entry
 
     a.call_to(h.lock_inst)?;
+    a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let rd_closing = a.jcc_fwd(Jcc::Jne);
+
+    // N1: len == 0 returns 0 immediately (matches Tier 0 & RUL_IO_URING=0)
+    a.alu64_rr(0x85, R14, R14);
+    let rd_len_nz = a.jcc_fwd(Jcc::Jne);
+    a.xor_rr32(RAX, RAX);
+    let rd_unlock0 = a.jmp_fwd();
+    let rd_len_nz_pos = a.pos();
+    a.patch(rd_len_nz, rd_len_nz_pos)?;
 
     let rd_check_buf = a.pos();
     // 1. Buffered bytes available (`rd_len > 0`) -> 0-syscall memcpy!
@@ -3399,7 +4054,7 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.call_to(h.queue_read)?;
     a.mov_rr(RAX, R8);
     let rd_unlock2 = a.jmp_fwd();
-    // Drained after DEL: free rd_slot (and clear fd_owner if wr_len == 0)
+    // Drained after DEL: free rd_slot; if wr_len == 0, B3 reset ALL stale errors/flags & clear fd_owner!
     let rd_after_del_pos = a.pos();
     a.patch(rd_after_del, rd_after_del_pos)?;
     a.movsx_rm16(RDI, RBP, FDE_RD_SLOT_OFF);
@@ -3409,12 +4064,24 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.movzx_rm16(RAX, RBP, FDE_WR_LEN_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let rd_done_ret3 = a.jcc_fwd(Jcc::Jne);
+    a.mov_mi32(RBP, FDE_RD_ERR_OFF, 0);
+    a.mov_mi32(RBP, FDE_WR_ERR_OFF, 0);
+    a.mov_mi32(RBP, FDE_READY_EVENTS_OFF, 0);
+    a.mov_rm32(RAX, RBP, FDE_FLAGS_OFF);
+    a.alu32_ri(4, RAX, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as i32);
+    a.mov_mr32(RBP, FDE_FLAGS_OFF, RAX);
     a.mov_rm64(RAX, R15, SC_VFD_BASE_OFF);
     a.mov_rm64(R9, RAX, VFD_HDR_GLOBAL_PTR_OFF);
-    a.lea_sib(R9, R9, R12, 3, GLOBAL_FD_OWNER_OFF);
-    a.mov_rr(RAX, RBX);
+    a.mov_rr(RDI, R9);
+    a.call_to(h.lock_global_tbl)?;
+    a.mov_rm64_sib(RAX, R9, R12, 3, GLOBAL_FD_OWNER_OFF);
+    a.alu64_rr(0x39, RAX, RBX);
+    let rd_not_own_clr = a.jcc_fwd(Jcc::Jne);
     a.xor_rr32(RCX, RCX);
-    a.lock_cmpxchg64(R9, 0, RCX);
+    a.mov_mr64_sib(R9, R12, 3, GLOBAL_FD_OWNER_OFF, RCX);
+    let rd_not_own_clr_pos = a.pos();
+    a.patch(rd_not_own_clr, rd_not_own_clr_pos)?;
+    a.call_to(h.unlock_global_tbl)?;
     let rd_done_ret_pos = a.pos();
     a.patch(rd_done_ret1, rd_done_ret_pos)?;
     a.patch(rd_done_ret2, rd_done_ret_pos)?;
@@ -3483,9 +4150,12 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     let rd_not_inflight_pos = a.pos();
     a.patch(rd_not_inflight, rd_not_inflight_pos)?;
     a.call_to(h.flush_sq)?;
+    let rd_closing_pos = a.pos();
+    a.patch(rd_closing, rd_closing_pos)?;
     a.mov_ri64(RAX, IOURING_FALLTHROUGH);
 
     let rd_unlock_pos = a.pos();
+    a.patch(rd_unlock0, rd_unlock_pos)?;
     a.patch(rd_unlock1, rd_unlock_pos)?;
     a.patch(rd_unlock2, rd_unlock_pos)?;
     a.patch(rd_unlock3, rd_unlock_pos)?;
@@ -3493,6 +4163,13 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.patch(rd_unlock5, rd_unlock_pos)?;
     a.patch(rd_unlock6, rd_unlock_pos)?;
     a.call_to(h.unlock_inst)?;
+    a.call_to(h.release_inst)?;
+    let rd_pop_ret = a.jmp_fwd();
+    let rd_race_null_pos = a.pos();
+    a.patch(rd_race_null, rd_race_null_pos)?;
+    a.mov_ri64(RAX, IOURING_FALLTHROUGH);
+    let rd_pop_ret_pos = a.pos();
+    a.patch(rd_pop_ret, rd_pop_ret_pos)?;
     for &r in [RBX, RBP, R8, R9, R10, R12, R13, R14].iter().rev() {
         a.pop(r);
     }
@@ -3526,20 +4203,28 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.mov_rm64(R11, RAX, VFD_HDR_GLOBAL_PTR_OFF);
     a.alu64_rr(0x85, R11, R11);
     let wr_fast_ft1 = a.jcc_fwd(Jcc::Je);
-    a.mov_rm64_sib(R11, R11, RDI, 3, GLOBAL_FD_OWNER_OFF);
-    a.alu64_rr(0x85, R11, R11);
+    a.mov_rm64_sib(RAX, R11, RDI, 3, GLOBAL_FD_OWNER_OFF);
+    a.alu64_rr(0x85, RAX, RAX);
     let wr_fast_ft2 = a.jcc_fwd(Jcc::Je);
 
     for &r in &[RBX, RBP, R8, R9, R10, R12, R13, R14] {
         a.push(r);
     }
-    a.mov_rr(RBX, R11); // inst
     a.mov_rr(R12, RDI); // vfd
     a.mov_rr(R13, RSI); // src_ptr
     a.mov_rr(R14, RDX); // len
+    a.mov_rr(RDI, R11); // global
+    a.mov_rr(RSI, R12); // vfd
+    a.call_to(h.acquire_inst_fd)?;
+    a.alu64_rr(0x85, RAX, RAX);
+    let wr_race_null = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RBX, RAX); // inst
     a.lea_fde(RBP, RBX, R12, RAX);
 
     a.call_to(h.lock_inst)?;
+    a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let wr_ft_unlock0 = a.jcc_fwd(Jcc::Jne);
 
     // Only buffered TCP client sockets (`FDF_CAN_BUF_IO`) use deferred write staging.
     a.mov_rm32(RCX, RBP, FDE_FLAGS_OFF);
@@ -3581,13 +4266,80 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
 
     let wr_no_err2_pos = a.pos();
     a.patch(wr_no_err2, wr_no_err2_pos)?;
-    // If wr_len > 0 or still FDF_WR_INFLIGHT -> backpressure: return -EAGAIN (-11)!
+    // If still FDF_WR_INFLIGHT -> backpressure: return -EAGAIN (-11)!
     a.mov_rm32(RCX, RBP, FDE_FLAGS_OFF);
     a.test32_ri(RCX, FDF_WR_INFLIGHT);
     let wr_eagain1 = a.jcc_fwd(Jcc::Jne);
-    a.movzx_rm16(RAX, RBP, FDE_WR_LEN_OFF);
-    a.alu32_rr(0x85, RAX, RAX);
+    // B2: If wr_len > 0 (staged remainder paused by DEL) with no POLL_OUT/AUX_POLL_OUT inflight,
+    // attempt synchronous non-blocking SYS_sendto to drain staged remainder before returning -EAGAIN!
+    a.movzx_rm16(RDX, RBP, FDE_WR_LEN_OFF);
+    a.alu32_rr(0x85, RDX, RDX);
+    let wr_no_staged = a.jcc_fwd(Jcc::Je);
+    a.test32_ri(RCX, FDF_POLL_OUT_INFLIGHT | FDF_AUX_POLL_OUT);
     let wr_eagain2 = a.jcc_fwd(Jcc::Jne);
+    // SYS_sendto(os_fd, wr_pool[wr_slot] + wr_off, wr_len, MSG_NOSIGNAL_DONTWAIT, 0, 0)
+    a.movsx_rm16(RSI, RBP, FDE_WR_SLOT_OFF);
+    a.shl64_ri(RSI, IORING_SLOT_SHIFT);
+    a.lea_sib(RSI, RBX, RSI, 0, INST_WR_POOL_OFF);
+    a.movzx_rm16(RAX, RBP, FDE_WR_OFF_OFF);
+    a.alu64_rr(0x01, RSI, RAX);
+    a.mov_rm32(RDI, RBP, FDE_OS_FD_OFF);
+    a.mov_ri32(R10, MSG_NOSIGNAL_DONTWAIT);
+    a.xor_rr32(R8, R8);
+    a.xor_rr32(R9, R9);
+    a.mov_ri32(RAX, 44); // SYS_sendto
+    a.syscall();
+    a.alu64_rr(0x85, RAX, RAX);
+    let wr_sync_le0 = a.jcc_fwd(Jcc::Jle);
+    a.movzx_rm16(RCX, RBP, FDE_WR_LEN_OFF);
+    a.alu64_rr(0x39, RAX, RCX);
+    let wr_sync_short = a.jcc_fwd(Jcc::Jb);
+    // Fully drained staged remainder! Release wr_slot and continue with caller's write!
+    a.mov_mi32(RBP, FDE_WR_OFF_OFF, 0);
+    a.mov_rm32(RCX, RBP, FDE_FLAGS_OFF);
+    a.alu32_ri(4, RCX, !(FDF_WR_WAITING_POLLOUT as i32));
+    a.mov_mr32(RBP, FDE_FLAGS_OFF, RCX);
+    a.movsx_rm16(RDI, RBP, FDE_WR_SLOT_OFF);
+    a.mov_ri32(RAX, 0xFFFF);
+    a.mov_mr16(RBP, FDE_WR_SLOT_OFF, RAX);
+    a.call_to(h.free_wr_slot)?;
+    a.mov_rm32(RCX, RBP, FDE_FLAGS_OFF);
+    let wr_sync_drained = a.jmp_fwd();
+    let wr_sync_short_pos = a.pos();
+    a.patch(wr_sync_short, wr_sync_short_pos)?;
+    a.movzx_rm16(RDX, RBP, FDE_WR_OFF_OFF);
+    a.alu32_rr(0x01, RDX, RAX);
+    a.mov_mr16(RBP, FDE_WR_OFF_OFF, RDX);
+    a.alu32_rr(0x29, RCX, RAX);
+    a.mov_mr16(RBP, FDE_WR_LEN_OFF, RCX);
+    let wr_eagain3 = a.jmp_fwd();
+    let wr_sync_le0_pos = a.pos();
+    a.patch(wr_sync_le0, wr_sync_le0_pos)?;
+    a.alu64_ri(7, RAX, -11); // -EAGAIN
+    let wr_eagain4 = a.jcc_fwd(Jcc::Je);
+    a.alu64_ri(7, RAX, -4); // -EINTR
+    let wr_eagain5 = a.jcc_fwd(Jcc::Je);
+    // Fatal send error on staged remainder: free slot & return error
+    a.push(RAX);
+    a.mov_mi32(RBP, FDE_WR_OFF_OFF, 0);
+    a.mov_rm32(RCX, RBP, FDE_FLAGS_OFF);
+    a.alu32_ri(4, RCX, !(FDF_WR_WAITING_POLLOUT as i32));
+    a.mov_mr32(RBP, FDE_FLAGS_OFF, RCX);
+    a.movsx_rm16(RDI, RBP, FDE_WR_SLOT_OFF);
+    a.mov_ri32(RCX, 0xFFFF);
+    a.mov_mr16(RBP, FDE_WR_SLOT_OFF, RCX);
+    a.call_to(h.free_wr_slot)?;
+    a.pop(RAX);
+    let wr_unlock_sync_err = a.jmp_fwd();
+
+    let wr_no_staged_pos = a.pos();
+    a.patch(wr_no_staged, wr_no_staged_pos)?;
+    a.patch(wr_sync_drained, wr_no_staged_pos)?;
+
+    // If socket is no longer registered (after DEL), fall through to direct SYS_sendto!
+    a.mov_rm32(RAX, RBP, FDE_REG_EVENTS_OFF);
+    a.test32_ri(RAX, FDE_REG_REGISTERED);
+    let wr_ft_after_del = a.jcc_fwd(Jcc::Je);
 
     // 3. len == 0 -> return 0 (0 syscalls)
     a.alu64_rr(0x85, R14, R14);
@@ -3628,26 +4380,48 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     let wr_unlock4 = a.jmp_fwd();
 
     let wr_eagain_pos = a.pos();
-    a.patch(wr_eagain1, wr_eagain_pos)?;
-    a.patch(wr_eagain2, wr_eagain_pos)?;
+    a.patch_all(
+        &[wr_eagain1, wr_eagain2, wr_eagain3, wr_eagain4, wr_eagain5],
+        wr_eagain_pos,
+    )?;
     a.mov_ri64(RAX, (-11_i64).cast_unsigned()); // -EAGAIN
     let wr_unlock5 = a.jmp_fwd();
 
     let wr_ft_unlock_pos = a.pos();
-    a.patch(wr_ft_unlock1, wr_ft_unlock_pos)?;
-    a.patch(wr_ft_unlock2, wr_ft_unlock_pos)?;
-    a.patch(wr_ft_unlock3, wr_ft_unlock_pos)?;
-    a.patch(wr_ft_unlock4, wr_ft_unlock_pos)?;
-    a.patch(wr_ft_unlock5, wr_ft_unlock_pos)?;
+    a.patch_all(
+        &[
+            wr_ft_unlock0,
+            wr_ft_unlock1,
+            wr_ft_after_del,
+            wr_ft_unlock2,
+            wr_ft_unlock3,
+            wr_ft_unlock4,
+            wr_ft_unlock5,
+        ],
+        wr_ft_unlock_pos,
+    )?;
     a.mov_ri64(RAX, IOURING_FALLTHROUGH);
 
     let wr_unlock_pos = a.pos();
-    a.patch(wr_unlock1, wr_unlock_pos)?;
-    a.patch(wr_unlock2, wr_unlock_pos)?;
-    a.patch(wr_unlock3, wr_unlock_pos)?;
-    a.patch(wr_unlock4, wr_unlock_pos)?;
-    a.patch(wr_unlock5, wr_unlock_pos)?;
+    a.patch_all(
+        &[
+            wr_unlock1,
+            wr_unlock2,
+            wr_unlock_sync_err,
+            wr_unlock3,
+            wr_unlock4,
+            wr_unlock5,
+        ],
+        wr_unlock_pos,
+    )?;
     a.call_to(h.unlock_inst)?;
+    a.call_to(h.release_inst)?;
+    let wr_pop_ret = a.jmp_fwd();
+    let wr_race_null_pos = a.pos();
+    a.patch(wr_race_null, wr_race_null_pos)?;
+    a.mov_ri64(RAX, IOURING_FALLTHROUGH);
+    let wr_pop_ret_pos = a.pos();
+    a.patch(wr_pop_ret, wr_pop_ret_pos)?;
     for &r in [RBX, RBP, R8, R9, R10, R12, R13, R14].iter().rev() {
         a.pop(r);
     }
@@ -3662,45 +4436,36 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
 }
 
 fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
-    // =====================================================================
-    // Public Stub 6: IoUringClose
-    // In: rdi = guest vfd (already claimed with VFD_TAG_CLAIMING), rsi = old tag_flags, r15 = meta.
-    // Out: rax = 1 if ring_fd was already closed (skip SYS_close), 0 if caller must call SYS_close.
-    // Preserves: rbx, rbp, r8, r9, r10, r12, r13, r14, r15.
-    // =====================================================================
+    // Internal helper: clean_vfd_in_inst (rbx = inst [refcnt owned], r12 = vfd, r13 = global, r15 = meta).
+    // Locks inst, cancels/drains/resets entries[vfd] if registered/inflight/owned, unlocks & releases inst.
+    // Preserves rbp, r12, r13, r15.
     a.align16();
-    let close = a.pos();
-    a.mov_rm64(RAX, R15, SC_VFD_BASE_OFF);
-    a.mov_rm64(R11, RAX, VFD_HDR_GLOBAL_PTR_OFF);
-    a.alu64_rr(0x85, R11, R11);
-    let cl_ret0_fast = a.jcc_fwd(Jcc::Je);
-
-    for &r in &[RBX, RBP, R8, R9, R10, R12, R13, R14] {
-        a.push(r);
-    }
-    a.mov_rr(R12, RDI); // vfd
-    a.mov_rr(R13, R11); // global
-    a.mov_rr32(RAX, RSI);
-    a.alu32_ri(4, RAX, VFD_KIND_MASK as i32);
-    a.alu32_ri(7, RAX, VFD_KIND_EPOLL as i32);
-    let cl_is_epoll = a.jcc_fwd(Jcc::Je);
-
-    // --- Closing SOCKET or EVENTFD ---
-    a.alu32_ri(7, RAX, VFD_KIND_SOCKET as i32);
-    let cl_is_sock = a.jcc_fwd(Jcc::Je);
-    a.alu32_ri(7, RAX, VFD_KIND_EVENTFD as i32);
-    let cl_done_zero1 = a.jcc_fwd(Jcc::Jne);
-    let cl_is_sock_pos = a.pos();
-    a.patch(cl_is_sock, cl_is_sock_pos)?;
-    a.mov_rm64_sib(RBX, R13, R12, 3, GLOBAL_FD_OWNER_OFF);
-    a.alu64_rr(0x85, RBX, RBX);
-    let cl_done_zero2 = a.jcc_fwd(Jcc::Je);
+    let clean_vfd_in_inst = a.pos();
+    a.push(R14);
     a.call_to(h.lock_inst)?;
-    // Re-check owner under lock in case epfd was torn down concurrently
+    a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let cvi_skip = a.jcc_fwd(Jcc::Jne);
+    a.lea_fde(R14, RBX, R12, RAX);
+    // Check if vfd has any state in this inst (registered, inflight, aux_registered, slots, or fd_owner == inst)
+    a.mov_rm32(RAX, R14, FDE_REG_EVENTS_OFF);
+    a.test32_ri(RAX, FDE_REG_REGISTERED);
+    let cvi_do1 = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm32(RAX, R14, FDE_FLAGS_OFF);
+    a.test32_ri(RAX, FDF_ANY_INFLIGHT | FDF_AUX_REGISTERED);
+    let cvi_do2 = a.jcc_fwd(Jcc::Jne);
+    a.movsx_rm16(RAX, R14, FDE_RD_SLOT_OFF);
+    a.alu64_rr(0x85, RAX, RAX);
+    let cvi_do3 = a.jcc_fwd(Jcc::Jns);
+    a.movsx_rm16(RAX, R14, FDE_WR_SLOT_OFF);
+    a.alu64_rr(0x85, RAX, RAX);
+    let cvi_do4 = a.jcc_fwd(Jcc::Jns);
     a.mov_rm64_sib(RAX, R13, R12, 3, GLOBAL_FD_OWNER_OFF);
     a.alu64_rr(0x39, RAX, RBX);
-    let cl_race = a.jcc_fwd(Jcc::Jne);
-    a.lea_fde(R14, RBX, R12, RAX);
+    let cvi_skip2 = a.jcc_fwd(Jcc::Jne);
+
+    let cvi_do_pos = a.pos();
+    a.patch_all(&[cvi_do1, cvi_do2, cvi_do3, cvi_do4], cvi_do_pos)?;
     a.mov_mi32(R14, FDE_REG_EVENTS_OFF, 0);
     a.mov_mi32(R14, FDE_READY_EVENTS_OFF, 0);
     a.mov_rr(RDI, R12);
@@ -3720,47 +4485,169 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.mov_rm32(RAX, R14, FDE_FLAGS_OFF);
     a.alu32_ri(4, RAX, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as i32);
     a.mov_mr32(R14, FDE_FLAGS_OFF, RAX);
-    // Clear fd_owner[vfd]
-    a.lea_sib(R9, R13, R12, 3, GLOBAL_FD_OWNER_OFF);
-    a.mov_rr(RAX, RBX);
+    // Clear fd_owner[vfd] under global_table_lock if == inst
+    a.mov_rr(RDI, R13);
+    a.call_to(h.lock_global_tbl)?;
+    a.mov_rm64_sib(RAX, R13, R12, 3, GLOBAL_FD_OWNER_OFF);
+    a.alu64_rr(0x39, RAX, RBX);
+    let cvi_not_owner = a.jcc_fwd(Jcc::Jne);
     a.xor_rr32(RCX, RCX);
-    a.lock_cmpxchg64(R9, 0, RCX);
-    let cl_race_pos = a.pos();
-    a.patch(cl_race, cl_race_pos)?;
+    a.mov_mr64_sib(R13, R12, 3, GLOBAL_FD_OWNER_OFF, RCX);
+    let cvi_not_owner_pos = a.pos();
+    a.patch(cvi_not_owner, cvi_not_owner_pos)?;
+    a.call_to(h.unlock_global_tbl)?;
+
+    let cvi_skip_pos = a.pos();
+    a.patch(cvi_skip, cvi_skip_pos)?;
+    a.patch(cvi_skip2, cvi_skip_pos)?;
     a.call_to(h.unlock_inst)?;
+    a.call_to(h.release_inst)?;
+    a.pop(R14);
+    a.ret();
+
+    // =====================================================================
+    // Public Stub 6: IoUringClose
+    // In: rdi = guest vfd (already claimed with VFD_TAG_CLAIMING), rsi = old tag_flags, r15 = meta.
+    // Out: rax = 1 if ring_fd ownership transferred to release_inst (skip SYS_close), 0 otherwise.
+    // Preserves: rbx, rbp, r8, r9, r10, r12, r13, r14, r15.
+    // =====================================================================
+    a.align16();
+    let close = a.pos();
+    a.mov_rm64(RAX, R15, SC_VFD_BASE_OFF);
+    a.mov_rm64(R11, RAX, VFD_HDR_GLOBAL_PTR_OFF);
+    a.alu64_rr(0x85, R11, R11);
+    let cl_ret0_fast = a.jcc_fwd(Jcc::Je);
+
+    for &r in &[RBX, RBP, R8, R9, R10, R12, R13, R14] {
+        a.push(r);
+    }
+    a.mov_rr(R12, RDI); // vfd
+    a.mov_rr(R13, R11); // global
+    a.mov_rr32(RAX, RSI);
+    a.alu32_ri(4, RAX, VFD_KIND_MASK as i32);
+    a.alu32_ri(7, RAX, VFD_KIND_EPOLL as i32);
+    let cl_is_epoll = a.jcc_fwd(Jcc::Je);
+
+    // --- Closing SOCKET or EVENTFD (B4: clean ALL live epfd instances!) ---
+    a.alu32_ri(7, RAX, VFD_KIND_SOCKET as i32);
+    let cl_is_sock = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(7, RAX, VFD_KIND_EVENTFD as i32);
+    let cl_done_zero1 = a.jcc_fwd(Jcc::Jne);
+    let cl_is_sock_pos = a.pos();
+    a.patch(cl_is_sock, cl_is_sock_pos)?;
+    // Snapshot active epfd metadata under global_table_lock
+    a.mov_rr(RDI, R13);
+    a.call_to(h.lock_global_tbl)?;
+    a.mov_rm32(RAX, R13, GLOBAL_ACTIVE_EP_CNT_OFF);
+    a.mov_rm64(RBP, R13, GLOBAL_ACTIVE_BM_LO_OFF);
+    a.mov_rm32(R14, R13, GLOBAL_ACTIVE_HI_CNT_OFF);
+    a.call_to(h.unlock_global_tbl)?;
+    a.alu32_rr(0x85, RAX, RAX);
+    let cl_done_zero2 = a.jcc_fwd(Jcc::Je);
+    a.alu32_rr(0x85, R14, R14);
+    let cl_scan_all = a.jcc_fwd(Jcc::Jne);
+    // O(active epfds) fast loop over GLOBAL_ACTIVE_BM_LO (epfds 0..63)
+    let cl_bm_lp = a.pos();
+    a.alu64_rr(0x85, RBP, RBP);
+    let cl_bm_done = a.jcc_fwd(Jcc::Je);
+    a.bsf64(RSI, RBP); // epfd = ctz(bm)
+    a.mov_rr(RDX, RBP);
+    a.alu64_ri(5, RDX, 1);
+    a.alu64_rr(0x21, RBP, RDX); // bm &= bm - 1
+    a.mov_rr(RDI, R13);
+    a.call_to(h.acquire_inst_ep)?;
+    a.alu64_rr(0x85, RAX, RAX);
+    a.jcc_to(Jcc::Je, cl_bm_lp)?;
+    a.mov_rr(RBX, RAX);
+    a.call_to(clean_vfd_in_inst)?;
+    a.jmp_to(cl_bm_lp)?;
+    // Fallback full scan 3..1024 when any active epfd >= 64
+    let cl_scan_all_pos = a.pos();
+    a.patch(cl_scan_all, cl_scan_all_pos)?;
+    a.mov_ri32(RBP, 3);
+    let cl_all_lp = a.pos();
+    a.mov_rr(RDI, R13);
+    a.mov_rr(RSI, RBP);
+    a.call_to(h.acquire_inst_ep)?;
+    a.alu64_rr(0x85, RAX, RAX);
+    let cl_all_next = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RBX, RAX);
+    a.call_to(clean_vfd_in_inst)?;
+    let cl_all_next_pos = a.pos();
+    a.patch(cl_all_next, cl_all_next_pos)?;
+    a.alu32_ri(0, RBP, 1);
+    a.alu32_ri(7, RBP, 1024);
+    a.jcc_to(Jcc::Jb, cl_all_lp)?;
+    let cl_bm_done_pos = a.pos();
+    a.patch(cl_bm_done, cl_bm_done_pos)?;
     a.xor_rr32(RAX, RAX);
     let cl_ret_jmp1 = a.jmp_fwd();
 
-    // --- Closing EPOLL VFD ---
+    // --- Closing EPOLL VFD (B1: atomic refcnt + INST_CLOSING + NOP wakeup!) ---
     let cl_is_epoll_pos = a.pos();
     a.patch(cl_is_epoll, cl_is_epoll_pos)?;
+    // Detach global.ep_inst[epfd] = 0 under global_table_lock, transferring table's +1 ref to us!
+    a.mov_rr(RDI, R13);
+    a.call_to(h.lock_global_tbl)?;
     a.mov_rm64_sib(RBX, R13, R12, 3, GLOBAL_EP_INST_OFF);
     a.alu64_rr(0x85, RBX, RBX);
-    let cl_done_zero3 = a.jcc_fwd(Jcc::Je);
-    a.call_to(h.lock_inst)?;
-    // Detach global.ep_inst[epfd] = 0
+    let cl_ep_not_uring = a.jcc_fwd(Jcc::Je);
     a.xor_rr32(RAX, RAX);
     a.mov_mr64_sib(R13, R12, 3, GLOBAL_EP_INST_OFF, RAX);
-    // Cancel & drain every VFD 3..1024 owned by or inflight in this inst!
+    a.mov_rm32(RAX, R13, GLOBAL_ACTIVE_EP_CNT_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let cl_cnt_z = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(5, RAX, 1);
+    a.mov_mr32(R13, GLOBAL_ACTIVE_EP_CNT_OFF, RAX);
+    let cl_cnt_z_pos = a.pos();
+    a.patch(cl_cnt_z, cl_cnt_z_pos)?;
+    a.alu32_ri(7, R12, 64);
+    let cl_ep_hi = a.jcc_fwd(Jcc::Jae);
+    a.btr64_mr(R13, GLOBAL_ACTIVE_BM_LO_OFF, R12);
+    let cl_ep_bm_done = a.jmp_fwd();
+    let cl_ep_hi_pos = a.pos();
+    a.patch(cl_ep_hi, cl_ep_hi_pos)?;
+    a.mov_rm32(RAX, R13, GLOBAL_ACTIVE_HI_CNT_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let cl_hi_z = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(5, RAX, 1);
+    a.mov_mr32(R13, GLOBAL_ACTIVE_HI_CNT_OFF, RAX);
+    let cl_hi_z_pos = a.pos();
+    a.patch(cl_hi_z, cl_hi_z_pos)?;
+    let cl_ep_bm_done_pos = a.pos();
+    a.patch(cl_ep_bm_done, cl_ep_bm_done_pos)?;
+    a.call_to(h.unlock_global_tbl)?;
+
+    // Acquire inst.lock, mark INST_CLOSING = 1, and clear all global.fd_owner[*] == inst
+    a.call_to(h.lock_inst)?;
+    a.mov_mi32(RBX, INST_CLOSING_OFF, 1);
+    a.mov_rr(RDI, R13);
+    a.call_to(h.lock_global_tbl)?;
+    a.mov_ri32(R14, 3);
+    let ep_clr_own_lp = a.pos();
+    a.mov_rm64_sib(RAX, R13, R14, 3, GLOBAL_FD_OWNER_OFF);
+    a.alu64_rr(0x39, RAX, RBX);
+    let ep_clr_skip = a.jcc_fwd(Jcc::Jne);
+    a.xor_rr32(RCX, RCX);
+    a.mov_mr64_sib(R13, R14, 3, GLOBAL_FD_OWNER_OFF, RCX);
+    let ep_clr_skip_pos = a.pos();
+    a.patch(ep_clr_skip, ep_clr_skip_pos)?;
+    a.alu32_ri(0, R14, 1);
+    a.alu32_ri(7, R14, 1024);
+    a.jcc_to(Jcc::Jb, ep_clr_own_lp)?;
+    a.call_to(h.unlock_global_tbl)?;
+
+    // Cancel & drain every VFD 3..1024 inflight or registered in aux_epfd in this inst!
     a.mov_ri32(R14, 3);
     let ep_cl_lp = a.pos();
     a.lea_fde(RBP, RBX, R14, RAX);
     a.mov_rm32(RAX, RBP, FDE_FLAGS_OFF);
-    a.test32_ri(RAX, FDF_ANY_INFLIGHT | FDF_AUX_POLL_OUT);
-    let ep_cl_do = a.jcc_fwd(Jcc::Jne);
-    a.mov_rm64_sib(RAX, R13, R14, 3, GLOBAL_FD_OWNER_OFF);
-    a.alu64_rr(0x39, RAX, RBX);
-    let ep_cl_skip = a.jcc_fwd(Jcc::Jne);
-    let ep_cl_do_pos = a.pos();
-    a.patch(ep_cl_do, ep_cl_do_pos)?;
+    a.test32_ri(RAX, FDF_ANY_INFLIGHT | FDF_AUX_REGISTERED);
+    let ep_cl_skip = a.jcc_fwd(Jcc::Je);
     a.mov_rr(RDI, R14);
     a.mov_rr(RSI, RBP);
     a.mov_ri32(RDX, 1); // flush_wr_first = 1
     a.call_to(h.cancel_and_drain)?;
-    a.lea_sib(R9, R13, R14, 3, GLOBAL_FD_OWNER_OFF);
-    a.mov_rr(RAX, RBX);
-    a.xor_rr32(RCX, RCX);
-    a.lock_cmpxchg64(R9, 0, RCX);
     let ep_cl_skip_pos = a.pos();
     a.patch(ep_cl_skip, ep_cl_skip_pos)?;
     a.alu32_ri(0, R14, 1);
@@ -3800,37 +4687,30 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
 
     let ep_drained_pos = a.pos();
     a.patch(ep_drained, ep_drained_pos)?;
-    // Close lazy aux_epfd if opened (zero inflight POLL_ADD refs remain)
-    a.movsx_rm32(RDI, RBX, INST_AUX_EPFD_OFF);
-    a.alu64_rr(0x85, RDI, RDI);
-    let ep_no_aux_close = a.jcc_fwd(Jcc::Js);
-    a.mov_ri32(RAX, 3);
-    a.syscall();
-    let ep_no_aux_close_pos = a.pos();
-    a.patch(ep_no_aux_close, ep_no_aux_close_pos)?;
-    // Safe teardown: munmap(sqes), munmap(sq_ring), close(ring_fd), munmap(inst) — ZERO inflight DMA!
-    a.mov_rm64(RDI, RBX, INST_SQES_PTR_OFF);
-    a.mov_rm64(RSI, RBX, INST_SQES_SZ_OFF);
-    a.mov_ri32(RAX, 11);
-    a.syscall();
-    a.mov_rm64(RDI, RBX, INST_SQ_RING_PTR_OFF);
-    a.mov_rm64(RSI, RBX, INST_SQ_RING_SZ_OFF);
-    a.mov_ri32(RAX, 11);
-    a.syscall();
-    a.movsx_rm32(RDI, RBX, INST_RING_FD_OFF);
-    a.mov_ri32(RAX, 3);
-    a.syscall();
-    a.mov_rr(RDI, RBX);
-    a.mov_ri32(RSI, INST_MMAP_BYTES);
-    a.mov_ri32(RAX, 11);
-    a.syscall();
-    a.mov_ri32(RAX, 1); // ring_fd already closed -> skip SYS_close in caller!
+    // B1: If another thread (e.g. TaskSpawn worker in IoUringWait) still holds inst (refcnt > 1),
+    // submit a wake-up IORING_OP_NOP so it exits io_uring_enter immediately without waiting for timeout!
+    a.mov_rm32(RAX, RBX, INST_REFCNT_OFF);
+    a.alu32_ri(7, RAX, 1);
+    let ep_no_wake = a.jcc_fwd(Jcc::Jbe);
+    a.call_to(h.alloc_sqe)?;
+    a.mov_mi8(RAX, 0, IORING_OP_NOP);
+    a.mov_ri32(RCX, UD_OP_CANCEL << 16);
+    a.mov_mr64(RAX, 32, RCX);
+    a.call_to(h.flush_sq)?;
+    let ep_no_wake_pos = a.pos();
+    a.patch(ep_no_wake, ep_no_wake_pos)?;
+
+    a.call_to(h.unlock_inst)?;
+    a.mov_ri32(RAX, 1); // ring_fd teardown owned by release_inst (1->0) -> skip SYS_close in caller!
+    a.call_to(h.release_inst)?;
     let cl_ret_jmp2 = a.jmp_fwd();
 
+    let cl_ep_not_uring_pos = a.pos();
+    a.patch(cl_ep_not_uring, cl_ep_not_uring_pos)?;
+    a.call_to(h.unlock_global_tbl)?;
     let cl_done_zero_pos = a.pos();
     a.patch(cl_done_zero1, cl_done_zero_pos)?;
     a.patch(cl_done_zero2, cl_done_zero_pos)?;
-    a.patch(cl_done_zero3, cl_done_zero_pos)?;
     a.xor_rr32(RAX, RAX);
 
     let cl_ret_pos = a.pos();
@@ -3900,6 +4780,8 @@ const A64_SYS_EPOLL_CTL: u16 = 21;
 const A64_SYS_EPOLL_PWAIT: u16 = 22;
 const A64_SYS_FCNTL: u16 = 25;
 const A64_SYS_CLOSE: u16 = 57;
+const A64_SYS_CLOCK_GETTIME: u16 = 113;
+const A64_SYS_SENDTO: u16 = 206;
 const A64_SYS_MUNMAP: u16 = 215;
 const A64_SYS_MMAP: u16 = 222;
 const A64_SYS_MADVISE: u16 = 233;
@@ -3933,6 +4815,11 @@ impl<'a> A64Buf<'a> {
     #[inline]
     fn ret(&mut self) {
         self.emit(0xD65F_03C0);
+    }
+
+    #[inline]
+    fn blr(&mut self, rn: u8) {
+        self.emit(0xD63F_0000 | (u32::from(rn & 31) << 5));
     }
 
     #[inline]
@@ -4349,26 +5236,6 @@ impl<'a> A64Buf<'a> {
     }
 
     #[inline]
-    fn ldaxr_x(&mut self, rt: u8, rn: u8) {
-        self.emit(0xC85F_FC00 | (u32::from(rn & 31) << 5) | u32::from(rt & 31));
-    }
-
-    #[inline]
-    fn stlxr_x(&mut self, rs: u8, rt: u8, rn: u8) {
-        self.emit(
-            0xC800_FC00
-                | (u32::from(rs & 31) << 16)
-                | (u32::from(rn & 31) << 5)
-                | u32::from(rt & 31),
-        );
-    }
-
-    #[inline]
-    fn clrex(&mut self) {
-        self.emit(0xD503_3F5F);
-    }
-
-    #[inline]
     fn b_fwd(&mut self) -> usize {
         let p = self.pos();
         self.emit(0x1400_0000);
@@ -4548,31 +5415,6 @@ impl<'a> A64Buf<'a> {
         self.cbnz_to(X17, lp)
     }
 
-    /// Atomic cmpxchg64 at `[addr_reg]`: if `*addr == expected_reg`, store `new_reg`.
-    /// Leaves previous value in `X0`, sets `X1 = 1` on success, `0` on failure. Clobbers `X16`.
-    fn atomic_cmpxchg64(
-        &mut self,
-        addr_reg: u8,
-        expected_reg: u8,
-        new_reg: u8,
-    ) -> Result<(), AotError> {
-        let lp = self.pos();
-        self.ldaxr_x(X0, addr_reg);
-        self.cmp_x(X0, expected_reg);
-        let fail = self.b_cond_fwd(CC_NE);
-        self.stlxr_x(X16, new_reg, addr_reg);
-        self.cbnz_to(X16, lp)?;
-        self.movz(X1, 1, 0);
-        let ok = self.b_fwd();
-        let fail_pos = self.pos();
-        self.patch_cond(fail, fail_pos)?;
-        self.clrex();
-        self.movz(X1, 0, 0);
-        let done = self.pos();
-        self.patch_b(ok, done)?;
-        Ok(())
-    }
-
     /// Byte-copy loop `X0` (dst), `X1` (src), `X2` (len). Clobbers `X0, X1, X2, X9`.
     fn emit_memcpy_loop(&mut self) -> Result<(), AotError> {
         let done = self.cbz_fwd(X2);
@@ -4601,6 +5443,13 @@ struct A64CoreHelpers {
     free_rd_slot: usize,
     alloc_wr_slot: usize,
     free_wr_slot: usize,
+    lock_global_tbl: usize,
+    unlock_global_tbl: usize,
+    acquire_inst_ep: usize,
+    acquire_inst_fd: usize,
+    release_inst: usize,
+    aux_sync_fd: usize,
+    mono_now_ns: usize,
 }
 
 /// Internal helper offsets inside the AArch64 `io_uring` bundle.
@@ -4614,6 +5463,13 @@ struct A64Helpers {
     free_rd_slot: usize,
     alloc_wr_slot: usize,
     free_wr_slot: usize,
+    lock_global_tbl: usize,
+    unlock_global_tbl: usize,
+    acquire_inst_ep: usize,
+    acquire_inst_fd: usize,
+    release_inst: usize,
+    aux_sync_fd: usize,
+    mono_now_ns: usize,
     queue_poll_in: usize,
     queue_poll_out: usize,
     queue_read: usize,
@@ -4648,6 +5504,13 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
         free_rd_slot: c.free_rd_slot,
         alloc_wr_slot: c.alloc_wr_slot,
         free_wr_slot: c.free_wr_slot,
+        lock_global_tbl: c.lock_global_tbl,
+        unlock_global_tbl: c.unlock_global_tbl,
+        acquire_inst_ep: c.acquire_inst_ep,
+        acquire_inst_fd: c.acquire_inst_fd,
+        release_inst: c.release_inst,
+        aux_sync_fd: c.aux_sync_fd,
+        mono_now_ns: c.mono_now_ns,
         queue_poll_in,
         queue_poll_out,
         queue_read,
@@ -4899,6 +5762,8 @@ fn emit_a64_core_helpers(a: &mut A64Buf<'_>) -> Result<A64CoreHelpers, AotError>
         emit_alloc_slot(a, INST_WR_FREE_BM0_OFF as u32, INST_WR_FREE_BM1_OFF as u32)?;
     let free_wr_slot = emit_free_slot(a, INST_WR_FREE_BM0_OFF as u32, INST_WR_FREE_BM1_OFF as u32)?;
 
+    let ra = emit_a64_ref_aux_helpers(a, alloc_sqe)?;
+
     Ok(A64CoreHelpers {
         lock_inst,
         unlock_inst,
@@ -4910,6 +5775,372 @@ fn emit_a64_core_helpers(a: &mut A64Buf<'_>) -> Result<A64CoreHelpers, AotError>
         free_rd_slot,
         alloc_wr_slot,
         free_wr_slot,
+        lock_global_tbl: ra.lock_global_tbl,
+        unlock_global_tbl: ra.unlock_global_tbl,
+        acquire_inst_ep: ra.acquire_inst_ep,
+        acquire_inst_fd: ra.acquire_inst_fd,
+        release_inst: ra.release_inst,
+        aux_sync_fd: ra.aux_sync_fd,
+        mono_now_ns: ra.mono_now_ns,
+    })
+}
+
+fn emit_a64_ref_aux_helpers(
+    a: &mut A64Buf<'_>,
+    alloc_sqe: usize,
+) -> Result<RefAuxHelpers, AotError> {
+    // Helper 10a: lock_global_tbl (X14 = global). Clobbers X9, X10, X11.
+    a.align16();
+    let lock_global_tbl = a.pos();
+    a.add_imm(X9, X14, GLOBAL_TABLE_LOCK_OFF as u16);
+    a.movz(X10, 1, 0);
+    let lg_lp = a.pos();
+    a.ldaxr_w(X11, X9);
+    let lg_busy = a.cbnz_fwd(X11);
+    a.stlxr_w(X11, X10, X9);
+    let lg_ok = a.cbz_fwd(X11);
+    let lg_busy_pos = a.pos();
+    a.patch_cond(lg_busy, lg_busy_pos)?;
+    a.yield_ins();
+    a.b_to(lg_lp)?;
+    let lg_ok_pos = a.pos();
+    a.patch_cond(lg_ok, lg_ok_pos)?;
+    a.ret();
+
+    // Helper 10b: unlock_global_tbl (X14 = global). Clobbers X9.
+    a.align16();
+    let unlock_global_tbl = a.pos();
+    a.add_imm(X9, X14, GLOBAL_TABLE_LOCK_OFF as u16);
+    a.stlr_w(XZR, X9);
+    a.ret();
+
+    // Helper 10c: acquire_inst_ep (X0 = epfd_vfd, X28 = meta) -> X19 = inst (refcnt++ or 0), X20 = global.
+    // Preserves X0..X7, X21..X26, X28, X29.
+    a.align16();
+    let acquire_inst_ep = a.pos();
+    a.movz(X19, 0, 0);
+    a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
+    a.ldr_x(X20, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
+    let aie_null = a.cbz_fwd(X20);
+    a.sub_imm(SP, SP, 16);
+    a.str_x(X30, SP, 0);
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
+    a.add_x_lsl(X9, X20, X0, 3);
+    a.ldr_x(X19, X9, 0);
+    let aie_none = a.cbz_fwd(X19);
+    a.add_imm(X9, X19, INST_REFCNT_OFF as u16);
+    let aie_inc = a.pos();
+    a.ldaxr_w(X10, X9);
+    a.add_w_imm(X10, X10, 1);
+    a.stlxr_w(X11, X10, X9);
+    a.cbnz_to(X11, aie_inc)?;
+    let aie_none_pos = a.pos();
+    a.patch_cond(aie_none, aie_none_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
+    a.ldr_x(X30, SP, 0);
+    a.add_imm(SP, SP, 16);
+    let aie_null_pos = a.pos();
+    a.patch_cond(aie_null, aie_null_pos)?;
+    a.ret();
+
+    // Helper 10d: acquire_inst_fd (X0 = vfd, X28 = meta) -> X19 = inst (refcnt++ or 0), X20 = global.
+    // Preserves X0..X7, X21..X26, X28, X29.
+    a.align16();
+    let acquire_inst_fd = a.pos();
+    a.movz(X19, 0, 0);
+    a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
+    a.ldr_x(X20, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
+    let aif_null = a.cbz_fwd(X20);
+    a.sub_imm(SP, SP, 16);
+    a.str_x(X30, SP, 0);
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
+    a.add_u32_off(X9, X20, GLOBAL_FD_OWNER_OFF as u32);
+    a.add_x_lsl(X9, X9, X0, 3);
+    a.ldr_x(X19, X9, 0);
+    let aif_none = a.cbz_fwd(X19);
+    a.add_imm(X9, X19, INST_REFCNT_OFF as u16);
+    let aif_inc = a.pos();
+    a.ldaxr_w(X10, X9);
+    a.add_w_imm(X10, X10, 1);
+    a.stlxr_w(X11, X10, X9);
+    a.cbnz_to(X11, aif_inc)?;
+    let aif_none_pos = a.pos();
+    a.patch_cond(aif_none, aif_none_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
+    a.ldr_x(X30, SP, 0);
+    a.add_imm(SP, SP, 16);
+    let aif_null_pos = a.pos();
+    a.patch_cond(aif_null, aif_null_pos)?;
+    a.ret();
+
+    // Helper 10e: release_inst (X19 = inst). Preserves X0, X20..X26, X28, X29.
+    // Atomic refcnt-- (1 -> 0 destroys aux_epfd, sqes, sq_ring, ring_fd, inst).
+    a.align16();
+    let release_inst = a.pos();
+    a.add_imm(X9, X19, INST_REFCNT_OFF as u16);
+    let ri_dec = a.pos();
+    a.ldaxr_w(X10, X9);
+    a.sub_w_imm(X11, X10, 1);
+    a.stlxr_w(X12, X11, X9);
+    a.cbnz_to(X12, ri_dec)?;
+    a.cmp_imm(X10, 1);
+    let ri_keep = a.b_cond_fwd(CC_NE);
+    a.sub_imm(SP, SP, 16);
+    a.stp_x(X0, X30, SP, 0);
+    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
+    a.cmp_imm(X0, 0);
+    let ri_no_aux = a.b_cond_fwd(CC_LT);
+    a.movz(X8, A64_SYS_CLOSE, 0);
+    a.svc0();
+    let ri_no_aux_pos = a.pos();
+    a.patch_cond(ri_no_aux, ri_no_aux_pos)?;
+    a.ldr_x(X0, X19, INST_SQES_PTR_OFF as u32);
+    a.ldr_x(X1, X19, INST_SQES_SZ_OFF as u32);
+    a.movz(X8, A64_SYS_MUNMAP, 0);
+    a.svc0();
+    a.ldr_x(X0, X19, INST_SQ_RING_PTR_OFF as u32);
+    a.ldr_x(X1, X19, INST_SQ_RING_SZ_OFF as u32);
+    a.movz(X8, A64_SYS_MUNMAP, 0);
+    a.svc0();
+    a.ldrsw(X0, X19, INST_RING_FD_OFF as u32);
+    a.movz(X8, A64_SYS_CLOSE, 0);
+    a.svc0();
+    a.mov_x(X0, X19);
+    a.mov_imm64(X1, u64::from(INST_MMAP_BYTES));
+    a.movz(X8, A64_SYS_MUNMAP, 0);
+    a.svc0();
+    a.ldp_x(X0, X30, SP, 0);
+    a.add_imm(SP, SP, 16);
+    let ri_keep_pos = a.pos();
+    a.patch_cond(ri_keep, ri_keep_pos)?;
+    a.ret();
+
+    // Helper 10f: aux_sync_fd (X19 = inst, X0 = vfd, X1 = entry, X28 = meta).
+    // Synchronises `entry`'s aux_epfd registration with FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT.
+    // Relocates aux_epfd >= 3 (N3) and writes epoll_event to INST_AUX_CTL_EV_OFF (separate from EV_BUF).
+    // Preserves X0, X1, X19..X26, X28, X29.
+    a.align16();
+    let aux_sync_fd = a.pos();
+    a.sub_imm(SP, SP, 32);
+    a.stp_x(X0, X1, SP, 0);
+    a.str_x(X30, SP, 16);
+    a.mov_x(X12, X0); // vfd
+    a.mov_x(X13, X1); // entry
+    a.ldr_w(X9, X13, FDE_FLAGS_OFF as u32);
+    a.movz(X10, (FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT) as u16, 0);
+    a.tst_x(X9, X10);
+    let as_want = a.b_cond_fwd(CC_NE);
+    // Neither IN nor OUT desired in aux_epfd: DEL if FDF_AUX_REGISTERED
+    a.movz(X10, FDF_AUX_REGISTERED as u16, 0);
+    a.tst_x(X9, X10);
+    let as_done1 = a.b_cond_fwd(CC_EQ);
+    a.bic_x(X9, X9, X10);
+    a.str_w(X9, X13, FDE_FLAGS_OFF as u32);
+    a.ldr_w(X10, X19, INST_AUX_COUNT_OFF as u32);
+    let as_cz = a.cbz_fwd(X10);
+    a.sub_w_imm(X10, X10, 1);
+    a.str_w(X10, X19, INST_AUX_COUNT_OFF as u32);
+    let as_cz_pos = a.pos();
+    a.patch_cond(as_cz, as_cz_pos)?;
+    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
+    a.cmp_imm(X0, 0);
+    let as_done2 = a.b_cond_fwd(CC_LT);
+    a.movz(X1, 2, 0); // EPOLL_CTL_DEL
+    a.ldr_w(X2, X13, FDE_OS_FD_OFF as u32);
+    a.movz(X3, 0, 0);
+    a.movz(X8, A64_SYS_EPOLL_CTL, 0);
+    a.svc0();
+    let as_del_done = a.b_fwd();
+
+    // Want EPOLLONESHOT registration/mod in aux_epfd
+    let as_want_pos = a.pos();
+    a.patch_cond(as_want, as_want_pos)?;
+    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
+    a.cmp_imm(X0, 0);
+    let as_has_ep = a.b_cond_fwd(CC_GE);
+    a.mov_imm64(X0, 0x80000); // EPOLL_CLOEXEC
+    a.movz(X8, A64_SYS_EPOLL_CREATE1, 0);
+    a.svc0();
+    a.cmp_imm(X0, 0);
+    let as_fail1 = a.b_cond_fwd(CC_LT);
+    // N3: Relocate aux_epfd >= 3 via F_DUPFD_CLOEXEC
+    a.cmp_imm(X0, 3);
+    let as_ge3 = a.b_cond_fwd(CC_GE);
+    a.mov_x(X14, X0); // old_fd
+    a.movz(X1, LINUX_F_DUPFD_CLOEXEC as u16, 0);
+    a.movz(X2, 3, 0);
+    a.movz(X8, A64_SYS_FCNTL, 0);
+    a.svc0();
+    a.mov_x(X15, X0); // new_fd
+    a.mov_x(X0, X14);
+    a.movz(X8, A64_SYS_CLOSE, 0);
+    a.svc0();
+    a.cmp_imm(X15, 0);
+    let as_fail2 = a.b_cond_fwd(CC_LT);
+    a.mov_x(X0, X15);
+    let as_ge3_pos = a.pos();
+    a.patch_cond(as_ge3, as_ge3_pos)?;
+    a.str_w(X0, X19, INST_AUX_EPFD_OFF as u32);
+    let as_has_ep_pos = a.pos();
+    a.patch_cond(as_has_ep, as_has_ep_pos)?;
+    // Reload vfd/entry after possible syscalls
+    a.ldp_x(X12, X13, SP, 0);
+    // Compute mask in X14 = 0x4000_0000 (EPOLLONESHOT) | (OUT?4:0) | (IN?(reg&1):0)
+    a.ldr_w(X9, X13, FDE_FLAGS_OFF as u32);
+    a.mov_imm64(X14, 0x4000_0000);
+    a.movz(X10, FDF_AUX_POLL_OUT as u16, 0);
+    a.tst_x(X9, X10);
+    let as_no_o = a.b_cond_fwd(CC_EQ);
+    a.movz(X10, 4, 0);
+    a.orr_x(X14, X14, X10);
+    let as_no_o_pos = a.pos();
+    a.patch_cond(as_no_o, as_no_o_pos)?;
+    a.movz(X10, FDF_AUX_POLL_IN as u16, 0);
+    a.tst_x(X9, X10);
+    let as_no_i = a.b_cond_fwd(CC_EQ);
+    a.ldr_w(X10, X13, FDE_REG_EVENTS_OFF as u32);
+    a.movz(X11, 1, 0);
+    a.and_x(X10, X10, X11);
+    a.orr_x(X14, X14, X10);
+    let as_no_i_pos = a.pos();
+    a.patch_cond(as_no_i, as_no_i_pos)?;
+    // Build AArch64 16B epoll_event at X19 + INST_AUX_CTL_EV_OFF (496)
+    a.add_u32_off(X3, X19, INST_AUX_CTL_EV_OFF as u32);
+    a.str_w(X14, X3, 0);
+    a.str_w(XZR, X3, 4);
+    a.str_x(X12, X3, 8);
+    // Choose MOD if FDF_AUX_REGISTERED, else ADD
+    a.movz(X10, FDF_AUX_REGISTERED as u16, 0);
+    a.tst_x(X9, X10);
+    let as_do_mod = a.b_cond_fwd(CC_NE);
+    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
+    a.movz(X1, 1, 0); // EPOLL_CTL_ADD
+    a.ldr_w(X2, X13, FDE_OS_FD_OFF as u32);
+    a.movz(X8, A64_SYS_EPOLL_CTL, 0);
+    a.svc0();
+    a.cmn_imm(X0, 17); // -EEXIST -> MOD
+    let as_ctl_chk = a.b_cond_fwd(CC_NE);
+    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
+    a.movz(X1, 3, 0); // EPOLL_CTL_MOD
+    a.ldr_w(X2, X13, FDE_OS_FD_OFF as u32);
+    a.add_u32_off(X3, X19, INST_AUX_CTL_EV_OFF as u32);
+    a.movz(X8, A64_SYS_EPOLL_CTL, 0);
+    a.svc0();
+    let as_ctl_chk2 = a.b_fwd();
+
+    let as_do_mod_pos = a.pos();
+    a.patch_cond(as_do_mod, as_do_mod_pos)?;
+    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
+    a.movz(X1, 3, 0); // EPOLL_CTL_MOD
+    a.ldr_w(X2, X13, FDE_OS_FD_OFF as u32);
+    a.movz(X8, A64_SYS_EPOLL_CTL, 0);
+    a.svc0();
+    a.cmn_imm(X0, 2); // -ENOENT -> ADD
+    let as_ctl_chk3 = a.b_cond_fwd(CC_NE);
+    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
+    a.movz(X1, 1, 0); // EPOLL_CTL_ADD
+    a.ldr_w(X2, X13, FDE_OS_FD_OFF as u32);
+    a.add_u32_off(X3, X19, INST_AUX_CTL_EV_OFF as u32);
+    a.movz(X8, A64_SYS_EPOLL_CTL, 0);
+    a.svc0();
+
+    let as_chk_pos = a.pos();
+    a.patch_cond(as_ctl_chk, as_chk_pos)?;
+    a.patch_b(as_ctl_chk2, as_chk_pos)?;
+    a.patch_cond(as_ctl_chk3, as_chk_pos)?;
+    a.cmp_imm(X0, 0);
+    let as_ctl_ok = a.b_cond_fwd(CC_GE);
+    // epoll_ctl failed: clear desired aux flags so we don't leak inflight state
+    a.ldr_x(X13, SP, 8);
+    a.ldr_w(X9, X13, FDE_FLAGS_OFF as u32);
+    a.movz(X10, (FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT) as u16, 0);
+    a.bic_x(X9, X9, X10);
+    a.str_w(X9, X13, FDE_FLAGS_OFF as u32);
+    let as_fail3 = a.b_fwd();
+
+    let as_ctl_ok_pos = a.pos();
+    a.patch_cond(as_ctl_ok, as_ctl_ok_pos)?;
+    a.ldr_x(X13, SP, 8);
+    a.ldr_w(X9, X13, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_AUX_REGISTERED as u16, 0);
+    a.tst_x(X9, X10);
+    let as_alr_reg = a.b_cond_fwd(CC_NE);
+    a.orr_x(X9, X9, X10);
+    a.str_w(X9, X13, FDE_FLAGS_OFF as u32);
+    a.ldr_w(X9, X19, INST_AUX_COUNT_OFF as u32);
+    a.add_w_imm(X9, X9, 1);
+    a.str_w(X9, X19, INST_AUX_COUNT_OFF as u32);
+    let as_alr_reg_pos = a.pos();
+    a.patch_cond(as_alr_reg, as_alr_reg_pos)?;
+    a.ldr_w(X9, X19, INST_AUX_POLL_INFLIGHT_OFF as u32);
+    let as_armed = a.cbnz_fwd(X9);
+    a.bl_to(alloc_sqe)?;
+    a.movz(X9, u16::from(IORING_OP_POLL_ADD), 0);
+    a.strb(X9, X0, 0);
+    a.ldr_w(X9, X19, INST_AUX_EPFD_OFF as u32);
+    a.str_w(X9, X0, 4);
+    a.movz(X9, 0x19, 0);
+    a.str_w(X9, X0, 28);
+    a.mov_imm64(X9, u64::from(UD_OP_AUX_EPOLL << 16));
+    a.str_x(X9, X0, 32);
+    a.movz(X9, 1, 0);
+    a.str_w(X9, X19, INST_AUX_POLL_INFLIGHT_OFF as u32);
+    a.ldr_w(X9, X19, INST_TOTAL_INFLIGHT_OFF as u32);
+    a.add_w_imm(X9, X9, 1);
+    a.str_w(X9, X19, INST_TOTAL_INFLIGHT_OFF as u32);
+
+    let as_done_pos = a.pos();
+    a.patch_all_cond(
+        &[as_done1, as_done2, as_fail1, as_fail2, as_armed],
+        as_done_pos,
+    )?;
+    a.patch_b(as_del_done, as_done_pos)?;
+    a.patch_b(as_fail3, as_done_pos)?;
+    a.ldp_x(X0, X1, SP, 0);
+    a.ldr_x(X30, SP, 16);
+    a.add_imm(SP, SP, 32);
+    a.ret();
+
+    // Helper 10g: mono_now_ns (X0 = &tmp_ts, X28 = meta) -> X0 = CLOCK_MONOTONIC nanoseconds.
+    // Uses cached vDSO `__kernel_clock_gettime` (0 syscalls) when resolved, else A64_SYS_CLOCK_GETTIME.
+    // Preserves X19..X26, X28, X29.
+    a.align16();
+    let mono_now_ns = a.pos();
+    a.sub_imm(SP, SP, 16);
+    a.stp_x(X0, X30, SP, 0);
+    a.mov_x(X1, X0);
+    a.movz(X0, 1, 0); // CLOCK_MONOTONIC
+    a.ldr_x(X16, X28, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+    let mn_sys = a.cbz_fwd(X16);
+    a.blr(X16);
+    let mn_got = a.b_fwd();
+    let mn_sys_pos = a.pos();
+    a.patch_cond(mn_sys, mn_sys_pos)?;
+    a.movz(X8, A64_SYS_CLOCK_GETTIME, 0);
+    a.svc0();
+    let mn_got_pos = a.pos();
+    a.patch_b(mn_got, mn_got_pos)?;
+    a.ldp_x(X9, X30, SP, 0);
+    a.add_imm(SP, SP, 16);
+    a.ldr_x(X0, X9, 0); // tv_sec
+    a.mov_imm64(X10, 1_000_000_000);
+    a.mul_x(X0, X0, X10);
+    a.ldr_x(X11, X9, 8); // tv_nsec
+    a.add_x(X0, X0, X11);
+    a.ret();
+
+    Ok(RefAuxHelpers {
+        lock_global_tbl,
+        unlock_global_tbl,
+        acquire_inst_ep,
+        acquire_inst_fd,
+        release_inst,
+        aux_sync_fd,
+        mono_now_ns,
     })
 }
 
@@ -4919,19 +6150,32 @@ fn emit_a64_op_helpers(
 ) -> Result<(usize, usize, usize, usize), AotError> {
     let alloc_sqe = c.alloc_sqe;
     let alloc_rd_slot = c.alloc_rd_slot;
+    let aux_sync_fd = c.aux_sync_fd;
 
     // ---------------------------------------------------------------------
     // Helper 11: queue_poll_in (X19 = inst, X0 = vfd, X1 = entry). Preserves X0, X1, X19..X26.
+    // Routes non-buffered sockets (passive listeners / eventfds — B6) and half-closed
+    // FDF_PEER_RDHUP sockets (B5) through `aux_epfd`.
     // ---------------------------------------------------------------------
     a.align16();
     let queue_poll_in = a.pos();
     a.ldr_w(X9, X1, FDE_FLAGS_OFF as u32);
-    a.movz(X10, (FDF_POLL_IN_INFLIGHT | FDF_CLOSING) as u16, 0);
+    a.movz(
+        X10,
+        (FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN | FDF_CLOSING) as u16,
+        0,
+    );
     a.tst_x(X9, X10);
     let qpi_skip = a.b_cond_fwd(CC_NE);
     a.sub_imm(SP, SP, 32);
     a.stp_x(X0, X1, SP, 0);
     a.str_x(X30, SP, 16);
+    a.movz(X10, FDF_CAN_BUF_IO as u16, 0);
+    a.tst_x(X9, X10);
+    let qpi_use_aux1 = a.b_cond_fwd(CC_EQ);
+    a.movz(X10, FDF_PEER_RDHUP as u16, 0);
+    a.tst_x(X9, X10);
+    let qpi_use_aux2 = a.b_cond_fwd(CC_NE);
     a.bl_to(alloc_sqe)?; // X0 = sqe
     a.ldp_x(X12, X13, SP, 0); // X12 = vfd, X13 = entry
     a.movz(X9, u16::from(IORING_OP_POLL_ADD), 0);
@@ -4960,6 +6204,17 @@ fn emit_a64_op_helpers(
     a.ldr_w(X9, X19, INST_TOTAL_INFLIGHT_OFF as u32);
     a.add_w_imm(X9, X9, 1);
     a.str_w(X9, X19, INST_TOTAL_INFLIGHT_OFF as u32);
+    let qpi_ep_fast = a.b_fwd();
+
+    let qpi_use_aux_pos = a.pos();
+    a.patch_all_cond(&[qpi_use_aux1, qpi_use_aux2], qpi_use_aux_pos)?;
+    a.movz(X10, FDF_AUX_POLL_IN as u16, 0);
+    a.orr_x(X9, X9, X10);
+    a.str_w(X9, X1, FDE_FLAGS_OFF as u32);
+    a.bl_to(aux_sync_fd)?;
+
+    let qpi_ep = a.pos();
+    a.patch_b(qpi_ep_fast, qpi_ep)?;
     a.ldp_x(X0, X1, SP, 0);
     a.ldr_x(X30, SP, 16);
     a.add_imm(SP, SP, 32);
@@ -4969,8 +6224,7 @@ fn emit_a64_op_helpers(
 
     // ---------------------------------------------------------------------
     // Helper 12: queue_poll_out (X19 = inst, X0 = vfd, X1 = entry).
-    // Routes half-closed (FDF_PEER_RDHUP) sockets through lazy aux_epfd to avoid Linux 5.x/6.x
-    // IORING_OP_POLL_ADD unconditional EPOLLRDHUP unmasking spin.
+    // Routes non-buffered sockets (B6) and half-closed (FDF_PEER_RDHUP, B5) through aux_epfd.
     // ---------------------------------------------------------------------
     a.align16();
     let queue_poll_out = a.pos();
@@ -4985,9 +6239,12 @@ fn emit_a64_op_helpers(
     a.sub_imm(SP, SP, 32);
     a.stp_x(X0, X1, SP, 0);
     a.str_x(X30, SP, 16);
+    a.movz(X10, FDF_CAN_BUF_IO as u16, 0);
+    a.tst_x(X9, X10);
+    let qpo_use_aux1 = a.b_cond_fwd(CC_EQ);
     a.movz(X10, FDF_PEER_RDHUP as u16, 0);
     a.tst_x(X9, X10);
-    let qpo_use_aux = a.b_cond_fwd(CC_NE);
+    let qpo_use_aux2 = a.b_cond_fwd(CC_NE);
     a.bl_to(alloc_sqe)?;
     a.ldp_x(X12, X13, SP, 0);
     a.movz(X9, u16::from(IORING_OP_POLL_ADD), 0);
@@ -5014,71 +6271,15 @@ fn emit_a64_op_helpers(
     a.str_w(X9, X19, INST_TOTAL_INFLIGHT_OFF as u32);
     let qpo_ep_fast = a.b_fwd();
 
-    // Aux epoll path for FDF_PEER_RDHUP sockets
     let qpo_use_aux_pos = a.pos();
-    a.patch_cond(qpo_use_aux, qpo_use_aux_pos)?;
-    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
-    a.cmp_imm(X0, 0);
-    let qpo_has_aux = a.b_cond_fwd(CC_GE);
-    a.mov_imm64(X0, 0x80000); // EPOLL_CLOEXEC
-    a.movz(X8, A64_SYS_EPOLL_CREATE1, 0);
-    a.svc0();
-    a.cmp_imm(X0, 0);
-    let qpo_aux_fail1 = a.b_cond_fwd(CC_LT);
-    a.str_w(X0, X19, INST_AUX_EPFD_OFF as u32);
-    let qpo_has_aux_pos = a.pos();
-    a.patch_cond(qpo_has_aux, qpo_has_aux_pos)?;
-    // Build AArch64 epoll_event (16B: +0 u32 events, +4 u32 pad, +8 u64 data) at INST_AUX_EV_BUF_OFF
-    a.ldp_x(X12, X13, SP, 0); // X12 = vfd, X13 = entry
-    a.add_u32_off(X3, X19, INST_AUX_EV_BUF_OFF as u32);
-    a.mov_imm64(X9, 0x4000_0004); // EPOLLONESHOT | EPOLLOUT
-    a.str_w(X9, X3, 0);
-    a.str_w(XZR, X3, 4);
-    a.str_x(X12, X3, 8);
-    a.movz(X1, 1, 0); // EPOLL_CTL_ADD
-    a.ldr_w(X2, X13, FDE_OS_FD_OFF as u32);
-    a.movz(X8, A64_SYS_EPOLL_CTL, 0);
-    a.svc0();
-    a.cmn_imm(X0, 17); // -EEXIST -> retry EPOLL_CTL_MOD
-    let qpo_aux_not_eexist = a.b_cond_fwd(CC_NE);
-    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
-    a.movz(X1, 3, 0); // EPOLL_CTL_MOD
-    a.ldr_w(X2, X13, FDE_OS_FD_OFF as u32);
-    a.add_u32_off(X3, X19, INST_AUX_EV_BUF_OFF as u32);
-    a.movz(X8, A64_SYS_EPOLL_CTL, 0);
-    a.svc0();
-    let qpo_aux_not_eexist_pos = a.pos();
-    a.patch_cond(qpo_aux_not_eexist, qpo_aux_not_eexist_pos)?;
-    a.cmp_imm(X0, 0);
-    let qpo_aux_fail2 = a.b_cond_fwd(CC_LT);
-    a.ldr_x(X13, SP, 8);
-    a.ldr_w(X9, X13, FDE_FLAGS_OFF as u32);
+    a.patch_all_cond(&[qpo_use_aux1, qpo_use_aux2], qpo_use_aux_pos)?;
     a.movz(X10, FDF_AUX_POLL_OUT as u16, 0);
     a.orr_x(X9, X9, X10);
-    a.str_w(X9, X13, FDE_FLAGS_OFF as u32);
-    a.ldr_w(X9, X19, INST_AUX_COUNT_OFF as u32);
-    a.add_w_imm(X9, X9, 1);
-    a.str_w(X9, X19, INST_AUX_COUNT_OFF as u32);
-    a.ldr_w(X9, X19, INST_AUX_POLL_INFLIGHT_OFF as u32);
-    let qpo_aux_armed = a.cbnz_fwd(X9);
-    a.bl_to(alloc_sqe)?;
-    a.movz(X9, u16::from(IORING_OP_POLL_ADD), 0);
-    a.strb(X9, X0, 0);
-    a.ldr_w(X9, X19, INST_AUX_EPFD_OFF as u32);
-    a.str_w(X9, X0, 4);
-    a.movz(X9, 0x19, 0);
-    a.str_w(X9, X0, 28);
-    a.mov_imm64(X9, u64::from(UD_OP_AUX_EPOLL << 16));
-    a.str_x(X9, X0, 32);
-    a.movz(X9, 1, 0);
-    a.str_w(X9, X19, INST_AUX_POLL_INFLIGHT_OFF as u32);
-    a.ldr_w(X9, X19, INST_TOTAL_INFLIGHT_OFF as u32);
-    a.add_w_imm(X9, X9, 1);
-    a.str_w(X9, X19, INST_TOTAL_INFLIGHT_OFF as u32);
+    a.str_w(X9, X1, FDE_FLAGS_OFF as u32);
+    a.bl_to(aux_sync_fd)?;
 
     let qpo_ep = a.pos();
     a.patch_b(qpo_ep_fast, qpo_ep)?;
-    a.patch_all_cond(&[qpo_aux_fail1, qpo_aux_fail2, qpo_aux_armed], qpo_ep)?;
     a.ldp_x(X0, X1, SP, 0);
     a.ldr_x(X30, SP, 16);
     a.add_imm(SP, SP, 32);
@@ -5472,9 +6673,12 @@ fn emit_a64_reap_cqes(
     let pin_ra_eagain = a.b_cond_fwd(CC_EQ);
     a.cmp_imm(X21, 0);
     a.b_cond_to(CC_LE, reap_lp)?; // fatal errno: never spin
+                                  // B5: Linux 5.x/6.x io_uring POLL_ADD unconditionally unmasks EPOLLRDHUP (0x2000).
+                                  // Latch FDF_PEER_RDHUP when res carries EPOLLRDHUP without 0x1D bits so re-arm routes to aux_epfd!
+    a.mov_x(X11, X21);
     a.movz(X10, 0x1D, 0);
     a.and_x(X21, X21, X10);
-    let pin_ra2 = a.cbz_fwd(X21);
+    let pin_check_rdhup = a.cbz_fwd(X21);
     a.ldr_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
     a.orr_x(X9, X9, X21);
     a.str_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
@@ -5490,9 +6694,20 @@ fn emit_a64_reap_cqes(
     a.mov_x(X0, X22);
     a.bl_to(enqueue_ready)?;
     a.b_to(reap_lp)?;
+    let pin_check_rdhup_pos = a.pos();
+    a.patch_cond(pin_check_rdhup, pin_check_rdhup_pos)?;
+    a.movz(X10, 0x2000, 0);
+    a.tst_x(X11, X10);
+    let pin_not_rdhup = a.b_cond_fwd(CC_EQ);
+    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_PEER_RDHUP as u16, 0);
+    a.orr_x(X9, X9, X10);
+    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    let pin_not_rdhup_pos = a.pos();
+    a.patch_cond(pin_not_rdhup, pin_not_rdhup_pos)?;
     // Spurious/non-0x1D POLL_IN completion: re-arm if still watching EPOLLIN or events==0.
     let pin_ra_pos = a.pos();
-    a.patch_all_cond(&[pin_ra_eintr, pin_ra_eagain, pin_ra2], pin_ra_pos)?;
+    a.patch_all_cond(&[pin_ra_eintr, pin_ra_eagain], pin_ra_pos)?;
     a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
     a.mov_imm64(X12, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X11, X12);
@@ -5652,7 +6867,7 @@ fn emit_a64_reap_cqes(
     // AUX EPOLL CQE
     let is_aux_pos = a.pos();
     a.patch_cond(is_aux, is_aux_pos)?;
-    emit_a64_reap_aux_epoll(a, c, queue_send, reap_lp)?;
+    emit_a64_reap_aux_epoll(a, c, queue_poll_out, queue_send, reap_lp)?;
 
     let reap_done_pos = a.pos();
     a.patch_cond(reap_done, reap_done_pos)?;
@@ -5669,11 +6884,13 @@ fn emit_a64_reap_cqes(
 fn emit_a64_reap_aux_epoll(
     a: &mut A64Buf<'_>,
     c: &A64CoreHelpers,
+    queue_poll_out: usize,
     queue_send: usize,
     reap_lp: usize,
 ) -> Result<(), AotError> {
     let alloc_sqe = c.alloc_sqe;
     let enqueue_ready = c.enqueue_ready;
+    let enqueue_rearm = c.enqueue_rearm;
     let free_wr_slot = c.free_wr_slot;
 
     a.str_w(XZR, X19, INST_AUX_POLL_INFLIGHT_OFF as u32);
@@ -5709,9 +6926,16 @@ fn emit_a64_reap_aux_epoll(
     a.b_cond_to(CC_HS, aux_ev_lp)?;
     a.addr_fde(X23, X19, X22);
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
-    a.movz(X10, FDF_AUX_POLL_OUT as u16, 0);
+    a.movz(X10, FDF_AUX_REGISTERED as u16, 0);
     a.tst_x(X9, X10);
     a.b_cond_to(CC_EQ, aux_ev_lp)?;
+    // Disarm EPOLLONESHOT flags & remove fd from aux_epfd
+    a.mov_x(X15, X9); // save original flags
+    a.movz(
+        X10,
+        (FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT | FDF_AUX_REGISTERED) as u16,
+        0,
+    );
     a.bic_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.ldr_w(X10, X19, INST_AUX_COUNT_OFF as u32);
@@ -5720,30 +6944,36 @@ fn emit_a64_reap_aux_epoll(
     a.str_w(X10, X19, INST_AUX_COUNT_OFF as u32);
     let aux_cz_pos = a.pos();
     a.patch_cond(aux_cz, aux_cz_pos)?;
-    // Remove fired oneshot fd from aux_epfd
+    a.sub_imm(SP, SP, 16);
+    a.stp_x(X25, X15, SP, 0); // [SP+0]=ev_mask, [SP+8]=saved_flags
     a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
     a.movz(X1, 2, 0); // EPOLL_CTL_DEL
     a.ldr_w(X2, X23, FDE_OS_FD_OFF as u32);
     a.movz(X3, 0, 0);
     a.movz(X8, A64_SYS_EPOLL_CTL, 0);
     a.svc0();
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.ldp_x(X25, X15, SP, 0);
     a.movz(X10, FDF_CLOSING as u16, 0);
-    a.tst_x(X9, X10);
-    a.b_cond_to(CC_NE, aux_ev_lp)?;
+    a.tst_x(X15, X10);
+    let aux_closing = a.b_cond_fwd(CC_NE);
+
+    // --- Part A: was FDF_AUX_POLL_OUT active? ---
+    a.movz(X10, FDF_AUX_POLL_OUT as u16, 0);
+    a.tst_x(X15, X10);
+    let aux_skip_out = a.b_cond_fwd(CC_EQ);
     a.movz(X10, 0x1C, 0);
-    a.and_x(X25, X25, X10);
-    a.cbz_to(X25, aux_ev_lp)?;
-    // Internal staged write waiting for POLLOUT?
+    a.and_x(X14, X25, X10); // X14 = ev_mask & 0x1C
+    let aux_out_none = a.cbz_fwd(X14);
+    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
     a.tst_x(X9, X10);
-    let aux_user = a.b_cond_fwd(CC_EQ);
+    let aux_user_out = a.b_cond_fwd(CC_EQ);
     a.ldrh(X11, X23, FDE_WR_LEN_OFF as u32);
-    let aux_user2 = a.cbz_fwd(X11);
+    let aux_user_out2 = a.cbz_fwd(X11);
     a.bic_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.movz(X12, 4, 0);
-    a.tst_x(X25, X12);
+    a.tst_x(X14, X12);
     let aux_resub = a.b_cond_fwd(CC_NE);
     a.str_w(XZR, X23, FDE_WR_OFF_OFF as u32);
     a.ldrsh_x(X0, X23, FDE_WR_SLOT_OFF as u32);
@@ -5752,51 +6982,162 @@ fn emit_a64_reap_aux_epoll(
     a.bl_to(free_wr_slot)?;
     a.mov_imm64(X9, (-32_i64).cast_unsigned());
     a.str_w(X9, X23, FDE_WR_ERR_OFF as u32);
+    a.ldr_x(X14, SP, 0); // reload ev_mask
     a.movz(X10, 0x18, 0);
-    a.and_x(X25, X25, X10);
+    a.and_x(X14, X14, X10);
     a.ldr_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
-    a.orr_x(X9, X9, X25);
+    a.orr_x(X9, X9, X14);
     a.str_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
     a.ldr_w(X9, X23, FDE_REG_EVENTS_OFF as u32);
     a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X9, X10);
-    a.b_cond_to(CC_EQ, aux_ev_lp)?;
+    let aux_out_done1 = a.b_cond_fwd(CC_EQ);
     a.mov_x(X0, X22);
     a.bl_to(enqueue_ready)?;
-    a.b_to(aux_ev_lp)?;
+    let aux_out_done2 = a.b_fwd();
     let aux_resub_pos = a.pos();
     a.patch_cond(aux_resub, aux_resub_pos)?;
     a.mov_x(X0, X22);
     a.mov_x(X1, X23);
     a.bl_to(queue_send)?;
-    a.b_to(aux_ev_lp)?;
+    let aux_out_done3 = a.b_fwd();
 
     // User EPOLLOUT completion
-    let aux_user_pos = a.pos();
-    a.patch_all_cond(&[aux_user, aux_user2], aux_user_pos)?;
+    let aux_user_out_pos = a.pos();
+    a.patch_all_cond(&[aux_user_out, aux_user_out2], aux_user_out_pos)?;
     a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
     a.movz(X12, 4, 0);
     a.tst_x(X11, X12);
     let aux_ko = a.b_cond_fwd(CC_NE);
     a.movz(X12, 0x18, 0);
-    a.and_x(X25, X25, X12);
+    a.and_x(X14, X14, X12);
     let aux_ko_pos = a.pos();
     a.patch_cond(aux_ko, aux_ko_pos)?;
-    a.cbz_to(X25, aux_ev_lp)?;
+    let aux_out_done4 = a.cbz_fwd(X14);
     a.ldr_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
-    a.orr_x(X9, X9, X25);
+    a.orr_x(X9, X9, X14);
     a.str_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
     a.mov_imm64(X12, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X11, X12);
-    a.b_cond_to(CC_EQ, aux_ev_lp)?;
+    let aux_out_done5 = a.b_cond_fwd(CC_EQ);
     a.movz(X10, 0x1D, 0);
     a.and_x(X11, X11, X10);
     a.movz(X12, 0x18, 0);
     a.orr_x(X11, X11, X12);
     a.tst_x(X9, X11);
-    a.b_cond_to(CC_EQ, aux_ev_lp)?;
+    let aux_out_done6 = a.b_cond_fwd(CC_EQ);
     a.mov_x(X0, X22);
     a.bl_to(enqueue_ready)?;
+    let aux_out_done7 = a.b_fwd();
+
+    // OUT did not fire on shared aux fd: re-arm OUT
+    let aux_out_none_pos = a.pos();
+    a.patch_cond(aux_out_none, aux_out_none_pos)?;
+    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
+    a.tst_x(X9, X10);
+    let aux_on_u1 = a.b_cond_fwd(CC_EQ);
+    a.ldrh(X11, X23, FDE_WR_LEN_OFF as u32);
+    let aux_on_u2 = a.cbz_fwd(X11);
+    a.mov_x(X0, X22);
+    a.mov_x(X1, X23);
+    a.bl_to(queue_poll_out)?;
+    let aux_out_done8 = a.b_fwd();
+    let aux_on_u_pos = a.pos();
+    a.patch_all_cond(&[aux_on_u1, aux_on_u2], aux_on_u_pos)?;
+    a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
+    a.mov_imm64(X12, u64::from(FDE_REG_REGISTERED | 4));
+    a.and_x(X11, X11, X12);
+    a.cmp_x(X11, X12);
+    let aux_out_done9 = a.b_cond_fwd(CC_NE);
+    a.movz(X10, FDF_NEED_REARM_POLL_OUT as u16, 0);
+    a.orr_x(X9, X9, X10);
+    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.mov_x(X0, X22);
+    a.bl_to(enqueue_rearm)?;
+
+    let aux_part_b_pos = a.pos();
+    a.patch_all_cond(
+        &[
+            aux_skip_out,
+            aux_out_done1,
+            aux_out_done4,
+            aux_out_done5,
+            aux_out_done6,
+            aux_out_done9,
+        ],
+        aux_part_b_pos,
+    )?;
+    for p in [aux_out_done2, aux_out_done3, aux_out_done7, aux_out_done8] {
+        a.patch_b(p, aux_part_b_pos)?;
+    }
+
+    // --- Part B: was FDF_AUX_POLL_IN active? ---
+    a.ldp_x(X25, X15, SP, 0);
+    a.movz(X10, FDF_AUX_POLL_IN as u16, 0);
+    a.tst_x(X15, X10);
+    let aux_skip_in = a.b_cond_fwd(CC_EQ);
+    a.movz(X10, 0x19, 0);
+    a.and_x(X14, X25, X10);
+    a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
+    a.movz(X12, 1, 0);
+    a.tst_x(X11, X12);
+    let aux_ki = a.b_cond_fwd(CC_NE);
+    a.movz(X12, 0x18, 0);
+    a.and_x(X14, X14, X12);
+    let aux_ki_pos = a.pos();
+    a.patch_cond(aux_ki, aux_ki_pos)?;
+    let aux_in_none = a.cbz_fwd(X14);
+    a.ldr_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
+    a.orr_x(X9, X9, X14);
+    a.str_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
+    a.mov_imm64(X12, u64::from(FDE_REG_REGISTERED));
+    a.tst_x(X11, X12);
+    let aux_in_done1 = a.b_cond_fwd(CC_EQ);
+    a.movz(X10, 0x1D, 0);
+    a.and_x(X11, X11, X10);
+    a.movz(X12, 0x18, 0);
+    a.orr_x(X11, X11, X12);
+    a.tst_x(X9, X11);
+    let aux_in_done2 = a.b_cond_fwd(CC_EQ);
+    a.mov_x(X0, X22);
+    a.bl_to(enqueue_ready)?;
+    let aux_in_done3 = a.b_fwd();
+    // IN did not fire (only OUT fired): re-arm IN if still watching IN or events==0
+    let aux_in_none_pos = a.pos();
+    a.patch_cond(aux_in_none, aux_in_none_pos)?;
+    a.mov_imm64(X12, u64::from(FDE_REG_REGISTERED));
+    a.tst_x(X11, X12);
+    let aux_in_done4 = a.b_cond_fwd(CC_EQ);
+    a.movz(X12, 1, 0);
+    a.tst_x(X11, X12);
+    let aux_in_ra = a.b_cond_fwd(CC_NE);
+    a.movz(X12, 5, 0);
+    a.tst_x(X11, X12);
+    let aux_in_done5 = a.b_cond_fwd(CC_NE);
+    let aux_in_ra_pos = a.pos();
+    a.patch_cond(aux_in_ra, aux_in_ra_pos)?;
+    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_NEED_REARM_POLL_IN as u16, 0);
+    a.orr_x(X9, X9, X10);
+    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.mov_x(X0, X22);
+    a.bl_to(enqueue_rearm)?;
+
+    let aux_ev_next_pos = a.pos();
+    a.patch_all_cond(
+        &[
+            aux_closing,
+            aux_skip_in,
+            aux_in_done1,
+            aux_in_done2,
+            aux_in_done4,
+            aux_in_done5,
+        ],
+        aux_ev_next_pos,
+    )?;
+    a.patch_b(aux_in_done3, aux_ev_next_pos)?;
+    a.add_imm(SP, SP, 16);
     a.b_to(aux_ev_lp)?;
 
     let aux_batch_done_pos = a.pos();
@@ -5837,6 +7178,9 @@ fn emit_a64_cancel_env_flush(
     let unlock_inst = c.unlock_inst;
     let flush_sq = c.flush_sq;
     let alloc_sqe = c.alloc_sqe;
+    let acquire_inst_ep = c.acquire_inst_ep;
+    let release_inst = c.release_inst;
+    let aux_sync_fd = c.aux_sync_fd;
 
     // ---------------------------------------------------------------------
     // Helper 16: cancel_and_drain (X19 = inst, X0 = vfd, X1 = entry, X2 = flush_wr_first).
@@ -5861,32 +7205,17 @@ fn emit_a64_cancel_env_flush(
     a.ldr_w(X9, X21, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_CLOSING as u16, 0);
     a.orr_x(X9, X9, X10);
-    a.movz(X10, FDF_AUX_POLL_OUT as u16, 0);
-    a.tst_x(X9, X10);
-    let cd_no_aux = a.b_cond_fwd(CC_EQ);
+    a.movz(X10, (FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT) as u16, 0);
     a.bic_x(X9, X9, X10);
     a.str_w(X9, X21, FDE_FLAGS_OFF as u32);
-    a.ldr_w(X10, X19, INST_AUX_COUNT_OFF as u32);
-    let cd_aux_cz = a.cbz_fwd(X10);
-    a.sub_w_imm(X10, X10, 1);
-    a.str_w(X10, X19, INST_AUX_COUNT_OFF as u32);
-    let cd_aux_cz_pos = a.pos();
-    a.patch_cond(cd_aux_cz, cd_aux_cz_pos)?;
-    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
-    a.cmp_imm(X0, 0);
-    let cd_aux_closed = a.b_cond_fwd(CC_LT);
-    a.movz(X1, 2, 0); // EPOLL_CTL_DEL
-    a.ldr_w(X2, X21, FDE_OS_FD_OFF as u32);
-    a.movz(X3, 0, 0);
-    a.movz(X8, A64_SYS_EPOLL_CTL, 0);
-    a.svc0();
-    let cd_aux_done = a.b_fwd();
+    a.movz(X10, FDF_AUX_REGISTERED as u16, 0);
+    a.tst_x(X9, X10);
+    let cd_no_aux = a.b_cond_fwd(CC_EQ);
+    a.mov_x(X0, X20);
+    a.mov_x(X1, X21);
+    a.bl_to(aux_sync_fd)?;
     let cd_no_aux_pos = a.pos();
     a.patch_cond(cd_no_aux, cd_no_aux_pos)?;
-    a.str_w(X9, X21, FDE_FLAGS_OFF as u32);
-    let cd_aux_done_pos = a.pos();
-    a.patch_cond(cd_aux_closed, cd_aux_done_pos)?;
-    a.patch_b(cd_aux_done, cd_aux_done_pos)?;
     a.bl_to(flush_sq)?;
     a.bl_to(reap_cqes)?;
 
@@ -6087,12 +7416,17 @@ fn emit_a64_cancel_env_flush(
     let fa_done = a.cbz_fwd(X20);
     a.movz(X21, 3, 0);
     let fa_lp = a.pos();
-    a.add_x_lsl(X9, X20, X21, 3);
-    a.ldr_x(X19, X9, 0);
+    a.mov_x(X0, X21);
+    a.bl_to(acquire_inst_ep)?;
     let fa_next = a.cbz_fwd(X19);
     a.bl_to(lock_inst)?;
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let fa_skip_fl = a.cbnz_fwd(X9);
     a.bl_to(flush_sq)?;
+    let fa_skip_fl_pos = a.pos();
+    a.patch_cond(fa_skip_fl, fa_skip_fl_pos)?;
     a.bl_to(unlock_inst)?;
+    a.bl_to(release_inst)?;
     let fa_next_pos = a.pos();
     a.patch_cond(fa_next, fa_next_pos)?;
     a.add_imm(X21, X21, 1);
@@ -6114,6 +7448,8 @@ fn emit_a64_cancel_env_flush(
 
 fn emit_a64_stub_create(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotError> {
     let probe_env = h.probe_env;
+    let lock_global_tbl = h.lock_global_tbl;
+    let unlock_global_tbl = h.unlock_global_tbl;
 
     // =====================================================================
     // Public Stub 1: IoUringCreate (X0 = epfd vfd, X28 = meta) -> X0 = ring_fd >= 3 or -1
@@ -6325,8 +7661,33 @@ fn emit_a64_stub_create(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, Aot
     let has_g_pos = a.pos();
     a.patch_cond(has_g, has_g_pos)?;
 
+    // B1 & B4: Initialize refcnt = 1 and publish ep_inst[epfd] + active bitmap under table_lock
+    a.movz(X9, 1, 0);
+    a.str_w(X9, X19, INST_REFCNT_OFF as u32);
+    a.mov_x(X14, X25);
+    a.bl_to(lock_global_tbl)?;
     a.add_x_lsl(X9, X25, X20, 3);
     a.str_x(X19, X9, 0);
+    a.ldr_w(X9, X25, GLOBAL_ACTIVE_EP_CNT_OFF as u32);
+    a.add_w_imm(X9, X9, 1);
+    a.str_w(X9, X25, GLOBAL_ACTIVE_EP_CNT_OFF as u32);
+    a.cmp_imm(X20, 64);
+    let cr_hi_ep = a.b_cond_fwd(CC_HS);
+    a.movz(X10, 1, 0);
+    a.lslv_x(X10, X10, X20);
+    a.ldr_x(X9, X25, GLOBAL_ACTIVE_BM_LO_OFF as u32);
+    a.orr_x(X9, X9, X10);
+    a.str_x(X9, X25, GLOBAL_ACTIVE_BM_LO_OFF as u32);
+    let cr_bm_done = a.b_fwd();
+    let cr_hi_ep_pos = a.pos();
+    a.patch_cond(cr_hi_ep, cr_hi_ep_pos)?;
+    a.ldr_w(X9, X25, GLOBAL_ACTIVE_HI_CNT_OFF as u32);
+    a.add_w_imm(X9, X9, 1);
+    a.str_w(X9, X25, GLOBAL_ACTIVE_HI_CNT_OFF as u32);
+    let cr_bm_done_pos = a.pos();
+    a.patch_b(cr_bm_done, cr_bm_done_pos)?;
+    a.mov_x(X14, X25);
+    a.bl_to(unlock_global_tbl)?;
     a.mov_x(X0, X21);
     let cr_ret_ok = a.b_fwd();
 
@@ -6376,6 +7737,11 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     let enqueue_ready = h.enqueue_ready;
     let free_rd_slot = h.free_rd_slot;
     let free_wr_slot = h.free_wr_slot;
+    let lock_global_tbl = h.lock_global_tbl;
+    let unlock_global_tbl = h.unlock_global_tbl;
+    let acquire_inst_ep = h.acquire_inst_ep;
+    let release_inst = h.release_inst;
+    let aux_sync_fd = h.aux_sync_fd;
     let queue_poll_in = h.queue_poll_in;
     let queue_poll_out = h.queue_poll_out;
     let queue_read = h.queue_read;
@@ -6389,12 +7755,8 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.align16();
     let ctl = a.pos();
     a.save_callee();
-    a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
-    a.ldr_x(X20, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
-    let ctl_ft1 = a.cbz_fwd(X20);
-    a.add_x_lsl(X9, X20, X0, 3);
-    a.ldr_x(X19, X9, 0);
-    let ctl_ft2 = a.cbz_fwd(X19);
+    a.bl_to(acquire_inst_ep)?; // X19 = inst (refcnt++), X20 = global; preserves X0..X6
+    let ctl_ft1 = a.cbz_fwd(X19);
 
     a.sub_imm(SP, SP, 32);
     a.stp_x(X3, X4, SP, 0); // [0]=os_fd, [8]=events
@@ -6404,6 +7766,8 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.addr_fde(X23, X19, X22);
 
     a.bl_to(lock_inst)?;
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let ctl_ebadf = a.cbnz_fwd(X9);
     a.bl_to(reap_cqes)?;
 
     a.cmp_imm(X21, 1);
@@ -6447,6 +7811,28 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.ldr_x(X11, SP, 8); // reload new_events after alloc_sqe
     let mod_ncp_pos = a.pos();
     a.patch_all_cond(&[mod_ncp1, mod_ncp2, mod_ncp3], mod_ncp_pos)?;
+    // Sync aux_epfd if FDF_AUX_POLL_IN is armed and IN watch bit changed
+    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_AUX_POLL_IN as u16, 0);
+    a.tst_x(X9, X10);
+    let mod_nai = a.b_cond_fwd(CC_EQ);
+    a.movz(X12, 1, 0);
+    a.tst_x(X11, X12);
+    let mod_ai_sync = a.b_cond_fwd(CC_NE);
+    a.movz(X12, 5, 0);
+    a.tst_x(X11, X12);
+    let mod_ai_sync2 = a.b_cond_fwd(CC_EQ);
+    // Watching EPOLLOUT only (not IN, not 0): clear FDF_AUX_POLL_IN before sync
+    a.bic_x(X9, X9, X10);
+    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    let mod_ai_sync_pos = a.pos();
+    a.patch_all_cond(&[mod_ai_sync, mod_ai_sync2], mod_ai_sync_pos)?;
+    a.mov_x(X0, X22);
+    a.mov_x(X1, X23);
+    a.bl_to(aux_sync_fd)?;
+    a.ldr_x(X11, SP, 8);
+    let mod_nai_pos = a.pos();
+    a.patch_cond(mod_nai, mod_nai_pos)?;
     a.movz(X12, 4, 0);
     a.tst_x(X11, X12);
     let mod_ko = a.b_cond_fwd(CC_NE);
@@ -6462,23 +7848,12 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     let mod_nad2 = a.b_cond_fwd(CC_NE);
     a.bic_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
-    a.ldr_w(X10, X19, INST_AUX_COUNT_OFF as u32);
-    let mod_acz = a.cbz_fwd(X10);
-    a.sub_w_imm(X10, X10, 1);
-    a.str_w(X10, X19, INST_AUX_COUNT_OFF as u32);
-    let mod_acz_pos = a.pos();
-    a.patch_cond(mod_acz, mod_acz_pos)?;
-    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
-    a.cmp_imm(X0, 0);
-    let mod_nad3 = a.b_cond_fwd(CC_LT);
-    a.movz(X1, 2, 0); // EPOLL_CTL_DEL
-    a.ldr_w(X2, X23, FDE_OS_FD_OFF as u32);
-    a.movz(X3, 0, 0);
-    a.movz(X8, A64_SYS_EPOLL_CTL, 0);
-    a.svc0();
-    a.ldr_x(X11, SP, 8); // reload new_events after svc0
+    a.mov_x(X0, X22);
+    a.mov_x(X1, X23);
+    a.bl_to(aux_sync_fd)?;
+    a.ldr_x(X11, SP, 8); // reload new_events
     let mod_ko_pos = a.pos();
-    a.patch_all_cond(&[mod_ko, mod_nad1, mod_nad2, mod_nad3], mod_ko_pos)?;
+    a.patch_all_cond(&[mod_ko, mod_nad1, mod_nad2], mod_ko_pos)?;
     a.movz(X12, 1, 0);
     a.tst_x(X11, X12);
     let mod_ki1 = a.b_cond_fwd(CC_NE);
@@ -6521,7 +7896,7 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.movz(
         X10,
-        (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_RD_EOF) as u16,
+        (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN | FDF_RD_EOF) as u16,
         0,
     );
     a.tst_x(X9, X10);
@@ -6538,6 +7913,26 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     let ai_done = a.pos();
     a.patch_b(ai_end, ai_done)?;
     a.patch_all_cond(&[ai1, ai2, ai3, ai4], ai_done)?;
+
+    // B2: If staged partial write is waiting for POLLOUT (e.g. re-ADD after DEL), re-arm queue_poll_out!
+    a.ldrh(X9, X23, FDE_WR_LEN_OFF as u32);
+    let b2_no_wr = a.cbz_fwd(X9);
+    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
+    a.tst_x(X9, X10);
+    let b2_no_wait = a.b_cond_fwd(CC_EQ);
+    a.movz(
+        X10,
+        (FDF_WR_INFLIGHT | FDF_POLL_OUT_INFLIGHT | FDF_AUX_POLL_OUT) as u16,
+        0,
+    );
+    a.tst_x(X9, X10);
+    let b2_alr_inf = a.b_cond_fwd(CC_NE);
+    a.mov_x(X0, X22);
+    a.mov_x(X1, X23);
+    a.bl_to(queue_poll_out)?;
+    let b2_done = a.pos();
+    a.patch_all_cond(&[b2_no_wr, b2_no_wait, b2_alr_inf], b2_done)?;
 
     a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
     a.movz(X12, 4, 0);
@@ -6567,7 +7962,11 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.tst_x(X11, X12);
     let az1 = a.b_cond_fwd(CC_NE);
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
-    a.movz(X10, (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT) as u16, 0);
+    a.movz(
+        X10,
+        (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN) as u16,
+        0,
+    );
     a.tst_x(X9, X10);
     let az2 = a.b_cond_fwd(CC_NE);
     a.mov_x(X0, X22);
@@ -6598,13 +7997,57 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X9, X10);
     let ctl_eexist = a.b_cond_fwd(CC_NE);
+    // B3: Reset stale FdEntry state whenever fd_owner[vfd] != inst OR os_fd changed
+    a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
+    a.add_x_lsl(X12, X12, X22, 3);
+    a.ldr_x(X9, X12, 0);
+    a.cmp_x(X9, X19);
+    let add_do_reset = a.b_cond_fwd(CC_NE);
+    a.ldr_w(X9, X23, FDE_OS_FD_OFF as u32);
+    a.ldr_w(X11, SP, 0);
+    a.cmp_w(X9, X11);
+    let add_keep_state = a.b_cond_fwd(CC_EQ);
+    let add_do_reset_pos = a.pos();
+    a.patch_cond(add_do_reset, add_do_reset_pos)?;
+    a.ldrsh_x(X0, X23, FDE_RD_SLOT_OFF as u32);
+    a.bl_to(free_rd_slot)?;
+    a.ldrsh_x(X0, X23, FDE_WR_SLOT_OFF as u32);
+    a.bl_to(free_wr_slot)?;
+    a.movn(X9, 0, 0);
+    a.str_w(X9, X23, FDE_RD_SLOT_OFF as u32);
+    a.str_w(XZR, X23, FDE_RD_OFF_OFF as u32);
+    a.str_w(XZR, X23, FDE_WR_OFF_OFF as u32);
+    a.str_w(XZR, X23, FDE_RD_ERR_OFF as u32);
+    a.str_w(XZR, X23, FDE_WR_ERR_OFF as u32);
+    a.str_w(XZR, X23, FDE_READY_EVENTS_OFF as u32);
+    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.movz(X10, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as u16, 0);
+    a.and_x(X9, X9, X10);
+    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    let add_keep_state_pos = a.pos();
+    a.patch_cond(add_keep_state, add_keep_state_pos)?;
     a.ldr_x(X9, SP, 0);
     a.str_w(X9, X23, FDE_OS_FD_OFF as u32);
     a.ldr_x(X9, SP, 16);
     a.str_x(X9, X23, FDE_TOKEN_OFF as u32);
     a.ldr_x(X9, SP, 8);
+    a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
     a.orr_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_REG_EVENTS_OFF as u32);
+    // Claim fd_owner[vfd] under global.table_lock (hierarchy: inst.lock -> table_lock)
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
+    a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
+    a.add_x_lsl(X12, X12, X22, 3);
+    a.ldr_x(X15, X12, 0);
+    let add_alr_own = a.cbnz_fwd(X15);
+    a.str_x(X19, X12, 0);
+    a.mov_x(X15, X19);
+    let add_alr_own_pos = a.pos();
+    a.patch_cond(add_alr_own, add_alr_own_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
+    // X15 = owner; enable FDF_CAN_BUF_IO iff accepted nonblock TCP stream socket & owner == inst
     a.ldr_x(X9, SP, 24); // tag_flags
     a.movz(X10, VFD_KIND_MASK as u16, 0);
     a.and_x(X11, X9, X10);
@@ -6617,15 +8060,8 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.and_x(X11, X9, X10);
     a.cmp_x(X11, X10);
     let ab3 = a.b_cond_fwd(CC_NE);
-    a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X12, X12, X22, 3);
-    a.movz(X13, 0, 0);
-    a.atomic_cmpxchg64(X12, X13, X19)?;
-    let ab_ok1 = a.cbnz_fwd(X1);
-    a.cmp_x(X0, X19);
+    a.cmp_x(X15, X19);
     let ab4 = a.b_cond_fwd(CC_NE);
-    let ab_ok_pos = a.pos();
-    a.patch_cond(ab_ok1, ab_ok_pos)?;
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_CAN_BUF_IO as u16, 0);
     a.orr_x(X9, X9, X10);
@@ -6633,10 +8069,6 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.b_to(ctl_arm_common)?;
     let ab_no_pos = a.pos();
     a.patch_all_cond(&[ab1, ab2, ab3, ab4], ab_no_pos)?;
-    a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X12, X12, X22, 3);
-    a.movz(X13, 0, 0);
-    a.atomic_cmpxchg64(X12, X13, X19)?;
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_CAN_BUF_IO as u16, 0);
     a.bic_x(X9, X9, X10);
@@ -6662,27 +8094,44 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.movz(X9, 0xFFFF, 0);
     a.strh(X9, X23, FDE_RD_SLOT_OFF as u32);
     a.bl_to(free_rd_slot)?;
+    let del_kr_pos = a.pos();
+    a.patch_cond(del_kr, del_kr_pos)?;
     a.ldrh(X9, X23, FDE_WR_LEN_OFF as u32);
     let del_kw = a.cbnz_fwd(X9);
     a.ldrsh_x(X0, X23, FDE_WR_SLOT_OFF as u32);
     a.movz(X9, 0xFFFF, 0);
     a.strh(X9, X23, FDE_WR_SLOT_OFF as u32);
     a.bl_to(free_wr_slot)?;
+    // Release fd_owner only if BOTH rd_len == 0 AND wr_len == 0
+    a.ldrh(X9, X23, FDE_RD_LEN_OFF as u32);
+    let del_still_rd = a.cbnz_fwd(X9);
     a.str_w(XZR, X23, FDE_RD_ERR_OFF as u32);
     a.str_w(XZR, X23, FDE_WR_ERR_OFF as u32);
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.movz(X10, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as u16, 0);
     a.and_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
     a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
     a.add_x_lsl(X12, X12, X22, 3);
-    a.movz(X13, 0, 0);
-    a.atomic_cmpxchg64(X12, X19, X13)?;
+    a.ldr_x(X9, X12, 0);
+    a.cmp_x(X9, X19);
+    let del_not_own = a.b_cond_fwd(CC_NE);
+    a.str_x(XZR, X12, 0);
+    let del_not_own_pos = a.pos();
+    a.patch_cond(del_not_own, del_not_own_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
     let del_done = a.pos();
-    a.patch_all_cond(&[del_kr, del_kw], del_done)?;
+    a.patch_all_cond(&[del_kw, del_still_rd], del_done)?;
     a.movz(X0, 0, 0);
     let ctl_ok2 = a.b_fwd();
 
+    let ctl_ebadf_pos = a.pos();
+    a.patch_cond(ctl_ebadf, ctl_ebadf_pos)?;
+    a.mov_imm64(X0, (-9_i64).cast_unsigned());
+    let ctl_err0 = a.b_fwd();
     let ctl_eexist_pos = a.pos();
     a.patch_cond(ctl_eexist, ctl_eexist_pos)?;
     a.mov_imm64(X0, (-17_i64).cast_unsigned());
@@ -6694,15 +8143,17 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     let ctl_unlk = a.pos();
     a.patch_b(ctl_ok1, ctl_unlk)?;
     a.patch_b(ctl_ok2, ctl_unlk)?;
+    a.patch_b(ctl_err0, ctl_unlk)?;
     a.patch_b(ctl_err1, ctl_unlk)?;
     a.mov_x(X21, X0);
     a.bl_to(unlock_inst)?;
     a.mov_x(X0, X21);
+    a.bl_to(release_inst)?;
     a.add_imm(SP, SP, 32);
     let ctl_ret = a.b_fwd();
 
     let ctl_ft_pos = a.pos();
-    a.patch_all_cond(&[ctl_ft1, ctl_ft2], ctl_ft_pos)?;
+    a.patch_cond(ctl_ft1, ctl_ft_pos)?;
     a.mov_imm64(X0, IOURING_FALLTHROUGH);
     let ctl_ret_pos = a.pos();
     a.patch_b(ctl_ret, ctl_ret_pos)?;
@@ -6715,8 +8166,12 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     let lock_inst = h.lock_inst;
     let unlock_inst = h.unlock_inst;
     let flush_sq = h.flush_sq;
+    let alloc_sqe = h.alloc_sqe;
     let enqueue_ready = h.enqueue_ready;
     let enqueue_rearm = h.enqueue_rearm;
+    let acquire_inst_ep = h.acquire_inst_ep;
+    let release_inst = h.release_inst;
+    let mono_now_ns = h.mono_now_ns;
     let queue_poll_in = h.queue_poll_in;
     let queue_poll_out = h.queue_poll_out;
     let queue_read = h.queue_read;
@@ -6725,19 +8180,23 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     // =====================================================================
     // Public Stub 3: IoUringWait
     // In: X0=epfd, X1=out_ptr, X2=max_events, X3=timeout_ms, X28=meta.
+    // Stack frame (80B):
+    //   [SP+0..24]  = io_uring_getevents_arg
+    //   [SP+24..40] = __kernel_timespec
+    //   [SP+40..44] = did_enter (0/2)
+    //   [SP+44..48] = saved_to_submit
+    //   [SP+48..56] = deadline_ns (0 = unset)
+    //   [SP+56..72] = tmp_ts for mono_now_ns
     // =====================================================================
     a.align16();
     let wait = a.pos();
     a.save_callee();
-    a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
-    a.ldr_x(X20, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
-    let wt_ft1 = a.cbz_fwd(X20);
-    a.add_x_lsl(X9, X20, X0, 3);
-    a.ldr_x(X19, X9, 0);
-    let wt_ft2 = a.cbz_fwd(X19);
+    a.bl_to(acquire_inst_ep)?; // X19 = inst (refcnt++), X20 = global; preserves X0..X3
+    let wt_ft1 = a.cbz_fwd(X19);
 
-    a.sub_imm(SP, SP, 48); // [0..24]=ext_arg, [24..40]=ts, [40..44]=did_enter
+    a.sub_imm(SP, SP, 80);
     a.str_w(XZR, SP, 40);
+    a.str_x(XZR, SP, 48);
     a.mov_x(X21, X1); // out_ptr
     a.mov_x(X22, X2); // max_events
     a.mov_x(X23, X3); // timeout_ms
@@ -6745,6 +8204,9 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.bl_to(lock_inst)?;
 
     let wt_outer = a.pos();
+    // B1: Check INST_CLOSING after every lock_inst
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let wt_cl1 = a.cbnz_fwd(X9);
     // 1. Reap completed CQEs first so rearm items pushed by reap_cqes are queued before enter
     a.bl_to(reap_cqes)?;
     // 2. Drain rearm_q
@@ -6778,7 +8240,11 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     let rai1 = a.b_cond_fwd(CC_EQ);
     a.bic_x(X9, X9, X10);
     a.str_w(X9, X25, FDE_FLAGS_OFF as u32);
-    a.movz(X10, (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT) as u16, 0);
+    a.movz(
+        X10,
+        (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN) as u16,
+        0,
+    );
     a.tst_x(X9, X10);
     let rai2 = a.b_cond_fwd(CC_NE);
     a.movz(X12, 1, 0);
@@ -6915,7 +8381,11 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.tst_x(X11, X12);
     let di_nora1 = a.b_cond_fwd(CC_EQ);
     a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
-    a.movz(X10, (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT) as u16, 0);
+    a.movz(
+        X10,
+        (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN) as u16,
+        0,
+    );
     a.tst_x(X9, X10);
     let di_nora2 = a.b_cond_fwd(CC_NE);
     a.movz(X10, FDF_NEED_REARM_POLL_IN as u16, 0);
@@ -6969,7 +8439,11 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.tst_x(X11, X12);
     let de2 = a.b_cond_fwd(CC_NE);
     a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
-    a.movz(X10, (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT) as u16, 0);
+    a.movz(
+        X10,
+        (FDF_RD_INFLIGHT | FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN) as u16,
+        0,
+    );
     a.tst_x(X9, X10);
     let de3 = a.b_cond_fwd(CC_NE);
     a.movz(X10, FDF_NEED_REARM_POLL_IN as u16, 0);
@@ -6992,7 +8466,7 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.cmp_imm(X9, 2);
     let wt_ret0 = a.b_cond_fwd(CC_EQ);
 
-    // Publish SQ & unlock before io_uring_enter
+    // Publish SQ & unlock before io_uring_enter (inst remains alive via refcnt >= 1!)
     a.ldr_w(X1, X19, INST_SQ_PENDING_OFF as u32);
     let wt_npub = a.cbz_fwd(X1);
     a.str_w(XZR, X19, INST_SQ_PENDING_OFF as u32);
@@ -7010,13 +8484,17 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.stlr_w(X10, X11);
     let wt_npub_pos = a.pos();
     a.patch_cond(wt_npub, wt_npub_pos)?;
+    a.str_w(X1, SP, 44); // save to_submit
     a.ldrsw(X0, X19, INST_RING_FD_OFF as u32);
     a.bl_to(unlock_inst)?;
 
     a.cmp_imm(X23, 0);
     let wt_neg = a.b_cond_fwd(CC_LT);
     let wt_pos = a.b_cond_fwd(CC_GT);
-    // timeout == 0
+    // timeout == 0 (also reached when N2 deadline expired!)
+    let wt_zero = a.pos();
+    a.ldrsw(X0, X19, INST_RING_FD_OFF as u32);
+    a.ldr_w(X1, SP, 44);
     a.movz(X2, 0, 0);
     a.movz(X3, IORING_ENTER_GETEVENTS as u16, 0);
     a.movz(X4, 0, 0);
@@ -7026,6 +8504,8 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.movz(X9, 2, 0);
     a.str_w(X9, SP, 40);
     a.bl_to(lock_inst)?;
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let wt_cl2 = a.cbnz_fwd(X9);
     a.bl_to(reap_cqes)?;
     a.b_to(wt_deliv)?;
 
@@ -7040,26 +8520,44 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.svc0();
     a.mov_x(X24, X0);
     a.bl_to(lock_inst)?;
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let wt_cl3 = a.cbnz_fwd(X9);
     a.cmn_imm(X24, 4);
     a.b_cond_to(CC_EQ, wt_outer)?;
     a.cmp_imm(X24, 0);
     let wt_err1 = a.b_cond_fwd(CC_LT);
     a.b_to(wt_outer)?;
 
-    // timeout > 0
+    // timeout > 0 (N2: compute remaining CLOCK_MONOTONIC deadline via vDSO mono_now_ns)
     let wt_pos_pos = a.pos();
     a.patch_cond(wt_pos, wt_pos_pos)?;
-    a.movz(X9, 1000, 0);
-    a.udiv_x(X10, X23, X9); // sec
-    a.msub_x(X11, X10, X9, X23); // rem_ms
-    a.mov_imm64(X12, 1_000_000);
-    a.mul_x(X11, X11, X12); // nsec
+    a.add_imm(X0, SP, 56);
+    a.bl_to(mono_now_ns)?; // X0 = now_ns
+    a.ldr_x(X9, SP, 48); // deadline_ns
+    let wt_has_dl = a.cbnz_fwd(X9);
+    a.mov_imm64(X10, 1_000_000);
+    a.mul_x(X11, X23, X10); // X11 = rem_ns = timeout_ms * 1e6
+    a.add_x(X9, X0, X11);
+    a.str_x(X9, SP, 48);
+    let wt_have_rem = a.b_fwd();
+    let wt_has_dl_pos = a.pos();
+    a.patch_cond(wt_has_dl, wt_has_dl_pos)?;
+    a.cmp_x(X9, X0);
+    a.b_cond_to(CC_LE, wt_zero)?; // deadline expired -> non-blocking final drain
+    a.sub_x(X11, X9, X0); // X11 = rem_ns > 0
+    let wt_have_rem_pos = a.pos();
+    a.patch_b(wt_have_rem, wt_have_rem_pos)?;
+    a.mov_imm64(X12, 1_000_000_000);
+    a.udiv_x(X10, X11, X12); // tv_sec
+    a.msub_x(X11, X10, X12, X11); // tv_nsec
     a.str_x(X10, SP, 24);
     a.str_x(X11, SP, 32);
     a.str_x(XZR, SP, 0);
     a.str_x(XZR, SP, 8);
     a.add_imm(X9, SP, 24);
     a.str_x(X9, SP, 16);
+    a.ldrsw(X0, X19, INST_RING_FD_OFF as u32);
+    a.ldr_w(X1, SP, 44);
     a.movz(X2, 1, 0);
     a.movz(
         X3,
@@ -7072,6 +8570,8 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.svc0();
     a.mov_x(X24, X0);
     a.bl_to(lock_inst)?;
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let wt_cl4 = a.cbnz_fwd(X9);
     a.cmn_imm(X24, 4);
     a.b_cond_to(CC_EQ, wt_outer)?;
     a.cmn_imm(X24, 62); // -ETIME
@@ -7086,6 +8586,23 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     let wt_err2 = a.b_cond_fwd(CC_LT);
     a.b_to(wt_outer)?;
 
+    // B1: Closing wakeup path -> domino NOP if refcnt > 1, then return -EBADF (-9)
+    let wt_cl_pos = a.pos();
+    a.patch_all_cond(&[wt_cl1, wt_cl2, wt_cl3, wt_cl4], wt_cl_pos)?;
+    a.ldr_w(X9, X19, INST_REFCNT_OFF as u32);
+    a.cmp_imm(X9, 1);
+    let wt_cl_nowake = a.b_cond_fwd(CC_LS);
+    a.bl_to(alloc_sqe)?;
+    a.movz(X9, u16::from(IORING_OP_NOP), 0);
+    a.strb(X9, X0, 0);
+    a.mov_imm64(X9, u64::from(UD_OP_CANCEL << 16));
+    a.str_x(X9, X0, 32);
+    a.bl_to(flush_sq)?;
+    let wt_cl_nowake_pos = a.pos();
+    a.patch_cond(wt_cl_nowake, wt_cl_nowake_pos)?;
+    a.mov_imm64(X24, (-9_i64).cast_unsigned());
+    let wt_u0 = a.b_fwd();
+
     let wt_have_pos = a.pos();
     a.patch_cond(wt_have, wt_have_pos)?;
     a.mov_x(X24, X26);
@@ -7094,15 +8611,17 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.patch_cond(wt_ret0, wt_ret0_pos)?;
     a.movz(X24, 0, 0);
     let wt_unlk = a.pos();
+    a.patch_b(wt_u0, wt_unlk)?;
     a.patch_b(wt_u1, wt_unlk)?;
     a.patch_all_cond(&[wt_err1, wt_err2], wt_unlk)?;
     a.bl_to(unlock_inst)?;
     a.mov_x(X0, X24);
-    a.add_imm(SP, SP, 48);
+    a.bl_to(release_inst)?;
+    a.add_imm(SP, SP, 80);
     let wt_ret = a.b_fwd();
 
     let wt_ft_pos = a.pos();
-    a.patch_all_cond(&[wt_ft1, wt_ft2], wt_ft_pos)?;
+    a.patch_cond(wt_ft1, wt_ft_pos)?;
     a.mov_imm64(X0, IOURING_FALLTHROUGH);
     let wt_ret_pos = a.pos();
     a.patch_b(wt_ret, wt_ret_pos)?;
@@ -7117,6 +8636,10 @@ fn emit_a64_stub_read(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     let flush_sq = h.flush_sq;
     let enqueue_ready = h.enqueue_ready;
     let free_rd_slot = h.free_rd_slot;
+    let lock_global_tbl = h.lock_global_tbl;
+    let unlock_global_tbl = h.unlock_global_tbl;
+    let acquire_inst_fd = h.acquire_inst_fd;
+    let release_inst = h.release_inst;
     let queue_read = h.queue_read;
     let reap_cqes = h.reap_cqes;
     let flush_all = h.flush_all;
@@ -7129,49 +8652,55 @@ fn emit_a64_stub_read(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
     a.ldr_x(X10, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
     let rd_fft = a.cbz_fwd(X10);
-    a.add_u32_off(X11, X10, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X11, X11, X0, 3);
-    a.ldr_x(X11, X11, 0);
-    let rd_no_own = a.cbz_fwd(X11);
-
     a.save_callee();
-    a.mov_x(X19, X11);
-    a.mov_x(X20, X0); // vfd
-    a.mov_x(X21, X1); // dst
-    a.mov_x(X22, X2); // len
-    a.addr_fde(X23, X19, X20);
+    a.bl_to(acquire_inst_fd)?; // X19 = inst (refcnt++), X20 = global; preserves X0..X3
+    let rd_no_own = a.cbz_fwd(X19);
+
+    a.mov_x(X21, X0); // vfd
+    a.mov_x(X22, X1); // dst
+    a.mov_x(X23, X2); // len
+    a.addr_fde(X25, X19, X21);
     a.bl_to(lock_inst)?;
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let rd_closing = a.cbnz_fwd(X9);
+
+    // N1: len == 0 returns 0 immediately for owned io_uring fd (matches RUL_IO_URING=0)
+    let rd_not_zero = a.cbnz_fwd(X23);
+    a.movz(X24, 0, 0);
+    let rd_u0 = a.b_fwd();
+    let rd_not_zero_pos = a.pos();
+    a.patch_cond(rd_not_zero, rd_not_zero_pos)?;
 
     let rd_chk = a.pos();
-    a.ldrh(X9, X23, FDE_RD_LEN_OFF as u32);
+    a.ldrh(X9, X25, FDE_RD_LEN_OFF as u32);
     let rd_nb = a.cbz_fwd(X9);
-    a.mov_x(X24, X22);
+    a.mov_x(X24, X23);
     a.cmp_x(X24, X9);
     let rd_tok = a.b_cond_fwd(CC_LS);
     a.mov_x(X24, X9);
     let rd_tok_pos = a.pos();
     a.patch_cond(rd_tok, rd_tok_pos)?;
-    a.mov_x(X0, X21);
-    a.ldrsh_x(X1, X23, FDE_RD_SLOT_OFF as u32);
+    a.mov_x(X0, X22);
+    a.ldrsh_x(X1, X25, FDE_RD_SLOT_OFF as u32);
     a.add_u32_off(X10, X19, INST_RD_POOL_OFF as u32);
     a.add_x_lsl(X1, X10, X1, IORING_SLOT_SHIFT);
-    a.ldrh(X10, X23, FDE_RD_OFF_OFF as u32);
+    a.ldrh(X10, X25, FDE_RD_OFF_OFF as u32);
     a.add_x(X1, X1, X10);
     a.mov_x(X2, X24);
     a.emit_memcpy_loop()?;
-    a.ldrh(X9, X23, FDE_RD_OFF_OFF as u32);
+    a.ldrh(X9, X25, FDE_RD_OFF_OFF as u32);
     a.add_x(X9, X9, X24);
-    a.strh(X9, X23, FDE_RD_OFF_OFF as u32);
-    a.ldrh(X9, X23, FDE_RD_LEN_OFF as u32);
+    a.strh(X9, X25, FDE_RD_OFF_OFF as u32);
+    a.ldrh(X9, X25, FDE_RD_LEN_OFF as u32);
     a.sub_x(X9, X9, X24);
-    a.strh(X9, X23, FDE_RD_LEN_OFF as u32);
+    a.strh(X9, X25, FDE_RD_LEN_OFF as u32);
     let rd_dr = a.cbz_fwd(X9);
-    a.ldr_w(X9, X23, FDE_REG_EVENTS_OFF as u32);
+    a.ldr_w(X9, X25, FDE_REG_EVENTS_OFF as u32);
     a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED | 1));
     a.and_x(X9, X9, X10);
     a.cmp_x(X9, X10);
     let rd_pr = a.b_cond_fwd(CC_NE);
-    a.mov_x(X0, X20);
+    a.mov_x(X0, X21);
     a.bl_to(enqueue_ready)?;
     let rd_pr_pos = a.pos();
     a.patch_cond(rd_pr, rd_pr_pos)?;
@@ -7179,20 +8708,20 @@ fn emit_a64_stub_read(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
 
     let rd_dr_pos = a.pos();
     a.patch_cond(rd_dr, rd_dr_pos)?;
-    a.str_w(XZR, X23, FDE_RD_OFF_OFF as u32);
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.str_w(XZR, X25, FDE_RD_OFF_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_RD_EOF as u16, 0);
     a.tst_x(X9, X10);
     let rk1 = a.b_cond_fwd(CC_NE);
-    a.ldr_w(X10, X23, FDE_RD_ERR_OFF as u32);
+    a.ldr_w(X10, X25, FDE_RD_ERR_OFF as u32);
     let rk2 = a.cbnz_fwd(X10);
-    a.ldr_w(X10, X23, FDE_READY_EVENTS_OFF as u32);
+    a.ldr_w(X10, X25, FDE_READY_EVENTS_OFF as u32);
     a.movz(X11, 1, 0);
     a.bic_x(X10, X10, X11);
-    a.str_w(X10, X23, FDE_READY_EVENTS_OFF as u32);
+    a.str_w(X10, X25, FDE_READY_EVENTS_OFF as u32);
     let rk_pos = a.pos();
     a.patch_all_cond(&[rk1, rk2], rk_pos)?;
-    a.ldr_w(X10, X23, FDE_REG_EVENTS_OFF as u32);
+    a.ldr_w(X10, X25, FDE_REG_EVENTS_OFF as u32);
     a.mov_imm64(X11, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X10, X11);
     let rd_adel = a.b_cond_fwd(CC_EQ);
@@ -7201,41 +8730,55 @@ fn emit_a64_stub_read(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     let rdr1 = a.b_cond_fwd(CC_EQ);
     a.tst_x(X9, X11);
     let rdr2 = a.b_cond_fwd(CC_EQ);
-    a.mov_x(X0, X20);
-    a.mov_x(X1, X23);
+    a.mov_x(X0, X21);
+    a.mov_x(X1, X25);
     a.bl_to(queue_read)?;
     let rd_u2 = a.b_fwd();
+    // B3: rd_after_del — reset error/ready/flags cleanly before releasing fd_owner under table_lock!
     let rd_adel_pos = a.pos();
     a.patch_cond(rd_adel, rd_adel_pos)?;
-    a.ldrsh_x(X0, X23, FDE_RD_SLOT_OFF as u32);
+    a.ldrsh_x(X0, X25, FDE_RD_SLOT_OFF as u32);
     a.movz(X9, 0xFFFF, 0);
-    a.strh(X9, X23, FDE_RD_SLOT_OFF as u32);
+    a.strh(X9, X25, FDE_RD_SLOT_OFF as u32);
     a.bl_to(free_rd_slot)?;
-    a.ldrh(X9, X23, FDE_WR_LEN_OFF as u32);
+    a.ldrh(X9, X25, FDE_WR_LEN_OFF as u32);
     let rdr3 = a.cbnz_fwd(X9);
-    a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
-    a.ldr_x(X12, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
-    a.add_u32_off(X12, X12, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X12, X12, X20, 3);
-    a.movz(X13, 0, 0);
-    a.atomic_cmpxchg64(X12, X19, X13)?;
+    a.str_w(XZR, X25, FDE_RD_ERR_OFF as u32);
+    a.str_w(XZR, X25, FDE_WR_ERR_OFF as u32);
+    a.str_w(XZR, X25, FDE_READY_EVENTS_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
+    a.movz(X10, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as u16, 0);
+    a.and_x(X9, X9, X10);
+    a.str_w(X9, X25, FDE_FLAGS_OFF as u32);
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
+    a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
+    a.add_x_lsl(X12, X12, X21, 3);
+    a.ldr_x(X9, X12, 0);
+    a.cmp_x(X9, X19);
+    let rd_not_own = a.b_cond_fwd(CC_NE);
+    a.str_x(XZR, X12, 0);
+    let rd_not_own_pos = a.pos();
+    a.patch_cond(rd_not_own, rd_not_own_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
     let rdr_pos = a.pos();
     a.patch_all_cond(&[rdr1, rdr2, rdr3], rdr_pos)?;
     let rd_u3 = a.b_fwd();
 
     let rd_nb_pos = a.pos();
     a.patch_cond(rd_nb, rd_nb_pos)?;
-    a.ldrsw(X24, X23, FDE_RD_ERR_OFF as u32);
+    a.ldrsw(X24, X25, FDE_RD_ERR_OFF as u32);
     let rd_ne = a.cbz_fwd(X24);
-    a.str_w(XZR, X23, FDE_RD_ERR_OFF as u32);
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.str_w(XZR, X25, FDE_RD_ERR_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_RD_EOF as u16, 0);
     a.orr_x(X9, X9, X10);
-    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.str_w(X9, X25, FDE_FLAGS_OFF as u32);
     let rd_u4 = a.b_fwd();
     let rd_ne_pos = a.pos();
     a.patch_cond(rd_ne, rd_ne_pos)?;
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_RD_EOF as u16, 0);
     a.tst_x(X9, X10);
     let rd_neof = a.b_cond_fwd(CC_EQ);
@@ -7247,11 +8790,11 @@ fn emit_a64_stub_read(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.tst_x(X9, X10);
     let rd_ninf = a.b_cond_fwd(CC_EQ);
     a.bl_to(reap_cqes)?;
-    a.ldrh(X9, X23, FDE_RD_LEN_OFF as u32);
+    a.ldrh(X9, X25, FDE_RD_LEN_OFF as u32);
     a.cbnz_to(X9, rd_chk)?;
-    a.ldr_w(X9, X23, FDE_RD_ERR_OFF as u32);
+    a.ldr_w(X9, X25, FDE_RD_ERR_OFF as u32);
     a.cbnz_to(X9, rd_chk)?;
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_RD_EOF as u16, 0);
     a.tst_x(X9, X10);
     a.b_cond_to(CC_NE, rd_chk)?;
@@ -7259,11 +8802,11 @@ fn emit_a64_stub_read(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     let rd_eag = a.cbz_fwd(X9);
     a.bl_to(flush_sq)?;
     a.bl_to(reap_cqes)?;
-    a.ldrh(X9, X23, FDE_RD_LEN_OFF as u32);
+    a.ldrh(X9, X25, FDE_RD_LEN_OFF as u32);
     a.cbnz_to(X9, rd_chk)?;
-    a.ldr_w(X9, X23, FDE_RD_ERR_OFF as u32);
+    a.ldr_w(X9, X25, FDE_RD_ERR_OFF as u32);
     a.cbnz_to(X9, rd_chk)?;
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_RD_EOF as u16, 0);
     a.tst_x(X9, X10);
     a.b_cond_to(CC_NE, rd_chk)?;
@@ -7275,14 +8818,17 @@ fn emit_a64_stub_read(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     let rd_ninf_pos = a.pos();
     a.patch_cond(rd_ninf, rd_ninf_pos)?;
     a.bl_to(flush_sq)?;
+    let rd_cl_pos = a.pos();
+    a.patch_cond(rd_closing, rd_cl_pos)?;
     a.mov_imm64(X24, IOURING_FALLTHROUGH);
 
     let rd_unlk = a.pos();
-    for p in [rd_u1, rd_u2, rd_u3, rd_u4, rd_u5, rd_u6] {
+    for p in [rd_u0, rd_u1, rd_u2, rd_u3, rd_u4, rd_u5, rd_u6] {
         a.patch_b(p, rd_unlk)?;
     }
     a.bl_to(unlock_inst)?;
     a.mov_x(X0, X24);
+    a.bl_to(release_inst)?;
     a.restore_callee();
     a.ret();
 
@@ -7291,14 +8837,16 @@ fn emit_a64_stub_read(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     a.movz(X9, VFD_KIND_MASK as u16, 0);
     a.and_x(X9, X3, X9);
     a.cmp_imm(X9, VFD_KIND_SOCKET as u16);
-    let rd_fft2 = a.b_cond_fwd(CC_NE);
-    a.sub_imm(SP, SP, 16);
-    a.str_x(X30, SP, 0);
+    let rd_no_fl = a.b_cond_fwd(CC_NE);
     a.bl_to(flush_all)?;
-    a.ldr_x(X30, SP, 0);
-    a.add_imm(SP, SP, 16);
+    let rd_no_fl_pos = a.pos();
+    a.patch_cond(rd_no_fl, rd_no_fl_pos)?;
+    a.mov_imm64(X0, IOURING_FALLTHROUGH);
+    a.restore_callee();
+    a.ret();
+
     let rd_fft_pos = a.pos();
-    a.patch_all_cond(&[rd_fft, rd_fft2], rd_fft_pos)?;
+    a.patch_cond(rd_fft, rd_fft_pos)?;
     a.mov_imm64(X0, IOURING_FALLTHROUGH);
     a.ret();
     Ok(read)
@@ -7309,6 +8857,12 @@ fn emit_a64_stub_write(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     let unlock_inst = h.unlock_inst;
     let flush_sq = h.flush_sq;
     let alloc_wr_slot = h.alloc_wr_slot;
+    let free_wr_slot = h.free_wr_slot;
+    let lock_global_tbl = h.lock_global_tbl;
+    let unlock_global_tbl = h.unlock_global_tbl;
+    let acquire_inst_fd = h.acquire_inst_fd;
+    let release_inst = h.release_inst;
+    let queue_poll_out = h.queue_poll_out;
     let queue_send = h.queue_send;
     let reap_cqes = h.reap_cqes;
 
@@ -7320,26 +8874,25 @@ fn emit_a64_stub_write(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
     a.ldr_x(X10, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
     let wr_fft1 = a.cbz_fwd(X10);
-    a.add_u32_off(X11, X10, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X11, X11, X0, 3);
-    a.ldr_x(X11, X11, 0);
-    let wr_fft2 = a.cbz_fwd(X11);
-
     a.save_callee();
-    a.mov_x(X19, X11);
-    a.mov_x(X20, X0);
-    a.mov_x(X21, X1);
-    a.mov_x(X22, X2);
-    a.addr_fde(X23, X19, X20);
-    a.bl_to(lock_inst)?;
+    a.bl_to(acquire_inst_fd)?; // X19 = inst (refcnt++), X20 = global; preserves X0..X3
+    let wr_fft2 = a.cbz_fwd(X19);
 
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.mov_x(X21, X0); // vfd
+    a.mov_x(X22, X1); // src
+    a.mov_x(X23, X2); // len
+    a.addr_fde(X25, X19, X21);
+    a.bl_to(lock_inst)?;
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let wft_cl = a.cbnz_fwd(X9);
+
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_CAN_BUF_IO as u16, 0);
     a.tst_x(X9, X10);
     let wft1 = a.b_cond_fwd(CC_EQ);
-    a.ldrsw(X24, X23, FDE_WR_ERR_OFF as u32);
+    a.ldrsw(X24, X25, FDE_WR_ERR_OFF as u32);
     let wne1 = a.cbz_fwd(X24);
-    a.str_w(XZR, X23, FDE_WR_ERR_OFF as u32);
+    a.str_w(XZR, X25, FDE_WR_ERR_OFF as u32);
     let wu1 = a.b_fwd();
     let wne1_pos = a.pos();
     a.patch_cond(wne1, wne1_pos)?;
@@ -7347,7 +8900,7 @@ fn emit_a64_stub_write(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.tst_x(X9, X10);
     let wni1 = a.b_cond_fwd(CC_EQ);
     a.bl_to(reap_cqes)?;
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_WR_INFLIGHT as u16, 0);
     a.tst_x(X9, X10);
     let wni2 = a.b_cond_fwd(CC_EQ);
@@ -7357,70 +8910,187 @@ fn emit_a64_stub_write(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.bl_to(reap_cqes)?;
     let wni_pos = a.pos();
     a.patch_all_cond(&[wni1, wni2, wni3], wni_pos)?;
-    a.ldrsw(X24, X23, FDE_WR_ERR_OFF as u32);
+    a.ldrsw(X24, X25, FDE_WR_ERR_OFF as u32);
     let wne2 = a.cbz_fwd(X24);
-    a.str_w(XZR, X23, FDE_WR_ERR_OFF as u32);
+    a.str_w(XZR, X25, FDE_WR_ERR_OFF as u32);
     let wu2 = a.b_fwd();
     let wne2_pos = a.pos();
     a.patch_cond(wne2, wne2_pos)?;
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_WR_INFLIGHT as u16, 0);
     a.tst_x(X9, X10);
     let weag1 = a.b_cond_fwd(CC_NE);
-    a.ldrh(X10, X23, FDE_WR_LEN_OFF as u32);
-    let weag2 = a.cbnz_fwd(X10);
-    let wnz = a.cbnz_fwd(X22);
+
+    // B2: If staged partial write remains (wr_len > 0) with no op inflight (e.g. after DEL),
+    // try synchronous non-blocking SYS_sendto to flush the backlog before returning -EAGAIN!
+    a.ldrh(X10, X25, FDE_WR_LEN_OFF as u32);
+    let w_no_backlog = a.cbz_fwd(X10);
+    a.movz(X11, (FDF_POLL_OUT_INFLIGHT | FDF_AUX_POLL_OUT) as u16, 0);
+    a.tst_x(X9, X11);
+    let weag2 = a.b_cond_fwd(CC_NE);
+    let w_drain_lp = a.pos();
+    a.ldrsw(X0, X25, FDE_OS_FD_OFF as u32);
+    a.ldrsh_x(X11, X25, FDE_WR_SLOT_OFF as u32);
+    a.add_u32_off(X1, X19, INST_WR_POOL_OFF as u32);
+    a.add_x_lsl(X1, X1, X11, IORING_SLOT_SHIFT);
+    a.ldrh(X12, X25, FDE_WR_OFF_OFF as u32);
+    a.add_x(X1, X1, X12);
+    a.ldrh(X2, X25, FDE_WR_LEN_OFF as u32);
+    a.movz(X3, MSG_NOSIGNAL_DONTWAIT as u16, 0);
+    a.movz(X4, 0, 0);
+    a.movz(X5, 0, 0);
+    a.movz(X8, A64_SYS_SENDTO, 0);
+    a.svc0();
+    a.cmn_imm(X0, 4); // -EINTR -> retry
+    a.b_cond_to(CC_EQ, w_drain_lp)?;
+    a.cmn_imm(X0, 11); // -EAGAIN -> re-arm poll_out if registered, return -EAGAIN
+    let w_dr_not_eag = a.b_cond_fwd(CC_NE);
+    a.ldr_w(X9, X25, FDE_REG_EVENTS_OFF as u32);
+    a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
+    a.tst_x(X9, X10);
+    let weag3 = a.b_cond_fwd(CC_EQ);
+    a.mov_x(X0, X21);
+    a.mov_x(X1, X25);
+    a.bl_to(queue_poll_out)?;
+    let weag4 = a.b_fwd();
+    let w_dr_not_eag_pos = a.pos();
+    a.patch_cond(w_dr_not_eag, w_dr_not_eag_pos)?;
+    a.cmp_imm(X0, 0);
+    let w_dr_ok = a.b_cond_fwd(CC_GT);
+    // Fatal error during backlog drain (or 0): free slot, clear backlog, return errno
+    a.mov_x(X24, X0);
+    a.str_w(XZR, X25, FDE_WR_OFF_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
+    a.bic_x(X9, X9, X10);
+    a.str_w(X9, X25, FDE_FLAGS_OFF as u32);
+    a.ldrsh_x(X0, X25, FDE_WR_SLOT_OFF as u32);
+    a.movz(X9, 0xFFFF, 0);
+    a.strh(X9, X25, FDE_WR_SLOT_OFF as u32);
+    a.bl_to(free_wr_slot)?;
+    let wu_dr_err = a.b_fwd();
+    let w_dr_ok_pos = a.pos();
+    a.patch_cond(w_dr_ok, w_dr_ok_pos)?;
+    a.ldrh(X10, X25, FDE_WR_LEN_OFF as u32);
+    a.cmp_x(X0, X10);
+    let w_dr_all = a.b_cond_fwd(CC_HS);
+    a.ldrh(X9, X25, FDE_WR_OFF_OFF as u32);
+    a.add_x(X9, X9, X0);
+    a.strh(X9, X25, FDE_WR_OFF_OFF as u32);
+    a.sub_x(X10, X10, X0);
+    a.strh(X10, X25, FDE_WR_LEN_OFF as u32);
+    a.b_to(w_drain_lp)?;
+    let w_dr_all_pos = a.pos();
+    a.patch_cond(w_dr_all, w_dr_all_pos)?;
+    a.str_w(XZR, X25, FDE_WR_OFF_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
+    a.bic_x(X9, X9, X10);
+    a.str_w(X9, X25, FDE_FLAGS_OFF as u32);
+    a.ldrsh_x(X0, X25, FDE_WR_SLOT_OFF as u32);
+    a.movz(X9, 0xFFFF, 0);
+    a.strh(X9, X25, FDE_WR_SLOT_OFF as u32);
+    a.bl_to(free_wr_slot)?;
+    // If unregistered (after DEL) and rd_len == 0, release fd_owner cleanly now
+    a.ldr_w(X9, X25, FDE_REG_EVENTS_OFF as u32);
+    a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
+    a.tst_x(X9, X10);
+    let w_dr_still_reg = a.b_cond_fwd(CC_NE);
+    a.ldrh(X9, X25, FDE_RD_LEN_OFF as u32);
+    let w_dr_still_rd = a.cbnz_fwd(X9);
+    a.str_w(XZR, X25, FDE_RD_ERR_OFF as u32);
+    a.str_w(XZR, X25, FDE_WR_ERR_OFF as u32);
+    a.str_w(XZR, X25, FDE_READY_EVENTS_OFF as u32);
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
+    a.movz(X10, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as u16, 0);
+    a.and_x(X9, X9, X10);
+    a.str_w(X9, X25, FDE_FLAGS_OFF as u32);
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
+    a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
+    a.add_x_lsl(X12, X12, X21, 3);
+    a.ldr_x(X9, X12, 0);
+    a.cmp_x(X9, X19);
+    let w_dr_not_own = a.b_cond_fwd(CC_NE);
+    a.str_x(XZR, X12, 0);
+    let w_dr_not_own_pos = a.pos();
+    a.patch_cond(w_dr_not_own, w_dr_not_own_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
+    let w_dr_still_rd_pos = a.pos();
+    a.patch_cond(w_dr_still_rd, w_dr_still_rd_pos)?;
+    let wft_after_del = a.b_fwd();
+
+    let w_no_backlog_pos = a.pos();
+    a.patch_cond(w_no_backlog, w_no_backlog_pos)?;
+    a.patch_cond(w_dr_still_reg, w_no_backlog_pos)?;
+    // Do not stage new writes on a DEL'd socket: fall through to direct SYS_sendto!
+    a.ldr_w(X9, X25, FDE_REG_EVENTS_OFF as u32);
+    a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
+    a.tst_x(X9, X10);
+    let wft_unreg = a.b_cond_fwd(CC_EQ);
+    let wnz = a.cbnz_fwd(X23);
     a.movz(X24, 0, 0);
     let wu3 = a.b_fwd();
     let wnz_pos = a.pos();
     a.patch_cond(wnz, wnz_pos)?;
+    a.ldr_w(X9, X25, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_RD_EOF as u16, 0);
     a.tst_x(X9, X10);
     let wft2 = a.b_cond_fwd(CC_NE);
-    a.ldr_w(X10, X23, FDE_READY_EVENTS_OFF as u32);
+    a.ldr_w(X10, X25, FDE_READY_EVENTS_OFF as u32);
     a.movz(X11, 0x18, 0);
     a.tst_x(X10, X11);
     let wft3 = a.b_cond_fwd(CC_NE);
     a.mov_imm64(X10, u64::from(IORING_SLOT_BYTES));
-    a.cmp_x(X22, X10);
+    a.cmp_x(X23, X10);
     let wft4 = a.b_cond_fwd(CC_HI);
     a.bl_to(alloc_wr_slot)?;
     a.cmp_imm(X0, 0);
     let wft5 = a.b_cond_fwd(CC_LT);
-    a.strh(X0, X23, FDE_WR_SLOT_OFF as u32);
-    a.str_w(XZR, X23, FDE_WR_OFF_OFF as u32);
-    a.strh(X22, X23, FDE_WR_LEN_OFF as u32);
+    a.strh(X0, X25, FDE_WR_SLOT_OFF as u32);
+    a.str_w(XZR, X25, FDE_WR_OFF_OFF as u32);
+    a.strh(X23, X25, FDE_WR_LEN_OFF as u32);
     a.add_u32_off(X10, X19, INST_WR_POOL_OFF as u32);
     a.add_x_lsl(X0, X10, X0, IORING_SLOT_SHIFT);
-    a.mov_x(X1, X21);
-    a.mov_x(X2, X22);
+    a.mov_x(X1, X22);
+    a.mov_x(X2, X23);
     a.emit_memcpy_loop()?;
-    a.mov_x(X0, X20);
-    a.mov_x(X1, X23);
+    a.mov_x(X0, X21);
+    a.mov_x(X1, X25);
     a.bl_to(queue_send)?;
-    a.mov_x(X24, X22);
+    a.mov_x(X24, X23);
     let wu4 = a.b_fwd();
 
     let weag_pos = a.pos();
-    a.patch_all_cond(&[weag1, weag2], weag_pos)?;
+    a.patch_all_cond(&[weag1, weag2, weag3], weag_pos)?;
+    a.patch_b(weag4, weag_pos)?;
     a.mov_imm64(X24, (-11_i64).cast_unsigned());
     let wu5 = a.b_fwd();
 
     let wft_pos = a.pos();
-    a.patch_all_cond(&[wft1, wft2, wft3, wft4, wft5], wft_pos)?;
+    a.patch_all_cond(&[wft_cl, wft1, wft_unreg, wft2, wft3, wft4, wft5], wft_pos)?;
+    a.patch_b(wft_after_del, wft_pos)?;
     a.mov_imm64(X24, IOURING_FALLTHROUGH);
 
     let wu_pos = a.pos();
-    for p in [wu1, wu2, wu3, wu4, wu5] {
+    for p in [wu1, wu2, wu_dr_err, wu3, wu4, wu5] {
         a.patch_b(p, wu_pos)?;
     }
     a.bl_to(unlock_inst)?;
     a.mov_x(X0, X24);
+    a.bl_to(release_inst)?;
     a.restore_callee();
     a.ret();
 
-    let wr_fft_pos = a.pos();
-    a.patch_all_cond(&[wr_fft1, wr_fft2], wr_fft_pos)?;
+    let wr_fft2_pos = a.pos();
+    a.patch_cond(wr_fft2, wr_fft2_pos)?;
+    a.mov_imm64(X0, IOURING_FALLTHROUGH);
+    a.restore_callee();
+    a.ret();
+
+    let wr_fft1_pos = a.pos();
+    a.patch_cond(wr_fft1, wr_fft1_pos)?;
     a.mov_imm64(X0, IOURING_FALLTHROUGH);
     a.ret();
     Ok(write)
@@ -7433,44 +9103,50 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     let alloc_sqe = h.alloc_sqe;
     let free_rd_slot = h.free_rd_slot;
     let free_wr_slot = h.free_wr_slot;
+    let lock_global_tbl = h.lock_global_tbl;
+    let unlock_global_tbl = h.unlock_global_tbl;
+    let acquire_inst_ep = h.acquire_inst_ep;
+    let release_inst = h.release_inst;
     let reap_cqes = h.reap_cqes;
     let cancel_and_drain = h.cancel_and_drain;
 
-    // =====================================================================
-    // Public Stub 6: IoUringClose (X0=vfd, X1=old_tag_flags, X28=meta) -> X0=1 if already closed, 0 else
-    // =====================================================================
+    // Helper: clean_vfd_in_inst (X19 = inst with refcnt>=1, X20 = global, X21 = vfd, X28 = meta).
+    // Acquires inst.lock, checks if entry is registered/inflight/owned, cancels & resets, unlocks,
+    // and releases inst refcnt! Preserves X20, X21, X22..X26, X28, X29.
     a.align16();
-    let close = a.pos();
-    a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
-    a.ldr_x(X10, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
-    let cl_f0 = a.cbz_fwd(X10);
-    a.save_callee();
-    a.mov_x(X20, X0); // vfd
-    a.mov_x(X21, X10); // global
-    a.movz(X9, VFD_KIND_MASK as u16, 0);
-    a.and_x(X9, X1, X9);
-    a.cmp_imm(X9, VFD_KIND_EPOLL as u16);
-    let cl_ep = a.b_cond_fwd(CC_EQ);
-    a.cmp_imm(X9, VFD_KIND_SOCKET as u16);
-    let cl_sk = a.b_cond_fwd(CC_EQ);
-    a.cmp_imm(X9, VFD_KIND_EVENTFD as u16);
-    let cl_z1 = a.b_cond_fwd(CC_NE);
-    let cl_sk_pos = a.pos();
-    a.patch_cond(cl_sk, cl_sk_pos)?;
-    a.add_u32_off(X12, X21, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X12, X12, X20, 3);
-    a.ldr_x(X19, X12, 0);
-    let cl_z2 = a.cbz_fwd(X19);
+    let clean_vfd_in_inst = a.pos();
+    a.sub_imm(SP, SP, 32);
+    a.stp_x(X22, X30, SP, 0);
     a.bl_to(lock_inst)?;
-    a.add_u32_off(X12, X21, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X12, X12, X20, 3);
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let cv_skip1 = a.cbnz_fwd(X9);
+    a.addr_fde(X22, X19, X21);
+    a.ldr_w(X9, X22, FDE_REG_EVENTS_OFF as u32);
+    let cv_do1 = a.cbnz_fwd(X9);
+    a.ldr_w(X9, X22, FDE_FLAGS_OFF as u32);
+    a.movz(
+        X10,
+        (FDF_ANY_INFLIGHT | FDF_AUX_POLL_OUT | FDF_AUX_POLL_IN | FDF_AUX_REGISTERED) as u16,
+        0,
+    );
+    a.tst_x(X9, X10);
+    let cv_do2 = a.b_cond_fwd(CC_NE);
+    a.ldrsh_x(X9, X22, FDE_RD_SLOT_OFF as u32);
+    a.cmp_imm(X9, 0);
+    let cv_do3 = a.b_cond_fwd(CC_GE);
+    a.ldrsh_x(X9, X22, FDE_WR_SLOT_OFF as u32);
+    a.cmp_imm(X9, 0);
+    let cv_do4 = a.b_cond_fwd(CC_GE);
+    a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
+    a.add_x_lsl(X12, X12, X21, 3);
     a.ldr_x(X9, X12, 0);
     a.cmp_x(X9, X19);
-    let cl_race = a.b_cond_fwd(CC_NE);
-    a.addr_fde(X22, X19, X20);
+    let cv_skip2 = a.b_cond_fwd(CC_NE);
+    let cv_do_pos = a.pos();
+    a.patch_all_cond(&[cv_do1, cv_do2, cv_do3, cv_do4], cv_do_pos)?;
     a.str_w(XZR, X22, FDE_REG_EVENTS_OFF as u32);
     a.str_w(XZR, X22, FDE_READY_EVENTS_OFF as u32);
-    a.mov_x(X0, X20);
+    a.mov_x(X0, X21);
     a.mov_x(X1, X22);
     a.movz(X2, 1, 0);
     a.bl_to(cancel_and_drain)?;
@@ -7488,47 +9164,165 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.movz(X10, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as u16, 0);
     a.and_x(X9, X9, X10);
     a.str_w(X9, X22, FDE_FLAGS_OFF as u32);
-    a.add_u32_off(X12, X21, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X12, X12, X20, 3);
-    a.movz(X13, 0, 0);
-    a.atomic_cmpxchg64(X12, X19, X13)?;
-    let cl_race_pos = a.pos();
-    a.patch_cond(cl_race, cl_race_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
+    a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
+    a.add_x_lsl(X12, X12, X21, 3);
+    a.ldr_x(X9, X12, 0);
+    a.cmp_x(X9, X19);
+    let cv_not_own = a.b_cond_fwd(CC_NE);
+    a.str_x(XZR, X12, 0);
+    let cv_not_own_pos = a.pos();
+    a.patch_cond(cv_not_own, cv_not_own_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
+    let cv_skip_pos = a.pos();
+    a.patch_all_cond(&[cv_skip1, cv_skip2], cv_skip_pos)?;
     a.bl_to(unlock_inst)?;
+    a.bl_to(release_inst)?;
+    a.ldp_x(X22, X30, SP, 0);
+    a.add_imm(SP, SP, 32);
+    a.ret();
+
+    // =====================================================================
+    // Public Stub 6: IoUringClose (X0=vfd, X1=old_tag_flags, X28=meta) -> X0=1 if already closed, 0 else
+    // =====================================================================
+    a.align16();
+    let close = a.pos();
+    a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
+    a.ldr_x(X10, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
+    let cl_f0 = a.cbz_fwd(X10);
+    a.save_callee();
+    a.mov_x(X21, X0); // vfd (preserved across acquire_inst_ep which writes X20 = global!)
+    a.mov_x(X20, X10); // global
+    a.movz(X9, VFD_KIND_MASK as u16, 0);
+    a.and_x(X9, X1, X9);
+    a.cmp_imm(X9, VFD_KIND_EPOLL as u16);
+    let cl_ep = a.b_cond_fwd(CC_EQ);
+    a.cmp_imm(X9, VFD_KIND_SOCKET as u16);
+    let cl_sk = a.b_cond_fwd(CC_EQ);
+    a.cmp_imm(X9, VFD_KIND_EVENTFD as u16);
+    let cl_z1 = a.b_cond_fwd(CC_NE);
+
+    // B4: Closing SOCKET or EVENTFD — clean vfd across ALL live ep_inst instances!
+    let cl_sk_pos = a.pos();
+    a.patch_cond(cl_sk, cl_sk_pos)?;
+    a.ldr_w(X9, X20, GLOBAL_ACTIVE_EP_CNT_OFF as u32);
+    let cl_z2 = a.cbz_fwd(X9);
+    a.ldr_w(X9, X20, GLOBAL_ACTIVE_HI_CNT_OFF as u32);
+    let cl_scan_all = a.cbnz_fwd(X9);
+    // O(active) fast path: iterate set bits in GLOBAL_ACTIVE_BM_LO (epfds < 64)
+    a.ldr_x(X22, X20, GLOBAL_ACTIVE_BM_LO_OFF as u32);
+    let cl_bm_lp = a.pos();
+    let cl_bm_done = a.cbz_fwd(X22);
+    a.rbit_x(X10, X22);
+    a.clz_x(X0, X10); // lowest set bit index (epfd)
+    a.movz(X11, 1, 0);
+    a.lslv_x(X11, X11, X0);
+    a.bic_x(X22, X22, X11);
+    a.bl_to(acquire_inst_ep)?; // X19 = inst (refcnt++), X20 = global (X21 = vfd preserved!)
+    let cl_bm_skip = a.cbz_fwd(X19);
+    a.bl_to(clean_vfd_in_inst)?;
+    let cl_bm_skip_pos = a.pos();
+    a.patch_cond(cl_bm_skip, cl_bm_skip_pos)?;
+    a.b_to(cl_bm_lp)?;
+
+    // Slow path: epfd >= 64 active -> scan 3..1024
+    let cl_scan_all_pos = a.pos();
+    a.patch_cond(cl_scan_all, cl_scan_all_pos)?;
+    a.movz(X22, 3, 0);
+    let cl_all_lp = a.pos();
+    a.mov_x(X0, X22);
+    a.bl_to(acquire_inst_ep)?;
+    let cl_all_skip = a.cbz_fwd(X19);
+    a.bl_to(clean_vfd_in_inst)?;
+    let cl_all_skip_pos = a.pos();
+    a.patch_cond(cl_all_skip, cl_all_skip_pos)?;
+    a.add_imm(X22, X22, 1);
+    a.cmp_imm(X22, 1024);
+    a.b_cond_to(CC_LO, cl_all_lp)?;
+
+    let cl_bm_done_pos = a.pos();
+    a.patch_cond(cl_bm_done, cl_bm_done_pos)?;
     a.movz(X0, 0, 0);
     let cl_r1 = a.b_fwd();
 
-    // Closing EPOLL VFD
+    // B1: Closing EPOLL VFD — detach under global.table_lock, then lock inst, set INST_CLOSING=1,
+    // drain inflight ops, post wake-up NOP if refcnt > 1, unlock, release_inst (1->0 unmaps!).
     let cl_ep_pos = a.pos();
     a.patch_cond(cl_ep, cl_ep_pos)?;
-    a.add_x_lsl(X9, X21, X20, 3);
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
+    a.add_x_lsl(X9, X20, X21, 3);
     a.ldr_x(X19, X9, 0);
-    let cl_z3 = a.cbz_fwd(X19);
-    a.bl_to(lock_inst)?;
-    a.add_x_lsl(X9, X21, X20, 3);
+    let cl_ep_none = a.cbz_fwd(X19);
     a.str_x(XZR, X9, 0);
+    a.ldr_w(X9, X20, GLOBAL_ACTIVE_EP_CNT_OFF as u32);
+    let ep_cz = a.cbz_fwd(X9);
+    a.sub_w_imm(X9, X9, 1);
+    a.str_w(X9, X20, GLOBAL_ACTIVE_EP_CNT_OFF as u32);
+    let ep_cz_pos = a.pos();
+    a.patch_cond(ep_cz, ep_cz_pos)?;
+    a.cmp_imm(X21, 64);
+    let ep_hi_dec = a.b_cond_fwd(CC_HS);
+    a.movz(X10, 1, 0);
+    a.lslv_x(X10, X10, X21);
+    a.ldr_x(X9, X20, GLOBAL_ACTIVE_BM_LO_OFF as u32);
+    a.bic_x(X9, X9, X10);
+    a.str_x(X9, X20, GLOBAL_ACTIVE_BM_LO_OFF as u32);
+    let ep_bm_dec_done = a.b_fwd();
+    let ep_hi_dec_pos = a.pos();
+    a.patch_cond(ep_hi_dec, ep_hi_dec_pos)?;
+    a.ldr_w(X9, X20, GLOBAL_ACTIVE_HI_CNT_OFF as u32);
+    let ep_hcz = a.cbz_fwd(X9);
+    a.sub_w_imm(X9, X9, 1);
+    a.str_w(X9, X20, GLOBAL_ACTIVE_HI_CNT_OFF as u32);
+    let ep_hcz_pos = a.pos();
+    a.patch_cond(ep_hcz, ep_hcz_pos)?;
+    let ep_bm_dec_done_pos = a.pos();
+    a.patch_b(ep_bm_dec_done, ep_bm_dec_done_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
+
+    // Acquire inst.lock (strict lock hierarchy: table_lock already released!)
+    a.bl_to(lock_inst)?;
+    a.movz(X9, 1, 0);
+    a.str_w(X9, X19, INST_CLOSING_OFF as u32);
+    // Clear all fd_owner[3..1024] == inst under table_lock
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
+    a.movz(X22, 3, 0);
+    a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
+    let ep_clr_own_lp = a.pos();
+    a.add_x_lsl(X13, X12, X22, 3);
+    a.ldr_x(X9, X13, 0);
+    a.cmp_x(X9, X19);
+    let ep_clr_skip = a.b_cond_fwd(CC_NE);
+    a.str_x(XZR, X13, 0);
+    let ep_clr_skip_pos = a.pos();
+    a.patch_cond(ep_clr_skip, ep_clr_skip_pos)?;
+    a.add_imm(X22, X22, 1);
+    a.cmp_imm(X22, 1024);
+    a.b_cond_to(CC_LO, ep_clr_own_lp)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
+
+    // Cancel & drain every entry with active ops or aux registration
     a.movz(X22, 3, 0);
     let ep_lp = a.pos();
     a.addr_fde(X23, X19, X22);
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
-    a.movz(X10, (FDF_ANY_INFLIGHT | FDF_AUX_POLL_OUT) as u16, 0);
+    a.movz(
+        X10,
+        (FDF_ANY_INFLIGHT | FDF_AUX_POLL_OUT | FDF_AUX_POLL_IN | FDF_AUX_REGISTERED) as u16,
+        0,
+    );
     a.tst_x(X9, X10);
-    let ep_do = a.b_cond_fwd(CC_NE);
-    a.add_u32_off(X12, X21, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X12, X12, X22, 3);
-    a.ldr_x(X9, X12, 0);
-    a.cmp_x(X9, X19);
-    let ep_skip = a.b_cond_fwd(CC_NE);
-    let ep_do_pos = a.pos();
-    a.patch_cond(ep_do, ep_do_pos)?;
+    let ep_skip = a.b_cond_fwd(CC_EQ);
     a.mov_x(X0, X22);
     a.mov_x(X1, X23);
     a.movz(X2, 1, 0);
     a.bl_to(cancel_and_drain)?;
-    a.add_u32_off(X12, X21, GLOBAL_FD_OWNER_OFF as u32);
-    a.add_x_lsl(X12, X12, X22, 3);
-    a.movz(X13, 0, 0);
-    a.atomic_cmpxchg64(X12, X19, X13)?;
     let ep_skip_pos = a.pos();
     a.patch_cond(ep_skip, ep_skip_pos)?;
     a.add_imm(X22, X22, 1);
@@ -7562,33 +9356,29 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.b_to(ep_dr)?;
     let ep_dr_done_pos = a.pos();
     a.patch_cond(ep_dr_done, ep_dr_done_pos)?;
-    a.ldrsw(X0, X19, INST_AUX_EPFD_OFF as u32);
-    a.cmp_imm(X0, 0);
-    let ep_no_aux_close = a.b_cond_fwd(CC_LT);
-    a.movz(X8, A64_SYS_CLOSE, 0);
-    a.svc0();
-    let ep_no_aux_close_pos = a.pos();
-    a.patch_cond(ep_no_aux_close, ep_no_aux_close_pos)?;
-    a.ldr_x(X0, X19, INST_SQES_PTR_OFF as u32);
-    a.ldr_x(X1, X19, INST_SQES_SZ_OFF as u32);
-    a.movz(X8, A64_SYS_MUNMAP, 0);
-    a.svc0();
-    a.ldr_x(X0, X19, INST_SQ_RING_PTR_OFF as u32);
-    a.ldr_x(X1, X19, INST_SQ_RING_SZ_OFF as u32);
-    a.movz(X8, A64_SYS_MUNMAP, 0);
-    a.svc0();
-    a.ldrsw(X0, X19, INST_RING_FD_OFF as u32);
-    a.movz(X8, A64_SYS_CLOSE, 0);
-    a.svc0();
-    a.mov_x(X0, X19);
-    a.mov_imm64(X1, u64::from(INST_MMAP_BYTES));
-    a.movz(X8, A64_SYS_MUNMAP, 0);
-    a.svc0();
-    a.movz(X0, 1, 0);
+    // B1: Wake any concurrent worker blocked in IoUringWait with IORING_OP_NOP
+    a.ldr_w(X9, X19, INST_REFCNT_OFF as u32);
+    a.cmp_imm(X9, 1);
+    let ep_no_wake = a.b_cond_fwd(CC_LS);
+    a.bl_to(alloc_sqe)?;
+    a.movz(X9, u16::from(IORING_OP_NOP), 0);
+    a.strb(X9, X0, 0);
+    a.mov_imm64(X9, u64::from(UD_OP_CANCEL << 16));
+    a.str_x(X9, X0, 32);
+    a.bl_to(flush_sq)?;
+    let ep_no_wake_pos = a.pos();
+    a.patch_cond(ep_no_wake, ep_no_wake_pos)?;
+    a.bl_to(unlock_inst)?;
+    a.movz(X0, 1, 0); // release_inst (1->0) owns close(ring_fd) & munmap(inst)
+    a.bl_to(release_inst)?;
     let cl_r2 = a.b_fwd();
 
+    let cl_ep_none_pos = a.pos();
+    a.patch_cond(cl_ep_none, cl_ep_none_pos)?;
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
     let cl_z_pos = a.pos();
-    a.patch_all_cond(&[cl_z1, cl_z2, cl_z3], cl_z_pos)?;
+    a.patch_all_cond(&[cl_z1, cl_z2], cl_z_pos)?;
     a.movz(X0, 0, 0);
     let cl_ret = a.pos();
     a.patch_b(cl_r1, cl_ret)?;
