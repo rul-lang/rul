@@ -39,7 +39,7 @@ use crate::aot::{
     MATH_TWO52_BITS, MATH_TWO52_PLUS_1022, MATH_TWO52_PLUS_1023, MATH_TWO54, MATH_ZERO,
     SC_CALLER_PINNED_MASK_OFF, SC_INIT_RSP_OFF, SC_LANDING_IP_OFF, SC_LANDING_SP_OFF,
     SC_META_BYTES_OFF, SC_R15_SAVE_OFF, SC_ROT_DEAD, SC_ROT_JOIN, SC_SCRATCH_IO_OFF,
-    SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF, SC_WORKER_SLOT_PTR_OFF,
+    SC_SHARED_ZERO_ARGC_OFF, SC_STACK_BASE_OFF, SC_VDSO_CLOCK_GETTIME_OFF, SC_WORKER_SLOT_PTR_OFF,
 };
 use crate::aot_macos::{
     align_up_16384, build_macho64_image, DarwinSym, Macho64BuildInput, DARWIN_AF_INET6,
@@ -182,7 +182,8 @@ const _A64_X28_META_LAYOUT_NON_OVERLAPPING: [(); 1] = [(); (A64_SHARED_CONC_OFF 
     && (SC_META_BYTES_OFF as u32) + 8 <= SC_CALLER_PINNED_MASK_OFF as u32
     && (SC_CALLER_PINNED_MASK_OFF as u32) + 8 <= SC_SHARED_ZERO_ARGC_OFF as u32
     && (SC_SHARED_ZERO_ARGC_OFF as u32) + 8 <= SC_WORKER_SLOT_PTR_OFF as u32
-    && (SC_WORKER_SLOT_PTR_OFF as u32) + 8 <= A64_PATH_SCRATCH_OFF)
+    && (SC_WORKER_SLOT_PTR_OFF as u32) + 8 <= SC_VDSO_CLOCK_GETTIME_OFF as u32
+    && (SC_VDSO_CLOCK_GETTIME_OFF as u32) + 8 <= A64_PATH_SCRATCH_OFF)
     as usize];
 
 const A64_VFD_KIND_FILE: u32 = 1;
@@ -7669,7 +7670,408 @@ fn emit_a64_sys_stat(
     Ok(())
 }
 
-/// Emits `SysClockGettime(clock_id)` via `SYS_clock_gettime (113)` returning nanoseconds in `X0`.
+/// Emits an inline check/normalization of a `vDSO` address in `reg` given:
+/// - `X4` = `ehdr` (base of mapped vDSO ELF64 image)
+/// - `X5` = `load_bias` (`ehdr + pt_load.p_offset - pt_load.p_vaddr`)
+/// - `X6` = `ehdr_end` (`ehdr + img_len`)
+///
+/// Accepts both already-relocated absolute pointers inside `[ehdr, ehdr_end)` and
+/// relative/link-time virtual addresses (`reg + load_bias` inside `[ehdr, ehdr_end)`).
+/// Branches to `bail_patches` if the resulting address lies outside `[ehdr, ehdr_end)`.
+fn emit_a64_vdso_normalize_ptr(
+    asm: &mut Arm64Asm,
+    reg: u8,
+    bail_patches: &mut Vec<(usize, bool)>,
+) -> Result<(), AotError> {
+    asm.cmp_x(reg, X4);
+    let add_bias_p = asm.b_cond_placeholder(CC_LO);
+    asm.cmp_x(reg, X6);
+    let ok_p = asm.b_cond_placeholder(CC_LO);
+
+    let add_bias_pos = asm.pos();
+    asm.patch_b_cond(add_bias_p, add_bias_pos)?;
+    asm.add_x(reg, reg, X5);
+    asm.cmp_x(reg, X4);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(reg, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+    let ok_pos = asm.pos();
+    asm.patch_b_cond(ok_p, ok_pos)
+}
+
+/// Emits fail-safe Linux `AArch64` ELF64 `vDSO` symbol resolution at `_start`.
+///
+/// Walks `init_sp` (`[X28_META + SC_INIT_RSP_OFF]`): `argc -> argv[NULL] -> envp[NULL] -> auxv`
+/// looking for `AT_SYSINFO_EHDR (33)`, validates the mapped `ELF64` header, program headers
+/// (`PT_LOAD`, `PT_DYNAMIC`), `DT_STRTAB`/`DT_SYMTAB` (relative or absolute), and `DT_HASH`
+/// or `DT_GNU_HASH` symbol bounds, then locates `"__kernel_clock_gettime"` and caches its pointer
+/// in `[X28_META + SC_VDSO_CLOCK_GETTIME_OFF]`.
+///
+/// On any missing, disabled, malformed, or out-of-bounds structure, leaves the cache slot as `0`
+/// so `SysClockGettime` transparently falls back to `SYS_clock_gettime (113)`.
+/// Uses only caller-saved registers `X0..X17`; preserves `X19..X30` and `SP`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained fail-safe ELF64 auxv/vDSO parser emitted once at Linux AArch64 ELF startup"
+)]
+fn emit_a64_resolve_vdso_clock_gettime(asm: &mut Arm64Asm) -> Result<(), AotError> {
+    let mut bail_patches: Vec<(usize, bool)> = Vec::new();
+
+    // 1. Load & validate `init_sp` (`!= 0` and `!= &X28_META[SC_SHARED_ZERO_ARGC_OFF]`).
+    asm.ldr_x_uoff(X3, X28_META, SC_INIT_RSP_OFF as u32);
+    bail_patches.push((asm.cbz_placeholder(X3), true));
+    asm.addr_uoff(X16, X28_META, SC_SHARED_ZERO_ARGC_OFF as u32);
+    asm.cmp_x(X3, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_EQ), true));
+
+    // 2. Validate `argc <= 0x10_0000` and `argv[argc] == NULL`, then advance `X3 = &envp[0]`.
+    asm.ldr_x_uoff(X0, X3, 0);
+    asm.mov_imm64(X16, 0x10_0000);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.add_imm(X3, X3, 8);
+    asm.add_x_lsl(X3, X3, X0, 3); // X3 = &argv[argc]
+    asm.ldr_x_uoff(X0, X3, 0);
+    bail_patches.push((asm.cbnz_placeholder(X0), true));
+    asm.add_imm(X3, X3, 8); // X3 = &envp[0]
+
+    // 3. Skip `envp` until NULL terminator (hard cap: 65,536 entries).
+    asm.mov_imm64(X2, 65_536);
+    let env_loop = asm.pos();
+    bail_patches.push((asm.cbz_placeholder(X2), true));
+    asm.sub_imm(X2, X2, 1);
+    asm.ldr_x_uoff(X0, X3, 0);
+    asm.add_imm(X3, X3, 8);
+    asm.cmp_imm(X0, 0);
+    asm.b_cond_to(CC_NE, env_loop)?;
+
+    // 4. Walk `auxv` `(a_type, a_val)` pairs (hard cap: 512) for `AT_SYSINFO_EHDR (33)`.
+    asm.movz(X4, 0, 0);
+    asm.movz(X2, 512, 0);
+    let aux_loop = asm.pos();
+    bail_patches.push((asm.cbz_placeholder(X2), true));
+    asm.sub_imm(X2, X2, 1);
+    asm.ldr_x_uoff(X0, X3, 0); // a_type
+    asm.ldr_x_uoff(X1, X3, 8); // a_val
+    asm.add_imm(X3, X3, 16);
+    bail_patches.push((asm.cbz_placeholder(X0), true)); // AT_NULL
+    asm.cmp_imm(X0, 33); // AT_SYSINFO_EHDR
+    asm.b_cond_to(CC_NE, aux_loop)?;
+    asm.mov_x(X4, X1); // X4 = ehdr
+    bail_patches.push((asm.cbz_placeholder(X4), true));
+
+    // 5. Validate `Elf64_Ehdr` at `X4`: magic `\x7fELF`, ELFCLASS64 (2), ELFDATA2LSB (1),
+    //    `e_phentsize == 56`, `1 <= e_phnum <= 64`, `64 <= e_phoff`, `e_phoff + e_phnum*56 <= 4096`.
+    asm.ldr_w_uoff(X0, X4, 0);
+    asm.mov_imm64(X16, 0x464C_457F);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrh_uoff(X0, X4, 4);
+    asm.movz(X16, 0x0102, 0);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldr_x_uoff(X3, X4, 32); // e_phoff
+    asm.cmp_imm(X3, 64);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.ldrh_uoff(X0, X4, 54); // e_phentsize
+    asm.cmp_imm(X0, 56);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrh_uoff(X2, X4, 56); // e_phnum
+    bail_patches.push((asm.cbz_placeholder(X2), true));
+    asm.cmp_imm(X2, 64);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.movz(X16, 56, 0);
+    asm.mul_x(X0, X2, X16);
+    asm.adds_x(X0, X0, X3);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true)); // overflow
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+
+    // 6. Scan `Elf64_Phdr` entries (`X3 = ehdr + e_phoff`) for `PT_LOAD (1)` and `PT_DYNAMIC (2)`.
+    //    `X5 = load_bias`, `X6 = img_len`, `X8 = pt_dyn_off`, `X9 = flags (bit0=load, bit1=dyn)`.
+    asm.add_x(X3, X3, X4);
+    asm.movz(X5, 0, 0);
+    asm.movz(X6, 0, 0);
+    asm.movz(X8, 0, 0);
+    asm.movz(X9, 0, 0);
+    let phdr_loop = asm.pos();
+    asm.ldr_w_uoff(X0, X3, 0); // p_type
+    asm.cmp_imm(X0, 1); // PT_LOAD
+    let check_dyn_p = asm.b_cond_placeholder(CC_NE);
+    // PT_LOAD:
+    asm.ldr_x_uoff(X0, X3, 8); // p_offset
+    asm.ldr_x_uoff(X1, X3, 40); // p_memsz
+    asm.adds_x(X1, X1, X0); // seg_end = p_offset + p_memsz
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    asm.mov_imm64(X16, 0x10_0000);
+    asm.cmp_x(X1, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.cmp_x(X1, X6);
+    asm.csel_x(X6, X1, X6, CC_HI);
+    asm.tst_bit(X9, 0);
+    let load_already_p = asm.b_cond_placeholder(CC_NE);
+    asm.orr_x_imm_bit(X9, X9, 0);
+    asm.add_x(X5, X4, X0); // ehdr + p_offset
+    asm.ldr_x_uoff(X1, X3, 16); // p_vaddr
+    asm.sub_x(X5, X5, X1); // load_bias = ehdr + p_offset - p_vaddr
+    let after_load_p = asm.b_placeholder();
+
+    let check_dyn_pos = asm.pos();
+    asm.patch_b_cond(check_dyn_p, check_dyn_pos)?;
+    asm.cmp_imm(X0, 2); // PT_DYNAMIC
+    let not_dyn_p = asm.b_cond_placeholder(CC_NE);
+    asm.orr_x_imm_bit(X9, X9, 1);
+    asm.ldr_x_uoff(X8, X3, 8); // p_offset
+
+    let phdr_next_pos = asm.pos();
+    asm.patch_b_cond(load_already_p, phdr_next_pos)?;
+    asm.patch_b(after_load_p, phdr_next_pos)?;
+    asm.patch_b_cond(not_dyn_p, phdr_next_pos)?;
+    asm.add_imm(X3, X3, 56);
+    asm.sub_imm(X2, X2, 1);
+    asm.cmp_imm(X2, 0);
+    asm.b_cond_to(CC_NE, phdr_loop)?;
+
+    // Require both PT_LOAD and PT_DYNAMIC, `img_len >= 64`, and compute `X6 = ehdr_end`.
+    asm.cmp_imm(X9, 3);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.cmp_imm(X6, 64);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.adds_x(X6, X6, X4); // X6 = ehdr + img_len (ehdr_end)
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    asm.mov_imm64(X16, 0x10_0000);
+    asm.cmp_x(X8, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    asm.add_x(X8, X8, X4); // dyn_ptr = ehdr + pt_dyn_off
+    asm.cmp_x(X8, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+
+    // 7. Scan `PT_DYNAMIC` entries (hard cap: 128) for `DT_STRTAB (5)`, `DT_SYMTAB (6)`,
+    //    `DT_HASH (4)`, `DT_GNU_HASH (0x6ffffef5)`, and verify `DT_SYMENT (11) == 24` if present.
+    //    `X9 = strtab`, `X10 = symtab`, `X11 = dt_hash`, `X12 = dt_gnu_hash`.
+    asm.movz(X9, 0, 0);
+    asm.movz(X10, 0, 0);
+    asm.movz(X11, 0, 0);
+    asm.movz(X12, 0, 0);
+    asm.movz(X2, 128, 0);
+    asm.mov_imm64(X17, 0x6FFF_FEF5); // DT_GNU_HASH
+    let dyn_loop = asm.pos();
+    asm.add_imm(X0, X8, 16);
+    asm.cmp_x(X0, X8);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.ldr_x_uoff(X0, X8, 0); // d_tag
+    asm.ldr_x_uoff(X1, X8, 8); // d_val
+    asm.add_imm(X8, X8, 16);
+    let dyn_done_p = asm.cbz_placeholder(X0); // DT_NULL
+
+    asm.cmp_imm(X0, 5); // DT_STRTAB
+    asm.csel_x(X9, X1, X9, CC_EQ);
+    asm.cmp_imm(X0, 6); // DT_SYMTAB
+    asm.csel_x(X10, X1, X10, CC_EQ);
+    asm.cmp_imm(X0, 4); // DT_HASH
+    asm.csel_x(X11, X1, X11, CC_EQ);
+    asm.cmp_x(X0, X17); // DT_GNU_HASH
+    asm.csel_x(X12, X1, X12, CC_EQ);
+    asm.cmp_imm(X0, 11); // DT_SYMENT
+    let not_syment_p = asm.b_cond_placeholder(CC_NE);
+    asm.cmp_imm(X1, 24);
+    bail_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    let not_syment_pos = asm.pos();
+    asm.patch_b_cond(not_syment_p, not_syment_pos)?;
+
+    asm.sub_imm(X2, X2, 1);
+    asm.cmp_imm(X2, 0);
+    asm.b_cond_to(CC_NE, dyn_loop)?;
+
+    let dyn_done_pos = asm.pos();
+    asm.patch_b_cond(dyn_done_p, dyn_done_pos)?;
+
+    // Require non-zero DT_STRTAB and DT_SYMTAB and normalize both into `[ehdr, ehdr_end)`.
+    bail_patches.push((asm.cbz_placeholder(X9), true));
+    bail_patches.push((asm.cbz_placeholder(X10), true));
+    emit_a64_vdso_normalize_ptr(asm, X9, &mut bail_patches)?;
+    emit_a64_vdso_normalize_ptr(asm, X10, &mut bail_patches)?;
+
+    // 8. Derive `nsyms` (`X13`) from `DT_HASH` (`X11`) or fallback `DT_GNU_HASH` (`X12`).
+    let try_gnu_hash_p = asm.cbz_placeholder(X11);
+    emit_a64_vdso_normalize_ptr(asm, X11, &mut bail_patches)?;
+    asm.add_imm(X0, X11, 8);
+    asm.cmp_x(X0, X11);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.ldr_w_uoff(X13, X11, 4); // nchain
+    let have_nsyms_from_sysv_p = asm.b_placeholder();
+
+    let try_gnu_hash_pos = asm.pos();
+    asm.patch_b_cond(try_gnu_hash_p, try_gnu_hash_pos)?;
+    bail_patches.push((asm.cbz_placeholder(X12), true));
+    emit_a64_vdso_normalize_ptr(asm, X12, &mut bail_patches)?;
+    asm.add_imm(X0, X12, 16);
+    asm.cmp_x(X0, X12);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.ldr_w_uoff(X0, X12, 0); // nbuckets
+    asm.ldr_w_uoff(X1, X12, 4); // symoffset
+    asm.ldr_w_uoff(X14, X12, 8); // bloom_size
+    bail_patches.push((asm.cbz_w_placeholder(X0), true));
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X0, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.cmp_x(X1, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.cmp_x(X14, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    // `X3 = buckets_ptr = X12 + 16 + bloom_size * 8`; `X8 = chains_ptr = X3 + nbuckets * 4`.
+    asm.add_imm(X3, X12, 16);
+    asm.add_x_lsl(X3, X3, X14, 3);
+    asm.cmp_x(X3, X12);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.add_x_lsl(X8, X3, X0, 2);
+    asm.cmp_x(X8, X3);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X8, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    // Find `max_sym` (`X13`) across `buckets[0..nbuckets]`.
+    asm.movz(X13, 0, 0);
+    asm.mov_x(X2, X0);
+    let gh_bucket_loop = asm.pos();
+    asm.ldr_w_uoff(X15, X3, 0);
+    asm.add_imm(X3, X3, 4);
+    asm.cmp_x(X15, X13);
+    asm.csel_x(X13, X15, X13, CC_HI);
+    asm.sub_imm(X2, X2, 1);
+    asm.cmp_imm(X2, 0);
+    asm.b_cond_to(CC_NE, gh_bucket_loop)?;
+    // Require `symoffset <= max_sym < 4096`.
+    asm.cmp_x(X13, X1);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X13, X16);
+    bail_patches.push((asm.b_cond_placeholder(CC_HS), true));
+    // Walk GNU hash chain from `max_sym` until stop bit `(chain_word & 1) != 0`.
+    asm.sub_x(X15, X13, X1);
+    asm.add_x_lsl(X8, X8, X15, 2);
+    let gh_chain_loop = asm.pos();
+    asm.add_imm(X0, X8, 4);
+    asm.cmp_x(X0, X8);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+    asm.ldr_w_uoff(X0, X8, 0);
+    asm.add_imm(X8, X8, 4);
+    asm.add_imm(X13, X13, 1);
+    asm.tst_bit(X0, 0);
+    let have_nsyms_from_gnu_p = asm.b_cond_placeholder(CC_NE);
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X13, X16);
+    asm.b_cond_to(CC_LO, gh_chain_loop)?;
+
+    let have_nsyms_pos = asm.pos();
+    asm.patch_b(have_nsyms_from_sysv_p, have_nsyms_pos)?;
+    asm.patch_b_cond(have_nsyms_from_gnu_p, have_nsyms_pos)?;
+    // Validate `1 <= nsyms` and clamp `nsyms <= 4096`.
+    bail_patches.push((asm.cbz_placeholder(X13), true));
+    asm.movz(X16, 4096, 0);
+    asm.cmp_x(X13, X16);
+    asm.csel_x(X13, X16, X13, CC_HI);
+
+    // 9. Scan `.dynsym` (`X3 = X10`, `X2 = nsyms`, 24 bytes each) for `"__kernel_clock_gettime\0"`.
+    asm.mov_x(X3, X10);
+    asm.mov_x(X2, X13);
+    let sym_loop = asm.pos();
+    asm.add_imm(X0, X3, 24);
+    asm.cmp_x(X0, X3);
+    bail_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    bail_patches.push((asm.b_cond_placeholder(CC_HI), true));
+
+    let mut next_patches: Vec<(usize, bool)> = Vec::new();
+    // Require `st_shndx != 0`, `ELF64_ST_TYPE(st_info) == STT_FUNC (2)`, and `st_value != 0`.
+    asm.ldrh_uoff(X0, X3, 6); // st_shndx
+    next_patches.push((asm.cbz_placeholder(X0), true));
+    asm.ldrb_uoff(X0, X3, 4); // st_info
+    asm.and_low_bits(X0, X0, 4); // st_info & 0x0F
+    asm.cmp_imm(X0, 2); // STT_FUNC
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldr_x_uoff(X15, X3, 8); // st_value
+    next_patches.push((asm.cbz_placeholder(X15), true));
+
+    // `X14 = strtab + st_name`; require `[X14 .. X14 + 23)` within `[X9, ehdr_end)`.
+    asm.ldr_w_uoff(X0, X3, 0); // st_name (zero-extended)
+    asm.add_x(X14, X9, X0);
+    asm.cmp_x(X14, X9);
+    next_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.add_imm(X0, X14, 23);
+    asm.cmp_x(X0, X14);
+    next_patches.push((asm.b_cond_placeholder(CC_LO), true));
+    asm.cmp_x(X0, X6);
+    next_patches.push((asm.b_cond_placeholder(CC_HI), true));
+
+    // Exact 23-byte comparison against `"__kernel_clock_gettime\0"`.
+    asm.ldr_x_uoff(X0, X14, 0);
+    asm.mov_imm64(X16, u64::from_le_bytes(*b"__kernel"));
+    asm.cmp_x(X0, X16);
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldr_x_uoff(X0, X14, 8);
+    asm.mov_imm64(X16, u64::from_le_bytes(*b"_clock_g"));
+    asm.cmp_x(X0, X16);
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldr_w_uoff(X0, X14, 16);
+    asm.mov_imm64(X16, u64::from(u32::from_le_bytes(*b"etti")));
+    asm.cmp_x(X0, X16);
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrh_uoff(X0, X14, 20);
+    asm.movz(X16, u16::from_le_bytes(*b"me"), 0);
+    asm.cmp_x(X0, X16);
+    next_patches.push((asm.b_cond_placeholder(CC_NE), true));
+    asm.ldrb_uoff(X0, X14, 22);
+    next_patches.push((asm.cbnz_placeholder(X0), true));
+
+    // Matched! Normalize symbol address into `[ehdr, ehdr_end)` and cache in `X28_META`.
+    emit_a64_vdso_normalize_ptr(asm, X15, &mut bail_patches)?;
+    asm.str_x_uoff(X15, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+    bail_patches.push((asm.b_placeholder(), false));
+
+    let sym_next_pos = asm.pos();
+    a64_patch_branch_list(asm, &next_patches, sym_next_pos)?;
+    asm.add_imm(X3, X3, 24);
+    asm.sub_imm(X2, X2, 1);
+    asm.cmp_imm(X2, 0);
+    asm.b_cond_to(CC_NE, sym_loop)?;
+
+    let done_pos = asm.pos();
+    a64_patch_branch_list(asm, &bail_patches, done_pos)
+}
+
+/// Test-only helper emitting an AAPCS64 C-ABI probe function:
+/// `uint64_t resolve_vdso_probe(void *meta_page_4k, void *init_sp)`
+/// wrapping the exact production [`emit_a64_resolve_vdso_clock_gettime`] machine code.
+#[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn test_build_aarch64_vdso_resolver_probe() -> Result<Vec<u8>, AotError> {
+    let mut asm = Arm64Asm::with_capacity(1024);
+    asm.stp_pre(X28_META, X30_LR, SP, -16);
+    asm.mov_x(X28_META, X0);
+    asm.str_x_uoff(X1, X28_META, SC_INIT_RSP_OFF as u32);
+    asm.str_x_uoff(XZR, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+    emit_a64_resolve_vdso_clock_gettime(&mut asm)?;
+    asm.ldr_x_uoff(X0, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+    asm.ldp_post(X28_META, X30_LR, SP, 16);
+    asm.ret();
+    Ok(asm.code)
+}
+
+/// Emits `SysClockGettime(clock_id)` returning nanoseconds in `X0`.
+///
+/// On Linux ELF standalone binaries where `AT_SYSINFO_EHDR` resolved `__kernel_clock_gettime`,
+/// invokes the vDSO user-space fast path preserving `(x29, x30)` on a 16-byte aligned stack;
+/// otherwise falls back to `SYS_clock_gettime (113)` (or Darwin `clock_gettime` on macOS).
 fn emit_a64_sys_clock_gettime(
     asm: &mut Arm64Asm,
     clock_id_home: ScHome,
@@ -7694,8 +8096,21 @@ fn emit_a64_sys_clock_gettime(
         asm.patch_b_cond(clk_ok, clk_after)?;
         asm.ldp_post(X29_FP, X30_LR, SP, 16);
     } else {
+        asm.ldr_x_uoff(X16, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+        let fallback_p = asm.cbz_placeholder(X16);
+        asm.stp_pre(X29_FP, X30_LR, SP, -16);
+        asm.blr(X16);
+        asm.sxtw(X0, X0);
+        asm.ldp_post(X29_FP, X30_LR, SP, 16);
+        let vdso_done_p = asm.b_placeholder();
+
+        let fallback_pos = asm.pos();
+        asm.patch_b_cond(fallback_p, fallback_pos)?;
         asm.movz(X8, SYS_CLOCK_GETTIME as u16, 0);
         asm.svc0();
+
+        let check_ret_pos = asm.pos();
+        asm.patch_b(vdso_done_p, check_ret_pos)?;
     }
     asm.cmp_imm(X0, 0);
     let err_done_p = asm.b_cond_placeholder(CC_LT);
@@ -10688,6 +11103,10 @@ fn emit_a64_task_spawn(
         asm.str_x_uoff(X9, X23, A64_VFD_BASE_OFF);
         asm.ldr_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
         asm.str_x_uoff(X9, X23, SC_INIT_RSP_OFF as u32);
+        if !asm.is_macos {
+            asm.ldr_x_uoff(X9, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+            asm.str_x_uoff(X9, X23, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+        }
         asm.str_x_uoff(X21, X23, A64_TASK_SELF_OFF);
         asm.str_x_uoff(X19, X23, SC_WORKER_SLOT_PTR_OFF as u32);
 
@@ -10811,6 +11230,8 @@ fn emit_a64_task_spawn(
         asm.str_x_uoff(X9, X23, A64_VFD_BASE_OFF);
         asm.ldr_x_uoff(X9, X28_META, SC_INIT_RSP_OFF as u32);
         asm.str_x_uoff(X9, X23, SC_INIT_RSP_OFF as u32);
+        asm.ldr_x_uoff(X9, X28_META, SC_VDSO_CLOCK_GETTIME_OFF as u32);
+        asm.str_x_uoff(X9, X23, SC_VDSO_CLOCK_GETTIME_OFF as u32);
         asm.str_x_uoff(X21, X23, A64_TASK_SELF_OFF);
 
         // 5. Build 64-byte startup frame at `X1 = stack_mmap_base + stack_total_bytes - 64` (16-byte aligned).
@@ -16150,6 +16571,13 @@ fn sc_emit_unit_aarch64(
         if map_x28 {
             emit_a64_map_x28(asm, flags.needs_path_scratch, flags.needs_vfd_table);
             asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
+            if !asm.is_macos
+                && unit_nodes
+                    .iter()
+                    .any(|n| n.opcode == Opcode::SysClockGettime)
+            {
+                emit_a64_resolve_vdso_clock_gettime(asm)?;
+            }
             if has_any_region {
                 emit_a64_region_startup(asm, regions)?;
             }
@@ -18366,6 +18794,14 @@ fn compile_aarch64_structured(
             }
             emit_a64_map_x28(&mut asm, flags.needs_path_scratch, flags.needs_vfd_table);
             asm.str_x_uoff(X19, X28_META, SC_INIT_RSP_OFF as u32);
+            if !is_macos
+                && program
+                    .nodes
+                    .iter()
+                    .any(|n| n.opcode == Opcode::SysClockGettime)
+            {
+                emit_a64_resolve_vdso_clock_gettime(&mut asm)?;
+            }
 
             // 2. Map private stack (`8 * MAX_STACK_UNITS + guard_bytes`) with bottom `PROT_NONE` guard page.
             asm.mov_imm64(X1, stack_total_bytes);

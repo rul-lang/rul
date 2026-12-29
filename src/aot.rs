@@ -1927,6 +1927,8 @@ pub(crate) const SC_SHARED_ZERO_ARGC_OFF: i32 = 3624;
 pub(crate) const SC_WORKER_SLOT_PTR_OFF: i32 = 3632;
 const SC_WIN_TEB_STACK_BASE_OFF: i32 = 3640;
 const SC_WIN_TEB_STACK_LIMIT_OFF: i32 = 3648;
+/// Cached Linux `vDSO` `clock_gettime` function pointer (`0` when unavailable -> syscall fallback).
+pub(crate) const SC_VDSO_CLOCK_GETTIME_OFF: i32 = 3656;
 pub(crate) const SC_PATH_SCRATCH_OFF: i32 = 4096;
 const SC_VFD_TABLE_OFF: i32 = 8192;
 const SC_VFD_MAX_FDS: i32 = 1024;
@@ -6512,7 +6514,477 @@ fn emit_sc_sys_stat(
     Ok(())
 }
 
-/// Emits `SysClockGettime(clock_id)` with result in `REG_RAX` (uses only caller-saved GPRs).
+/// Emits an inline check/normalization of a `vDSO` address in `reg` given:
+/// - `REG_RBX` = `ehdr` (base of mapped vDSO ELF64 image)
+/// - `REG_R8`  = `load_bias` (`ehdr + pt_load.p_offset - pt_load.p_vaddr`)
+/// - `REG_R9`  = `ehdr_end` (`ehdr + img_len`)
+///
+/// Accepts both already-relocated absolute pointers inside `[ehdr, ehdr_end)` and
+/// relative/link-time virtual addresses (`reg + load_bias` inside `[ehdr, ehdr_end)`).
+/// Jumps to `bail_patches` if the resulting address lies outside `[ehdr, ehdr_end)`.
+fn emit_sc_vdso_normalize_ptr(
+    code: &mut Vec<u8>,
+    reg: u8,
+    bail_patches: &mut Vec<usize>,
+) -> Result<(), AotError> {
+    // if reg >= rbx && reg < r9 { goto ok; }
+    emit_alu64_rr(code, 0x3B, reg, REG_RBX); // cmp reg, rbx
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb add_bias
+    let add_bias_p = code.len() - 4;
+    emit_alu64_rr(code, 0x3B, reg, REG_R9); // cmp reg, r9
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb ok
+    let ok_p = code.len() - 4;
+
+    let add_bias_pos = code.len();
+    patch_rel32(code, add_bias_p, add_bias_pos)?;
+    emit_alu64_rr(code, 0x03, reg, REG_R8); // add reg, r8
+    emit_alu64_rr(code, 0x3B, reg, REG_RBX); // cmp reg, rbx
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, reg, REG_R9); // cmp reg, r9
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae bail
+    bail_patches.push(code.len() - 4);
+
+    let ok_pos = code.len();
+    patch_rel32(code, ok_p, ok_pos)?;
+    Ok(())
+}
+
+/// Emits fail-safe Linux `x86_64` ELF64 `vDSO` symbol resolution at `_start`.
+///
+/// Walks `init_rsp` (`[r15 + SC_INIT_RSP_OFF]`): `argc -> argv[NULL] -> envp[NULL] -> auxv`
+/// looking for `AT_SYSINFO_EHDR (33)`, validates the mapped `ELF64` header, program headers
+/// (`PT_LOAD`, `PT_DYNAMIC`), `DT_STRTAB`/`DT_SYMTAB` (relative or absolute), and `DT_HASH`
+/// or `DT_GNU_HASH` symbol bounds, then locates `"__vdso_clock_gettime"` and caches its pointer
+/// in `[r15 + SC_VDSO_CLOCK_GETTIME_OFF]`.
+///
+/// On any missing, disabled, malformed, or out-of-bounds structure, leaves the cache slot as `0`
+/// so `SysClockGettime` transparently falls back to `SYS_clock_gettime (228)`.
+/// Preserves `r15`, `rsp`, and `rbp`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained fail-safe ELF64 auxv/vDSO parser emitted once at Linux ELF startup"
+)]
+fn emit_sc_resolve_vdso_clock_gettime(code: &mut Vec<u8>) -> Result<(), AotError> {
+    let mut bail_patches: Vec<usize> = Vec::new();
+
+    // 1. Load & validate `init_rsp` (`!= 0` and `!= &r15[SC_SHARED_ZERO_ARGC_OFF]`).
+    emit_load_reg_r15(code, REG_RAX, SC_INIT_RSP_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz bail
+    bail_patches.push(code.len() - 4);
+    emit_lea_r15_disp(code, REG_RCX, SC_SHARED_ZERO_ARGC_OFF);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_RCX); // cmp rax, rcx
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // je bail
+    bail_patches.push(code.len() - 4);
+
+    // 2. Validate `argc <= 0x10_0000` and `argv[argc] == NULL`, then advance `rsi = &envp[0]`.
+    code.extend_from_slice(&[0x48, 0x8B, 0x10]); // mov rdx, [rax] (argc)
+    emit_alu64_ri(code, 7, REG_RDX, 0x10_0000); // cmp rdx, 0x10_0000
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x8D, 0x74, 0xD0, 0x08]); // lea rsi, [rax + rdx*8 + 8]
+    code.extend_from_slice(&[0x48, 0x83, 0x3E, 0x00, 0x0F, 0x85, 0, 0, 0, 0]); // cmp qword [rsi], 0; jne bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 0, REG_RSI, 8); // add rsi, 8 (&envp[0])
+
+    // 3. Skip `envp` until NULL terminator (hard cap: 65,536 entries).
+    code.extend_from_slice(&[0xB9, 0x00, 0x00, 0x01, 0x00]); // mov ecx, 65536
+    let env_loop = code.len();
+    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test ecx, ecx; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0xFF, 0xC9]); // dec ecx
+    code.extend_from_slice(&[0x48, 0x8B, 0x06]); // mov rax, [rsi]
+    emit_alu64_ri(code, 0, REG_RSI, 8); // add rsi, 8
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz env_loop
+    let env_jnz = code.len() - 4;
+    patch_rel32(code, env_jnz, env_loop)?;
+
+    // 4. Walk `auxv` `(a_type, a_val)` pairs (hard cap: 512) for `AT_SYSINFO_EHDR (33)`.
+    code.extend_from_slice(&[0x31, 0xDB]); // xor ebx, ebx (ehdr = 0)
+    code.extend_from_slice(&[0xB9, 0x00, 0x02, 0x00, 0x00]); // mov ecx, 512
+    let aux_loop = code.len();
+    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test ecx, ecx; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0xFF, 0xC9]); // dec ecx
+    code.extend_from_slice(&[0x48, 0x8B, 0x06]); // mov rax, [rsi] (a_type)
+    code.extend_from_slice(&[0x48, 0x8B, 0x56, 0x08]); // mov rdx, [rsi + 8] (a_val)
+    emit_alu64_ri(code, 0, REG_RSI, 16); // add rsi, 16
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz bail (AT_NULL)
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RAX, 33); // cmp rax, 33 (AT_SYSINFO_EHDR)
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne aux_loop
+    let aux_jne = code.len() - 4;
+    patch_rel32(code, aux_jne, aux_loop)?;
+    emit_mov_gpr_gpr(code, REG_RBX, REG_RDX); // rbx = ehdr
+    code.extend_from_slice(&[0x48, 0x85, 0xDB, 0x0F, 0x84, 0, 0, 0, 0]); // test rbx, rbx; jz bail
+    bail_patches.push(code.len() - 4);
+
+    // 5. Validate `Elf64_Ehdr` at `rbx`: magic `\x7fELF`, ELFCLASS64 (2), ELFDATA2LSB (1),
+    //    `e_phentsize == 56`, `1 <= e_phnum <= 64`, and `64 <= e_phoff` with phdr table <= 4096.
+    code.extend_from_slice(&[0x81, 0x3B, 0x7F, 0x45, 0x4C, 0x46]); // cmp dword [rbx], 0x464C457F
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x66, 0x81, 0x7B, 0x04, 0x02, 0x01]); // cmp word [rbx+4], 0x0102
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x8B, 0x73, 0x20]); // mov rsi, [rbx + 32] (e_phoff)
+    emit_alu64_ri(code, 7, REG_RSI, 64); // cmp rsi, 64
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x66, 0x83, 0x7B, 0x36, 0x38]); // cmp word [rbx + 54], 56 (e_phentsize)
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x0F, 0xB7, 0x4B, 0x38]); // movzx ecx, word [rbx + 56] (e_phnum)
+    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test ecx, ecx; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x83, 0xF9, 0x40, 0x0F, 0x87, 0, 0, 0, 0]); // cmp ecx, 64; ja bail
+    bail_patches.push(code.len() - 4);
+    // Ensure `e_phoff + e_phnum * 56 <= 4096` so Phdr scanning cannot leave the header page.
+    code.extend_from_slice(&[0x48, 0x6B, 0xC1, 0x38]); // imul rax, rcx, 56
+    emit_alu64_rr(code, 0x03, REG_RAX, REG_RSI); // add rax, rsi
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jc bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RAX, 4096); // cmp rax, 4096
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+
+    // 6. Scan `Elf64_Phdr` entries (`rsi = ehdr + e_phoff`) for `PT_LOAD (1)` and `PT_DYNAMIC (2)`.
+    //    `r8 = load_bias`, `r9 = img_len`, `r10 = pt_dyn_off`, `r11 = flags (bit0=load, bit1=dyn)`.
+    emit_alu64_rr(code, 0x03, REG_RSI, REG_RBX); // add rsi, rbx
+    code.extend_from_slice(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+    code.extend_from_slice(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+    code.extend_from_slice(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+    code.extend_from_slice(&[0x45, 0x31, 0xDB]); // xor r11d, r11d
+    let phdr_loop = code.len();
+    code.extend_from_slice(&[0x8B, 0x06]); // mov eax, [rsi] (p_type)
+    code.extend_from_slice(&[0x83, 0xF8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]); // cmp eax, 1 (PT_LOAD); jne check_dyn
+    let check_dyn_p = code.len() - 4;
+    // PT_LOAD:
+    code.extend_from_slice(&[0x48, 0x8B, 0x56, 0x08]); // mov rdx, [rsi + 8] (p_offset)
+    code.extend_from_slice(&[0x48, 0x8B, 0x7E, 0x28]); // mov rdi, [rsi + 40] (p_memsz)
+    emit_alu64_rr(code, 0x03, REG_RDI, REG_RDX); // add rdi, rdx
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jc bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RDI, 0x10_0000); // cmp rdi, 1 MiB
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RDI, REG_R9); // cmp rdi, r9
+    code.extend_from_slice(&[0x0F, 0x86, 0, 0, 0, 0]); // jbe skip_max
+    let skip_max_p = code.len() - 4;
+    emit_mov_gpr_gpr(code, REG_R9, REG_RDI);
+    let skip_max_pos = code.len();
+    patch_rel32(code, skip_max_p, skip_max_pos)?;
+    // Record `load_bias = ehdr + p_offset - p_vaddr` on first PT_LOAD.
+    code.extend_from_slice(&[0x41, 0xF6, 0xC3, 0x01, 0x0F, 0x85, 0, 0, 0, 0]); // test r11b, 1; jnz phdr_next
+    let load_already_p = code.len() - 4;
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x01]); // or r11d, 1
+    emit_mov_gpr_gpr(code, REG_R8, REG_RBX); // r8 = ehdr
+    emit_alu64_rr(code, 0x03, REG_R8, REG_RDX); // r8 += p_offset
+    code.extend_from_slice(&[0x4C, 0x2B, 0x46, 0x10]); // sub r8, [rsi + 16] (p_vaddr)
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp phdr_next
+    let after_load_p = code.len() - 4;
+
+    let check_dyn_pos = code.len();
+    patch_rel32(code, check_dyn_p, check_dyn_pos)?;
+    code.extend_from_slice(&[0x83, 0xF8, 0x02, 0x0F, 0x85, 0, 0, 0, 0]); // cmp eax, 2 (PT_DYNAMIC); jne phdr_next
+    let not_dyn_p = code.len() - 4;
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x02]); // or r11d, 2
+    code.extend_from_slice(&[0x4C, 0x8B, 0x56, 0x08]); // mov r10, [rsi + 8] (p_offset)
+
+    let phdr_next_pos = code.len();
+    patch_rel32(code, load_already_p, phdr_next_pos)?;
+    patch_rel32(code, after_load_p, phdr_next_pos)?;
+    patch_rel32(code, not_dyn_p, phdr_next_pos)?;
+    emit_alu64_ri(code, 0, REG_RSI, 56); // add rsi, 56
+    code.extend_from_slice(&[0xFF, 0xC9, 0x0F, 0x85, 0, 0, 0, 0]); // dec ecx; jnz phdr_loop
+    let phdr_jnz = code.len() - 4;
+    patch_rel32(code, phdr_jnz, phdr_loop)?;
+
+    // Require both PT_LOAD and PT_DYNAMIC, `img_len >= 64`, and compute `r9 = ehdr_end`.
+    code.extend_from_slice(&[0x41, 0x83, 0xFB, 0x03, 0x0F, 0x85, 0, 0, 0, 0]); // cmp r11d, 3; jne bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_R9, 64); // cmp r9, 64
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x03, REG_R9, REG_RBX); // r9 = ehdr + img_len (ehdr_end)
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jc bail
+    bail_patches.push(code.len() - 4);
+    // Validate `pt_dyn_off < 1 MiB` and `dyn_ptr = ehdr + pt_dyn_off < ehdr_end`.
+    emit_alu64_ri(code, 7, REG_R10, 0x10_0000);
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x03, REG_R10, REG_RBX); // r10 = ehdr + pt_dyn_off
+    emit_alu64_rr(code, 0x3B, REG_R10, REG_R9); // cmp r10, r9
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae bail
+    bail_patches.push(code.len() - 4);
+
+    // 7. Scan `PT_DYNAMIC` entries (hard cap: 128) for `DT_STRTAB (5)`, `DT_SYMTAB (6)`,
+    //    `DT_HASH (4)`, `DT_GNU_HASH (0x6ffffef5)`, and verify `DT_SYMENT (11) == 24` if present.
+    //    `r11 = strtab`, `r12 = symtab`, `r13 = dt_hash`, `r14 = dt_gnu_hash`.
+    code.extend_from_slice(&[0x45, 0x31, 0xDB]); // xor r11d, r11d
+    code.extend_from_slice(&[0x45, 0x31, 0xE4]); // xor r12d, r12d
+    code.extend_from_slice(&[0x45, 0x31, 0xED]); // xor r13d, r13d
+    code.extend_from_slice(&[0x45, 0x31, 0xF6]); // xor r14d, r14d
+    code.extend_from_slice(&[0xB9, 0x80, 0x00, 0x00, 0x00]); // mov ecx, 128
+    let dyn_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x8D, 0x42, 0x10]); // lea rax, [r10 + 16]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R10); // cmp rax, r10
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail (wrap)
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9); // cmp rax, r9
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x49, 0x8B, 0x02]); // mov rax, [r10] (d_tag)
+    code.extend_from_slice(&[0x49, 0x8B, 0x52, 0x08]); // mov rdx, [r10 + 8] (d_val)
+    emit_alu64_ri(code, 0, REG_R10, 16); // add r10, 16
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0, 0, 0, 0]); // test rax, rax; jz dyn_done
+    let dyn_done_p = code.len() - 4;
+
+    // DT_STRTAB (5)
+    emit_alu64_ri(code, 7, REG_RAX, 5);
+    code.extend_from_slice(&[0x75, 0x03]); // jne +3
+    emit_mov_gpr_gpr(code, REG_R11, REG_RDX);
+    // DT_SYMTAB (6)
+    emit_alu64_ri(code, 7, REG_RAX, 6);
+    code.extend_from_slice(&[0x75, 0x03]); // jne +3
+    emit_mov_gpr_gpr(code, REG_R12, REG_RDX);
+    // DT_HASH (4)
+    emit_alu64_ri(code, 7, REG_RAX, 4);
+    code.extend_from_slice(&[0x75, 0x03]); // jne +3
+    emit_mov_gpr_gpr(code, REG_R13, REG_RDX);
+    // DT_SYMENT (11): if present, must be 24
+    emit_alu64_ri(code, 7, REG_RAX, 11);
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne not_syment
+    let not_syment_p = code.len() - 4;
+    emit_alu64_ri(code, 7, REG_RDX, 24);
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne bail
+    bail_patches.push(code.len() - 4);
+    let not_syment_pos = code.len();
+    patch_rel32(code, not_syment_p, not_syment_pos)?;
+    // DT_GNU_HASH (0x6FFFFEF5)
+    code.extend_from_slice(&[0xBF, 0xF5, 0xFE, 0xFF, 0x6F]); // mov edi, 0x6FFFFEF5
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_RDI); // cmp rax, rdi
+    code.extend_from_slice(&[0x75, 0x03]); // jne +3
+    emit_mov_gpr_gpr(code, REG_R14, REG_RDX);
+
+    code.extend_from_slice(&[0xFF, 0xC9, 0x0F, 0x85, 0, 0, 0, 0]); // dec ecx; jnz dyn_loop
+    let dyn_jnz = code.len() - 4;
+    patch_rel32(code, dyn_jnz, dyn_loop)?;
+
+    let dyn_done_pos = code.len();
+    patch_rel32(code, dyn_done_p, dyn_done_pos)?;
+
+    // Require non-zero DT_STRTAB and DT_SYMTAB and normalize both into `[ehdr, ehdr_end)`.
+    code.extend_from_slice(&[0x4D, 0x85, 0xDB, 0x0F, 0x84, 0, 0, 0, 0]); // test r11, r11; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x4D, 0x85, 0xE4, 0x0F, 0x84, 0, 0, 0, 0]); // test r12, r12; jz bail
+    bail_patches.push(code.len() - 4);
+    emit_sc_vdso_normalize_ptr(code, REG_R11, &mut bail_patches)?;
+    emit_sc_vdso_normalize_ptr(code, REG_R12, &mut bail_patches)?;
+
+    // 8. Derive `nsyms` (`ecx`) from `DT_HASH` (`r13`) or fallback `DT_GNU_HASH` (`r14`).
+    code.extend_from_slice(&[0x4D, 0x85, 0xED, 0x0F, 0x84, 0, 0, 0, 0]); // test r13, r13; jz try_gnu_hash
+    let try_gnu_hash_p = code.len() - 4;
+    emit_sc_vdso_normalize_ptr(code, REG_R13, &mut bail_patches)?;
+    code.extend_from_slice(&[0x49, 0x8D, 0x45, 0x08]); // lea rax, [r13 + 8]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R13);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x41, 0x8B, 0x4D, 0x04]); // mov ecx, [r13 + 4] (nchain)
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp have_nsyms
+    let have_nsyms_from_sysv_p = code.len() - 4;
+
+    let try_gnu_hash_pos = code.len();
+    patch_rel32(code, try_gnu_hash_p, try_gnu_hash_pos)?;
+    code.extend_from_slice(&[0x4D, 0x85, 0xF6, 0x0F, 0x84, 0, 0, 0, 0]); // test r14, r14; jz bail
+    bail_patches.push(code.len() - 4);
+    emit_sc_vdso_normalize_ptr(code, REG_R14, &mut bail_patches)?;
+    code.extend_from_slice(&[0x49, 0x8D, 0x46, 0x10]); // lea rax, [r14 + 16]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R14);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x41, 0x8B, 0x16]); // mov edx, [r14 + 0] (nbuckets)
+    code.extend_from_slice(&[0x41, 0x8B, 0x76, 0x04]); // mov esi, [r14 + 4] (symoffset)
+    code.extend_from_slice(&[0x41, 0x8B, 0x7E, 0x08]); // mov edi, [r14 + 8] (bloom_size)
+    code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x84, 0, 0, 0, 0]); // test edx, edx; jz bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RDX, 4096);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RSI, 4096);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RDI, 4096);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    // `rax = buckets_ptr = r14 + 16 + bloom_size * 8`; `r10 = chains_ptr = rax + nbuckets * 4`.
+    code.extend_from_slice(&[0x49, 0x8D, 0x44, 0xFE, 0x10]); // lea rax, [r14 + rdi*8 + 16]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R14);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x4C, 0x8D, 0x14, 0x90]); // lea r10, [rax + rdx*4]
+    emit_alu64_rr(code, 0x3B, REG_R10, REG_RAX);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_R10, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    // Find `max_sym` (`ecx`) across `buckets[0..nbuckets]`.
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    let gh_bucket_loop = code.len();
+    code.extend_from_slice(&[0x8B, 0x38]); // mov edi, [rax]
+    emit_alu64_ri(code, 0, REG_RAX, 4); // add rax, 4
+    code.extend_from_slice(&[0x39, 0xCF]); // cmp edi, ecx
+    code.extend_from_slice(&[0x0F, 0x47, 0xCF]); // cmova ecx, edi
+    code.extend_from_slice(&[0xFF, 0xCA, 0x0F, 0x85, 0, 0, 0, 0]); // dec edx; jnz gh_bucket_loop
+    let gh_bucket_jnz = code.len() - 4;
+    patch_rel32(code, gh_bucket_jnz, gh_bucket_loop)?;
+    // Require `symoffset <= max_sym < 4096`.
+    emit_alu64_rr(code, 0x3B, REG_RCX, REG_RSI); // cmp rcx, rsi
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_ri(code, 7, REG_RCX, 4096); // cmp rcx, 4096
+    code.extend_from_slice(&[0x0F, 0x83, 0, 0, 0, 0]); // jae bail
+    bail_patches.push(code.len() - 4);
+    // Walk GNU hash chain from `max_sym` until stop bit `(chain_word & 1) != 0`.
+    emit_mov_gpr_gpr(code, REG_RAX, REG_RCX);
+    emit_alu64_rr(code, 0x2B, REG_RAX, REG_RSI); // rax = max_sym - symoffset
+    code.extend_from_slice(&[0x4D, 0x8D, 0x14, 0x82]); // lea r10, [r10 + rax*4]
+    let gh_chain_loop = code.len();
+    code.extend_from_slice(&[0x49, 0x8D, 0x42, 0x04]); // lea rax, [r10 + 4]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R10);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x41, 0x8B, 0x02]); // mov eax, [r10]
+    emit_alu64_ri(code, 0, REG_R10, 4); // add r10, 4
+    code.extend_from_slice(&[0xFF, 0xC1]); // inc ecx
+    code.extend_from_slice(&[0xA8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]); // test al, 1; jnz have_nsyms
+    let have_nsyms_from_gnu_p = code.len() - 4;
+    emit_alu64_ri(code, 7, REG_RCX, 4096);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb gh_chain_loop
+    let gh_chain_jb = code.len() - 4;
+    patch_rel32(code, gh_chain_jb, gh_chain_loop)?;
+
+    let have_nsyms_pos = code.len();
+    patch_rel32(code, have_nsyms_from_sysv_p, have_nsyms_pos)?;
+    patch_rel32(code, have_nsyms_from_gnu_p, have_nsyms_pos)?;
+    // Validate `1 <= nsyms` and clamp `nsyms <= 4096`.
+    code.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x84, 0, 0, 0, 0]); // test ecx, ecx; jz bail
+    bail_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x81, 0xF9, 0x00, 0x10, 0x00, 0x00, 0x76, 0x05]); // cmp ecx, 4096; jbe +5
+    code.extend_from_slice(&[0xB9, 0x00, 0x10, 0x00, 0x00]); // mov ecx, 4096
+
+    // 9. Scan `.dynsym` (`rsi = r12`, `ecx` entries, 24 bytes each) for `"__vdso_clock_gettime\0"`.
+    emit_mov_gpr_gpr(code, REG_RSI, REG_R12);
+    let sym_loop = code.len();
+    code.extend_from_slice(&[0x48, 0x8D, 0x46, 0x18]); // lea rax, [rsi + 24]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_RSI);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb bail
+    bail_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja bail
+    bail_patches.push(code.len() - 4);
+
+    let mut next_patches: Vec<usize> = Vec::new();
+    // Require `st_shndx != 0`, `ELF64_ST_TYPE(st_info) == STT_FUNC (2)`, and `st_value != 0`.
+    code.extend_from_slice(&[0x66, 0x83, 0x7E, 0x06, 0x00, 0x0F, 0x84, 0, 0, 0, 0]); // cmp word [rsi+6], 0; je sym_next
+    next_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x0F, 0xB6, 0x46, 0x04]); // movzx eax, byte [rsi+4]
+    code.extend_from_slice(&[0x83, 0xE0, 0x0F, 0x83, 0xF8, 0x02, 0x0F, 0x85, 0, 0, 0, 0]); // and eax, 0xF; cmp eax, 2; jne sym_next
+    next_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x8B, 0x56, 0x08]); // mov rdx, [rsi + 8] (st_value)
+    code.extend_from_slice(&[0x48, 0x85, 0xD2, 0x0F, 0x84, 0, 0, 0, 0]); // test rdx, rdx; jz sym_next
+    next_patches.push(code.len() - 4);
+
+    // `rdi = strtab + st_name`; require `[rdi .. rdi + 21)` within `[r11, ehdr_end)`.
+    code.extend_from_slice(&[0x8B, 0x06]); // mov eax, [rsi] (st_name, zero-extended)
+    code.extend_from_slice(&[0x49, 0x8D, 0x3C, 0x03]); // lea rdi, [r11 + rax]
+    emit_alu64_rr(code, 0x3B, REG_RDI, REG_R11);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb sym_next
+    next_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x48, 0x8D, 0x47, 0x15]); // lea rax, [rdi + 21]
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_RDI);
+    code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb sym_next
+    next_patches.push(code.len() - 4);
+    emit_alu64_rr(code, 0x3B, REG_RAX, REG_R9);
+    code.extend_from_slice(&[0x0F, 0x87, 0, 0, 0, 0]); // ja sym_next
+    next_patches.push(code.len() - 4);
+
+    // Exact 21-byte comparison against `"__vdso_clock_gettime\0"`.
+    emit_movabs_reg(code, REG_RAX, u64::from_le_bytes(*b"__vdso_c"));
+    code.extend_from_slice(&[0x48, 0x39, 0x07, 0x0F, 0x85, 0, 0, 0, 0]); // cmp [rdi], rax; jne sym_next
+    next_patches.push(code.len() - 4);
+    emit_movabs_reg(code, REG_RAX, u64::from_le_bytes(*b"lock_get"));
+    code.extend_from_slice(&[0x48, 0x39, 0x47, 0x08, 0x0F, 0x85, 0, 0, 0, 0]); // cmp [rdi+8], rax; jne sym_next
+    next_patches.push(code.len() - 4);
+    let tail_u32 = u32::from_le_bytes(*b"time");
+    code.extend_from_slice(&[0x81, 0x7F, 0x10]); // cmp dword [rdi+16], "time"
+    code.extend_from_slice(&tail_u32.to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne sym_next
+    next_patches.push(code.len() - 4);
+    code.extend_from_slice(&[0x80, 0x7F, 0x14, 0x00, 0x0F, 0x85, 0, 0, 0, 0]); // cmp byte [rdi+20], 0; jne sym_next
+    next_patches.push(code.len() - 4);
+
+    // Matched! Normalize symbol address into `[ehdr, ehdr_end)` and cache in `r15`.
+    emit_sc_vdso_normalize_ptr(code, REG_RDX, &mut bail_patches)?;
+    emit_store_r15_reg(code, REG_RDX, SC_VDSO_CLOCK_GETTIME_OFF);
+    code.extend_from_slice(&[0xE9, 0, 0, 0, 0]); // jmp done
+    bail_patches.push(code.len() - 4);
+
+    let sym_next_pos = code.len();
+    for p in next_patches {
+        patch_rel32(code, p, sym_next_pos)?;
+    }
+    emit_alu64_ri(code, 0, REG_RSI, 24); // add rsi, 24
+    code.extend_from_slice(&[0xFF, 0xC9, 0x0F, 0x85, 0, 0, 0, 0]); // dec ecx; jnz sym_loop
+    let sym_jnz = code.len() - 4;
+    patch_rel32(code, sym_jnz, sym_loop)?;
+
+    let done_pos = code.len();
+    for p in bail_patches {
+        patch_rel32(code, p, done_pos)?;
+    }
+    Ok(())
+}
+
+/// Test-only helper emitting a System V AMD64 C-ABI probe function:
+/// `uint64_t resolve_vdso_probe(void *meta_page_4k, void *init_rsp)`
+/// wrapping the exact production [`emit_sc_resolve_vdso_clock_gettime`] machine code.
+#[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn test_build_x86_64_vdso_resolver_probe() -> Result<Vec<u8>, AotError> {
+    let mut code = Vec::with_capacity(512);
+    // Preserve SysV AMD64 callee-saved registers (`rbx, rbp, r12, r13, r14, r15`).
+    code.extend_from_slice(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]);
+    // r15 = arg0 (meta_page), [r15 + SC_INIT_RSP_OFF] = arg1 (init_rsp), clear cached ptr.
+    emit_mov_gpr_gpr(&mut code, REG_R15, REG_RDI);
+    emit_store_r15_reg(&mut code, REG_RSI, SC_INIT_RSP_OFF);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    emit_store_r15_reg(&mut code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+    emit_sc_resolve_vdso_clock_gettime(&mut code)?;
+    emit_load_reg_r15(&mut code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+    // Restore callee-saved registers and return.
+    code.extend_from_slice(&[
+        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3,
+    ]);
+    Ok(code)
+}
+
+/// Emits `SysClockGettime(clock_id)` with result in `REG_RAX`.
+///
+/// On Linux ELF standalone binaries where `AT_SYSINFO_EHDR` resolved `__vdso_clock_gettime`,
+/// invokes the vDSO user-space fast path with full SysV AMD64 ABI compliance (preserving
+/// Rul's `r8`/`r9`/`r10` and 16-byte stack alignment); otherwise falls back to
+/// `SYS_clock_gettime (228)`.
 fn emit_sc_sys_clock_gettime(
     code: &mut Vec<u8>,
     clock_id_home: ScHome,
@@ -6533,7 +7005,36 @@ fn emit_sc_sys_clock_gettime(
     let einval_patch = code.len() - 4;
 
     emit_lea_r15_disp(code, REG_RSI, SC_SYS_STRUCT_OFF);
+
+    // Fast path: call cached Linux vDSO `__vdso_clock_gettime(rdi, rsi)` if resolved (`!= 0`).
+    emit_load_reg_r15(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; jz syscall_fallback
+    let fallback_patch = code.len() - 4;
+
+    // Preserve Rul callee-saved GPRs that are caller-saved under SysV AMD64 (`r8, r9, r10`).
+    emit_store_r15_reg(code, REG_R8, SC_R15_SAVE_OFF + 24);
+    emit_store_r15_reg(code, REG_R9, SC_R15_SAVE_OFF + 32);
+    emit_store_r15_reg(code, REG_R10, SC_R15_SAVE_OFF + 40);
+    // Align `rsp` to 16 bytes before `call rax`, saving original `rsp` at `[rsp]`.
+    emit_mov_gpr_gpr(code, REG_R11, REG_RSP);
+    code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+    emit_push_gpr(code, REG_R11); // rsp % 16 == 0, [rsp] = orig_rsp
+    code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+    code.push(0x5C); // pop rsp (restores exact orig_rsp without modifying eax)
+    code.extend_from_slice(&[0x48, 0x98]); // cdqe (sign-extend 32-bit int return in eax -> rax)
+    emit_load_reg_r15(code, REG_R8, SC_R15_SAVE_OFF + 24);
+    emit_load_reg_r15(code, REG_R9, SC_R15_SAVE_OFF + 32);
+    emit_load_reg_r15(code, REG_R10, SC_R15_SAVE_OFF + 40);
+    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp check_ret
+    let vdso_done_patch = code.len() - 4;
+
+    let fallback_pos = code.len();
+    patch_rel32(code, fallback_patch, fallback_pos)?;
     code.extend_from_slice(&[0xB8, 0xE4, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 228 (SYS_clock_gettime); syscall
+
+    let check_ret_pos = code.len();
+    patch_rel32(code, vdso_done_patch, check_ret_pos)?;
     code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; js done
     let done_patch_err = code.len() - 4;
 
@@ -9667,6 +10168,8 @@ fn emit_sc_task_spawn(
         emit_store_r9_disp(code, REG_RAX, SC_VFD_BASE_OFF);
         emit_load_reg_r15(code, REG_RAX, SC_INIT_RSP_OFF);
         emit_store_r9_disp(code, REG_RAX, SC_INIT_RSP_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
         emit_store_r9_disp(code, REG_R13, SC_TASK_SELF_OFF);
         emit_store_r9_disp(code, REG_RBX, SC_WORKER_SLOT_PTR_OFF);
 
@@ -9826,6 +10329,8 @@ fn emit_sc_task_spawn(
         emit_store_r9_disp(code, REG_RAX, SC_VFD_BASE_OFF);
         emit_load_reg_r15(code, REG_RAX, SC_INIT_RSP_OFF);
         emit_store_r9_disp(code, REG_RAX, SC_INIT_RSP_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
         emit_store_r9_disp(code, REG_R13, SC_TASK_SELF_OFF);
 
         // 5. Build 64-byte startup frame at `rsi = stack_mmap_base + stack_total_bytes - 64`.
@@ -14056,6 +14561,12 @@ fn sc_emit_unit(
             } else {
                 emit_sc_map_r15(code, scratch.needs_path_scratch, scratch.needs_vfd_table);
                 emit_store_r15_reg(code, REG_R13, SC_INIT_RSP_OFF);
+                if unit_nodes
+                    .iter()
+                    .any(|n| n.opcode == Opcode::SysClockGettime)
+                {
+                    emit_sc_resolve_vdso_clock_gettime(code)?;
+                }
             }
             if has_any_region {
                 emit_sc_region_startup(code, regions, true)?;
@@ -16978,6 +17489,13 @@ fn emit_x86_64_scalar_control_flow(
                 // Preserve original `_start` rsp before switching to the private guarded stack.
                 code.extend_from_slice(&[0x48, 0x89, 0xE0]); // mov rax, rsp
                 emit_store_r15_reg(&mut code, REG_RAX, SC_INIT_RSP_OFF);
+                if program
+                    .nodes
+                    .iter()
+                    .any(|n| n.opcode == Opcode::SysClockGettime)
+                {
+                    emit_sc_resolve_vdso_clock_gettime(&mut code)?;
+                }
             }
 
             // 2. Map private stack (`8 * MAX_STACK_UNITS + 4096`) with bottom guard page.
