@@ -1142,3 +1142,111 @@ output $entry
     let _ = fs::remove_file(&exe);
     Ok(())
 }
+
+/// Regression test verifying `IORING_OP_POLL_ADD(POLLOUT|POLLERR|POLLHUP)` on a peer `SHUT_WR`
+/// TCP socket with a full send buffer does not return spurious events and wakes cleanly on drain.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_v13_io_uring_pollout_after_peer_shut_wr() -> Result<(), String> {
+    let py = r#"
+import ctypes, mmap, os, socket, struct, sys, time
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+SYS_io_uring_setup = 425
+SYS_io_uring_enter = 426
+
+params = bytearray(120)
+struct.pack_into("<II", params, 4, 512, 8)
+p_buf = (ctypes.c_char * 120).from_buffer(params)
+ring_fd = libc.syscall(SYS_io_uring_setup, 256, ctypes.byref(p_buf))
+if ring_fd < 0:
+    print(f"SKIP: io_uring_setup={ring_fd}")
+    sys.exit(0)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(4)
+port = srv.getsockname()[1]
+
+cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+cli.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+cli.connect(("127.0.0.1", port))
+acc, _ = srv.accept()
+acc.setblocking(False)
+
+cli.sendall(b"GET / HTTP/1.1\r\n\r\n")
+cli.shutdown(socket.SHUT_WR)
+time.sleep(0.02)
+assert len(acc.recv(4096)) > 0
+assert acc.recv(4096) == b""
+
+chunk = b"X" * 65536
+sent = 0
+while True:
+    try:
+        sent += acc.send(chunk, socket.MSG_NOSIGNAL)
+    except BlockingIOError:
+        break
+
+sq_entries, cq_entries = struct.unpack_from("<II", params, 0)
+sq_tail_off = struct.unpack_from("<I", params, 44)[0]
+sq_arr_off = struct.unpack_from("<I", params, 64)[0]
+cq_tail_off = struct.unpack_from("<I", params, 84)[0]
+cqes_off = struct.unpack_from("<I", params, 100)[0]
+ring_sz = max(sq_arr_off + sq_entries * 4, cqes_off + cq_entries * 16)
+ring_mm = mmap.mmap(ring_fd, ring_sz, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
+sqes_mm = mmap.mmap(ring_fd, sq_entries * 64, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0x10000000)
+for i in range(sq_entries):
+    struct.pack_into("<I", ring_mm, sq_arr_off + i * 4, i)
+
+sqe = bytearray(64)
+struct.pack_into("<BBHiQQIIQ", sqe, 0, 6, 0, 0, acc.fileno(), 0, 0, 0, 0x1C, 0x4242)
+sqes_mm[0:64] = sqe
+struct.pack_into("<I", ring_mm, sq_tail_off, 1)
+
+r1 = libc.syscall(SYS_io_uring_enter, ring_fd, 1, 0, 1, 0, 0)
+cqt1 = struct.unpack_from("<I", ring_mm, cq_tail_off)[0]
+cqe1 = struct.unpack_from("<QiI", ring_mm, cqes_off) if cqt1 > 0 else None
+if cqt1 != 0:
+    print(f"FAIL_EARLY: sent={sent} r1={r1} cqt1={cqt1} cqe1={cqe1}")
+    sys.exit(2)
+
+got = 0
+while got < sent:
+    d = cli.recv(65536)
+    if not d:
+        break
+    got += len(d)
+
+r2 = libc.syscall(SYS_io_uring_enter, ring_fd, 0, 1, 1, 0, 0)
+cqt2 = struct.unpack_from("<I", ring_mm, cq_tail_off)[0]
+cqe2 = struct.unpack_from("<QiI", ring_mm, cqes_off) if cqt2 > 0 else None
+sqes_mm.close()
+ring_mm.close()
+os.close(ring_fd)
+acc.close()
+cli.close()
+srv.close()
+if cqt2 != 1 or cqe2 is None or (cqe2[1] & 4) == 0:
+    print(f"FAIL_WAKE: sent={sent} got={got} r2={r2} cqt2={cqt2} cqe2={cqe2}")
+    sys.exit(3)
+print(f"OK sent={sent} cqe2={cqe2}")
+"#;
+    let out = Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .output()
+        .map_err(|e| format!("python3 pollout probe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "pollout probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}

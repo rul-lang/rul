@@ -779,7 +779,7 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     let mut a = X64Buf::new(code);
     let c = emit_x64_core_helpers(&mut a)?;
     let (queue_poll_in, queue_poll_out, queue_read, queue_send) = emit_x64_op_helpers(&mut a, &c)?;
-    let reap_cqes = emit_x64_reap_cqes(&mut a, &c, queue_poll_out, queue_send)?;
+    let reap_cqes = emit_x64_reap_cqes(&mut a, &c, queue_poll_in, queue_poll_out, queue_send)?;
     let (cancel_and_drain, probe_env, flush_all) =
         emit_x64_cancel_env_flush(&mut a, &c, reap_cqes)?;
     let h = X64Helpers {
@@ -1285,6 +1285,7 @@ fn emit_x64_op_helpers(
 fn emit_x64_reap_cqes(
     a: &mut X64Buf<'_>,
     c: &X64CoreHelpers,
+    queue_poll_in: usize,
     queue_poll_out: usize,
     queue_send: usize,
 ) -> Result<usize, AotError> {
@@ -1408,12 +1409,13 @@ fn emit_x64_reap_cqes(
     // res < 0
     let rd_neg_pos = a.pos();
     a.patch(rd_neg, rd_neg_pos)?;
-    a.alu64_ri(7, R13, -11); // -EAGAIN -> rearm poll_in
+    a.alu64_ri(7, R13, -11); // -EAGAIN -> arm POLL_IN directly (do not spin READ_FIXED)
     let rd_real_err = a.jcc_fwd(Jcc::Jne);
-    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
-    a.alu32_ri(1, RCX, FDF_NEED_REARM_POLL_IN as i32);
-    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
-    a.call_to(enqueue_rearm)?;
+    a.mov_rm32(RCX, RSI, FDE_REG_EVENTS_OFF);
+    a.alu32_ri(4, RCX, (FDE_REG_REGISTERED | 1) as i32);
+    a.alu32_ri(7, RCX, (FDE_REG_REGISTERED | 1) as i32);
+    a.jcc_to(Jcc::Jne, reap_lp)?;
+    a.call_to(queue_poll_in)?;
     a.jmp_to(reap_lp)?;
     let rd_real_err_pos = a.pos();
     a.patch(rd_real_err, rd_real_err_pos)?;
@@ -1523,8 +1525,12 @@ fn emit_x64_reap_cqes(
     a.jcc_to(Jcc::Jne, reap_lp)?;
     a.alu64_ri(7, R13, -125); // -ECANCELED
     a.jcc_to(Jcc::Je, reap_lp)?;
+    a.alu64_ri(7, R13, -4); // -EINTR
+    let pin_rearm_eintr = a.jcc_fwd(Jcc::Je);
+    a.alu64_ri(7, R13, -11); // -EAGAIN
+    let pin_rearm_eagain = a.jcc_fwd(Jcc::Je);
     a.alu64_rr(0x85, R13, R13);
-    let pin_rearm1 = a.jcc_fwd(Jcc::Jle);
+    a.jcc_to(Jcc::Jle, reap_lp)?; // fatal errno (e.g. -EBADF/-EINVAL): never spin
     a.alu32_ri(4, R13, 0x1D);
     a.alu32_rr(0x85, R13, R13);
     let pin_rearm2 = a.jcc_fwd(Jcc::Je);
@@ -1542,7 +1548,8 @@ fn emit_x64_reap_cqes(
     a.jmp_to(reap_lp)?;
     // Spurious/non-0x1D POLL_IN completion: re-arm if still watching EPOLLIN or events==0.
     let pin_rearm_pos = a.pos();
-    a.patch(pin_rearm1, pin_rearm_pos)?;
+    a.patch(pin_rearm_eintr, pin_rearm_pos)?;
+    a.patch(pin_rearm_eagain, pin_rearm_pos)?;
     a.patch(pin_rearm2, pin_rearm_pos)?;
     a.mov_rm32(RDX, RSI, FDE_REG_EVENTS_OFF);
     a.test32_ri(RDX, FDE_REG_REGISTERED);
@@ -1574,9 +1581,13 @@ fn emit_x64_reap_cqes(
     a.jcc_to(Jcc::Jne, reap_lp)?;
     a.alu64_ri(7, R13, -125); // -ECANCELED
     a.jcc_to(Jcc::Je, reap_lp)?;
+    a.alu64_ri(7, R13, -4); // -EINTR
+    let po_rearm_eintr = a.jcc_fwd(Jcc::Je);
+    a.alu64_ri(7, R13, -11); // -EAGAIN
+    let po_rearm_eagain = a.jcc_fwd(Jcc::Je);
     a.alu64_rr(0x85, R13, R13);
-    let po_rearm1 = a.jcc_fwd(Jcc::Jle);
-    // Internal staged write waiting for POLLOUT?
+    a.jcc_to(Jcc::Jle, reap_lp)?; // fatal errno (e.g. -EBADF/-EINVAL): never spin
+                                  // Internal staged write waiting for POLLOUT?
     a.test32_ri(RCX, FDF_WR_WAITING_POLLOUT);
     let po_user = a.jcc_fwd(Jcc::Je);
     a.movzx_rm16(RAX, RSI, FDE_WR_LEN_OFF);
@@ -1638,7 +1649,8 @@ fn emit_x64_reap_cqes(
     a.jmp_to(reap_lp)?;
     // Spurious/non-0x1D POLL_OUT completion: re-arm staged write poll or user EPOLLOUT.
     let po_rearm_pos = a.pos();
-    a.patch(po_rearm1, po_rearm_pos)?;
+    a.patch(po_rearm_eintr, po_rearm_pos)?;
+    a.patch(po_rearm_eagain, po_rearm_pos)?;
     a.patch(po_rearm2, po_rearm_pos)?;
     a.patch(po_rearm_wr, po_rearm_pos)?;
     a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
@@ -2696,10 +2708,6 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     let wt_no_pre_flush2 = a.jcc_fwd(Jcc::Je);
     a.call_to(h.flush_sq)?;
     a.call_to(h.reap_cqes)?;
-    a.mov_rm32(RAX, RBX, INST_REARM_HEAD_OFF);
-    a.mov_rm32(RCX, RBX, INST_REARM_TAIL_OFF);
-    a.alu32_rr(0x39, RAX, RCX);
-    a.jcc_to(Jcc::Jne, rearm_lp)?;
     let wt_no_pre_flush_pos = a.pos();
     a.patch(wt_no_pre_flush, wt_no_pre_flush_pos)?;
     a.patch(wt_no_pre_flush2, wt_no_pre_flush_pos)?;
@@ -4285,7 +4293,7 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     let mut a = A64Buf::new(code);
     let c = emit_a64_core_helpers(&mut a)?;
     let (queue_poll_in, queue_poll_out, queue_read, queue_send) = emit_a64_op_helpers(&mut a, &c)?;
-    let reap_cqes = emit_a64_reap_cqes(&mut a, &c, queue_poll_out, queue_send)?;
+    let reap_cqes = emit_a64_reap_cqes(&mut a, &c, queue_poll_in, queue_poll_out, queue_send)?;
     let (cancel_and_drain, probe_env, flush_all) =
         emit_a64_cancel_env_flush(&mut a, &c, reap_cqes)?;
     let h = A64Helpers {
@@ -4796,6 +4804,7 @@ fn emit_a64_op_helpers(
 fn emit_a64_reap_cqes(
     a: &mut A64Buf<'_>,
     c: &A64CoreHelpers,
+    queue_poll_in: usize,
     queue_poll_out: usize,
     queue_send: usize,
 ) -> Result<usize, AotError> {
@@ -4914,12 +4923,14 @@ fn emit_a64_reap_cqes(
     a.patch_cond(rd_neg, rd_neg_pos)?;
     a.cmn_imm(X21, 11);
     let rd_real_err = a.b_cond_fwd(CC_NE);
-    a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
-    a.movz(X10, FDF_NEED_REARM_POLL_IN as u16, 0);
-    a.orr_x(X9, X9, X10);
-    a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    a.ldr_w(X9, X23, FDE_REG_EVENTS_OFF as u32);
+    a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED | 1));
+    a.and_x(X9, X9, X10);
+    a.cmp_x(X9, X10);
+    a.b_cond_to(CC_NE, reap_lp)?;
     a.mov_x(X0, X22);
-    a.bl_to(enqueue_rearm)?;
+    a.mov_x(X1, X23);
+    a.bl_to(queue_poll_in)?;
     a.b_to(reap_lp)?;
     let rd_real_err_pos = a.pos();
     a.patch_cond(rd_real_err, rd_real_err_pos)?;
@@ -5034,8 +5045,12 @@ fn emit_a64_reap_cqes(
     a.b_cond_to(CC_NE, reap_lp)?;
     a.cmn_imm(X21, 125); // -ECANCELED
     a.b_cond_to(CC_EQ, reap_lp)?;
+    a.cmn_imm(X21, 4); // -EINTR
+    let pin_ra_eintr = a.b_cond_fwd(CC_EQ);
+    a.cmn_imm(X21, 11); // -EAGAIN
+    let pin_ra_eagain = a.b_cond_fwd(CC_EQ);
     a.cmp_imm(X21, 0);
-    let pin_ra1 = a.b_cond_fwd(CC_LE);
+    a.b_cond_to(CC_LE, reap_lp)?; // fatal errno: never spin
     a.movz(X10, 0x1D, 0);
     a.and_x(X21, X21, X10);
     let pin_ra2 = a.cbz_fwd(X21);
@@ -5056,7 +5071,7 @@ fn emit_a64_reap_cqes(
     a.b_to(reap_lp)?;
     // Spurious/non-0x1D POLL_IN completion: re-arm if still watching EPOLLIN or events==0.
     let pin_ra_pos = a.pos();
-    a.patch_all_cond(&[pin_ra1, pin_ra2], pin_ra_pos)?;
+    a.patch_all_cond(&[pin_ra_eintr, pin_ra_eagain, pin_ra2], pin_ra_pos)?;
     a.ldr_w(X11, X23, FDE_REG_EVENTS_OFF as u32);
     a.mov_imm64(X12, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X11, X12);
@@ -5094,8 +5109,12 @@ fn emit_a64_reap_cqes(
     a.b_cond_to(CC_NE, reap_lp)?;
     a.cmn_imm(X21, 125); // -ECANCELED
     a.b_cond_to(CC_EQ, reap_lp)?;
+    a.cmn_imm(X21, 4); // -EINTR
+    let po_ra_eintr = a.b_cond_fwd(CC_EQ);
+    a.cmn_imm(X21, 11); // -EAGAIN
+    let po_ra_eagain = a.b_cond_fwd(CC_EQ);
     a.cmp_imm(X21, 0);
-    let po_ra1 = a.b_cond_fwd(CC_LE);
+    a.b_cond_to(CC_LE, reap_lp)?; // fatal errno: never spin
     a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
     a.tst_x(X9, X10);
     let po_user = a.b_cond_fwd(CC_EQ);
@@ -5166,7 +5185,7 @@ fn emit_a64_reap_cqes(
     a.b_to(reap_lp)?;
     // Spurious/non-0x1D POLL_OUT completion: re-arm staged write poll or user EPOLLOUT.
     let po_ra_pos = a.pos();
-    a.patch_all_cond(&[po_ra1, po_ra2, po_ra_wr], po_ra_pos)?;
+    a.patch_all_cond(&[po_ra_eintr, po_ra_eagain, po_ra2, po_ra_wr], po_ra_pos)?;
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
     a.tst_x(X9, X10);
@@ -6168,10 +6187,6 @@ fn emit_a64_stub_wait(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotEr
     let npf2 = a.cbz_fwd(X9);
     a.bl_to(flush_sq)?;
     a.bl_to(reap_cqes)?;
-    a.ldr_w(X9, X19, INST_REARM_HEAD_OFF as u32);
-    a.ldr_w(X10, X19, INST_REARM_TAIL_OFF as u32);
-    a.cmp_w(X9, X10);
-    a.b_cond_to(CC_NE, ra_lp)?;
     let npf_pos = a.pos();
     a.patch_all_cond(&[npf1, npf2], npf_pos)?;
 
