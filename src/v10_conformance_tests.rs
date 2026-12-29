@@ -1548,8 +1548,8 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     let (http_x64_sz, http_a64_sz) =
         cross_compile_and_check_both_targets(&http_prog, "v08_http_kv_server")?;
     assert!(
-        http_x64_sz <= 65_536 && http_a64_sz <= 65_536,
-        "http_kv_server ELF64 must be <= 64 KiB on both archs (x86_64={http_x64_sz} B, aarch64={http_a64_sz} B)"
+        http_x64_sz <= 98_304 && http_a64_sz <= 98_304,
+        "http_kv_server ELF64 must be <= 96 KiB on both archs (x86_64={http_x64_sz} B, aarch64={http_a64_sz} B)"
     );
     {
         let run_http_smoke = |port: u16| -> Result<Vec<Vec<u8>>, String> {
@@ -1619,8 +1619,8 @@ fn test_v10_cross_arch_50_program_conformance_suite() -> Result<(), String> {
     let (sql_x64_sz, sql_a64_sz) =
         cross_compile_and_check_both_targets(&sql_prog, "v09_sqlite_service")?;
     assert!(
-        sql_x64_sz <= 65_536 && sql_a64_sz <= 65_536,
-        "sqlite_service dynamic ELF64 must be <= 64 KiB on both archs (x86_64={sql_x64_sz} B, aarch64={sql_a64_sz} B)"
+        sql_x64_sz <= 98_304 && sql_a64_sz <= 98_304,
+        "sqlite_service dynamic ELF64 must be <= 96 KiB on both archs (x86_64={sql_x64_sz} B, aarch64={sql_a64_sz} B)"
     );
     {
         let run_sql_smoke = |port: u16| -> Result<Vec<Vec<u8>>, String> {
@@ -2014,24 +2014,24 @@ fn test_v10_linear_verify_link_codegen_both_archs() -> Result<(), String> {
     );
 
     let mut failures = Vec::new();
-    if http_x64_bytes > 65_536 {
+    if http_x64_bytes > 98_304 {
         failures.push(format!(
-            "http_kv x86_64 ELF64 {http_x64_bytes} B > 65,536 B"
+            "http_kv x86_64 ELF64 {http_x64_bytes} B > 98,304 B"
         ));
     }
-    if http_a64_bytes > 65_536 {
+    if http_a64_bytes > 98_304 {
         failures.push(format!(
-            "http_kv AArch64 ELF64 {http_a64_bytes} B > 65,536 B"
+            "http_kv AArch64 ELF64 {http_a64_bytes} B > 98,304 B"
         ));
     }
-    if sql_x64_bytes > 65_536 {
+    if sql_x64_bytes > 98_304 {
         failures.push(format!(
-            "sqlite_svc x86_64 ELF64 {sql_x64_bytes} B > 65,536 B"
+            "sqlite_svc x86_64 ELF64 {sql_x64_bytes} B > 98,304 B"
         ));
     }
-    if sql_a64_bytes > 65_536 {
+    if sql_a64_bytes > 98_304 {
         failures.push(format!(
-            "sqlite_svc AArch64 ELF64 {sql_a64_bytes} B > 65,536 B"
+            "sqlite_svc AArch64 ELF64 {sql_a64_bytes} B > 98,304 B"
         ));
     }
     if x64_60k_per_node > 50.0 {

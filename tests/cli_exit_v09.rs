@@ -237,7 +237,7 @@ fn test_v09_cli_check_link_build_run_and_persist_sqlite_service() -> Result<(), 
     let max_bin_bytes: u64 = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
-        65_536
+        98_304 // 64 KiB base + Linux io_uring runtime bundle
     };
     assert!(
         elf_size <= max_bin_bytes,

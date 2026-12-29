@@ -17,6 +17,7 @@
 pub mod aot;
 mod aot_aarch64;
 pub mod aot_cpu;
+mod aot_io_uring;
 mod aot_macos;
 mod aot_windows;
 mod aot_windows_rt;
@@ -118,6 +119,8 @@ mod v13_cas_join_membership_tests;
 mod v13_group_by_tests;
 #[cfg(test)]
 mod v13_inherited_lease_tests;
+#[cfg(test)]
+mod v13_io_uring_tests;
 #[cfg(test)]
 mod v13_leaf_inline_tests;
 #[cfg(test)]

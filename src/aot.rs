@@ -2504,9 +2504,16 @@ enum RuntimeStubKind {
     BulkScanU8x2 = 20,
     BulkScanU8x3 = 21,
     BulkScanU8x4 = 22,
+    IoUringCreate = 23,
+    IoUringCtl = 24,
+    IoUringWait = 25,
+    IoUringRead = 26,
+    IoUringWrite = 27,
+    IoUringClose = 28,
+    IoUringFlushAll = 29,
 }
 
-const RUNTIME_STUB_COUNT: usize = 23;
+const RUNTIME_STUB_COUNT: usize = 30;
 
 struct AotPatchLists {
     call_patches: Vec<(usize, usize)>,
@@ -2534,6 +2541,7 @@ pub(crate) struct ScProgramFlags {
     pub(crate) has_any_ffi_op: bool,
     pub(crate) needs_path_scratch: bool,
     pub(crate) needs_vfd_table: bool,
+    pub(crate) has_epoll_create: bool,
 }
 
 pub(crate) struct ScProgramScan {
@@ -2552,6 +2560,7 @@ impl ScProgramFlags {
         let mut has_any_ffi_op = !program.ffi_meta.is_empty();
         let mut needs_path_scratch = false;
         let mut needs_vfd_table = false;
+        let mut has_epoll_create = false;
 
         let mut func_spans: Vec<(usize, usize, usize, bool)> = Vec::new();
         let mut depth = 0usize;
@@ -2597,6 +2606,9 @@ impl ScProgramFlags {
                 if op.allocates_vfd() {
                     needs_vfd_table = true;
                 }
+                if op == Opcode::SysEpollCreate {
+                    has_epoll_create = true;
+                }
             }
             if op.is_chan_op() {
                 has_any_chan_op = true;
@@ -2634,6 +2646,7 @@ impl ScProgramFlags {
                 has_any_ffi_op,
                 needs_path_scratch,
                 needs_vfd_table,
+                has_epoll_create,
             },
             func_spans,
         })
@@ -2648,6 +2661,7 @@ pub(crate) struct ScUnitScratch {
     has_any_ffi_op: bool,
     needs_path_scratch: bool,
     needs_vfd_table: bool,
+    has_epoll_create: bool,
     pub(crate) nodes: Vec<ScNodeInfo>,
     pub(crate) fused_branch_cmp: Vec<u32>,
     pub(crate) fused_branch_not: Vec<u32>,
@@ -2690,6 +2704,7 @@ impl ScUnitScratch {
             has_any_ffi_op: flags.has_any_ffi_op,
             needs_path_scratch: flags.needs_path_scratch,
             needs_vfd_table: flags.needs_vfd_table,
+            has_epoll_create: flags.has_epoll_create,
             nodes: Vec::new(),
             fused_branch_cmp: Vec::new(),
             fused_branch_not: Vec::new(),
@@ -2724,6 +2739,7 @@ impl ScUnitScratch {
         self.has_any_ffi_op = flags.has_any_ffi_op;
         self.needs_path_scratch = flags.needs_path_scratch;
         self.needs_vfd_table = flags.needs_vfd_table;
+        self.has_epoll_create = flags.has_epoll_create;
     }
 
     fn reset_for_unit(&mut self, len: usize) {
@@ -6104,11 +6120,13 @@ fn emit_sc_sys_read(
     code: &mut Vec<u8>,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     dst_slot: usize,
     fd_home: ScHome,
     dst_off_home: ScHome,
     len_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, fd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -6117,14 +6135,23 @@ fn emit_sc_sys_read(
     emit_load_home_into_gpr(code, REG_RAX, len_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG2_OFF);
 
-    emit_sc_sys_read_body(code, cap, has_vfd_table, Some(dst_slot))
+    emit_sc_sys_read_body(
+        code,
+        cap,
+        has_vfd_table,
+        has_epoll_create,
+        Some(dst_slot),
+        patches,
+    )
 }
 
 fn emit_sc_sys_read_body(
     code: &mut Vec<u8>,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     dst_slot_opt: Option<usize>,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
@@ -6291,6 +6318,23 @@ fn emit_sc_sys_read_body(
         code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx]
     }
 
+    let mut io_uring_done_patch: Option<usize> = None;
+    if has_vfd_table && has_epoll_create && (cap & CAP_NET) != 0 {
+        // Check Linux io_uring buffered read fast path before falling through to SYS_read.
+        code.push(0x57); // push rdi (save os_fd)
+        emit_mov_gpr_gpr(code, REG_RCX, REG_RAX); // rcx = vfd tag_flags
+        emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // rdi = guest vfd
+        emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
+        emit_alu64_rr(code, 0x03, REG_RSI, REG_R12); // rsi = dst_ptr
+        emit_mov_gpr_gpr(code, REG_RDX, REG_R13); // rdx = len
+        emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringRead);
+        code.push(0x5F); // pop rdi (restore os_fd)
+        emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+        emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11); // cmp rax, IOURING_FALLTHROUGH
+        code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+        io_uring_done_patch = Some(code.len() - 4);
+    }
+
     if let Some(p) = do_syscall_patch {
         let do_sys_pos = code.len();
         patch_rel32(code, p, do_sys_pos)?;
@@ -6305,6 +6349,9 @@ fn emit_sc_sys_read_body(
     patch_rel32(code, eintr_patch, retry_pos)?;
     code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
     let mut done_patches = vec![code.len() - 4];
+    if let Some(p) = io_uring_done_patch {
+        done_patches.push(p);
+    }
 
     if !ebadf_patches.is_empty() {
         let pos = code.len();
@@ -6363,11 +6410,13 @@ fn emit_sc_sys_write(
     code: &mut Vec<u8>,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     src_slot: usize,
     fd_home: ScHome,
     src_off_home: ScHome,
     len_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, fd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -6376,14 +6425,23 @@ fn emit_sc_sys_write(
     emit_load_home_into_gpr(code, REG_RAX, len_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG2_OFF);
 
-    emit_sc_sys_write_body(code, cap, has_vfd_table, Some(src_slot))
+    emit_sc_sys_write_body(
+        code,
+        cap,
+        has_vfd_table,
+        has_epoll_create,
+        Some(src_slot),
+        patches,
+    )
 }
 
 fn emit_sc_sys_write_body(
     code: &mut Vec<u8>,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     src_slot_opt: Option<usize>,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
@@ -6546,8 +6604,26 @@ fn emit_sc_sys_write_body(
 
     // Route socket VFDs to SYS_sendto(..., MSG_NOSIGNAL, NULL, 0) so peer-closed / unconnected
     // TCP writes return -EPIPE (-32) instead of killing the standalone binary with SIGPIPE.
+    let mut io_uring_done_patch: Option<usize> = None;
     let mut socket_sendto_patch: Option<usize> = None;
     if has_vfd_table && (cap & CAP_NET) != 0 {
+        if has_epoll_create {
+            code.push(0x57); // push rdi (os_fd)
+            code.push(0x50); // push rax (tag_flags)
+            emit_mov_gpr_gpr(code, REG_RCX, REG_RAX);
+            emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // guest vfd
+            emit_mov_gpr_gpr(code, REG_RSI, REG_RBX);
+            emit_alu64_rr(code, 0x03, REG_RSI, REG_R12); // src_ptr
+            emit_mov_gpr_gpr(code, REG_RDX, REG_R13); // len
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringWrite);
+            code.push(0x59); // pop rcx (saved tag_flags)
+            code.push(0x5F); // pop rdi (saved os_fd)
+            emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11);
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+            io_uring_done_patch = Some(code.len() - 4);
+            emit_mov_gpr_gpr(code, REG_RAX, REG_RCX); // restore tag_flags
+        }
         code.extend_from_slice(&[
             0x89,
             0xC2,
@@ -6581,6 +6657,9 @@ fn emit_sc_sys_write_body(
     patch_rel32(code, eintr_patch, retry_pos)?;
     code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
     let mut done_patches = vec![code.len() - 4];
+    if let Some(p) = io_uring_done_patch {
+        done_patches.push(p);
+    }
 
     if let Some(p) = socket_sendto_patch {
         let do_sendto_pos = code.len();
@@ -6650,23 +6729,38 @@ fn emit_sc_sys_write_body(
 /// When closing an `EVENTFD` VFD in a program that uses `ChanBindEventfd`, clears any matching
 /// `CHAN_OFF_WAKEUP_FD` under each channel lock BEFORE calling `SYS_close` so a reused OS fd can
 /// never receive a stale eventfd wakeup write.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "complete self-contained SysClose x86_64 emitter"
+)]
 fn emit_sc_sys_close(
     code: &mut Vec<u8>,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     has_chan_bind_eventfd: bool,
     chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
     fd_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RDI, fd_home, spill_base_slot);
-    emit_sc_sys_close_body(code, has_vfd_table, has_chan_bind_eventfd, chans)
+    emit_sc_sys_close_body(
+        code,
+        has_vfd_table,
+        has_epoll_create,
+        has_chan_bind_eventfd,
+        chans,
+        patches,
+    )
 }
 
 fn emit_sc_sys_close_body(
     code: &mut Vec<u8>,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     has_chan_bind_eventfd: bool,
     chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     if is_win64_target() {
         emit_sc_save_callee_to_r15(code);
@@ -6784,22 +6878,51 @@ fn emit_sc_sys_close_body(
         code.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae ebadf
         ebadf_patches.push(code.len() - 4);
 
-        // rcx = &vfd_table[vfd]; atomically claim & clear [os_fd, tag_flags] via lock cmpxchg
-        // to prevent double-close races across concurrent worker threads.
+        // rcx = &vfd_table[vfd]; atomically claim slot before teardown so concurrent threads
+        // cannot double-close or reuse `vfd` while io_uring DMA/CQE ops are draining.
         emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
         code.extend_from_slice(&[0x48, 0x8D, 0x0C, 0xF9]); // lea rcx, [rcx + rdi*8]
-        let close_retry = code.len();
-        code.extend_from_slice(&[0x48, 0x8B, 0x01]); // mov rax, qword ptr [rcx]
-        code.extend_from_slice(&[0x48, 0x89, 0xC2]); // mov rdx, rax
-        code.extend_from_slice(&[0x48, 0xC1, 0xFA, 0x20]); // sar rdx, 32 (signed tag_flags)
-        code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // test edx, edx; jle ebadf
-        ebadf_patches.push(code.len() - 4);
-        code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
-        code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x31]); // lock cmpxchg qword ptr [rcx], rsi
-        code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jnz close_retry
-        let close_retry_patch = code.len() - 4;
-        patch_rel32(code, close_retry_patch, close_retry)?;
-        code.extend_from_slice(&[0x48, 0x63, 0xF8]); // movsxd rdi, eax (os_fd)
+        if has_epoll_create {
+            code.extend_from_slice(&[0xBA, 0x00, 0x00, 0x00, 0x80]); // mov edx, VFD_TAG_CLAIMING
+            let claim_lp = code.len();
+            code.extend_from_slice(&[0x8B, 0x41, 0x04]); // mov eax, dword ptr [rcx + 4]
+            code.extend_from_slice(&[0x85, 0xC0, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // test eax, eax; jle ebadf
+            ebadf_patches.push(code.len() - 4);
+            code.extend_from_slice(&[0xF0, 0x0F, 0xB1, 0x51, 0x04]); // lock cmpxchg dword ptr [rcx + 4], edx
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jnz claim_lp
+            let claim_back = code.len() - 4;
+            patch_rel32(code, claim_back, claim_lp)?;
+            // Save &vfd_table[vfd] (rcx) and old tag_flags (eax) across IoUringClose.
+            code.push(0x51); // push rcx
+            code.push(0x50); // push rax
+            code.extend_from_slice(&[0x89, 0xC6]); // mov esi, eax (old tag_flags)
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringClose);
+            code.push(0x5A); // pop rdx (old tag_flags)
+            code.push(0x59); // pop rcx (&vfd_table[vfd])
+            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; jz do_os_close
+            let do_os_close_patch = code.len() - 4;
+            // IoUringClose already closed ring_fd: release VFD slot & return 0.
+            code.extend_from_slice(&[0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00]); // mov qword ptr [rcx], 0
+            code.extend_from_slice(&[0x31, 0xC0, 0xE9, 0x00, 0x00, 0x00, 0x00]); // xor eax, eax; jmp done
+            done_patches.push(code.len() - 4);
+            let do_os_close_pos = code.len();
+            patch_rel32(code, do_os_close_patch, do_os_close_pos)?;
+            code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx] (os_fd)
+            code.push(0x51); // push rcx (&vfd_table[vfd]) across SYS_close
+        } else {
+            let close_retry = code.len();
+            code.extend_from_slice(&[0x48, 0x8B, 0x01]); // mov rax, qword ptr [rcx]
+            code.extend_from_slice(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+            code.extend_from_slice(&[0x48, 0xC1, 0xFA, 0x20]); // sar rdx, 32 (signed tag_flags)
+            code.extend_from_slice(&[0x85, 0xD2, 0x0F, 0x8E, 0x00, 0x00, 0x00, 0x00]); // test edx, edx; jle ebadf
+            ebadf_patches.push(code.len() - 4);
+            code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi
+            code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xB1, 0x31]); // lock cmpxchg qword ptr [rcx], rsi
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jnz close_retry
+            let close_retry_patch = code.len() - 4;
+            patch_rel32(code, close_retry_patch, close_retry)?;
+            code.extend_from_slice(&[0x48, 0x63, 0xF8]); // movsxd rdi, eax (os_fd)
+        }
         if has_chan_bind_eventfd && chans.iter().any(Option::is_some) {
             // If closing an eventfd VFD, clear any channel WAKEUP_FD matching edi under each
             // channel lock BEFORE SYS_close(rdi) so no stale wakeup can ever hit a reused OS fd.
@@ -6833,7 +6956,12 @@ fn emit_sc_sys_close_body(
             patch_rel32(code, skip_unbind_patch, skip_unbind_pos)?;
         }
         code.extend_from_slice(&[0xB8, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 3 (SYS_close); syscall
-                                                                             // Treat -EINTR (-4) as 0 per Linux close(2) semantics.
+        if has_epoll_create {
+            code.push(0x59); // pop rcx (&vfd_table[vfd])
+            code.extend_from_slice(&[0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00]);
+            // mov qword ptr [rcx], 0 (release slot)
+        }
+        // Treat -EINTR (-4) as 0 per Linux close(2) semantics.
         code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // cmp rax, -4; jne done
         done_patches.push(code.len() - 4);
         code.extend_from_slice(&[0x31, 0xC0, 0xE9, 0x00, 0x00, 0x00, 0x00]); // xor eax, eax; jmp done
@@ -9344,7 +9472,13 @@ fn emit_sc_sys_clock_gettime(
 }
 
 /// Emits `SysExit(code)` clamping `code` to `0..=63` and invoking `SYS_exit_group (231)`.
-fn emit_sc_sys_exit_clamped(code: &mut Vec<u8>, code_home: ScHome, spill_base_slot: u32) {
+fn emit_sc_sys_exit_clamped(
+    code: &mut Vec<u8>,
+    code_home: ScHome,
+    spill_base_slot: u32,
+    has_epoll_create: bool,
+    patches: &mut AotPatchLists,
+) {
     emit_load_home_into_gpr(code, REG_RDI, code_home, spill_base_slot);
     code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
     code.extend_from_slice(&[0x48, 0x85, 0xFF]); // test rdi, rdi
@@ -9357,6 +9491,11 @@ fn emit_sc_sys_exit_clamped(code: &mut Vec<u8>, code_home: ScHome, spill_base_sl
         let patch_pos = code.len() - 4;
         WIN64_EXIT_JUMPS.with(|v| v.borrow_mut().push(patch_pos));
     } else {
+        if has_epoll_create {
+            code.push(0x57); // push rdi
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringFlushAll);
+            code.push(0x5F); // pop rdi
+        }
         code.extend_from_slice(&[0xB8, 0xE7, 0x00, 0x00, 0x00]); // mov eax, 231 (SYS_exit_group)
         code.extend_from_slice(&[0x0F, 0x05]); // syscall
     }
@@ -10105,7 +10244,7 @@ fn emit_sc_sys_accept(
 
     emit_sc_relocate_os_fd_ge3(code, &mut release_fail_patches)?;
 
-    // Build child tag_flags inheriting parent's IPv6 bit.
+    // Build child tag_flags inheriting parent's IPv6 bit, plus ACCEPTED & NONBLOCK bits for io_uring.
     code.extend_from_slice(&[0x44, 0x89, 0xEA]); // mov edx, r13d
     code.extend_from_slice(&[0x83, 0xE2, SC_VFD_SOCK_IPV6]); // and edx, 0x40
     code.extend_from_slice(&[
@@ -10113,6 +10252,12 @@ fn emit_sc_sys_accept(
         0xCA,
         SC_VFD_KIND_SOCKET | SC_VFD_CAN_READ | SC_VFD_CAN_WRITE,
     ]); // or edx, 0x32
+    code.extend_from_slice(&[0x81, 0xCA]); // or edx, VFD_SOCK_ACCEPTED
+    code.extend_from_slice(&crate::aot_io_uring::VFD_SOCK_ACCEPTED.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xF7, 0xC4, 0x00, 0x08, 0x00, 0x00]); // test r12d, SOCK_NONBLOCK (0x800)
+    code.extend_from_slice(&[0x74, 0x06]); // jz +6
+    code.extend_from_slice(&[0x81, 0xCA]); // or edx, VFD_SOCK_NONBLOCK
+    code.extend_from_slice(&crate::aot_io_uring::VFD_SOCK_NONBLOCK.to_le_bytes());
 
     emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
     code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xC1]); // lea rcx, [rcx + r8*8]
@@ -10261,6 +10406,7 @@ fn emit_sc_sys_sendto_or_recvfrom(
     code: &mut Vec<u8>,
     is_send: bool,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     buf_slot: usize,
     fd_home: ScHome,
     buf_off_home: ScHome,
@@ -10269,6 +10415,7 @@ fn emit_sc_sys_sendto_or_recvfrom(
     addr_off_home: Option<ScHome>,
     addr_len_home: Option<ScHome>,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, fd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -10380,6 +10527,31 @@ fn emit_sc_sys_sendto_or_recvfrom(
         emit_load_reg_r15(code, REG_RCX, SC_SYS_ARG1_OFF);
         emit_alu64_rr(code, 0x03, REG_RSI, REG_RCX); // buf_ptr
         emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF); // buf_len
+        if has_epoll_create && addr_slot_opt.is_none() {
+            code.push(0x57); // push rdi (os_fd)
+            code.push(0x56); // push rsi (buf_ptr)
+            code.push(0x52); // push rdx (buf_len)
+            emit_mov_gpr_gpr(code, REG_RCX, REG_RAX); // tag_flags
+            emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // guest vfd
+            emit_call_runtime_stub(
+                code,
+                patches,
+                if is_send {
+                    RuntimeStubKind::IoUringWrite
+                } else {
+                    RuntimeStubKind::IoUringRead
+                },
+            );
+            code.push(0x5A); // pop rdx
+            code.push(0x5E); // pop rsi
+            code.push(0x5F); // pop rdi
+            emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11);
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+            done_patches.push(code.len() - 4);
+            // Restore r8 = 0, r9 = 0 for fallback SYS_sendto/SYS_recvfrom (addr=none).
+            code.extend_from_slice(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+        }
         if is_send {
             code.extend_from_slice(&[0x41, 0xBA, 0x00, 0x40, 0x00, 0x00]); // mov r10d, 0x4000 (MSG_NOSIGNAL)
         } else {
@@ -10414,12 +10586,13 @@ fn emit_sc_sys_sendto_or_recvfrom(
     Ok(())
 }
 
-/// Emits `SysEpollCreate(flags)` via `SYS_epoll_create1 (291)` with `EPOLL_CLOEXEC` always OR-ed
-/// and Virtual FD Table registration (`SC_VFD_KIND_EPOLL`).
+/// Emits `SysEpollCreate(flags)` probing Linux `io_uring` first (with automatic fallback to
+/// `SYS_epoll_create1 (291)` with `EPOLL_CLOEXEC` always OR-ed) and Virtual FD Table registration.
 fn emit_sc_sys_epoll_create(
     code: &mut Vec<u8>,
     flags_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, flags_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -10449,6 +10622,12 @@ fn emit_sc_sys_epoll_create(
 
     emit_sc_vfd_alloc_slot_r8(code, &mut emfile_patches)?;
 
+    // Try Linux io_uring backend first; falls back seamlessly to SYS_epoll_create1 on any error or RUL_IO_URING=0.
+    emit_mov_gpr_gpr(code, REG_RDI, REG_R8);
+    emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringCreate);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x89, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; jns publish_vfd
+    let io_uring_ok_patch = code.len() - 4;
+
     emit_mov_gpr_gpr(code, REG_RDI, REG_R14);
     let cloexec_bits = SYS_EPOLL_CLOEXEC as u64;
     emit_movabs_reg(code, REG_RAX, cloexec_bits);
@@ -10460,6 +10639,8 @@ fn emit_sc_sys_epoll_create(
 
     emit_sc_relocate_os_fd_ge3(code, &mut release_fail_patches)?;
 
+    let publish_vfd_pos = code.len();
+    patch_rel32(code, io_uring_ok_patch, publish_vfd_pos)?;
     emit_load_reg_r15(code, REG_RCX, SC_VFD_BASE_OFF);
     code.extend_from_slice(&[0x4A, 0x8D, 0x0C, 0xC1]); // lea rcx, [rcx + r8*8]
     code.extend_from_slice(&[0x89, 0x01]); // mov dword ptr [rcx], eax
@@ -10499,12 +10680,14 @@ fn emit_sc_sys_epoll_create(
 fn emit_sc_sys_epoll_ctl(
     code: &mut Vec<u8>,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     epfd_home: ScHome,
     op_home: ScHome,
     fd_home: ScHome,
     events_home: ScHome,
     token_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, epfd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -10517,10 +10700,15 @@ fn emit_sc_sys_epoll_ctl(
     emit_load_home_into_gpr(code, REG_RAX, token_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG4_OFF);
 
-    emit_sc_sys_epoll_ctl_body(code, has_vfd_table)
+    emit_sc_sys_epoll_ctl_body(code, has_vfd_table, has_epoll_create, patches)
 }
 
-fn emit_sc_sys_epoll_ctl_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result<(), AotError> {
+fn emit_sc_sys_epoll_ctl_body(
+    code: &mut Vec<u8>,
+    has_vfd_table: bool,
+    has_epoll_create: bool,
+    patches: &mut AotPatchLists,
+) -> Result<(), AotError> {
     emit_sc_save_callee_to_r15(code);
 
     if is_win64_target() {
@@ -10625,6 +10813,30 @@ fn emit_sc_sys_epoll_ctl_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result
 
         let do_ctl_pos = code.len();
         patch_rel32(code, do_ctl_patch, do_ctl_pos)?;
+        if has_epoll_create {
+            // Try io_uring ctl handler if epfd is an io_uring instance; else fall through to SYS_epoll_ctl.
+            code.extend_from_slice(&[0x41, 0x51]); // push r9 (os_epfd)
+            code.extend_from_slice(&[0x41, 0x52]); // push r10 (epoll_event ptr or NULL)
+            code.push(0x52); // push rdx (os_target_fd)
+            code.push(0x56); // push rsi (op)
+            emit_mov_gpr_gpr(code, REG_RDI, REG_R12); // epfd
+            emit_mov_gpr_gpr(code, REG_RCX, REG_RDX); // os_target_fd
+            emit_mov_gpr_gpr(code, REG_RDX, REG_R14); // target_vfd
+            emit_load_reg_r15(code, REG_R8, SC_SYS_ARG3_OFF); // events
+            emit_load_reg_r15(code, REG_R9, SC_SYS_ARG4_OFF); // token
+                                                              // Load target tag_flags into r10d from [vfd_base + r14*8 + 4]
+            emit_load_reg_r15(code, REG_R10, SC_VFD_BASE_OFF);
+            code.extend_from_slice(&[0x47, 0x8B, 0x54, 0xF2, 0x04]); // mov r10d, dword ptr [r10 + r14*8 + 4]
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringCtl);
+            code.push(0x5E); // pop rsi
+            code.push(0x5A); // pop rdx
+            code.extend_from_slice(&[0x41, 0x5A]); // pop r10
+            code.extend_from_slice(&[0x41, 0x59]); // pop r9
+            emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11);
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+            done_patches.push(code.len() - 4);
+        }
         emit_mov_gpr_gpr(code, REG_RDI, REG_R9); // os_epfd
         code.extend_from_slice(&[0xB8, 0xE9, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 233 (SYS_epoll_ctl); syscall
         code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
@@ -10655,12 +10867,14 @@ fn emit_sc_sys_epoll_ctl_body(code: &mut Vec<u8>, has_vfd_table: bool) -> Result
 fn emit_sc_sys_epoll_wait(
     code: &mut Vec<u8>,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     out_slot: usize,
     epfd_home: ScHome,
     out_off_home: ScHome,
     max_events_home: ScHome,
     timeout_ms_home: ScHome,
     spill_base_slot: u32,
+    patches: &mut AotPatchLists,
 ) -> Result<(), AotError> {
     emit_load_home_into_gpr(code, REG_RAX, epfd_home, spill_base_slot);
     emit_store_r15_reg(code, REG_RAX, SC_SYS_ARG0_OFF);
@@ -10730,6 +10944,29 @@ fn emit_sc_sys_epoll_wait(
         code.extend_from_slice(&[0xB8, 0xFF, 0xFF, 0xFF, 0x7F]); // mov eax, 0x7FFFFFFF
         emit_alu64_rr(code, 0x3B, REG_R10, REG_RAX); // cmp r10, rax
         code.extend_from_slice(&[0x4C, 0x0F, 0x4F, 0xD0]); // cmovg r10, rax
+
+        if has_epoll_create {
+            // Try io_uring wait handler first (supports full max_events 1..=1024); fall back to SYS_epoll_wait.
+            code.push(0x57); // push rdi (os_epfd)
+            code.push(0x56); // push rsi (SC_EPOLL_EVENTS_OFF)
+            code.push(0x52); // push rdx (min(max_events, 64))
+            code.extend_from_slice(&[0x41, 0x52]); // push r10 (timeout_ms)
+            emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // guest epfd
+            emit_load_reg_r15(code, REG_RSI, sc_region_off(out_slot, 0));
+            emit_load_reg_r15(code, REG_RAX, SC_SYS_ARG1_OFF);
+            code.extend_from_slice(&[0x48, 0xC1, 0xE0, 0x03, 0x48, 0x01, 0xC6]); // rsi = out_base + out_off*8
+            emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF); // full max_events
+            emit_mov_gpr_gpr(code, REG_RCX, REG_R10); // clamped timeout_ms
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringWait);
+            code.extend_from_slice(&[0x41, 0x5A]); // pop r10
+            code.push(0x5A); // pop rdx
+            code.push(0x5E); // pop rsi
+            code.push(0x5F); // pop rdi
+            emit_movabs_reg(code, REG_R11, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11);
+            code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
+            done_patches.push(code.len() - 4);
+        }
 
         let retry_pos = code.len();
         code.extend_from_slice(&[0xB8, 0xE8, 0x00, 0x00, 0x00, 0x0F, 0x05]); // mov eax, 232 (SYS_epoll_wait); syscall
@@ -16365,11 +16602,13 @@ fn sc_emit_sys_chan_task_op(
                     out,
                     ctx.capability_mask,
                     scratch.needs_vfd_table,
+                    scratch.has_epoll_create,
                     dst_slot as usize,
                     fd_home,
                     dst_off_home,
                     len_home,
                     spill_base_slot,
+                    patches,
                 )?;
             }
             alloc.expire_at(idx, scratch);
@@ -16404,11 +16643,13 @@ fn sc_emit_sys_chan_task_op(
                     out,
                     ctx.capability_mask,
                     scratch.needs_vfd_table,
+                    scratch.has_epoll_create,
                     src_slot as usize,
                     fd_home,
                     src_off_home,
                     len_home,
                     spill_base_slot,
+                    patches,
                 )?;
             }
             alloc.expire_at(idx, scratch);
@@ -16430,10 +16671,12 @@ fn sc_emit_sys_chan_task_op(
                 emit_sc_sys_close(
                     out,
                     scratch.needs_vfd_table,
+                    scratch.has_epoll_create,
                     scratch.has_chan_bind_eventfd,
                     &tables.chans,
                     home_a,
                     spill_base_slot,
+                    patches,
                 )?;
             }
             alloc.expire_at(idx, scratch);
@@ -16519,7 +16762,13 @@ fn sc_emit_sys_chan_task_op(
             Ok(())
         }
         Opcode::SysExit => {
-            emit_sc_sys_exit_clamped(out, home_a, spill_base_slot);
+            emit_sc_sys_exit_clamped(
+                out,
+                home_a,
+                spill_base_slot,
+                scratch.has_epoll_create,
+                patches,
+            );
             alloc.expire_at(idx, scratch);
             Ok(())
         }
@@ -16705,6 +16954,7 @@ fn sc_emit_sys_chan_task_op(
                 out,
                 frame.opcode == Opcode::SysSendTo,
                 scratch.needs_vfd_table,
+                scratch.has_epoll_create,
                 buf_slot as usize,
                 fd_home,
                 buf_off_home,
@@ -16713,6 +16963,7 @@ fn sc_emit_sys_chan_task_op(
                 addr_off_home,
                 addr_len_home,
                 spill_base_slot,
+                patches,
             )?;
             alloc.expire_at(idx, scratch);
             if uc > 0 {
@@ -16726,7 +16977,7 @@ fn sc_emit_sys_chan_task_op(
             Ok(())
         }
         Opcode::SysEpollCreate => {
-            emit_sc_sys_epoll_create(out, home_a, spill_base_slot)?;
+            emit_sc_sys_epoll_create(out, home_a, spill_base_slot, patches)?;
             alloc.expire_at(idx, scratch);
             if uc > 0 {
                 let dst = sc_direct_local_dst(unit_nodes, scratch, &local_home, idx)
@@ -16765,12 +17016,14 @@ fn sc_emit_sys_chan_task_op(
                 emit_sc_sys_epoll_ctl(
                     out,
                     scratch.needs_vfd_table,
+                    scratch.has_epoll_create,
                     epfd_home,
                     op_home,
                     home_b,
                     events_home,
                     token_home,
                     spill_base_slot,
+                    patches,
                 )?;
             }
             alloc.expire_at(idx, scratch);
@@ -16797,12 +17050,14 @@ fn sc_emit_sys_chan_task_op(
             emit_sc_sys_epoll_wait(
                 out,
                 scratch.needs_vfd_table,
+                scratch.has_epoll_create,
                 out_slot as usize,
                 epfd_home,
                 home_b,
                 max_events_home,
                 timeout_ms_home,
                 spill_base_slot,
+                patches,
             )?;
             alloc.expire_at(idx, scratch);
             if uc > 0 {
@@ -20620,6 +20875,7 @@ fn emit_x86_64_scalar_control_flow(
             let epilogue_off = emit_sc_shared_trap_and_epilogue(
                 &mut code,
                 flags.needs_vfd_table,
+                flags.has_epoll_create,
                 &tables,
                 stack_total_bytes,
                 &mut patches,
@@ -20738,6 +20994,11 @@ fn emit_x86_64_scalar_control_flow(
                 .ok_or(AotError::UnsupportedGraph("empty function table"))?;
             code.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00]);
             patches.call_patches.push((code.len() - 4, entry_func_id));
+            if flags.has_epoll_create && !is_windows {
+                code.push(0x50); // push rax (preserve return value)
+                emit_call_runtime_stub(&mut code, &mut patches, RuntimeStubKind::IoUringFlushAll);
+                code.push(0x58); // pop rax
+            }
 
             if let Some(out_slot) = output_region_slot {
                 emit_sc_output_region_epilogue(&mut code, out_slot)?;
@@ -20911,7 +21172,7 @@ fn emit_x86_64_scalar_control_flow(
             }
         }
 
-        for (patch_pos, target_id) in patches.call_patches {
+        for &(patch_pos, target_id) in &patches.call_patches {
             let target_offset = func_offsets
                 .get(target_id)
                 .copied()
@@ -20919,7 +21180,7 @@ fn emit_x86_64_scalar_control_flow(
                 .ok_or(AotError::UnsupportedGraph("unresolved Call target"))?;
             patch_rel32(&mut code, patch_pos, target_offset)?;
         }
-        for (patch_pos, table_id) in patches.call_table_patches {
+        for &(patch_pos, table_id) in &patches.call_table_patches {
             let table_offset = call_table_offsets
                 .get(table_id)
                 .copied()
@@ -20927,7 +21188,7 @@ fn emit_x86_64_scalar_control_flow(
             patch_rel32(&mut code, patch_pos, table_offset)?;
         }
         if let Some(tramp_off) = worker_trampoline_off {
-            for patch_pos in patches.worker_trampoline_patches {
+            for &patch_pos in &patches.worker_trampoline_patches {
                 patch_rel32(&mut code, patch_pos, tramp_off)?;
             }
         }
@@ -20950,7 +21211,7 @@ fn emit_x86_64_scalar_control_flow(
     }
 
     // 7. Emit shared out-of-line runtime helper stubs (only those actually referenced) and patch calls.
-    if !patches.stub_patches.is_empty() {
+    if !patches.stub_patches.is_empty() || (flags.has_epoll_create && !is_windows) {
         let mut used = [false; RUNTIME_STUB_COUNT];
         for &(_, kind) in &patches.stub_patches {
             if let Some(u) = used.get_mut(kind as usize) {
@@ -20958,6 +21219,30 @@ fn emit_x86_64_scalar_control_flow(
             }
         }
         let mut stub_offsets: [Option<usize>; RUNTIME_STUB_COUNT] = [None; RUNTIME_STUB_COUNT];
+        if flags.has_epoll_create && !is_windows {
+            let io_uring_offs = crate::aot_io_uring::emit_x86_64_io_uring_bundle(&mut code)?;
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringCreate as usize) {
+                *s = Some(io_uring_offs.create);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringCtl as usize) {
+                *s = Some(io_uring_offs.ctl);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringWait as usize) {
+                *s = Some(io_uring_offs.wait);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringRead as usize) {
+                *s = Some(io_uring_offs.read);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringWrite as usize) {
+                *s = Some(io_uring_offs.write);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringClose as usize) {
+                *s = Some(io_uring_offs.close);
+            }
+            if let Some(s) = stub_offsets.get_mut(RuntimeStubKind::IoUringFlushAll as usize) {
+                *s = Some(io_uring_offs.flush_all);
+            }
+        }
         let bulk_copy_core_off = if used
             .get(RuntimeStubKind::BulkCopyRegU8 as usize)
             .copied()
@@ -21035,13 +21320,20 @@ fn emit_x86_64_scalar_control_flow(
                     emit_sc_sys_close_body(
                         &mut code,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         flags.has_chan_bind_eventfd,
                         &tables.chans,
+                        &mut patches,
                     )?;
                     code.push(0xC3);
                 }
                 RuntimeStubKind::SysEpollCtl => {
-                    emit_sc_sys_epoll_ctl_body(&mut code, flags.needs_vfd_table)?;
+                    emit_sc_sys_epoll_ctl_body(
+                        &mut code,
+                        flags.needs_vfd_table,
+                        flags.has_epoll_create,
+                        &mut patches,
+                    )?;
                     code.push(0xC3);
                 }
                 RuntimeStubKind::ChanSendRegion => {
@@ -21076,7 +21368,9 @@ fn emit_x86_64_scalar_control_flow(
                         &mut code,
                         program.capability_mask,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         None,
+                        &mut patches,
                     )?;
                     code.push(0xC3);
                 }
@@ -21085,7 +21379,9 @@ fn emit_x86_64_scalar_control_flow(
                         &mut code,
                         program.capability_mask,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         None,
+                        &mut patches,
                     )?;
                     code.push(0xC3);
                 }
@@ -21128,6 +21424,13 @@ fn emit_x86_64_scalar_control_flow(
                 RuntimeStubKind::BulkScanU8x4 => {
                     emit_sc_bulk_scan_u8_stub(&mut code, 4, cpu_features.avx2)?
                 }
+                RuntimeStubKind::IoUringCreate
+                | RuntimeStubKind::IoUringCtl
+                | RuntimeStubKind::IoUringWait
+                | RuntimeStubKind::IoUringRead
+                | RuntimeStubKind::IoUringWrite
+                | RuntimeStubKind::IoUringClose
+                | RuntimeStubKind::IoUringFlushAll => {}
             }
         }
         for (patch_pos, kind) in patches.stub_patches {
@@ -26710,6 +27013,7 @@ fn emit_sc_shared_ctx_pool_fini(
 fn emit_sc_shared_trap_and_epilogue(
     code: &mut Vec<u8>,
     needs_vfd_table: bool,
+    has_epoll_create: bool,
     tables: &AotDispatchTables,
     stack_total_bytes: u64,
     patches: &mut AotPatchLists,
@@ -26885,10 +27189,9 @@ fn emit_sc_shared_trap_and_epilogue(
         let vfd_back = code.len() - 4;
         patch_rel32(code, vfd_back, vfd_loop)?;
     } else if needs_vfd_table {
-        // r14 = r15 + SC_VFD_TABLE_OFF + 3*8; rbx = 1021
+        // r14 = r15 + SC_VFD_TABLE_OFF + 3*8; rbx = 3 (guest vfd index)
         emit_lea_r15_disp(code, REG_R14, SC_VFD_TABLE_OFF + 24);
-        code.extend_from_slice(&[0xBB]); // mov ebx, 1021
-        code.extend_from_slice(&((SC_VFD_MAX_FDS - 3) as u32).to_le_bytes());
+        code.extend_from_slice(&[0xBB, 3, 0, 0, 0]); // mov ebx, 3
         let vfd_loop = code.len();
         code.extend_from_slice(&[0x41, 0x8B, 0x46, 0x04]); // mov eax, dword ptr [r14 + 4] (tag_flags)
         code.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
@@ -26897,6 +27200,14 @@ fn emit_sc_shared_trap_and_epilogue(
         code.extend_from_slice(&[0xA8, SC_VFD_KIND_MASK]); // test al, 0x0F
         code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz vfd_next
         let skip_vfd_1 = code.len() - 4;
+        let mut skip_vfd_io_uring: Option<usize> = None;
+        if has_epoll_create {
+            emit_mov_gpr_gpr(code, REG_RDI, REG_RBX); // guest vfd
+            emit_mov_gpr_gpr(code, REG_RSI, REG_RAX); // tag_flags
+            emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringClose);
+            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz vfd_next
+            skip_vfd_io_uring = Some(code.len() - 4);
+        }
         code.extend_from_slice(&[0x49, 0x63, 0x3E]); // movsxd rdi, dword ptr [r14] (os_fd)
         code.extend_from_slice(&[0x85, 0xFF]); // test edi, edi
         code.extend_from_slice(&[0x0F, 0x88, 0, 0, 0, 0]); // js vfd_next
@@ -26905,10 +27216,14 @@ fn emit_sc_shared_trap_and_epilogue(
         let vfd_next = code.len();
         patch_rel32(code, skip_vfd_0, vfd_next)?;
         patch_rel32(code, skip_vfd_1, vfd_next)?;
+        if let Some(p) = skip_vfd_io_uring {
+            patch_rel32(code, p, vfd_next)?;
+        }
         patch_rel32(code, skip_vfd_2, vfd_next)?;
         code.extend_from_slice(&[0x49, 0x83, 0xC6, 0x08]); // add r14, 8
-        code.extend_from_slice(&[0xFF, 0xCB]); // dec ebx
-        code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz vfd_loop
+        code.extend_from_slice(&[0xFF, 0xC3, 0x81, 0xFB]); // inc ebx; cmp ebx, 1024
+        code.extend_from_slice(&SC_VFD_MAX_FDS.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x82, 0, 0, 0, 0]); // jb vfd_loop
         let vfd_back = code.len() - 4;
         patch_rel32(code, vfd_back, vfd_loop)?;
     }

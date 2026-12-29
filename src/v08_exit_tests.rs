@@ -839,7 +839,7 @@ fn test_v08_http_kv_server_multicore_tier0_vs_aot_vs_rust() -> Result<(), String
     let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
-        65_536
+        98_304 // 64 KiB base + Linux io_uring runtime bundle
     };
     assert!(
         aot_rep.elf_bytes <= max_bin_bytes,
@@ -1326,7 +1326,7 @@ fn test_v08_http_kv_vs_go_and_axum_gate() -> Result<(), String> {
     let max_bin_bytes: usize = if cfg!(any(target_os = "macos", target_os = "windows")) {
         131_072
     } else {
-        65_536
+        98_304 // 64 KiB base + Linux io_uring runtime bundle
     };
     println!(
         "Rul AOT     : {elf_bytes} B (gate <= {max_bin_bytes} B), AOT codegen={rul_cg_us:.2} us (gate < 1000.0 us)"

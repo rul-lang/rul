@@ -4138,9 +4138,16 @@ enum A64StubKind {
     BulkScanU8x2 = 21,
     BulkScanU8x3 = 22,
     BulkScanU8x4 = 23,
+    IoUringCreate = 24,
+    IoUringCtl = 25,
+    IoUringWait = 26,
+    IoUringRead = 27,
+    IoUringWrite = 28,
+    IoUringClose = 29,
+    IoUringFlushAll = 30,
 }
 
-const A64_STUB_COUNT: usize = 24;
+const A64_STUB_COUNT: usize = 31;
 
 enum A64BrTableEntry {
     /// Already-resolved target byte offset inside `asm.code` (e.g. `Loop` header).
@@ -7023,7 +7030,9 @@ fn emit_a64_sys_read_body(
     asm: &mut Arm64Asm,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     dst_slot_opt: Option<usize>,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
 
@@ -7180,6 +7189,18 @@ fn emit_a64_sys_read_body(
 
             let norm_r_pos = asm.pos();
             asm.patch_b(norm_r_p, norm_r_pos)?;
+        } else if !asm.is_macos && has_epoll_create && (cap & CAP_NET) != 0 {
+            asm.mov_x(X0, X22); // guest vfd
+            asm.add_x(X1, X19, X20); // dst_ptr
+            asm.mov_x(X2, X21); // len
+            asm.mov_x(X3, X9); // tag_flags
+            let bl_pos = asm.bl_placeholder();
+            patches
+                .stub_patches
+                .push((bl_pos, A64StubKind::IoUringRead, false));
+            asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            asm.cmp_x(X0, X10);
+            done_patches.push((asm.b_cond_placeholder(CC_NE), true));
         }
     }
 
@@ -7231,7 +7252,9 @@ fn emit_a64_sys_write_body(
     asm: &mut Arm64Asm,
     cap: u64,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     src_slot_opt: Option<usize>,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
     if asm.is_macos && (cap & CAP_NET) != 0 {
@@ -7377,6 +7400,21 @@ fn emit_a64_sys_write_body(
             let norm_w_pos = asm.pos();
             asm.patch_b(norm_w_p, norm_w_pos)?;
         } else if !asm.is_macos && (cap & CAP_NET) != 0 {
+            if has_epoll_create {
+                asm.mov_x(X25, X11); // preserve kind across IoUringWrite
+                asm.mov_x(X0, X22); // guest vfd
+                asm.add_x(X1, X19, X20); // src_ptr
+                asm.mov_x(X2, X21); // len
+                asm.mov_x(X3, X9); // tag_flags
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringWrite, false));
+                asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+                asm.cmp_x(X0, X10);
+                done_patches.push((asm.b_cond_placeholder(CC_NE), true));
+                asm.mov_x(X11, X25);
+            }
             asm.cmp_w_imm(X11, A64_VFD_KIND_SOCKET as u16);
             socket_sendto_patch = Some(asm.b_cond_placeholder(CC_EQ));
         }
@@ -7461,8 +7499,10 @@ fn emit_a64_sys_write_body(
 fn emit_a64_sys_close_body(
     asm: &mut Arm64Asm,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     has_chan_bind_eventfd: bool,
     chans: &[Option<AotChanDecl>; MAX_CHAN_SLOTS],
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
     asm.mov_x(X19, X0); // guest fd
@@ -7485,10 +7525,10 @@ fn emit_a64_sys_close_body(
         asm.ldr_x_uoff(X20, X28_META, A64_VFD_BASE_OFF);
         asm.add_x_lsl(X20, X20, X19, 3); // X20 = &vfd_table[vfd]
 
-        // 64-bit atomic claim: on Linux zero immediately (`stlxr xzr`); on macOS hold
-        // `A64_VFD_TAG_CLAIMING` (negative tag_flags) during aux/epoll/fd teardown so a
-        // concurrent allocator cannot reuse slot `X19` before cleanup finishes.
-        if asm.is_macos {
+        // 64-bit atomic claim: hold `A64_VFD_TAG_CLAIMING` during macOS or Linux io_uring teardown
+        // so a concurrent allocator cannot reuse slot `X19` before DMA/CQE cleanup finishes.
+        let hold_claiming = asm.is_macos || has_epoll_create;
+        if hold_claiming {
             asm.mov_imm64(X12, u64::from(A64_VFD_TAG_CLAIMING) << 32);
         }
         let cas_retry = asm.pos();
@@ -7496,7 +7536,7 @@ fn emit_a64_sys_close_body(
         asm.asr_imm(X10, X9, 32); // signed tag_flags
         asm.cmp_imm(X10, 0);
         let ebadf_clrex = asm.b_cond_placeholder(CC_LE);
-        asm.stlxr_x(X11, if asm.is_macos { X12 } else { XZR }, X20);
+        asm.stlxr_x(X11, if hold_claiming { X12 } else { XZR }, X20);
         let retry_p = asm.cbnz_w_placeholder(X11);
         asm.patch_b_cond(retry_p, cas_retry)?;
         let claimed_p = asm.b_placeholder();
@@ -7620,6 +7660,18 @@ fn emit_a64_sys_close_body(
             asm.stlr_w(XZR, X9);
             done_patches.push((asm.b_placeholder(), false));
         } else {
+            let mut skip_os_close_p: Option<usize> = None;
+            if has_epoll_create {
+                asm.mov_x(X23, X10); // preserve old tag_flags
+                asm.mov_x(X0, X19); // guest vfd
+                asm.mov_x(X1, X10); // old tag_flags
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringClose, false));
+                asm.mov_x(X10, X23);
+                skip_os_close_p = Some(asm.cbnz_placeholder(X0));
+            }
             if has_chan_bind_eventfd && chans.iter().any(Option::is_some) {
                 asm.and_w_low_bits(X11, X10, 4);
                 asm.cmp_w_imm(X11, A64_VFD_KIND_EVENTFD as u16);
@@ -7644,6 +7696,16 @@ fn emit_a64_sys_close_body(
             // Treat -EINTR (-4) as 0 per Linux close(2) semantics.
             asm.cmn_imm(X0, 4);
             asm.csel_x(X0, XZR, X0, CC_EQ);
+            if let Some(p) = skip_os_close_p {
+                let release_slot_b = asm.b_placeholder();
+                let already_closed_pos = asm.pos();
+                asm.patch_b_cond(p, already_closed_pos)?;
+                asm.movz(X0, 0, 0);
+                let release_slot_pos = asm.pos();
+                asm.patch_b(release_slot_b, release_slot_pos)?;
+                asm.add_imm(X9, X20, 4);
+                asm.stlr_w(XZR, X9);
+            }
             done_patches.push((asm.b_placeholder(), false));
         }
     }
@@ -8723,7 +8785,13 @@ fn emit_a64_sys_clock_gettime(
 }
 
 /// Emits `SysExit(code)` clamping `code` to `0..=63` and invoking `SYS_exit_group (94)`.
-fn emit_a64_sys_exit_clamped(asm: &mut Arm64Asm, code_home: ScHome, spill_base: u32) {
+fn emit_a64_sys_exit_clamped(
+    asm: &mut Arm64Asm,
+    code_home: ScHome,
+    spill_base: u32,
+    has_epoll_create: bool,
+    patches: &mut A64PatchLists,
+) {
     a64_load_home_gpr(asm, X0, code_home, spill_base);
     asm.cmp_imm(X0, 0);
     asm.csel_x(X0, XZR, X0, CC_LT);
@@ -8734,6 +8802,14 @@ fn emit_a64_sys_exit_clamped(asm: &mut Arm64Asm, code_home: ScHome, spill_base: 
         let bl = asm.bl_placeholder();
         asm.darwin_exit_calls.push(bl);
     } else {
+        if has_epoll_create {
+            asm.mov_x(X19, X0); // preserve clamped exit code across IoUringFlushAll
+            let bl_pos = asm.bl_placeholder();
+            patches
+                .stub_patches
+                .push((bl_pos, A64StubKind::IoUringFlushAll, false));
+            asm.mov_x(X0, X19);
+        }
         asm.movz(X8, SYS_EXIT_GROUP as u16, 0);
         asm.svc0();
     }
@@ -9313,6 +9389,11 @@ fn emit_a64_sys_accept(
     asm.orr_x(X9, X9, X10);
     if asm.is_macos {
         asm.orr_x_imm_bit(X9, X9, A64_VFD_SOCK_TCP_ACTIVE_BIT);
+    } else {
+        asm.orr_x_imm_bit(X9, X9, crate::aot_io_uring::VFD_SOCK_ACCEPTED_BIT);
+        asm.tst_bit(X20, 11); // SOCK_NONBLOCK = 0x800
+        asm.b_cond_insns(CC_EQ, 2);
+        asm.orr_x_imm_bit(X9, X9, crate::aot_io_uring::VFD_SOCK_NONBLOCK_BIT);
     }
     emit_a64_vfd_publish_x24(asm, X0, X9);
     asm.mov_x(X0, X24);
@@ -9433,6 +9514,7 @@ fn emit_a64_sys_sendto_or_recvfrom(
     asm: &mut Arm64Asm,
     is_send: bool,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     buf_slot: usize,
     fd_home: ScHome,
     buf_off_home: ScHome,
@@ -9441,6 +9523,7 @@ fn emit_a64_sys_sendto_or_recvfrom(
     addr_off_home: Option<ScHome>,
     addr_len_home: Option<ScHome>,
     spill_base: u32,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     a64_load_home_gpr(asm, X16, fd_home, spill_base);
     asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
@@ -9524,6 +9607,25 @@ fn emit_a64_sys_sendto_or_recvfrom(
         asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
         asm.add_x(X19, X19, X20); // buf_ptr
         asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF); // buf_len
+        if !asm.is_macos && has_epoll_create && addr_slot_opt.is_none() {
+            asm.mov_x(X0, X22); // guest vfd
+            asm.mov_x(X1, X19); // buf_ptr
+            asm.mov_x(X2, X21); // buf_len
+            asm.mov_x(X3, X9); // tag_flags
+            let bl_pos = asm.bl_placeholder();
+            patches.stub_patches.push((
+                bl_pos,
+                if is_send {
+                    A64StubKind::IoUringWrite
+                } else {
+                    A64StubKind::IoUringRead
+                },
+                false,
+            ));
+            asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+            asm.cmp_x(X0, X10);
+            done_patches.push((asm.b_cond_placeholder(CC_NE), true));
+        }
 
         let retry_pos = asm.pos();
         asm.mov_x(X0, X23);
@@ -9587,11 +9689,13 @@ fn emit_a64_sys_sendto_or_recvfrom(
     Ok(())
 }
 
-/// Emits `SysEpollCreate(flags)` via `SYS_epoll_create1 (20)`.
+/// Emits `SysEpollCreate(flags)` probing Linux `io_uring` first (with automatic fallback to
+/// `SYS_epoll_create1 (20)`).
 fn emit_a64_sys_epoll_create(
     asm: &mut Arm64Asm,
     flags_home: ScHome,
     spill_base: u32,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     a64_load_home_gpr(asm, X16, flags_home, spill_base);
     asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
@@ -9638,6 +9742,15 @@ fn emit_a64_sys_epoll_create(
         asm.movz(X9, A64_VFD_KIND_EPOLL as u16, 0);
         emit_a64_vfd_publish_x24(asm, X25, X9);
     } else {
+        // Probe Linux io_uring first; fall back cleanly to SYS_epoll_create1 on any error or RUL_IO_URING=0.
+        asm.mov_x(X0, X24);
+        let bl_pos = asm.bl_placeholder();
+        patches
+            .stub_patches
+            .push((bl_pos, A64StubKind::IoUringCreate, false));
+        asm.cmp_imm(X0, 0);
+        let io_uring_ok = asm.b_cond_placeholder(CC_GE);
+
         asm.mov_imm64(X9, SYS_EPOLL_CLOEXEC.cast_unsigned());
         asm.orr_x(X0, X22, X9);
         asm.movz(X8, SYS_EPOLL_CREATE1 as u16, 0);
@@ -9647,6 +9760,8 @@ fn emit_a64_sys_epoll_create(
         release_fail_patches.push((asm.b_cond_placeholder(CC_LT), true));
         emit_a64_relocate_os_fd_ge3(asm, &mut release_fail_patches)?;
 
+        let pub_pos = asm.pos();
+        asm.patch_b_cond(io_uring_ok, pub_pos)?;
         asm.movz(X9, A64_VFD_KIND_EPOLL as u16, 0);
         emit_a64_vfd_publish_x24(asm, X0, X9);
     }
@@ -9676,7 +9791,12 @@ fn emit_a64_sys_epoll_create(
     clippy::too_many_lines,
     reason = "handles both Linux SYS_epoll_ctl and macOS kqueue/kevent64 ADD/MOD/DEL semantics"
 )]
-fn emit_a64_sys_epoll_ctl_body(asm: &mut Arm64Asm, has_vfd_table: bool) -> Result<(), AotError> {
+fn emit_a64_sys_epoll_ctl_body(
+    asm: &mut Arm64Asm,
+    has_vfd_table: bool,
+    has_epoll_create: bool,
+    patches: &mut A64PatchLists,
+) -> Result<(), AotError> {
     emit_a64_save_callee_to_x28(asm);
 
     let mut ebadf_patches: Vec<(usize, bool)> = Vec::new();
@@ -9912,6 +10032,30 @@ fn emit_a64_sys_epoll_ctl_body(asm: &mut Arm64Asm, has_vfd_table: bool) -> Resul
 
             let do_ctl_pos = asm.pos();
             asm.patch_b(do_ctl_p, do_ctl_pos)?;
+            if has_epoll_create {
+                asm.mov_x(X24, X1); // preserve op
+                asm.mov_x(X25, X2); // preserve os_target_fd
+                asm.mov_x(X26, X3); // preserve epoll_event ptr / NULL
+                asm.mov_x(X0, X20); // guest epfd
+                asm.mov_x(X1, X24); // op
+                asm.mov_x(X2, X22); // target_vfd
+                asm.mov_x(X3, X25); // os_target_fd
+                asm.ldr_x_uoff(X4, X28_META, A64_SYS_ARG3_OFF); // events
+                asm.ldr_x_uoff(X5, X28_META, A64_SYS_ARG4_OFF); // token
+                asm.ldr_x_uoff(X10, X28_META, A64_VFD_BASE_OFF);
+                asm.add_x_lsl(X10, X10, X22, 3);
+                asm.ldr_w_uoff(X6, X10, 4); // target tag_flags
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringCtl, false));
+                asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+                asm.cmp_x(X0, X10);
+                done_patches.push((asm.b_cond_placeholder(CC_NE), true));
+                asm.mov_x(X1, X24);
+                asm.mov_x(X2, X25);
+                asm.mov_x(X3, X26);
+            }
             asm.mov_x(X0, X23);
             asm.movz(X8, SYS_EPOLL_CTL as u16, 0);
             asm.svc0();
@@ -9947,12 +10091,14 @@ fn emit_a64_sys_epoll_ctl_body(asm: &mut Arm64Asm, has_vfd_table: bool) -> Resul
 fn emit_a64_sys_epoll_wait(
     asm: &mut Arm64Asm,
     has_vfd_table: bool,
+    has_epoll_create: bool,
     out_slot: usize,
     epfd_home: ScHome,
     out_off_home: ScHome,
     max_events_home: ScHome,
     timeout_ms_home: ScHome,
     spill_base: u32,
+    patches: &mut A64PatchLists,
 ) -> Result<(), AotError> {
     a64_load_home_gpr(asm, X16, epfd_home, spill_base);
     asm.str_x_uoff(X16, X28_META, A64_SYS_ARG0_OFF);
@@ -10254,6 +10400,19 @@ fn emit_a64_sys_epoll_wait(
             asm.mov_x(X0, X13);
             done_patches.push((asm.b_placeholder(), false));
         } else {
+            if has_epoll_create {
+                asm.mov_x(X0, X22); // guest epfd
+                asm.add_x_lsl(X1, X19, X20, 3); // out_ptr = out.base + out_off*8
+                asm.ldr_x_uoff(X2, X28_META, A64_SYS_ARG2_OFF); // full max_events
+                asm.mov_x(X3, X25); // clamped timeout_ms
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringWait, false));
+                asm.mov_imm64(X10, crate::aot_io_uring::IOURING_FALLTHROUGH);
+                asm.cmp_x(X0, X10);
+                done_patches.push((asm.b_cond_placeholder(CC_NE), true));
+            }
             let retry_pos = asm.pos();
             asm.mov_x(X0, X23);
             asm.addr_uoff(X1, X28_META, A64_EPOLL_EVENTS_OFF);
@@ -12783,6 +12942,7 @@ fn emit_a64_shared_host_epilogue_ret(asm: &mut Arm64Asm) {
 fn emit_a64_shared_trap_and_epilogue(
     asm: &mut Arm64Asm,
     needs_vfd_table: bool,
+    has_epoll_create: bool,
     tables: &AotDispatchTables,
     stack_total_bytes: u64,
     patches: &mut A64PatchLists,
@@ -12977,7 +13137,7 @@ fn emit_a64_shared_trap_and_epilogue(
             asm.b_cond_to(CC_LO, vfd_loop)?;
         } else {
             asm.addr_uoff(X21, X28_META, A64_VFD_TABLE_OFF + 24);
-            asm.movz(X22, (A64_VFD_MAX_FDS - 3) as u16, 0);
+            asm.movz(X22, 3, 0); // guest vfd index 3..1024
             let vfd_loop = asm.pos();
             asm.ldr_w_uoff(X9, X21, 4); // tag_flags
             asm.tst_bit(X9, 31); // skip CLAIMING (0x8000_0000)
@@ -12985,6 +13145,16 @@ fn emit_a64_shared_trap_and_epilogue(
             asm.movz(X10, 0x0F, 0);
             asm.tst_x(X9, X10);
             let skip_vfd_1 = asm.b_cond_placeholder(CC_EQ);
+            let mut skip_vfd_io_uring: Option<usize> = None;
+            if has_epoll_create {
+                asm.mov_x(X0, X22);
+                asm.mov_x(X1, X9);
+                let bl_pos = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_pos, A64StubKind::IoUringClose, false));
+                skip_vfd_io_uring = Some(asm.cbnz_placeholder(X0));
+            }
             asm.ldrsw_uoff(X0, X21, 0); // os_fd (sign-extended)
             asm.tst_bit(X0, 31);
             let skip_vfd_2 = asm.b_cond_placeholder(CC_NE);
@@ -12993,11 +13163,14 @@ fn emit_a64_shared_trap_and_epilogue(
             let vfd_next = asm.pos();
             asm.patch_b_cond(skip_vfd_0, vfd_next)?;
             asm.patch_b_cond(skip_vfd_1, vfd_next)?;
+            if let Some(p) = skip_vfd_io_uring {
+                asm.patch_b_cond(p, vfd_next)?;
+            }
             asm.patch_b_cond(skip_vfd_2, vfd_next)?;
             asm.add_imm(X21, X21, 8);
-            asm.sub_imm(X22, X22, 1);
-            let back = asm.cbnz_placeholder(X22);
-            asm.patch_b_cond(back, vfd_loop)?;
+            asm.add_imm(X22, X22, 1);
+            asm.cmp_imm(X22, A64_VFD_MAX_FDS as u16);
+            asm.b_cond_to(CC_LO, vfd_loop)?;
         }
     }
 
@@ -16754,7 +16927,9 @@ fn sc_emit_unit_aarch64(
                         &mut body,
                         program.capability_mask,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         Some(dst_slot as usize),
+                        patches,
                     )?;
                 }
                 alloc.expire_at(idx, scratch);
@@ -16789,7 +16964,9 @@ fn sc_emit_unit_aarch64(
                         &mut body,
                         program.capability_mask,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         Some(src_slot as usize),
+                        patches,
                     )?;
                 }
                 alloc.expire_at(idx, scratch);
@@ -16811,8 +16988,10 @@ fn sc_emit_unit_aarch64(
                     emit_a64_sys_close_body(
                         &mut body,
                         flags.needs_vfd_table,
+                        flags.has_epoll_create,
                         flags.has_chan_bind_eventfd,
                         &tables.chans,
+                        patches,
                     )?;
                 }
                 alloc.expire_at(idx, scratch);
@@ -16889,7 +17068,13 @@ fn sc_emit_unit_aarch64(
                 continue;
             }
             Opcode::SysExit => {
-                emit_a64_sys_exit_clamped(&mut body, home_a, spill_base_slot);
+                emit_a64_sys_exit_clamped(
+                    &mut body,
+                    home_a,
+                    spill_base_slot,
+                    flags.has_epoll_create,
+                    patches,
+                );
                 alloc.expire_at(idx, scratch);
                 continue;
             }
@@ -17053,6 +17238,7 @@ fn sc_emit_unit_aarch64(
                     &mut body,
                     frame.opcode == Opcode::SysSendTo,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     buf_slot as usize,
                     fd_home,
                     buf_off_home,
@@ -17061,6 +17247,7 @@ fn sc_emit_unit_aarch64(
                     addr_off_home,
                     addr_len_home,
                     spill_base_slot,
+                    patches,
                 )?;
                 alloc.expire_at(idx, scratch);
                 if uc > 0 {
@@ -17071,7 +17258,7 @@ fn sc_emit_unit_aarch64(
                 continue;
             }
             Opcode::SysEpollCreate => {
-                emit_a64_sys_epoll_create(&mut body, home_a, spill_base_slot)?;
+                emit_a64_sys_epoll_create(&mut body, home_a, spill_base_slot, patches)?;
                 alloc.expire_at(idx, scratch);
                 if uc > 0 {
                     let dst = alloc.alloc_home(ElemType::I64, eff_lu, spans_bar, scratch);
@@ -17107,7 +17294,12 @@ fn sc_emit_unit_aarch64(
                         .stub_patches
                         .push((bl_pos, A64StubKind::SysEpollCtl, false));
                 } else {
-                    emit_a64_sys_epoll_ctl_body(&mut body, flags.needs_vfd_table)?;
+                    emit_a64_sys_epoll_ctl_body(
+                        &mut body,
+                        flags.needs_vfd_table,
+                        flags.has_epoll_create,
+                        patches,
+                    )?;
                 }
                 alloc.expire_at(idx, scratch);
                 if uc > 0 {
@@ -17130,12 +17322,14 @@ fn sc_emit_unit_aarch64(
                 emit_a64_sys_epoll_wait(
                     &mut body,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     out_slot as usize,
                     epfd_home,
                     home_b,
                     max_events_home,
                     timeout_ms_home,
                     spill_base_slot,
+                    patches,
                 )?;
                 alloc.expire_at(idx, scratch);
                 if uc > 0 {
@@ -19760,6 +19954,7 @@ fn compile_aarch64_structured(
             let epilogue_off = emit_a64_shared_trap_and_epilogue(
                 &mut asm,
                 flags.needs_vfd_table,
+                flags.has_epoll_create,
                 &tables,
                 stack_total_bytes,
                 &mut patches,
@@ -19866,6 +20061,14 @@ fn compile_aarch64_structured(
                 .ok_or(AotError::UnsupportedGraph("empty function table"))?;
             let bl_entry = asm.bl_placeholder();
             patches.call_patches.push((bl_entry, entry_func_id));
+            if flags.has_epoll_create && !is_macos {
+                asm.mov_x(X19, X0); // preserve return value across IoUringFlushAll
+                let bl_fl = asm.bl_placeholder();
+                patches
+                    .stub_patches
+                    .push((bl_fl, A64StubKind::IoUringFlushAll, false));
+                asm.mov_x(X0, X19);
+            }
 
             if let Some(out_slot) = output_region_slot {
                 asm.ldr_x_uoff(X9, X28_META, sc_region_off(out_slot, 0) as u32);
@@ -19982,7 +20185,7 @@ fn compile_aarch64_structured(
             pthread_trampoline_off = Some(tramp_off);
         } else {
             emit_a64_worker_trampoline(&mut asm)?;
-            for patch_pos in patches.worker_trampoline_patches {
+            for &patch_pos in &patches.worker_trampoline_patches {
                 asm.patch_b_cond(patch_pos, tramp_off)?;
             }
         }
@@ -19995,6 +20198,30 @@ fn compile_aarch64_structured(
         }
     }
     let mut stub_offsets: [Option<usize>; A64_STUB_COUNT] = [None; A64_STUB_COUNT];
+    if flags.has_epoll_create && !is_macos {
+        let io_uring_offs = crate::aot_io_uring::emit_aarch64_io_uring_bundle(&mut asm.code)?;
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringCreate as usize) {
+            *s = Some(io_uring_offs.create);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringCtl as usize) {
+            *s = Some(io_uring_offs.ctl);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringWait as usize) {
+            *s = Some(io_uring_offs.wait);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringRead as usize) {
+            *s = Some(io_uring_offs.read);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringWrite as usize) {
+            *s = Some(io_uring_offs.write);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringClose as usize) {
+            *s = Some(io_uring_offs.close);
+        }
+        if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringFlushAll as usize) {
+            *s = Some(io_uring_offs.flush_all);
+        }
+    }
     let mut math_adrp_patches: Vec<usize> = Vec::new();
     let all_stubs = [
         A64StubKind::RegionNew,
@@ -20046,7 +20273,9 @@ fn compile_aarch64_structured(
                     &mut asm,
                     program.capability_mask,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     None,
+                    &mut patches,
                 )?;
                 asm.ret();
             }
@@ -20055,7 +20284,9 @@ fn compile_aarch64_structured(
                     &mut asm,
                     program.capability_mask,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     None,
+                    &mut patches,
                 )?;
                 asm.ret();
             }
@@ -20063,8 +20294,10 @@ fn compile_aarch64_structured(
                 emit_a64_sys_close_body(
                     &mut asm,
                     flags.needs_vfd_table,
+                    flags.has_epoll_create,
                     flags.has_chan_bind_eventfd,
                     &tables.chans,
+                    &mut patches,
                 )?;
                 asm.ret();
             }
@@ -20073,7 +20306,12 @@ fn compile_aarch64_structured(
                 asm.ret();
             }
             A64StubKind::SysEpollCtl => {
-                emit_a64_sys_epoll_ctl_body(&mut asm, flags.needs_vfd_table)?;
+                emit_a64_sys_epoll_ctl_body(
+                    &mut asm,
+                    flags.needs_vfd_table,
+                    flags.has_epoll_create,
+                    &mut patches,
+                )?;
                 asm.ret();
             }
             A64StubKind::ChanSendRegion => {
@@ -20114,6 +20352,13 @@ fn compile_aarch64_structured(
             A64StubKind::BulkScanU8x4 => {
                 emit_a64_bulk_scan_u8_stub(&mut asm, 4)?;
             }
+            A64StubKind::IoUringCreate
+            | A64StubKind::IoUringCtl
+            | A64StubKind::IoUringWait
+            | A64StubKind::IoUringRead
+            | A64StubKind::IoUringWrite
+            | A64StubKind::IoUringClose
+            | A64StubKind::IoUringFlushAll => {}
         }
     }
 
