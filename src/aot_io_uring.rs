@@ -1399,19 +1399,19 @@ fn emit_x64_ref_aux_helpers(
     a.mov_rm32(RCX, RBX, INST_TOTAL_INFLIGHT_OFF);
     a.alu32_ri(0, RCX, 1);
     a.mov_mr32(RBX, INST_TOTAL_INFLIGHT_OFF, RCX);
+    let as_ok_done = a.jmp_fwd();
+
+    // C2: On aux_epfd/epoll_ctl failure, roll back desired aux flags so we never leak inflight state.
+    let as_fail_rb_pos = a.pos();
+    a.patch_all(&[as_fail1, as_fail2, as_fail3, as_fail4], as_fail_rb_pos)?;
+    a.mov_rm64(RSI, RSP, 0);
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.alu32_ri(4, RCX, !((FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT) as i32));
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
 
     let as_done_pos = a.pos();
     a.patch_all(
-        &[
-            as_done1,
-            as_done2,
-            as_del_done,
-            as_fail1,
-            as_fail2,
-            as_fail3,
-            as_fail4,
-            as_armed,
-        ],
+        &[as_done1, as_done2, as_del_done, as_armed, as_ok_done],
         as_done_pos,
     )?;
     a.pop(RSI);
@@ -3778,6 +3778,7 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     let wt_to_pos = a.jcc_fwd(Jcc::Jg);
 
     // timeout_ms == 0: io_uring_enter(ring_fd, to_submit, 0, GETEVENTS, NULL, 0), then final reap
+    let wt_to_zero = a.pos();
     a.xor_rr32(RDX, RDX);
     a.mov_ri32(R10, IORING_ENTER_GETEVENTS);
     a.xor_rr32(R8, R8);
@@ -3868,20 +3869,16 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.jcc_to(Jcc::Je, wt_outer_lp)?;
     a.alu64_ri(7, RAX, -62); // -ETIME
     let wt_not_etime = a.jcc_fwd(Jcc::Jne);
-    let wt_etime_final = a.pos();
     a.mov_mi32(RSP, 40, 2); // final check after reap -> return 0 if none
     a.call_to(h.reap_cqes)?;
     a.jmp_to(wt_deliver_entry)?;
-    // Deadline already expired on re-enter: pop ring_fd/to_submit, re-lock, check closing, final reap
+    // B7: Deadline already expired on re-enter: pop to_submit/ring_fd and jump to wt_to_zero so any
+    // newly queued SQEs (to_submit > 0) are submitted with min_complete=0 before final reap!
     let wt_dl_expired_pos = a.pos();
     a.patch(wt_dl_expired, wt_dl_expired_pos)?;
     a.pop(RSI);
     a.pop(RDI);
-    a.call_to(h.lock_inst)?;
-    a.mov_rm32(RCX, RBX, INST_CLOSING_OFF);
-    a.alu32_rr(0x85, RCX, RCX);
-    let wt_ebadf4 = a.jcc_fwd(Jcc::Jne);
-    a.jmp_to(wt_etime_final)?;
+    a.jmp_to(wt_to_zero)?;
     let wt_not_etime_pos = a.pos();
     a.patch(wt_not_etime, wt_not_etime_pos)?;
     a.alu64_rr(0x85, RAX, RAX);
@@ -3890,10 +3887,7 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
 
     // B1: epfd was closed concurrently -> domino-wake any other sleeper if refcnt > 1, return -EBADF!
     let wt_ebadf_pos = a.pos();
-    a.patch_all(
-        &[wt_ebadf0, wt_ebadf1, wt_ebadf2, wt_ebadf3, wt_ebadf4],
-        wt_ebadf_pos,
-    )?;
+    a.patch_all(&[wt_ebadf0, wt_ebadf1, wt_ebadf2, wt_ebadf3], wt_ebadf_pos)?;
     a.mov_rm32(RAX, RBX, INST_REFCNT_OFF);
     a.alu32_ri(7, RAX, 1);
     let wt_no_domino = a.jcc_fwd(Jcc::Jbe);
@@ -4303,6 +4297,35 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.mov_ri32(RAX, 0xFFFF);
     a.mov_mr16(RBP, FDE_WR_SLOT_OFF, RAX);
     a.call_to(h.free_wr_slot)?;
+    // C1: If unregistered (after DEL) and rd_len == 0, reset entry state & release global.fd_owner[vfd].
+    a.mov_rm32(RAX, RBP, FDE_REG_EVENTS_OFF);
+    a.test32_ri(RAX, FDE_REG_REGISTERED);
+    let wr_dr_still_reg = a.jcc_fwd(Jcc::Jne);
+    a.movzx_rm16(RAX, RBP, FDE_RD_LEN_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let wr_dr_still_rd = a.jcc_fwd(Jcc::Jne);
+    a.mov_mi32(RBP, FDE_RD_ERR_OFF, 0);
+    a.mov_mi32(RBP, FDE_WR_ERR_OFF, 0);
+    a.mov_mi32(RBP, FDE_READY_EVENTS_OFF, 0);
+    a.mov_rm32(RCX, RBP, FDE_FLAGS_OFF);
+    a.alu32_ri(4, RCX, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as i32);
+    a.mov_mr32(RBP, FDE_FLAGS_OFF, RCX);
+    a.mov_rm64(RAX, R15, SC_VFD_BASE_OFF);
+    a.mov_rm64(RDI, RAX, VFD_HDR_GLOBAL_PTR_OFF);
+    a.call_to(h.lock_global_tbl)?;
+    a.mov_rm64_sib(RAX, RDI, R12, 3, GLOBAL_FD_OWNER_OFF);
+    a.alu64_rr(0x39, RAX, RBX);
+    let wr_dr_not_own = a.jcc_fwd(Jcc::Jne);
+    a.xor_rr32(RAX, RAX);
+    a.mov_mr64_sib(RDI, R12, 3, GLOBAL_FD_OWNER_OFF, RAX);
+    let wr_dr_not_own_pos = a.pos();
+    a.patch(wr_dr_not_own, wr_dr_not_own_pos)?;
+    a.call_to(h.unlock_global_tbl)?;
+    let wr_dr_still_rd_pos = a.pos();
+    a.patch(wr_dr_still_rd, wr_dr_still_rd_pos)?;
+    let wr_ft_drained_del = a.jmp_fwd();
+    let wr_dr_still_reg_pos = a.pos();
+    a.patch(wr_dr_still_reg, wr_dr_still_reg_pos)?;
     a.mov_rm32(RCX, RBP, FDE_FLAGS_OFF);
     let wr_sync_drained = a.jmp_fwd();
     let wr_sync_short_pos = a.pos();
@@ -4392,6 +4415,7 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
         &[
             wr_ft_unlock0,
             wr_ft_unlock1,
+            wr_ft_drained_del,
             wr_ft_after_del,
             wr_ft_unlock2,
             wr_ft_unlock3,
@@ -6698,13 +6722,11 @@ fn emit_a64_reap_cqes(
     a.patch_cond(pin_check_rdhup, pin_check_rdhup_pos)?;
     a.movz(X10, 0x2000, 0);
     a.tst_x(X11, X10);
-    let pin_not_rdhup = a.b_cond_fwd(CC_EQ);
+    a.b_cond_to(CC_EQ, reap_lp)?;
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_PEER_RDHUP as u16, 0);
     a.orr_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
-    let pin_not_rdhup_pos = a.pos();
-    a.patch_cond(pin_not_rdhup, pin_not_rdhup_pos)?;
     // Spurious/non-0x1D POLL_IN completion: re-arm if still watching EPOLLIN or events==0.
     let pin_ra_pos = a.pos();
     a.patch_all_cond(&[pin_ra_eintr, pin_ra_eagain], pin_ra_pos)?;
@@ -7997,11 +8019,15 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X9, X10);
     let ctl_eexist = a.b_cond_fwd(CC_NE);
-    // B3: Reset stale FdEntry state whenever fd_owner[vfd] != inst OR os_fd changed
+    // B3/S1: Reset stale FdEntry state whenever fd_owner[vfd] != inst OR os_fd changed
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
     a.add_u32_off(X12, X20, GLOBAL_FD_OWNER_OFF as u32);
     a.add_x_lsl(X12, X12, X22, 3);
-    a.ldr_x(X9, X12, 0);
-    a.cmp_x(X9, X19);
+    a.ldr_x(X15, X12, 0);
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
+    a.cmp_x(X15, X19);
     let add_do_reset = a.b_cond_fwd(CC_NE);
     a.ldr_w(X9, X23, FDE_OS_FD_OFF as u32);
     a.ldr_w(X11, SP, 0);
@@ -8034,6 +8060,19 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
     a.orr_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_REG_EVENTS_OFF as u32);
+    // S2: Check buffered I/O eligibility (accepted nonblock TCP stream socket) BEFORE claiming fd_owner[vfd]
+    a.ldr_x(X9, SP, 24); // tag_flags
+    a.movz(X10, VFD_KIND_MASK as u16, 0);
+    a.and_x(X11, X9, X10);
+    a.cmp_imm(X11, VFD_KIND_SOCKET as u16);
+    let ab1 = a.b_cond_fwd(CC_NE);
+    a.movz(X10, VFD_SOCK_DGRAM as u16, 0);
+    a.tst_x(X9, X10);
+    let ab2 = a.b_cond_fwd(CC_NE);
+    a.movz(X10, VFD_ACCEPTED_NONBLOCK_MASK as u16, 0);
+    a.and_x(X11, X9, X10);
+    a.cmp_x(X11, X10);
+    let ab3 = a.b_cond_fwd(CC_NE);
     // Claim fd_owner[vfd] under global.table_lock (hierarchy: inst.lock -> table_lock)
     a.mov_x(X14, X20);
     a.bl_to(lock_global_tbl)?;
@@ -8047,19 +8086,6 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.patch_cond(add_alr_own, add_alr_own_pos)?;
     a.mov_x(X14, X20);
     a.bl_to(unlock_global_tbl)?;
-    // X15 = owner; enable FDF_CAN_BUF_IO iff accepted nonblock TCP stream socket & owner == inst
-    a.ldr_x(X9, SP, 24); // tag_flags
-    a.movz(X10, VFD_KIND_MASK as u16, 0);
-    a.and_x(X11, X9, X10);
-    a.cmp_imm(X11, VFD_KIND_SOCKET as u16);
-    let ab1 = a.b_cond_fwd(CC_NE);
-    a.movz(X10, VFD_SOCK_DGRAM as u16, 0);
-    a.tst_x(X9, X10);
-    let ab2 = a.b_cond_fwd(CC_NE);
-    a.movz(X10, VFD_ACCEPTED_NONBLOCK_MASK as u16, 0);
-    a.and_x(X11, X9, X10);
-    a.cmp_x(X11, X10);
-    let ab3 = a.b_cond_fwd(CC_NE);
     a.cmp_x(X15, X19);
     let ab4 = a.b_cond_fwd(CC_NE);
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
@@ -9204,15 +9230,19 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.cmp_imm(X9, VFD_KIND_EVENTFD as u16);
     let cl_z1 = a.b_cond_fwd(CC_NE);
 
-    // B4: Closing SOCKET or EVENTFD — clean vfd across ALL live ep_inst instances!
+    // B4/S1: Closing SOCKET or EVENTFD — snapshot active epfd set under global.table_lock and clean vfd across all live instances!
     let cl_sk_pos = a.pos();
     a.patch_cond(cl_sk, cl_sk_pos)?;
-    a.ldr_w(X9, X20, GLOBAL_ACTIVE_EP_CNT_OFF as u32);
-    let cl_z2 = a.cbz_fwd(X9);
-    a.ldr_w(X9, X20, GLOBAL_ACTIVE_HI_CNT_OFF as u32);
-    let cl_scan_all = a.cbnz_fwd(X9);
-    // O(active) fast path: iterate set bits in GLOBAL_ACTIVE_BM_LO (epfds < 64)
+    a.mov_x(X14, X20);
+    a.bl_to(lock_global_tbl)?;
+    a.ldr_w(X12, X20, GLOBAL_ACTIVE_EP_CNT_OFF as u32);
+    a.ldr_w(X13, X20, GLOBAL_ACTIVE_HI_CNT_OFF as u32);
     a.ldr_x(X22, X20, GLOBAL_ACTIVE_BM_LO_OFF as u32);
+    a.mov_x(X14, X20);
+    a.bl_to(unlock_global_tbl)?;
+    let cl_z2 = a.cbz_fwd(X12);
+    let cl_scan_all = a.cbnz_fwd(X13);
+    // O(active) fast path: iterate set bits in X22 (GLOBAL_ACTIVE_BM_LO, epfds < 64)
     let cl_bm_lp = a.pos();
     let cl_bm_done = a.cbz_fwd(X22);
     a.rbit_x(X10, X22);

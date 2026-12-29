@@ -1607,7 +1607,15 @@ RegionStore u8x1 0 7 $u_1
 %srv = SysSocket i64x1 a=$two b=$one c=$nb
 $so = SysSetsockopt i64x1 a=%srv b=$one c=$one
 $br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
+$br_neg = CmpLt $br 0
+If $br_neg
+  Return -2
+End
 $lr = SysListen i64x1 a=%srv b=$c16
+$lr_neg = CmpLt $lr 0
+If $lr_neg
+  Return -3
+End
 
 %ep = SysEpollCreate i64x1 a=$z b=0
 $ep_v = Add %ep 0
@@ -1617,6 +1625,10 @@ $cs = SysEpollCtl i64x1 a=$ep_v b=$one c=$srv_v
 $ca_w = CallArg i64x1 a=$four b=$c5000
 $nw = SysEpollWait i64x1 a=$ep_v b=2 c=$z
 %acc = SysAccept i64x1 a=%srv b=none c=none d=$nb
+$acc_neg = CmpLt %acc 0
+If $acc_neg
+  Return -4
+End
 $acc_v = Add %acc 0
 $ca_a = CallArg i64x1 a=$one b=$two
 $ca = SysEpollCtl i64x1 a=$ep_v b=$one c=$acc_v
@@ -1625,7 +1637,7 @@ $ca = SysEpollCtl i64x1 a=$ep_v b=$one c=$acc_v
 %frame = 0
 Block
   Loop
-    $flt = CmpLt %frame 180
+    $flt = CmpLt %frame 2400
     $fnlt = MaskNot $flt
     BrIf $fnlt 1
     $fv = Add %frame 1
@@ -1666,7 +1678,7 @@ Block
               $ca_wo0 = CallArg i64x1 a=$four b=$c5000
               $nwo0 = SysEpollWait i64x1 a=$ep_v b=2 c=$z
             End
-            Br 1
+            Br 2
           End
           $is_m0b = CmpEq %mode 0
           If $is_m0b
@@ -1698,7 +1710,9 @@ End
 $cl1 = SysClose i64x1 a=%acc b=0
 $cl2 = SysClose i64x1 a=%srv b=0
 $cl3 = SysClose i64x1 a=%ep b=0
-Return %frame
+$f10 = Mul %frame 10
+$ret = Add $f10 %did_del
+Return $ret
 End 0
 
 $entry = Func 1
@@ -1741,11 +1755,13 @@ output $entry
             }
             let mut s = stream.ok_or_else(|| format!("{label} m={mode}: connect failed"))?;
             let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
-            // Pause 120ms so server fills send buffer, hits -EAGAIN, and executes DEL!
+            // Pause 120ms so server fills loopback buffer (7.2 MB > ~3.8 MB), hits -EAGAIN, and executes DEL!
             std::thread::sleep(Duration::from_millis(120));
 
-            let mut received = Vec::with_capacity(180 * 3000);
-            let mut buf = [0u8; 4096];
+            const FRAMES: usize = 2400;
+            const FRAME_LEN: usize = 3000;
+            let mut received = Vec::with_capacity(FRAMES * FRAME_LEN);
+            let mut buf = [0u8; 65536];
             loop {
                 match s.read(&mut buf) {
                     Ok(0) => break,
@@ -1765,22 +1781,38 @@ output $entry
                     }
                 }
             }
-            let status = child
-                .wait()
+            let out = child
+                .wait_with_output()
                 .map_err(|e| format!("{label} m={mode}: wait: {e}"))?;
-            assert!(status.success(), "{label} m={mode}: exited with {status:?}");
+            assert!(
+                out.status.success(),
+                "{label} m={mode}: exited with {:?}",
+                out.status
+            );
+            let ret_bytes: [u8; 8] = out
+                .stdout
+                .get(..8)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| format!("{label} m={mode}: short stdout ({}B)", out.stdout.len()))?;
+            let ret_val = i64::from_le_bytes(ret_bytes);
+            assert_eq!(
+                ret_val,
+                (FRAMES as i64) * 10 + 1,
+                "{label} m={mode}: expected frame={FRAMES} and did_del=1 (ret={}), got {ret_val}",
+                (FRAMES as i64) * 10 + 1
+            );
             assert_eq!(
                 received.len(),
-                180 * 3000,
+                FRAMES * FRAME_LEN,
                 "{label} m={mode}: byte loss! got {} != {}",
                 received.len(),
-                180 * 3000
+                FRAMES * FRAME_LEN
             );
-            for frame in 0..180usize {
+            for frame in 0..FRAMES {
                 let want = ((frame + 1) & 0xFF) as u8;
-                let off = frame * 3000;
+                let off = frame * FRAME_LEN;
                 let chunk = received
-                    .get(off..off + 3000)
+                    .get(off..off + FRAME_LEN)
                     .ok_or_else(|| format!("{label} m={mode}: missing frame {frame}"))?;
                 if let Some(bad) = chunk.iter().position(|&b| b != want) {
                     let _ = fs::remove_file(&exe);
@@ -2546,6 +2578,259 @@ for rnd in range(20):
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             ));
+        }
+    }
+
+    let _ = fs::remove_file(&exe);
+    Ok(())
+}
+
+/// Regression test B7: When an internal CQE (e.g. `POLL_OUT` -> `queue_send`) queues a new SQE
+/// (`to_submit > 0`) right as a positive `SysEpollWait(ep, timeout_ms > 0)` deadline expires,
+/// `wt_dl_expired` MUST submit `to_submit` with `min_complete = 0` before returning 0; otherwise
+/// `INST_TOTAL_INFLIGHT` stays non-zero and `SysClose(epfd)` deadlocks forever in `ep_drain_lp`.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_v13_io_uring_b7_timeout_expired_pending_sqe_no_deadlock() -> Result<(), String> {
+    let src = r#"
+cap NET|STDIO|DIVERGE
+proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=4096 hi=4096 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=64 hi=64 witness=i64:plain
+proof 4 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 5 rule=func_sig target=1 lo=0 hi=0 witness=i64
+
+Func 0
+local %port = 0
+local %arglen = 1
+local %i = 2
+local %k = 3
+local %srv = 4
+local %ep = 5
+local %acc = 6
+local %hit_eag = 7
+local %nwr = 8
+local %w = 9
+local %r = 10
+
+$z = ConstI64 i64x1 const_i64=0
+$one = ConstI64 i64x1 const_i64=1
+$two = ConstI64 i64x1 const_i64=2
+$four = ConstI64 i64x1 const_i64=4
+$c16 = ConstI64 i64x1 const_i64=16
+$c32 = ConstI64 i64x1 const_i64=32
+$c3000 = ConstI64 i64x1 const_i64=3000
+$nb = ConstI64 i64x1 const_i64=2048
+$c5000 = ConstI64 i64x1 const_i64=5000
+
+# argv[0] = port
+%arglen = SysArgv i64x1 a=$z b=0 c=$c32 d=$c16
+%port = 0
+%i = 0
+Block
+  Loop
+    $lt = CmpLt %i %arglen
+    $nlt = MaskNot $lt
+    BrIf $nlt 1
+    $pos = Add 32 %i
+    $ch = RegionLoad u8x1 0 $pos
+    $chi = Cast $ch
+    $dig = Sub $chi 48
+    $p10 = Mul %port 10
+    %port = Add $p10 $dig
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$u_af = Cast u8x1 2
+$u_127 = Cast u8x1 127
+$u_1 = Cast u8x1 1
+RegionStore u8x1 0 0 $u_af
+$phi = ShrU %port 8
+$plo = BitAnd %port 255
+$uhi = Cast u8x1 $phi
+$ulo = Cast u8x1 $plo
+RegionStore u8x1 0 2 $uhi
+RegionStore u8x1 0 3 $ulo
+RegionStore u8x1 0 4 $u_127
+RegionStore u8x1 0 7 $u_1
+
+$u_a = Cast u8x1 65
+%k = 0
+Block
+  Loop
+    $klt = CmpLt %k 3000
+    $knlt = MaskNot $klt
+    BrIf $knlt 1
+    RegionStore u8x1 1 %k $u_a
+    %k = Add %k 1
+    Br 0
+  End
+End
+
+%srv = SysSocket i64x1 a=$two b=$one c=$nb
+$so = SysSetsockopt i64x1 a=%srv b=$one c=$one
+$br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
+$br_neg = CmpLt $br 0
+If $br_neg
+  Return -2
+End
+$lr = SysListen i64x1 a=%srv b=$c16
+$lr_neg = CmpLt $lr 0
+If $lr_neg
+  Return -3
+End
+
+%ep = SysEpollCreate i64x1 a=$z b=0
+$ep_v = Add %ep 0
+$srv_v = Add %srv 0
+$ca_s = CallArg i64x1 a=$one b=$one
+$cs = SysEpollCtl i64x1 a=$ep_v b=$one c=$srv_v
+$ca_w = CallArg i64x1 a=$four b=$c5000
+$nw = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+%acc = SysAccept i64x1 a=%srv b=none c=none d=$nb
+$acc_neg = CmpLt %acc 0
+If $acc_neg
+  Return -4
+End
+$acc_v = Add %acc 0
+# Register EPOLLIN only (1) — internal POLL_OUT/SEND CQEs produce 0 user events!
+$ca_a = CallArg i64x1 a=$one b=$two
+$ca = SysEpollCtl i64x1 a=$ep_v b=$one c=$acc_v
+
+# Fill kernel send buffer until -EAGAIN so a staged partial write + POLL_OUT is active
+%hit_eag = 0
+%nwr = 0
+Block
+  Loop
+    $wlt = CmpLt %nwr 3000
+    $wnlt = MaskNot $wlt
+    BrIf $wnlt 1
+    %w = SysWrite i64x1 a=%acc b=1 c=$z d=$c3000
+    $is_eag = CmpEq %w -11
+    If $is_eag
+      %hit_eag = 1
+      Br 2
+    End
+    $is_neg = CmpLt %w 0
+    If $is_neg
+      Return -5
+    End
+    %nwr = Add %nwr 1
+    Br 0
+  End
+End
+
+# Run 8 short 1ms waits while peer trickles reads at ~1ms cadence:
+# internal POLL_OUT -> queue_send creates pending SQE right as deadline expires!
+%r = 0
+Block
+  Loop
+    $rlt = CmpLt %r 8
+    $rnlt = MaskNot $rlt
+    BrIf $rnlt 1
+    $ca_t = CallArg i64x1 a=$four b=$one
+    $nt = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+    %r = Add %r 1
+    Br 0
+  End
+End
+
+# Before B7 fix, SysClose(ep) deadlocked forever in ep_drain_lp here!
+$cl_ep = SysClose i64x1 a=%ep b=0
+$cl_acc = SysClose i64x1 a=%acc b=0
+$cl_srv = SysClose i64x1 a=%srv b=0
+Return %hit_eag
+End 0
+
+$entry = Func 1
+$ans = Call 0()
+End $ans
+output $entry
+"#;
+    let prog = assemble_rul(src).map_err(|e| e.to_string())?;
+    verify_program(&prog).map_err(|e| e.to_string())?;
+    let exe = tmp_path("b7_dl_expired_sqe");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
+
+    for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
+        for round in 0..8usize {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| format!("local_addr: {e}"))?
+                .port();
+            drop(listener);
+
+            let mut child = Command::new(&exe)
+                .arg(port.to_string())
+                .env("RUL_IO_URING", env_val)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("{label} r={round} spawn: {e}"))?;
+
+            let mut stream = None;
+            for _ in 0..100 {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(s) => {
+                        stream = Some(s);
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            let mut s = stream.ok_or_else(|| format!("{label} r={round}: connect failed"))?;
+            let _ = s.set_nonblocking(true);
+
+            // Pause briefly so server fills send buffer & arms POLL_OUT, then trickle reads at ~1ms
+            // intervals to wake internal POLL_OUT -> queue_send right as 1ms deadlines expire.
+            std::thread::sleep(Duration::from_millis(12));
+            let mut buf = [0u8; 4096];
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut exited = None;
+            while std::time::Instant::now() < deadline {
+                let _ = s.read(&mut buf);
+                if let Some(st) = child
+                    .try_wait()
+                    .map_err(|e| format!("{label} r={round} try_wait: {e}"))?
+                {
+                    exited = Some(st);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(s);
+
+            let Some(st) = exited else {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&exe);
+                return Err(format!(
+                    "{label} r={round}: B7 deadlock — server hung in SysClose(epfd) >5s!"
+                ));
+            };
+            assert!(st.success(), "{label} r={round}: exited with {st:?}");
+            let mut stdout_buf = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                let _ = out.read_to_end(&mut stdout_buf);
+            }
+            let ret_bytes: [u8; 8] = stdout_buf
+                .get(..8)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| {
+                    format!("{label} r={round}: short stdout ({}B)", stdout_buf.len())
+                })?;
+            let ret_val = i64::from_le_bytes(ret_bytes);
+            assert_eq!(
+                ret_val, 1,
+                "{label} r={round}: expected hit_eag=1, got {ret_val}"
+            );
         }
     }
 
