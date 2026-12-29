@@ -120,6 +120,8 @@ mod v13_inherited_lease_tests;
 #[cfg(test)]
 mod v13_leaf_inline_tests;
 #[cfg(test)]
+mod v13_loop_reg_cache_tests;
+#[cfg(test)]
 mod v13_multicolumn_zonemap_tests;
 #[cfg(test)]
 mod v13_nohugepage_tests;

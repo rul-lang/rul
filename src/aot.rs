@@ -2094,6 +2094,92 @@ impl ScHome {
     }
 }
 
+pub(crate) const MAX_LOOP_CACHE_REGS: usize = 6;
+const MIN_LOOP_SCRATCH_GPRS_X64: u32 = 2;
+const MAX_LOOP_CACHE_X64: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopCachedLocal {
+    pub(crate) slot: u8,
+    pub(crate) reg: u8,
+    pub(crate) slot_disp: i32,
+    pub(crate) dirty: bool,
+}
+
+impl LoopCachedLocal {
+    pub(crate) const EMPTY: Self = Self {
+        slot: 0,
+        reg: 0,
+        slot_disp: 0,
+        dirty: false,
+    };
+}
+
+/// Fixed-capacity inline record of stack-slot locals temporarily promoted into GPRs across a `Loop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopCacheSet {
+    pub(crate) entries: [LoopCachedLocal; MAX_LOOP_CACHE_REGS],
+    pub(crate) len: u8,
+    pub(crate) has_dirty: bool,
+}
+
+impl LoopCacheSet {
+    pub(crate) const EMPTY: Self = Self {
+        entries: [LoopCachedLocal::EMPTY; MAX_LOOP_CACHE_REGS],
+        len: 0,
+        has_dirty: false,
+    };
+
+    #[inline]
+    pub(crate) fn push(&mut self, entry: LoopCachedLocal) {
+        let idx = usize::from(self.len);
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = entry;
+            self.len = self.len.saturating_add(1);
+            if entry.dirty {
+                self.has_dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[LoopCachedLocal] {
+        self.entries.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+}
+
+/// Per-loop local usage and barrier summary computed in a single O(N) pass during `sc_analyze_unit`.
+#[derive(Clone, Copy)]
+pub(crate) struct ScLoopInfo {
+    pub(crate) loop_node_idx: u32,
+    pub(crate) end_node_idx: u32,
+    pub(crate) has_barrier: bool,
+    pub(crate) has_ssa_barrier_span: bool,
+    pub(crate) has_inner_loop: bool,
+    pub(crate) peak_ssa_gprs: u8,
+    entry_if_depth: u16,
+    pub(crate) used_mask: u64,
+    pub(crate) dirty_mask: u64,
+    pub(crate) access_weight: [u16; 64],
+}
+
+impl ScLoopInfo {
+    const fn new(loop_node_idx: u32, entry_if_depth: u16) -> Self {
+        Self {
+            loop_node_idx,
+            end_node_idx: 0,
+            has_barrier: false,
+            has_ssa_barrier_span: false,
+            has_inner_loop: false,
+            peak_ssa_gprs: 0,
+            entry_if_depth,
+            used_mask: 0,
+            dirty_mask: 0,
+            access_weight: [0; 64],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScLocalHome {
     Unused,
@@ -2111,6 +2197,8 @@ enum AotCtrlKind {
         body_start_offset: usize,
         loop_node_idx: usize,
         bounded: bool,
+        cache: LoopCacheSet,
+        exit_wb_patches: Vec<usize>,
     },
     If {
         end_node_idx: usize,
@@ -2409,6 +2497,10 @@ pub(crate) struct ScUnitScratch {
     low_uses: Vec<u32>,
     local_get_head: [u32; 64],
     loop_stack: Vec<u32>,
+    pub(crate) loop_infos: Vec<ScLoopInfo>,
+    loop_info_stack: Vec<usize>,
+    loop_entry_live: Vec<u16>,
+    live_dec: Vec<u16>,
     ctrl_scan: Vec<(Opcode, u32)>,
     pub(crate) spill_expire_head: Vec<u32>,
     pub(crate) spill_entries: Vec<(u32, u32)>,
@@ -2439,6 +2531,10 @@ impl ScUnitScratch {
             low_uses: Vec::new(),
             local_get_head: [u32::MAX; 64],
             loop_stack: Vec::new(),
+            loop_infos: Vec::new(),
+            loop_info_stack: Vec::new(),
+            loop_entry_live: Vec::new(),
+            live_dec: Vec::new(),
             ctrl_scan: Vec::new(),
             spill_expire_head: Vec::new(),
             spill_entries: Vec::new(),
@@ -2476,6 +2572,10 @@ impl ScUnitScratch {
         self.total_uses.resize(len, 0);
         self.local_get_head = [u32::MAX; 64];
         self.loop_stack.clear();
+        self.loop_infos.clear();
+        self.loop_info_stack.clear();
+        self.loop_entry_live.clear();
+        self.live_dec.clear();
         self.ctrl_scan.clear();
         self.spill_expire_head.clear();
         self.spill_entries.clear();
@@ -11892,6 +11992,7 @@ pub(crate) struct ScUnitMeta {
     pub(crate) local_used: [bool; 64],
     pub(crate) local_score: [u64; 64],
     pub(crate) has_x87: bool,
+    pub(crate) has_ssa_barrier_span: bool,
 }
 
 #[inline]
@@ -12374,6 +12475,7 @@ pub(crate) fn sc_analyze_unit(
     }
 
     let record_use = sc_record_use;
+    let mut cur_if_depth: u16 = 0;
 
     for (idx, frame) in unit_nodes.iter().enumerate() {
         let loop_depth_u16 = u16::try_from(scratch.loop_stack.len()).unwrap_or(u16::MAX);
@@ -12428,6 +12530,21 @@ pub(crate) fn sc_analyze_unit(
                 if let Some(ls) = local_score.get_mut(slot) {
                     *ls = ls.saturating_add(weight);
                 }
+                if slot < 64 {
+                    if let Some(&top_li) = scratch.loop_info_stack.last() {
+                        if let Some(li) = scratch.loop_infos.get_mut(top_li) {
+                            li.used_mask |= 1u64 << slot;
+                            let step: u16 = if cur_if_depth > li.entry_if_depth {
+                                1
+                            } else {
+                                2
+                            };
+                            if let Some(w) = li.access_weight.get_mut(slot) {
+                                *w = w.saturating_add(step);
+                            }
+                        }
+                    }
+                }
             }
             Opcode::LocalSet => {
                 let slot = frame.in_a as usize;
@@ -12448,6 +12565,22 @@ pub(crate) fn sc_analyze_unit(
                 }
                 if let Some(ls) = local_score.get_mut(slot) {
                     *ls = ls.saturating_add(weight);
+                }
+                if slot < 64 {
+                    if let Some(&top_li) = scratch.loop_info_stack.last() {
+                        if let Some(li) = scratch.loop_infos.get_mut(top_li) {
+                            li.used_mask |= 1u64 << slot;
+                            li.dirty_mask |= 1u64 << slot;
+                            let step: u16 = if cur_if_depth > li.entry_if_depth {
+                                1
+                            } else {
+                                2
+                            };
+                            if let Some(w) = li.access_weight.get_mut(slot) {
+                                *w = w.saturating_add(step);
+                            }
+                        }
+                    }
                 }
                 let mut cur = scratch
                     .local_get_head
@@ -12565,6 +12698,11 @@ pub(crate) fn sc_analyze_unit(
                 scratch.has_any_loop = true;
                 scratch.ctrl_scan.push((Opcode::Loop, idx_u32));
                 scratch.loop_stack.push(idx_u32);
+                let li_idx = scratch.loop_infos.len();
+                scratch
+                    .loop_infos
+                    .push(ScLoopInfo::new(idx_u32, cur_if_depth));
+                scratch.loop_info_stack.push(li_idx);
             }
             Opcode::If | Opcode::BrIf => {
                 record_use(scratch, a_idx, idx);
@@ -12649,6 +12787,7 @@ pub(crate) fn sc_analyze_unit(
                     }
                 }
                 if frame.opcode == Opcode::If {
+                    cur_if_depth = cur_if_depth.saturating_add(1);
                     scratch.ctrl_scan.push((Opcode::If, idx_u32));
                 }
             }
@@ -12677,8 +12816,45 @@ pub(crate) fn sc_analyze_unit(
                         hdr_info.elem_flags |= FLAG_SCOPE_HAS_RESULT;
                     }
                 }
+                if hdr_op == Opcode::If {
+                    cur_if_depth = cur_if_depth.saturating_sub(1);
+                }
                 if hdr_op == Opcode::Loop {
                     let _ = scratch.loop_stack.pop();
+                    if let Some(child_li) = scratch.loop_info_stack.pop() {
+                        let had_bar = scratch
+                            .barrier_positions
+                            .last()
+                            .is_some_and(|&b| b >= hdr_idx);
+                        let child_copy = if let Some(child) = scratch.loop_infos.get_mut(child_li) {
+                            child.end_node_idx = idx_u32;
+                            child.has_barrier |= had_bar;
+                            Some(*child)
+                        } else {
+                            None
+                        };
+                        if let (Some(child), Some(&parent_li)) =
+                            (child_copy, scratch.loop_info_stack.last())
+                        {
+                            if let Some(parent) = scratch.loop_infos.get_mut(parent_li) {
+                                parent.has_barrier |= child.has_barrier;
+                                parent.has_inner_loop = true;
+                                parent.used_mask |= child.used_mask;
+                                parent.dirty_mask |= child.dirty_mask;
+                                let mut um = child.used_mask;
+                                while um != 0 {
+                                    let s = um.trailing_zeros() as usize;
+                                    um &= um - 1;
+                                    if let (Some(&cw), Some(pw)) = (
+                                        child.access_weight.get(s),
+                                        parent.access_weight.get_mut(s),
+                                    ) {
+                                        *pw = pw.saturating_add(cw.saturating_mul(4));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 // Update `def_loop_depth` (stored in `home_data` during analysis) of `End` to match its header.
                 let hdr_depth = scratch
@@ -12962,11 +13138,256 @@ pub(crate) fn sc_analyze_unit(
 
     sc_mark_rotates(unit_nodes, output_node_opt, scratch);
 
+    let mut has_ssa_barrier_span = false;
+    let has_barriers = !scratch.barrier_positions.is_empty();
+    let has_loops = !scratch.loop_infos.is_empty();
+    if has_barriers || has_loops {
+        // Identify the top-5 non-F64 locals (guaranteed pinned in callee-saved GPRs on both
+        // x86_64 and AArch64) so aliased `LocalGet`s on those slots do not falsely trigger
+        // `has_ssa_barrier_span`.
+        let mut top5_gpr_mask: u64 = 0;
+        if has_barriers {
+            let mut gpr_ranks = [(0u64, 0usize); 64];
+            let mut gpr_rank_len = 0usize;
+            for slot in 0..64usize {
+                if local_used.get(slot).copied().unwrap_or(false)
+                    && local_elem.get(slot).copied() != Some(ElemType::F64)
+                {
+                    if let Some(dst) = gpr_ranks.get_mut(gpr_rank_len) {
+                        *dst = (local_score.get(slot).copied().unwrap_or(0), slot);
+                        gpr_rank_len += 1;
+                    }
+                }
+            }
+            let rank_slice = gpr_ranks.get_mut(..gpr_rank_len).unwrap_or(&mut []);
+            rank_slice.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for &(_sc, slot) in rank_slice.iter().take(5) {
+                top5_gpr_mask |= 1u64 << slot;
+            }
+        }
+        if has_loops {
+            scratch.live_dec.clear();
+            scratch.live_dec.resize(len.saturating_add(1), 0);
+            scratch.loop_entry_live.clear();
+        }
+
+        let mut bar_cur = 0usize;
+        let mut li_cur = 0usize;
+        let bar_len = scratch.barrier_positions.len();
+        let mut cur_gpr_live: u16 = 0;
+        scratch.loop_info_stack.clear();
+        for (i, frame) in unit_nodes.iter().enumerate() {
+            // Compute whether node `i` allocates an SSA/fuel GPR from the dynamic pool.
+            if has_loops {
+                let expire_at: Option<usize> = match frame.opcode {
+                    Opcode::Loop => {
+                        if frame.proof_idx > 0 {
+                            scratch.nodes.get(i).map(|n| n.aux as usize)
+                        } else {
+                            None
+                        }
+                    }
+                    Opcode::Block | Opcode::If => scratch.nodes.get(i).and_then(|info| {
+                        if (info.elem_flags & FLAG_SCOPE_HAS_RESULT) != 0 {
+                            let end_idx = info.aux as usize;
+                            scratch.nodes.get(end_idx).and_then(|en| {
+                                if en.use_count() > 0 && en.elem() != ElemType::F64 {
+                                    Some(scratch.eff_last_use(end_idx))
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    }),
+                    Opcode::ConstI64
+                    | Opcode::ConstF64
+                    | Opcode::LocalGet
+                    | Opcode::LocalSet
+                    | Opcode::Func
+                    | Opcode::End
+                    | Opcode::Else
+                    | Opcode::Br
+                    | Opcode::BrIf
+                    | Opcode::BrTable
+                    | Opcode::Return
+                    | Opcode::CallArg
+                    | Opcode::RegionStore
+                    | Opcode::RegionFree
+                    | Opcode::RegionDrop
+                    | Opcode::RegionLease
+                    | Opcode::RegionEndLease
+                    | Opcode::RegionMove => None,
+                    _ => {
+                        let is_fused = scratch
+                            .fused_into_branch
+                            .get(i)
+                            .copied()
+                            .unwrap_or(u32::MAX)
+                            != u32::MAX;
+                        let is_rot_dead = scratch.rot.get(i).copied().unwrap_or(0) == SC_ROT_DEAD;
+                        if is_fused || is_rot_dead {
+                            None
+                        } else {
+                            scratch.nodes.get(i).and_then(|info| {
+                                if info.use_count() > 0 && info.elem() != ElemType::F64 {
+                                    Some(scratch.eff_last_use(i))
+                                } else {
+                                    None
+                                }
+                            })
+                        }
+                    }
+                };
+                if let Some(exp) = expire_at {
+                    cur_gpr_live = cur_gpr_live.saturating_add(1);
+                    let bucket = exp.min(len);
+                    if let Some(dec) = scratch.live_dec.get_mut(bucket) {
+                        *dec = dec.saturating_add(1);
+                    }
+                }
+                for (&li, &entry_live) in scratch
+                    .loop_info_stack
+                    .iter()
+                    .zip(scratch.loop_entry_live.iter())
+                {
+                    let extra = cur_gpr_live.saturating_sub(entry_live);
+                    let extra_u8 = u8::try_from(extra).unwrap_or(u8::MAX);
+                    if let Some(info) = scratch.loop_infos.get_mut(li) {
+                        if extra_u8 > info.peak_ssa_gprs {
+                            info.peak_ssa_gprs = extra_u8;
+                        }
+                    }
+                }
+            }
+
+            while scratch
+                .loop_infos
+                .get(li_cur)
+                .is_some_and(|l| l.loop_node_idx as usize == i)
+            {
+                scratch.loop_info_stack.push(li_cur);
+                if has_loops {
+                    scratch.loop_entry_live.push(cur_gpr_live);
+                }
+                li_cur += 1;
+            }
+            if has_barriers {
+                while bar_cur < bar_len
+                    && scratch
+                        .barrier_positions
+                        .get(bar_cur)
+                        .is_some_and(|&b| (b as usize) <= i)
+                {
+                    bar_cur += 1;
+                }
+                if let Some(&next_bar_u32) = scratch.barrier_positions.get(bar_cur) {
+                    let next_bar = next_bar_u32 as usize;
+                    let spans = match frame.opcode {
+                        Opcode::Loop => {
+                            frame.proof_idx > 0
+                                && scratch
+                                    .nodes
+                                    .get(i)
+                                    .is_some_and(|n| next_bar < (n.aux as usize))
+                        }
+                        Opcode::Block | Opcode::If => scratch.nodes.get(i).is_some_and(|info| {
+                            if (info.elem_flags & FLAG_SCOPE_HAS_RESULT) != 0 {
+                                let end_idx = info.aux as usize;
+                                scratch.nodes.get(end_idx).is_some_and(|en| {
+                                    en.use_count() > 0
+                                        && en.elem() != ElemType::F64
+                                        && scratch
+                                            .spans_barrier(end_idx, scratch.eff_last_use(end_idx))
+                                })
+                            } else {
+                                false
+                            }
+                        }),
+                        Opcode::LocalGet => {
+                            let slot = frame.in_a as usize;
+                            scratch.nodes.get(i).is_some_and(|info| {
+                                if info.use_count() == 0 || info.elem() == ElemType::F64 {
+                                    return false;
+                                }
+                                let elu = scratch.eff_last_use(i);
+                                let aliases_pinned = slot < 64
+                                    && (top5_gpr_mask & (1u64 << slot)) != 0
+                                    && elu < (info.aux as usize);
+                                !aliases_pinned && next_bar < elu
+                            })
+                        }
+                        Opcode::ConstI64
+                        | Opcode::ConstF64
+                        | Opcode::Func
+                        | Opcode::End
+                        | Opcode::Else
+                        | Opcode::Br
+                        | Opcode::BrIf
+                        | Opcode::BrTable
+                        | Opcode::Return
+                        | Opcode::CallArg
+                        | Opcode::RegionStore
+                        | Opcode::RegionFree
+                        | Opcode::RegionDrop
+                        | Opcode::RegionLease
+                        | Opcode::RegionEndLease
+                        | Opcode::RegionMove => false,
+                        _ => scratch.nodes.get(i).is_some_and(|info| {
+                            info.use_count() > 0
+                                && info.elem() != ElemType::F64
+                                && next_bar < scratch.eff_last_use(i)
+                        }),
+                    };
+                    if spans {
+                        has_ssa_barrier_span = true;
+                        if let Some(&top_li) = scratch.loop_info_stack.last() {
+                            if let Some(li) = scratch.loop_infos.get_mut(top_li) {
+                                if next_bar < (li.end_node_idx as usize) {
+                                    li.has_ssa_barrier_span = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if has_loops {
+                let dec = scratch.live_dec.get(i).copied().unwrap_or(0);
+                cur_gpr_live = cur_gpr_live.saturating_sub(dec);
+            }
+            while scratch.loop_info_stack.last().is_some_and(|&li| {
+                scratch
+                    .loop_infos
+                    .get(li)
+                    .is_some_and(|info| info.end_node_idx as usize == i)
+            }) {
+                let _ = scratch.loop_entry_live.pop();
+                if let Some(child_li) = scratch.loop_info_stack.pop() {
+                    let child_spans = scratch
+                        .loop_infos
+                        .get(child_li)
+                        .is_some_and(|info| info.has_ssa_barrier_span);
+                    if child_spans {
+                        if let Some(&parent_li) = scratch.loop_info_stack.last() {
+                            if let Some(parent) = scratch.loop_infos.get_mut(parent_li) {
+                                parent.has_ssa_barrier_span = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scratch.loop_info_stack.clear();
+        scratch.loop_entry_live.clear();
+    }
+
     Ok(ScUnitMeta {
         local_elem,
         local_used,
         local_score,
         has_x87,
+        has_ssa_barrier_span,
     })
 }
 
@@ -13472,6 +13893,41 @@ fn sc_is_direct_call_arg0(
         }
     }
     true
+}
+
+#[inline]
+fn sc_count_dirty_cache(ctrl_stack: &[AotCtrlFrame], from_pos: usize) -> usize {
+    let mut total = 0usize;
+    if let Some(slice) = ctrl_stack.get(from_pos..) {
+        for frame in slice {
+            if let AotCtrlKind::Loop { cache, .. } = &frame.kind {
+                if cache.has_dirty {
+                    for e in cache.as_slice() {
+                        if e.dirty {
+                            total += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn emit_sc_loop_cache_writebacks(out: &mut Vec<u8>, ctrl_stack: &[AotCtrlFrame], from_pos: usize) {
+    if let Some(slice) = ctrl_stack.get(from_pos..) {
+        for frame in slice.iter().rev() {
+            if let AotCtrlKind::Loop { cache, .. } = &frame.kind {
+                if cache.has_dirty {
+                    for e in cache.as_slice() {
+                        if e.dirty {
+                            emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -14385,6 +14841,7 @@ fn sc_emit_unit(
         local_used,
         local_score,
         has_x87,
+        has_ssa_barrier_span,
     } = sc_analyze_unit(
         unit_nodes,
         regions,
@@ -14427,11 +14884,22 @@ fn sc_emit_unit(
     xmm_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut local_home: [ScLocalHome; 64] = [ScLocalHome::Unused; 64];
+    let mut local_cache_end: [u32; 64] = [u32::MAX; 64];
     let mut free_gpr_mask = SC_ALLOC_GPR_MASK;
     let mut free_xmm_mask = SC_ALLOC_XMM_MASK;
     let mut used_callee_saved_mask: u16 = 0;
 
-    let max_pinned_gpr = if has_any_barrier { 5usize } else { 7usize };
+    let has_nested_loop = scratch.loop_infos.iter().any(|l| l.has_inner_loop);
+    let max_pinned_gpr = if has_any_barrier {
+        let sixth_hot = gpr_candidates.get(5).is_some_and(|&(score, _)| score >= 4);
+        if !has_ssa_barrier_span && !has_nested_loop && sixth_hot {
+            6usize
+        } else {
+            5usize
+        }
+    } else {
+        7usize
+    };
     let winner_count = gpr_candidates.len().min(max_pinned_gpr);
     let gpr_winners = gpr_candidates.get(..winner_count).unwrap_or(&[]);
 
@@ -14623,6 +15091,7 @@ fn sc_emit_unit(
         };
 
         let mut next_barrier_cursor = 0usize;
+        let mut loop_info_cursor = 0usize;
         let mut skip_until_idx = 0usize;
         for (idx, frame) in unit_nodes.iter().enumerate().skip(start_idx) {
             if idx < skip_until_idx {
@@ -14679,7 +15148,9 @@ fn sc_emit_unit(
                     if uc > 0 {
                         let slot = frame.in_a as usize;
                         let nls = scratch.nodes.get(idx).map_or(u32::MAX, |n| n.aux) as usize;
-                        let can_alias = eff_lu < nls;
+                        let cache_end =
+                            local_cache_end.get(slot).copied().unwrap_or(u32::MAX) as usize;
+                        let can_alias = eff_lu < nls && eff_lu < cache_end;
                         let lh = local_home.get(slot).copied().unwrap_or(ScLocalHome::Unused);
                         let dst = match lh {
                             ScLocalHome::Gpr(r) if can_alias => ScHome::AliasGpr(r),
@@ -15499,10 +15970,12 @@ fn sc_emit_unit(
                                 if unit_nodes.get(end_node_idx).is_some_and(|ef| ef.in_b == 0)
                         )
                     });
+                    let mut had_bulk_fast_path = false;
                     if enclosing_block_no_result {
                         if let Some(bulk_info) = detect_bulk_u8_loop(
                             unit_nodes, scratch, regions, program, tables, cur_sig, idx, end_idx,
                         ) {
+                            had_bulk_fast_path = true;
                             let (block_exit_patches, replaced_scalar) = emit_sc_bulk_u8_loop(
                                 out,
                                 unit_nodes,
@@ -15562,12 +16035,138 @@ fn sc_emit_unit(
                     } else {
                         false
                     };
+                    let mut cache = LoopCacheSet::EMPTY;
+                    while scratch
+                        .loop_infos
+                        .get(loop_info_cursor)
+                        .is_some_and(|l| (l.loop_node_idx as usize) < idx)
+                    {
+                        loop_info_cursor += 1;
+                    }
+                    if let Some(&loop_info) = scratch
+                        .loop_infos
+                        .get(loop_info_cursor)
+                        .filter(|l| l.loop_node_idx as usize == idx)
+                    {
+                        loop_info_cursor += 1;
+                        if !had_bulk_fast_path {
+                            let mut cands = [(0u16, false, 0usize, 0i32); 64];
+                            let mut cand_len = 0usize;
+                            let mut um = loop_info.used_mask;
+                            while um != 0 {
+                                let slot = um.trailing_zeros() as usize;
+                                um &= um - 1;
+                                if local_elem.get(slot).copied() == Some(ElemType::F64) {
+                                    continue;
+                                }
+                                if let Some(ScLocalHome::Slot(slot_disp)) =
+                                    local_home.get(slot).copied()
+                                {
+                                    let weight =
+                                        loop_info.access_weight.get(slot).copied().unwrap_or(0);
+                                    let dirty = (loop_info.dirty_mask & (1u64 << slot)) != 0;
+                                    let wide_disp = slot_disp < -128;
+                                    let eligible = if !dirty {
+                                        if !wide_disp && !loop_info.has_barrier {
+                                            weight >= 2
+                                        } else {
+                                            weight >= 3
+                                        }
+                                    } else if wide_disp
+                                        || loop_info.has_barrier
+                                        || loop_info.has_inner_loop
+                                    {
+                                        weight >= 4
+                                    } else {
+                                        weight >= 3
+                                    };
+                                    if eligible {
+                                        if let Some(dst) = cands.get_mut(cand_len) {
+                                            *dst = (weight, dirty, slot, slot_disp);
+                                            cand_len += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            if cand_len > 0 {
+                                let cand_slice = cands.get_mut(..cand_len).unwrap_or(&mut []);
+                                cand_slice.sort_by(|a, b| {
+                                    b.0.cmp(&a.0)
+                                        .then_with(|| a.1.cmp(&b.1))
+                                        .then_with(|| a.2.cmp(&b.2))
+                                });
+                                let min_scratch = MIN_LOOP_SCRATCH_GPRS_X64
+                                    .max(u32::from(loop_info.peak_ssa_gprs));
+                                let (pool, max_from_pool): (&[u8], usize) = if !loop_info
+                                    .has_barrier
+                                {
+                                    (
+                                        &SC_ALL_GPRS_ORDER,
+                                        alloc.free_gpr_mask.count_ones().saturating_sub(min_scratch)
+                                            as usize,
+                                    )
+                                } else {
+                                    let avail_cs =
+                                        (alloc.free_gpr_mask & SC_CALLEE_SAVED_MASK).count_ones();
+                                    let reserve_cs = u32::from(loop_info.has_ssa_barrier_span);
+                                    let avail_total = alloc
+                                        .free_gpr_mask
+                                        .count_ones()
+                                        .saturating_sub(min_scratch);
+                                    (
+                                        &SC_CALLEE_SAVED_GPRS,
+                                        avail_cs.saturating_sub(reserve_cs).min(avail_total)
+                                            as usize,
+                                    )
+                                };
+                                let budget = max_from_pool.min(MAX_LOOP_CACHE_X64);
+                                let end_u32 = u32::try_from(end_idx).unwrap_or(u32::MAX);
+                                for &(weight, dirty, slot, slot_disp) in
+                                    cand_slice.iter().take(budget)
+                                {
+                                    if let Some(reg) = pool
+                                        .iter()
+                                        .copied()
+                                        .find(|&r| (alloc.free_gpr_mask & (1u16 << r)) != 0)
+                                    {
+                                        let adds_cs_save = (SC_CALLEE_SAVED_MASK & (1u16 << reg))
+                                            != 0
+                                            && (alloc.used_callee_saved_mask & (1u16 << reg)) == 0;
+                                        if adds_cs_save
+                                            && ((!dirty && weight < 4) || (dirty && weight < 5))
+                                        {
+                                            continue;
+                                        }
+                                        alloc.free_gpr_mask &= !(1u16 << reg);
+                                        if (SC_CALLEE_SAVED_MASK & (1u16 << reg)) != 0 {
+                                            alloc.used_callee_saved_mask |= 1u16 << reg;
+                                        }
+                                        emit_load_gpr_rbp(out, reg, slot_disp);
+                                        if let Some(lh) = local_home.get_mut(slot) {
+                                            *lh = ScLocalHome::Gpr(reg);
+                                        }
+                                        if let Some(ce) = local_cache_end.get_mut(slot) {
+                                            *ce = end_u32;
+                                        }
+                                        cache.push(LoopCachedLocal {
+                                            slot: u8::try_from(slot).unwrap_or(0),
+                                            reg,
+                                            slot_disp,
+                                            dirty,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let body_start_offset = out.len();
                     scratch.ctrl_stack.push(AotCtrlFrame {
                         kind: AotCtrlKind::Loop {
                             body_start_offset,
                             loop_node_idx: idx,
                             bounded,
+                            cache,
+                            exit_wb_patches: Vec::new(),
                         },
                         end_patches: Vec::new(),
                         table_patches: Vec::new(),
@@ -15677,7 +16276,91 @@ fn sc_emit_unit(
                                     patch_table_rel32(out, slot_pos, table_base, end_pos)?;
                                 }
                             }
-                            AotCtrlKind::Loop { .. } => {
+                            AotCtrlKind::Loop {
+                                cache,
+                                exit_wb_patches,
+                                ..
+                            } => {
+                                let prev_terminates = idx > 0
+                                    && unit_nodes.get(idx - 1).is_some_and(|pf| {
+                                        matches!(
+                                            pf.opcode,
+                                            Opcode::Br
+                                                | Opcode::BrTable
+                                                | Opcode::Return
+                                                | Opcode::SysExit
+                                        )
+                                    });
+                                let falls_to_parent_block_end =
+                                    scratch.ctrl_stack.last().is_some_and(|parent| {
+                                        matches!(
+                                            parent.kind,
+                                            AotCtrlKind::Block { end_node_idx }
+                                                if end_node_idx == idx.saturating_add(1)
+                                                    && unit_nodes
+                                                        .get(end_node_idx)
+                                                        .is_some_and(|ef| ef.in_b == 0)
+                                        )
+                                    });
+                                if exit_wb_patches.is_empty() {
+                                    if cache.has_dirty && !prev_terminates {
+                                        for e in cache.as_slice() {
+                                            if e.dirty {
+                                                emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                                            }
+                                        }
+                                    }
+                                } else if falls_to_parent_block_end {
+                                    let wb_pad_pos = out.len();
+                                    for p in exit_wb_patches {
+                                        patch_rel32(out, p, wb_pad_pos)?;
+                                    }
+                                    for e in cache.as_slice() {
+                                        if e.dirty {
+                                            emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                                        }
+                                    }
+                                } else {
+                                    let mut skip_pad_patch = None;
+                                    if !prev_terminates {
+                                        if cache.has_dirty {
+                                            for e in cache.as_slice() {
+                                                if e.dirty {
+                                                    emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                                                }
+                                            }
+                                        }
+                                        out.extend_from_slice(&[0xEB, 0x00]); // jmp rel8
+                                        skip_pad_patch = Some(out.len() - 1);
+                                    }
+                                    let wb_pad_pos = out.len();
+                                    for p in exit_wb_patches {
+                                        patch_rel32(out, p, wb_pad_pos)?;
+                                    }
+                                    for e in cache.as_slice() {
+                                        if e.dirty {
+                                            emit_store_rbp_gpr(out, e.slot_disp, e.reg);
+                                        }
+                                    }
+                                    if let Some(parent) = scratch.ctrl_stack.last_mut() {
+                                        out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                        parent.end_patches.push(out.len() - 4);
+                                    }
+                                    if let Some(sp) = skip_pad_patch {
+                                        let after_pad = out.len();
+                                        patch_rel8(out, sp, after_pad)?;
+                                    }
+                                }
+                                for e in cache.as_slice() {
+                                    let slot = usize::from(e.slot);
+                                    if let Some(lh) = local_home.get_mut(slot) {
+                                        *lh = ScLocalHome::Slot(e.slot_disp);
+                                    }
+                                    if let Some(ce) = local_cache_end.get_mut(slot) {
+                                        *ce = u32::MAX;
+                                    }
+                                    alloc.free_gpr_mask |= 1u16 << e.reg;
+                                }
                                 let end_pos = out.len();
                                 for p in popped.end_patches {
                                     patch_rel32(out, p, end_pos)?;
@@ -15756,28 +16439,55 @@ fn sc_emit_unit(
                         .len()
                         .checked_sub(1 + depth)
                         .ok_or(AotError::UnsupportedGraph("Br depth overflow"))?;
-                    let target = scratch
+                    let target_is_non_loop = scratch
                         .ctrl_stack
-                        .get_mut(pos)
-                        .ok_or(AotError::UnsupportedGraph("Br target missing"))?;
-                    match target.kind {
-                        AotCtrlKind::Loop {
-                            body_start_offset,
-                            loop_node_idx,
-                            bounded,
-                        } => {
-                            let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
-                            emit_loop_backedge_jump(
-                                out,
-                                body_start_offset,
-                                fuel_home,
-                                spill_base_slot,
-                                bounded,
-                            )?;
+                        .get(pos)
+                        .is_some_and(|f| !matches!(f.kind, AotCtrlKind::Loop { .. }));
+                    let use_shared_wb = target_is_non_loop
+                        && sc_count_dirty_cache(&scratch.ctrl_stack, pos + 2) == 0
+                        && scratch
+                            .ctrl_stack
+                            .get(pos + 1)
+                            .is_some_and(|f| matches!(&f.kind, AotCtrlKind::Loop { cache, .. } if cache.has_dirty));
+                    if use_shared_wb {
+                        out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                        let jp = out.len() - 4;
+                        if let Some(AotCtrlFrame {
+                            kind:
+                                AotCtrlKind::Loop {
+                                    exit_wb_patches, ..
+                                },
+                            ..
+                        }) = scratch.ctrl_stack.get_mut(pos + 1)
+                        {
+                            exit_wb_patches.push(jp);
                         }
-                        AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
-                            out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
-                            target.end_patches.push(out.len() - 4);
+                    } else {
+                        emit_sc_loop_cache_writebacks(out, &scratch.ctrl_stack, pos + 1);
+                        let target = scratch
+                            .ctrl_stack
+                            .get_mut(pos)
+                            .ok_or(AotError::UnsupportedGraph("Br target missing"))?;
+                        match target.kind {
+                            AotCtrlKind::Loop {
+                                body_start_offset,
+                                loop_node_idx,
+                                bounded,
+                                ..
+                            } => {
+                                let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
+                                emit_loop_backedge_jump(
+                                    out,
+                                    body_start_offset,
+                                    fuel_home,
+                                    spill_base_slot,
+                                    bounded,
+                                )?;
+                            }
+                            AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
+                                out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                target.end_patches.push(out.len() - 4);
+                            }
                         }
                     }
                 }
@@ -15816,26 +16526,31 @@ fn sc_emit_unit(
                         0x85 // jnz
                     };
 
+                    let dirty_wb_count = sc_count_dirty_cache(&scratch.ctrl_stack, pos + 1);
                     let target_kind = match scratch.ctrl_stack.get(pos).map(|f| &f.kind) {
                         Some(AotCtrlKind::Loop {
                             body_start_offset,
                             loop_node_idx,
                             bounded,
+                            ..
                         }) => Some((*body_start_offset, *loop_node_idx, *bounded)),
                         Some(AotCtrlKind::Block { .. } | AotCtrlKind::If { .. }) => None,
                         None => return Err(AotError::UnsupportedGraph("BrIf target missing")),
                     };
                     if let Some((body_start_offset, loop_node_idx, bounded)) = target_kind {
-                        if bounded {
+                        if bounded || dirty_wb_count > 0 {
                             out.extend_from_slice(&[0x0F, jcc_true ^ 1, 0x00, 0x00, 0x00, 0x00]);
                             let skip_patch = out.len() - 4;
+                            if dirty_wb_count > 0 {
+                                emit_sc_loop_cache_writebacks(out, &scratch.ctrl_stack, pos + 1);
+                            }
                             let fuel_home = scratch.get_home(loop_node_idx, unit_nodes);
                             emit_loop_backedge_jump(
                                 out,
                                 body_start_offset,
                                 fuel_home,
                                 spill_base_slot,
-                                true,
+                                bounded,
                             )?;
                             let after_pos = out.len();
                             patch_rel32(out, skip_patch, after_pos)?;
@@ -15843,6 +16558,52 @@ fn sc_emit_unit(
                             out.extend_from_slice(&[0x0F, jcc_true, 0x00, 0x00, 0x00, 0x00]);
                             let patch_pos = out.len() - 4;
                             patch_rel32(out, patch_pos, body_start_offset)?;
+                        }
+                    } else if dirty_wb_count > 0 {
+                        let use_shared_wb = sc_count_dirty_cache(&scratch.ctrl_stack, pos + 2) == 0
+                            && scratch.ctrl_stack.get(pos + 1).is_some_and(
+                                |f| matches!(&f.kind, AotCtrlKind::Loop { cache, .. } if cache.has_dirty),
+                            );
+                        if use_shared_wb {
+                            out.extend_from_slice(&[0x0F, jcc_true, 0x00, 0x00, 0x00, 0x00]);
+                            let jp = out.len() - 4;
+                            if let Some(AotCtrlFrame {
+                                kind:
+                                    AotCtrlKind::Loop {
+                                        exit_wb_patches, ..
+                                    },
+                                ..
+                            }) = scratch.ctrl_stack.get_mut(pos + 1)
+                            {
+                                exit_wb_patches.push(jp);
+                            }
+                        } else {
+                            let use_short_skip = dirty_wb_count <= 14;
+                            let skip_patch = if use_short_skip {
+                                out.extend_from_slice(&[0x70 | ((jcc_true ^ 1) & 0x0F), 0x00]);
+                                out.len() - 1
+                            } else {
+                                out.extend_from_slice(&[
+                                    0x0F,
+                                    jcc_true ^ 1,
+                                    0x00,
+                                    0x00,
+                                    0x00,
+                                    0x00,
+                                ]);
+                                out.len() - 4
+                            };
+                            emit_sc_loop_cache_writebacks(out, &scratch.ctrl_stack, pos + 1);
+                            if let Some(target) = scratch.ctrl_stack.get_mut(pos) {
+                                out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                target.end_patches.push(out.len() - 4);
+                            }
+                            let after_pos = out.len();
+                            if use_short_skip {
+                                patch_rel8(out, skip_patch, after_pos)?;
+                            } else {
+                                patch_rel32(out, skip_patch, after_pos)?;
+                            }
                         }
                     } else if let Some(target) = scratch.ctrl_stack.get_mut(pos) {
                         out.extend_from_slice(&[0x0F, jcc_true, 0x00, 0x00, 0x00, 0x00]);
@@ -15883,20 +16644,26 @@ fn sc_emit_unit(
                         .len()
                         .checked_sub(1 + spec.default_depth)
                         .ok_or(AotError::UnsupportedGraph("BrTable default depth overflow"))?;
+                    let def_needs_wb = sc_count_dirty_cache(&scratch.ctrl_stack, def_pos + 1) > 0;
                     out.extend_from_slice(&[0x0F, 0x83, 0x00, 0x00, 0x00, 0x00]); // jae default
                     let def_patch = out.len() - 4;
-                    let def_target = scratch
-                        .ctrl_stack
-                        .get_mut(def_pos)
-                        .ok_or(AotError::UnsupportedGraph("BrTable default target missing"))?;
-                    match def_target.kind {
-                        AotCtrlKind::Loop {
-                            body_start_offset, ..
-                        } => {
-                            patch_rel32(out, def_patch, body_start_offset)?;
-                        }
-                        AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
-                            def_target.end_patches.push(def_patch);
+                    let mut wb_trampolines: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+                    if def_needs_wb {
+                        wb_trampolines.push((def_pos, Some(def_patch), Vec::new()));
+                    } else {
+                        let def_target = scratch
+                            .ctrl_stack
+                            .get_mut(def_pos)
+                            .ok_or(AotError::UnsupportedGraph("BrTable default target missing"))?;
+                        match def_target.kind {
+                            AotCtrlKind::Loop {
+                                body_start_offset, ..
+                            } => {
+                                patch_rel32(out, def_patch, body_start_offset)?;
+                            }
+                            AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
+                                def_target.end_patches.push(def_patch);
+                            }
                         }
                     }
 
@@ -15919,18 +16686,65 @@ fn sc_emit_unit(
                             .len()
                             .checked_sub(1 + depth)
                             .ok_or(AotError::UnsupportedGraph("BrTable case depth overflow"))?;
-                        let target = scratch
-                            .ctrl_stack
-                            .get_mut(pos)
-                            .ok_or(AotError::UnsupportedGraph("BrTable case target missing"))?;
+                        if sc_count_dirty_cache(&scratch.ctrl_stack, pos + 1) > 0 {
+                            if let Some((_, _, slots)) =
+                                wb_trampolines.iter_mut().find(|(p, _, _)| *p == pos)
+                            {
+                                slots.push(slot_pos);
+                            } else {
+                                wb_trampolines.push((pos, None, vec![slot_pos]));
+                            }
+                        } else {
+                            let target = scratch
+                                .ctrl_stack
+                                .get_mut(pos)
+                                .ok_or(AotError::UnsupportedGraph("BrTable case target missing"))?;
+                            match target.kind {
+                                AotCtrlKind::Loop {
+                                    body_start_offset, ..
+                                } => {
+                                    patch_table_rel32(
+                                        out,
+                                        slot_pos,
+                                        table_base,
+                                        body_start_offset,
+                                    )?;
+                                }
+                                AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
+                                    target.table_patches.push((slot_pos, table_base));
+                                }
+                            }
+                        }
+                    }
+
+                    // Emit deduplicated write-back trampolines after the unreachable jump table.
+                    for (pos, opt_def_patch, slot_positions) in wb_trampolines {
+                        let tramp_pos = out.len();
+                        if let Some(dp) = opt_def_patch {
+                            patch_rel32(out, dp, tramp_pos)?;
+                        }
+                        for sp in slot_positions {
+                            patch_table_rel32(out, sp, table_base, tramp_pos)?;
+                        }
+                        emit_sc_loop_cache_writebacks(out, &scratch.ctrl_stack, pos + 1);
+                        let target =
+                            scratch
+                                .ctrl_stack
+                                .get_mut(pos)
+                                .ok_or(AotError::UnsupportedGraph(
+                                    "BrTable trampoline target missing",
+                                ))?;
                         match target.kind {
                             AotCtrlKind::Loop {
                                 body_start_offset, ..
                             } => {
-                                patch_table_rel32(out, slot_pos, table_base, body_start_offset)?;
+                                out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                let jp = out.len() - 4;
+                                patch_rel32(out, jp, body_start_offset)?;
                             }
                             AotCtrlKind::Block { .. } | AotCtrlKind::If { .. } => {
-                                target.table_patches.push((slot_pos, table_base));
+                                out.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]);
+                                target.end_patches.push(out.len() - 4);
                             }
                         }
                     }
@@ -16486,10 +17300,17 @@ fn sc_emit_unit(
                                                     .get(k)
                                                     .map_or(u32::MAX, |n| n.aux)
                                                     as usize;
+                                                let cache_end = local_cache_end
+                                                    .get(kf.in_a as usize)
+                                                    .copied()
+                                                    .unwrap_or(u32::MAX)
+                                                    as usize;
+                                                let k_elu = scratch.eff_last_use(k);
                                                 if !matches!(
                                                     local_home.get(kf.in_a as usize).copied(),
                                                     Some(ScLocalHome::Gpr(_))
-                                                ) || scratch.eff_last_use(k) >= nls
+                                                ) || k_elu >= nls
+                                                    || k_elu >= cache_end
                                                 {
                                                     window_ok = false;
                                                     break;
