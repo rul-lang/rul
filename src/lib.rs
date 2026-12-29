@@ -128,6 +128,8 @@ mod v13_rotate_lowering_tests;
 #[cfg(test)]
 mod v13_tile_decode_provider_tests;
 #[cfg(test)]
+mod v13_vdso_clock_tests;
+#[cfg(test)]
 mod v13_verified_program_tests;
 
 #[cfg(test)]
