@@ -6,6 +6,7 @@
 //! **zero `libc`**, and **zero Rul runtime** at execution time.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fmt::{self, Write as _};
@@ -23,13 +24,14 @@ use crate::bytecode::{
     chan_block_bytes, columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
     ChanKind, ElemType, ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode,
     FfiImport, FfiMetadata, FfiParamKind, FfiRetKind, FuncSigInfo, Opcode, ProofEntry,
-    ProofRuleKind, RegionRole, RulProgram, ALLOWED_EPOLL_CREATE_FLAGS, ALLOWED_EPOLL_EVENTS,
-    ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS, ALLOWED_STAT_FLAGS,
-    CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO, COLUMNAR_MATH_TOTAL_SLOTS,
-    FFI_IMPORT_WORKER_SAFE, MAX_CALL_DEPTH, MAX_CHAN_SLOTS, MAX_C_EXPORT_ARITY, MAX_FFI_ARITY,
-    MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS, RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS,
-    RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP, RUL_ABI_OK, SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC,
-    SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND, SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
+    ProofRuleKind, RegionRole, RulProgram, SimdWidth, ALLOWED_EPOLL_CREATE_FLAGS,
+    ALLOWED_EPOLL_EVENTS, ALLOWED_EVENTFD_FLAGS, ALLOWED_OPEN_FLAGS, ALLOWED_SOCK_FLAGS,
+    ALLOWED_STAT_FLAGS, CALL_ARG_SENTINEL, CAP_FS_READ, CAP_FS_WRITE, CAP_NET, CAP_STDIO,
+    COLUMNAR_MATH_TOTAL_SLOTS, FFI_IMPORT_WORKER_SAFE, MAX_CALL_DEPTH, MAX_CHAN_SLOTS,
+    MAX_C_EXPORT_ARITY, MAX_FFI_ARITY, MAX_LIVE_TASKS, MAX_REGION_SLOTS, MAX_STACK_UNITS,
+    RUL_ABI_ERR_BAD_PTR, RUL_ABI_ERR_BOUNDS, RUL_ABI_ERR_NULL_DESC, RUL_ABI_ERR_OVERLAP,
+    RUL_ABI_OK, SYS_EFD_CLOEXEC, SYS_EPOLL_CLOEXEC, SYS_EPOLL_MAX_EVENTS, SYS_O_APPEND,
+    SYS_O_CLOEXEC, SYS_O_CREAT, SYS_O_TRUNC, SYS_SOCK_CLOEXEC,
 };
 use crate::verifier::{
     verify_program, verify_shared_library, ValueShape, VerifiedSummary, VerifyDiagnostic,
@@ -1929,6 +1931,13 @@ const SC_WIN_TEB_STACK_BASE_OFF: i32 = 3640;
 const SC_WIN_TEB_STACK_LIMIT_OFF: i32 = 3648;
 /// Cached Linux `vDSO` `clock_gettime` function pointer (`0` when unavailable -> syscall fallback).
 pub(crate) const SC_VDSO_CLOCK_GETTIME_OFF: i32 = 3656;
+/// Cached runtime CPU feature bitmask (`bit 0 = probed`, `bit 1 = SHA-256 hardware acceleration`).
+pub(crate) const SC_CPU_FEATURES_OFF: i32 = 3664;
+/// `SC_CPU_FEATURES_OFF` bit 0: host CPU features have been probed.
+pub(crate) const SC_CPU_FEAT_PROBED: u64 = 1 << 0;
+/// `SC_CPU_FEATURES_OFF` bit 1: hardware SHA-256 acceleration available
+/// (`x86_64` `SSSE3 + SSE4.1 + SHA-NI`, or `AArch64` `ARMv8 Crypto SHA2`).
+pub(crate) const SC_CPU_FEAT_SHA256: u64 = 1 << 1;
 pub(crate) const SC_PATH_SCRATCH_OFF: i32 = 4096;
 const SC_VFD_TABLE_OFF: i32 = 8192;
 const SC_VFD_MAX_FDS: i32 = 1024;
@@ -7085,6 +7094,1647 @@ pub(crate) fn test_build_x86_64_vdso_resolver_probe() -> Result<Vec<u8>, AotErro
     Ok(code)
 }
 
+/// Canonical FIPS 180-4 SHA-256 round constants `K[0..64]`.
+pub(crate) const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_SHA256_SCALAR_FALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Test-only RAII guard forcing lowered SHA-256 functions to take the compact scalar loop fallback
+/// even on CPUs with hardware `SHA-NI` or `ARMv8 Crypto` support.
+#[cfg(test)]
+pub(crate) struct TestForceSha256FallbackGuard(bool);
+
+#[cfg(test)]
+impl TestForceSha256FallbackGuard {
+    pub(crate) fn enter(force: bool) -> Self {
+        let prev = TEST_FORCE_SHA256_SCALAR_FALLBACK.with(|c| c.replace(force));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestForceSha256FallbackGuard {
+    fn drop(&mut self) {
+        TEST_FORCE_SHA256_SCALAR_FALLBACK.with(|c| c.set(self.0));
+    }
+}
+
+#[inline]
+pub(crate) fn test_force_sha256_scalar_fallback() -> bool {
+    #[cfg(test)]
+    {
+        TEST_FORCE_SHA256_SCALAR_FALLBACK.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Verified lowering plan for a canonical FIPS 180-4 SHA-256 block compression `Func`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sha256CompressPlan {
+    /// Region slot holding the 8-word hash state `H[0..8]` (`Plain`, `i64`).
+    pub(crate) h_slot: usize,
+    /// Element offset of `H[0]` inside `h_slot`.
+    pub(crate) h_base: u64,
+    /// Region slot holding the 16-word message block `W[0..16]` (`Plain`, `i64`).
+    pub(crate) w_slot: usize,
+    /// Element offset of `W[0]` inside `w_slot`.
+    pub(crate) w_base: u64,
+}
+
+/// Fixed-capacity sorted multiset representing a modular 32-bit linear sum
+/// `(const_u32 + sum(terms[0..len])) mod 2^32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Sha256Sum32 {
+    const_u32: u32,
+    len: u8,
+    terms: [u16; 8],
+}
+
+impl Sha256Sum32 {
+    #[inline]
+    const fn from_const(c: u32) -> Self {
+        Self {
+            const_u32: c,
+            len: 0,
+            terms: [0; 8],
+        }
+    }
+
+    #[inline]
+    const fn from_term(t: u16) -> Self {
+        let mut terms = [0u16; 8];
+        terms[0] = t;
+        Self {
+            const_u32: 0,
+            len: 1,
+            terms,
+        }
+    }
+
+    fn from_slice(const_u32: u32, raw: &[u16]) -> Option<Self> {
+        if raw.len() > 8 {
+            return None;
+        }
+        let mut terms = [0u16; 8];
+        for (i, &t) in raw.iter().enumerate() {
+            if let Some(slot) = terms.get_mut(i) {
+                *slot = t;
+            }
+        }
+        if let Some(slice) = terms.get_mut(..raw.len()) {
+            slice.sort_unstable();
+        }
+        Some(Self {
+            const_u32,
+            len: u8::try_from(raw.len()).ok()?,
+            terms,
+        })
+    }
+
+    fn merge(self, other: Self) -> Option<Self> {
+        let total = usize::from(self.len).saturating_add(usize::from(other.len));
+        if total > 8 {
+            return None;
+        }
+        let mut terms = [0u16; 8];
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut k = 0usize;
+        let la = usize::from(self.len);
+        let lb = usize::from(other.len);
+        while i < la && j < lb {
+            let ta = self.terms.get(i).copied().unwrap_or(0);
+            let tb = other.terms.get(j).copied().unwrap_or(0);
+            if ta <= tb {
+                if let Some(dst) = terms.get_mut(k) {
+                    *dst = ta;
+                }
+                i += 1;
+            } else {
+                if let Some(dst) = terms.get_mut(k) {
+                    *dst = tb;
+                }
+                j += 1;
+            }
+            k += 1;
+        }
+        while i < la {
+            if let (Some(dst), Some(&ta)) = (terms.get_mut(k), self.terms.get(i)) {
+                *dst = ta;
+            }
+            i += 1;
+            k += 1;
+        }
+        while j < lb {
+            if let (Some(dst), Some(&tb)) = (terms.get_mut(k), other.terms.get(j)) {
+                *dst = tb;
+            }
+            j += 1;
+            k += 1;
+        }
+        Some(Self {
+            const_u32: self.const_u32.wrapping_add(other.const_u32),
+            len: u8::try_from(total).ok()?,
+            terms,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sha256ExprKind {
+    Unknown,
+    Const(i64),
+    Term(u16),
+    Shr32(u16, u8),
+    Shl32(u16, u8),
+    ShiftXor {
+        base: u16,
+        rot_mask: u32,
+        shr_mask: u32,
+    },
+    Not32(u16),
+    BinAnd(u16, u16),
+    BinOr(u16, u16),
+    BinXor(u16, u16),
+    AndXor(u16, u16, u16),
+    AndOr(u16, u16, u16),
+    AndNot(u16, u16),
+    MajPartial {
+        a: u16,
+        b: u16,
+        c: u16,
+        is_or: bool,
+    },
+    Sum(Sha256Sum32),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sha256SymVal {
+    kind: Sha256ExprKind,
+    /// True iff bits `32..64` of this `i64` SSA value are statically proven to be `0`.
+    clean32: bool,
+}
+
+impl Sha256SymVal {
+    const UNKNOWN: Self = Self {
+        kind: Sha256ExprKind::Unknown,
+        clean32: false,
+    };
+}
+
+#[inline]
+fn sha256_sort2(a: u16, b: u16) -> (u16, u16) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+#[inline]
+fn sha256_sort3(a: u16, b: u16, c: u16) -> (u16, u16, u16) {
+    let mut arr = [a, b, c];
+    arr.sort_unstable();
+    (arr[0], arr[1], arr[2])
+}
+
+/// Sound `O(N)` symbolic recognizer for canonical straight-line FIPS 180-4 SHA-256 block
+/// compression functions, shared across both `x86_64` and `AArch64` native AOT backends.
+///
+/// Guarantees zero false positives: verifies all 64 round constants `K[0..63]` bit-for-bit,
+/// all 48 message schedule expansions `W[16..63]`, all 64 compression rounds (`BigSigma0/1`,
+/// `Ch`, `Maj`, arbitrary associative addition trees, masked/unmasked 32-bit rotates), strict
+/// upper-32-bit cleanliness before every `ShrU` and `RegionStore`, no extra loads/stores or
+/// side effects, and exact `RegionLoad`/`RegionStore` bounds semantics.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass O(N) algebraic verifier for FIPS 180-4 SHA-256 compression"
+)]
+pub(crate) fn detect_sha256_compress_func(
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
+    sig: FuncSigInfo,
+) -> Option<Sha256CompressPlan> {
+    const MASK32: i64 = 0xFFFF_FFFF;
+    const BIG_SIGMA0_ROT: u32 = (1 << 2) | (1 << 13) | (1 << 22);
+    const BIG_SIGMA1_ROT: u32 = (1 << 6) | (1 << 11) | (1 << 25);
+    const SMALL_S0_ROT: u32 = (1 << 7) | (1 << 18);
+    const SMALL_S0_SHR: u32 = 1 << 3;
+    const SMALL_S1_ROT: u32 = (1 << 17) | (1 << 19);
+    const SMALL_S1_SHR: u32 = 1 << 10;
+
+    // 0. O(1) fast pre-filter so non-SHA-256 functions reject immediately.
+    if sig.arity != 0 || !matches!(sig.ret_elem, None | Some(ElemType::I64)) {
+        return None;
+    }
+    let len = unit_nodes.len();
+    if !(1000..=32_768).contains(&len) {
+        return None;
+    }
+    if unit_nodes.first()?.opcode != Opcode::Func {
+        return None;
+    }
+    let end_frame = *unit_nodes.last()?;
+    if end_frame.opcode != Opcode::End {
+        return None;
+    }
+    match sig.ret_elem {
+        Some(ElemType::I64) if end_frame.in_b == 0 => return None,
+        None if end_frame.in_b != 0 => return None,
+        _ => {}
+    }
+
+    // 1. Pass 1 (O(N)): verify strict pure straight-line opcode subset, collect constants,
+    //    region loads, and the exact 8 region stores.
+    let mut const_vals: Vec<Option<i64>> = vec![None; len];
+    let mut local_consts: [Option<i64>; 64] = [None; 64];
+    let mut loads: Vec<(usize, usize, u64)> = Vec::with_capacity(24);
+    let mut stores: Vec<(usize, usize, u64, usize)> = Vec::with_capacity(8);
+    let mut seen_store = false;
+
+    for (idx, frame) in unit_nodes.iter().enumerate().take(len - 1).skip(1) {
+        match frame.opcode {
+            Opcode::ConstI64 => {
+                if let Some(slot) = const_vals.get_mut(idx) {
+                    *slot = Some(frame.decode_const_i64());
+                }
+            }
+            Opcode::LocalSet => {
+                let lslot = frame.in_a as usize;
+                let v_idx = frame.in_b as usize;
+                if lslot >= 64 || v_idx >= idx {
+                    return None;
+                }
+                if let Some(ls) = local_consts.get_mut(lslot) {
+                    *ls = const_vals.get(v_idx).copied().flatten();
+                }
+            }
+            Opcode::LocalGet => {
+                let lslot = frame.in_a as usize;
+                if lslot >= 64 {
+                    return None;
+                }
+                if let Some(slot) = const_vals.get_mut(idx) {
+                    *slot = local_consts.get(lslot).copied().flatten();
+                }
+            }
+            Opcode::RegionLoad => {
+                if seen_store
+                    || frame.type_lane.elem != ElemType::I64
+                    || frame.type_lane.width != SimdWidth::Scalar
+                {
+                    return None;
+                }
+                let rslot = frame.in_a as usize;
+                let idx_node = frame.in_b as usize;
+                let off_i64 = const_vals.get(idx_node).copied().flatten()?;
+                let off = u64::try_from(off_i64).ok()?;
+                if loads.len() >= 64 {
+                    return None;
+                }
+                loads.push((idx, rslot, off));
+            }
+            Opcode::RegionStore => {
+                if frame.type_lane.elem != ElemType::I64
+                    || frame.type_lane.width != SimdWidth::Scalar
+                {
+                    return None;
+                }
+                seen_store = true;
+                let rslot = frame.in_a as usize;
+                let (idx_node, val_node) = frame.decode_u16_pair();
+                let off_i64 = const_vals.get(idx_node as usize).copied().flatten()?;
+                let off = u64::try_from(off_i64).ok()?;
+                if stores.len() >= 8 || (val_node as usize) >= idx {
+                    return None;
+                }
+                stores.push((idx, rslot, off, val_node as usize));
+            }
+            Opcode::Add
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::ShrU => {
+                if frame.type_lane.elem != ElemType::I64
+                    || frame.type_lane.width != SimdWidth::Scalar
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    // Verify return value is constant `0` for `-> i64` functions.
+    if sig.ret_elem == Some(ElemType::I64) {
+        let ret_val = const_vals.get(end_frame.in_a as usize).copied().flatten()?;
+        if ret_val != 0 {
+            return None;
+        }
+    }
+
+    // Verify exact 8 stores targeting a contiguous 8-word range `h_slot[h_base .. h_base + 8]`.
+    if stores.len() != 8 {
+        return None;
+    }
+    let h_slot = stores.first()?.1;
+    let h_decl = regions.get(h_slot).copied().flatten()?;
+    if h_decl.role != RegionRole::Plain || h_decl.elem != ElemType::I64 {
+        return None;
+    }
+    let mut h_base = u64::MAX;
+    for &(_, rslot, off, _) in &stores {
+        if rslot != h_slot {
+            return None;
+        }
+        if off < h_base {
+            h_base = off;
+        }
+    }
+    h_base.checked_add(8)?;
+    let mut store_val_nodes: [Option<usize>; 8] = [None; 8];
+    for &(_, _, off, val_node) in &stores {
+        let rel = usize::try_from(off.checked_sub(h_base)?).ok()?;
+        let entry = store_val_nodes.get_mut(rel)?;
+        if entry.is_some() {
+            return None;
+        }
+        *entry = Some(val_node);
+    }
+
+    // Determine `(w_slot, w_base)` from all `RegionLoad`s (handles disjoint, adjacent,
+    // and arbitrarily overlapping `h_slot == w_slot`, with or without CSE).
+    if loads.len() < 16 {
+        return None;
+    }
+    let mut other_slot: Option<usize> = None;
+    for &(_, rslot, _) in &loads {
+        if rslot != h_slot {
+            match other_slot {
+                None => other_slot = Some(rslot),
+                Some(prev) if prev == rslot => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let (w_slot, w_base) = if let Some(ws) = other_slot {
+        let mut min_w = u64::MAX;
+        for &(_, rslot, off) in &loads {
+            if rslot == ws && off < min_w {
+                min_w = off;
+            }
+        }
+        (ws, min_w)
+    } else {
+        let mut min_off = u64::MAX;
+        let mut max_off = 0u64;
+        for &(_, _, off) in &loads {
+            if off < min_off {
+                min_off = off;
+            }
+            if off > max_off {
+                max_off = off;
+            }
+        }
+        let wb = if min_off < h_base {
+            min_off
+        } else {
+            max_off.checked_sub(15)?
+        };
+        (h_slot, wb)
+    };
+    w_base.checked_add(16)?;
+    let w_decl = regions.get(w_slot).copied().flatten()?;
+    if w_decl.role != RegionRole::Plain || w_decl.elem != ElemType::I64 {
+        return None;
+    }
+
+    // Verify every load lies inside `h_slot[h_base..+8]` or `w_slot[w_base..+16]` (exact OOB parity)
+    // and that all 8 `H[0..8]` and all 16 `W[0..16]` offsets are actually loaded.
+    let mut h_loaded_mask: u8 = 0;
+    let mut w_loaded_mask: u16 = 0;
+    for &(_, rslot, off) in &loads {
+        let mut matched = false;
+        if rslot == h_slot && off >= h_base && off < h_base + 8 {
+            h_loaded_mask |= 1u8 << (off - h_base);
+            matched = true;
+        }
+        if rslot == w_slot && off >= w_base && off < w_base + 16 {
+            w_loaded_mask |= 1u16 << (off - w_base);
+            matched = true;
+        }
+        if !matched {
+            return None;
+        }
+    }
+    if h_loaded_mask != 0xFF || w_loaded_mask != 0xFFFF {
+        return None;
+    }
+
+    // 2. Build canonical static TermId layout for FIPS 180-4 SHA-256 (0..592):
+    //    0..8     H[0..8]
+    //    8..24    W[0..16] (canonicalized to H[i] when `h_slot == w_slot && w_base+t == h_base+i`)
+    //    24..72   W[16..64]
+    //    72..136  E[1..65]  (new `e` after round 0..63)
+    //    136..200 A[1..65]  (new `a` after round 0..63)
+    //    200..248 S0[16..64]
+    //    248..296 S1[16..64]
+    //    296..360 BigSigma0[0..64]
+    //    360..424 BigSigma1[0..64]
+    //    424..488 Ch[0..64]
+    //    488..552 Maj[0..64]
+    //    552..560 HOut[0..8]
+    let term_h = |i: usize| -> u16 { i as u16 };
+    let mut w_terms = [0u16; 64];
+    for t in 0..16usize {
+        let mut tid = (8 + t) as u16;
+        if h_slot == w_slot {
+            let w_off = w_base + t as u64;
+            if w_off >= h_base && w_off < h_base + 8 {
+                tid = (w_off - h_base) as u16;
+            }
+        }
+        if let Some(slot) = w_terms.get_mut(t) {
+            *slot = tid;
+        }
+    }
+    for t in 16..64usize {
+        if let Some(slot) = w_terms.get_mut(t) {
+            *slot = (8 + t) as u16;
+        }
+    }
+    let term_e = |step: usize| -> u16 { (72 + step - 1) as u16 }; // step in 1..=64
+    let term_a = |step: usize| -> u16 { (136 + step - 1) as u16 }; // step in 1..=64
+    let term_s0 = |t: usize| -> u16 { (200 + t - 16) as u16 }; // t in 16..64
+    let term_s1 = |t: usize| -> u16 { (248 + t - 16) as u16 }; // t in 16..64
+    let term_big0 = |r: usize| -> u16 { (296 + r) as u16 }; // r in 0..64
+    let term_big1 = |r: usize| -> u16 { (360 + r) as u16 }; // r in 0..64
+    let term_ch = |r: usize| -> u16 { (424 + r) as u16 }; // r in 0..64
+    let term_maj = |r: usize| -> u16 { (488 + r) as u16 }; // r in 0..64
+    let term_hout = |i: usize| -> u16 { (552 + i) as u16 }; // i in 0..8
+
+    let mut s0_map: HashMap<u16, u16> = HashMap::with_capacity(48);
+    let mut s1_map: HashMap<u16, u16> = HashMap::with_capacity(48);
+    let mut big0_map: HashMap<u16, u16> = HashMap::with_capacity(64);
+    let mut big1_map: HashMap<u16, u16> = HashMap::with_capacity(64);
+    let mut ch_map: HashMap<(u16, u16, u16), u16> = HashMap::with_capacity(64);
+    let mut maj_map: HashMap<(u16, u16, u16), u16> = HashMap::with_capacity(64);
+    let mut sum_map: HashMap<Sha256Sum32, u16> = HashMap::with_capacity(184);
+
+    for t in 16..64usize {
+        let w_tm15 = w_terms.get(t - 15).copied()?;
+        let w_tm2 = w_terms.get(t - 2).copied()?;
+        let w_tm16 = w_terms.get(t - 16).copied()?;
+        let w_tm7 = w_terms.get(t - 7).copied()?;
+        let w_t = w_terms.get(t).copied()?;
+        s0_map.insert(w_tm15, term_s0(t));
+        s1_map.insert(w_tm2, term_s1(t));
+        let sum = Sha256Sum32::from_slice(0, &[w_tm16, term_s0(t), w_tm7, term_s1(t)])?;
+        sum_map.insert(sum, w_t);
+    }
+
+    let mut st = [
+        term_h(0),
+        term_h(1),
+        term_h(2),
+        term_h(3),
+        term_h(4),
+        term_h(5),
+        term_h(6),
+        term_h(7),
+    ];
+    for r in 0..64usize {
+        let [a, b, c, d, e, f, g, h] = st;
+        let w_r = w_terms.get(r).copied()?;
+        let k_r = SHA256_K.get(r).copied()?;
+        let b0 = term_big0(r);
+        let b1 = term_big1(r);
+        let ch = term_ch(r);
+        let maj = term_maj(r);
+        let next_e = term_e(r + 1);
+        let next_a = term_a(r + 1);
+
+        big0_map.insert(a, b0);
+        big1_map.insert(e, b1);
+        ch_map.insert((e, f, g), ch);
+        maj_map.insert(sha256_sort3(a, b, c), maj);
+
+        let sum_ne = Sha256Sum32::from_slice(k_r, &[d, h, b1, ch, w_r])?;
+        let sum_na = Sha256Sum32::from_slice(k_r, &[h, b1, ch, w_r, b0, maj])?;
+        sum_map.insert(sum_ne, next_e);
+        sum_map.insert(sum_na, next_a);
+
+        st = [next_a, a, b, c, next_e, e, f, g];
+    }
+    for (i, &final_s) in st.iter().enumerate() {
+        let sum_out = Sha256Sum32::from_slice(0, &[term_h(i), final_s])?;
+        sum_map.insert(sum_out, term_hout(i));
+    }
+
+    // 3. Pass 2 (O(N)): symbolic forward evaluation over `unit_nodes`.
+    let mut syms: Vec<Sha256SymVal> = vec![Sha256SymVal::UNKNOWN; len];
+    let mut local_syms: [Sha256SymVal; 64] = [Sha256SymVal::UNKNOWN; 64];
+
+    let try_classify_shift_xor = |base: u16, rot_mask: u32, shr_mask: u32| -> Sha256ExprKind {
+        if rot_mask == BIG_SIGMA0_ROT && shr_mask == 0 {
+            if let Some(&t) = big0_map.get(&base) {
+                return Sha256ExprKind::Term(t);
+            }
+        } else if rot_mask == BIG_SIGMA1_ROT && shr_mask == 0 {
+            if let Some(&t) = big1_map.get(&base) {
+                return Sha256ExprKind::Term(t);
+            }
+        } else if rot_mask == SMALL_S0_ROT && shr_mask == SMALL_S0_SHR {
+            if let Some(&t) = s0_map.get(&base) {
+                return Sha256ExprKind::Term(t);
+            }
+        } else if rot_mask == SMALL_S1_ROT && shr_mask == SMALL_S1_SHR {
+            if let Some(&t) = s1_map.get(&base) {
+                return Sha256ExprKind::Term(t);
+            }
+        }
+        Sha256ExprKind::ShiftXor {
+            base,
+            rot_mask,
+            shr_mask,
+        }
+    };
+
+    let as_shift_xor = |k: Sha256ExprKind| -> Option<(u16, u32, u32)> {
+        match k {
+            Sha256ExprKind::ShiftXor {
+                base,
+                rot_mask,
+                shr_mask,
+            } => Some((base, rot_mask, shr_mask)),
+            Sha256ExprKind::Shr32(base, s) if s < 32 => Some((base, 0, 1u32 << s)),
+            _ => None,
+        }
+    };
+
+    let as_sum = |k: Sha256ExprKind| -> Option<Sha256Sum32> {
+        match k {
+            Sha256ExprKind::Const(c) => Some(Sha256Sum32::from_const(c as u32)),
+            Sha256ExprKind::Term(t) => Some(Sha256Sum32::from_term(t)),
+            Sha256ExprKind::Sum(s) => Some(s),
+            _ => None,
+        }
+    };
+
+    for (idx, frame) in unit_nodes.iter().enumerate().take(len - 1).skip(1) {
+        let res = match frame.opcode {
+            Opcode::ConstI64 => {
+                let v = frame.decode_const_i64();
+                Sha256SymVal {
+                    kind: Sha256ExprKind::Const(v),
+                    clean32: (0..=MASK32).contains(&v),
+                }
+            }
+            Opcode::LocalSet => {
+                let lslot = frame.in_a as usize;
+                let v = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                if let Some(ls) = local_syms.get_mut(lslot) {
+                    *ls = v;
+                }
+                Sha256SymVal::UNKNOWN
+            }
+            Opcode::LocalGet => local_syms
+                .get(frame.in_a as usize)
+                .copied()
+                .unwrap_or(Sha256SymVal::UNKNOWN),
+            Opcode::RegionLoad => {
+                let rslot = frame.in_a as usize;
+                let off =
+                    u64::try_from(const_vals.get(frame.in_b as usize).copied().flatten()?).ok()?;
+                let tid = if rslot == h_slot && off >= h_base && off < h_base + 8 {
+                    term_h((off - h_base) as usize)
+                } else if rslot == w_slot && off >= w_base && off < w_base + 16 {
+                    w_terms.get((off - w_base) as usize).copied()?
+                } else {
+                    return None;
+                };
+                Sha256SymVal {
+                    kind: Sha256ExprKind::Term(tid),
+                    clean32: false,
+                }
+            }
+            Opcode::RegionStore => Sha256SymVal::UNKNOWN,
+            Opcode::ShrU => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                match (va.kind, va.clean32, vb.kind) {
+                    (Sha256ExprKind::Term(t), true, Sha256ExprKind::Const(k))
+                        if (1..32).contains(&k) =>
+                    {
+                        Sha256SymVal {
+                            kind: Sha256ExprKind::Shr32(t, k as u8),
+                            clean32: true,
+                        }
+                    }
+                    _ => Sha256SymVal::UNKNOWN,
+                }
+            }
+            Opcode::Shl => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                match (va.kind, vb.kind) {
+                    (Sha256ExprKind::Term(t), Sha256ExprKind::Const(k)) if (1..32).contains(&k) => {
+                        Sha256SymVal {
+                            kind: Sha256ExprKind::Shl32(t, k as u8),
+                            clean32: false,
+                        }
+                    }
+                    _ => Sha256SymVal::UNKNOWN,
+                }
+            }
+            Opcode::BitAnd => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                if matches!(vb.kind, Sha256ExprKind::Const(MASK32)) {
+                    Sha256SymVal {
+                        kind: va.kind,
+                        clean32: true,
+                    }
+                } else if matches!(va.kind, Sha256ExprKind::Const(MASK32)) {
+                    Sha256SymVal {
+                        kind: vb.kind,
+                        clean32: true,
+                    }
+                } else {
+                    let clean32 = va.clean32 || vb.clean32;
+                    let kind = match (va.kind, vb.kind) {
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::Term(y)) => {
+                            let (lo, hi) = sha256_sort2(x, y);
+                            Sha256ExprKind::BinAnd(lo, hi)
+                        }
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::BinXor(u, v))
+                        | (Sha256ExprKind::BinXor(u, v), Sha256ExprKind::Term(x)) => {
+                            Sha256ExprKind::AndXor(x, u, v)
+                        }
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::BinOr(u, v))
+                        | (Sha256ExprKind::BinOr(u, v), Sha256ExprKind::Term(x)) => {
+                            Sha256ExprKind::AndOr(x, u, v)
+                        }
+                        (Sha256ExprKind::Not32(e), Sha256ExprKind::Term(g))
+                        | (Sha256ExprKind::Term(g), Sha256ExprKind::Not32(e)) => {
+                            Sha256ExprKind::AndNot(e, g)
+                        }
+                        _ => Sha256ExprKind::Unknown,
+                    };
+                    Sha256SymVal { kind, clean32 }
+                }
+            }
+            Opcode::BitOr => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let clean32 = va.clean32 && vb.clean32;
+                let kind = match (va.kind, vb.kind) {
+                    (Sha256ExprKind::Shr32(t1, r), Sha256ExprKind::Shl32(t2, l))
+                    | (Sha256ExprKind::Shl32(t2, l), Sha256ExprKind::Shr32(t1, r))
+                        if t1 == t2 && r.saturating_add(l) == 32 =>
+                    {
+                        Sha256ExprKind::ShiftXor {
+                            base: t1,
+                            rot_mask: 1u32 << r,
+                            shr_mask: 0,
+                        }
+                    }
+                    (Sha256ExprKind::Term(x), Sha256ExprKind::Term(y)) => {
+                        let (lo, hi) = sha256_sort2(x, y);
+                        Sha256ExprKind::BinOr(lo, hi)
+                    }
+                    // Ch Form 2 with outer `|`: `(e & f) | ((~e) & g)`
+                    (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndNot(e, g))
+                    | (Sha256ExprKind::AndNot(e, g), Sha256ExprKind::BinAnd(u, v))
+                        if u == e || v == e =>
+                    {
+                        let f = if u == e { v } else { u };
+                        ch_map
+                            .get(&(e, f, g))
+                            .copied()
+                            .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                    }
+                    // Maj Form 1 with outer `|`: `(a & b) | (c & (a ^ b))`
+                    (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndXor(c, u2, v2))
+                    | (Sha256ExprKind::AndXor(c, u2, v2), Sha256ExprKind::BinAnd(u, v))
+                        if u == u2 && v == v2 =>
+                    {
+                        maj_map
+                            .get(&sha256_sort3(u, v, c))
+                            .copied()
+                            .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                    }
+                    // Maj Form 3: `(a & (b | c)) | (b & c)`
+                    (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndOr(a, u2, v2))
+                    | (Sha256ExprKind::AndOr(a, u2, v2), Sha256ExprKind::BinAnd(u, v))
+                        if u == u2 && v == v2 =>
+                    {
+                        maj_map
+                            .get(&sha256_sort3(a, u, v))
+                            .copied()
+                            .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                    }
+                    // Maj Form 2 with `|`: `(a & b) | (a & c) | (b & c)`
+                    (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::BinAnd(p, q)) => {
+                        if u == p && v != q {
+                            Sha256ExprKind::MajPartial {
+                                a: u,
+                                b: v,
+                                c: q,
+                                is_or: true,
+                            }
+                        } else if u == q && v != p {
+                            Sha256ExprKind::MajPartial {
+                                a: u,
+                                b: v,
+                                c: p,
+                                is_or: true,
+                            }
+                        } else if v == p && u != q {
+                            Sha256ExprKind::MajPartial {
+                                a: v,
+                                b: u,
+                                c: q,
+                                is_or: true,
+                            }
+                        } else if v == q && u != p {
+                            Sha256ExprKind::MajPartial {
+                                a: v,
+                                b: u,
+                                c: p,
+                                is_or: true,
+                            }
+                        } else {
+                            Sha256ExprKind::Unknown
+                        }
+                    }
+                    (
+                        Sha256ExprKind::MajPartial {
+                            a,
+                            b,
+                            c,
+                            is_or: true,
+                        },
+                        Sha256ExprKind::BinAnd(p, q),
+                    )
+                    | (
+                        Sha256ExprKind::BinAnd(p, q),
+                        Sha256ExprKind::MajPartial {
+                            a,
+                            b,
+                            c,
+                            is_or: true,
+                        },
+                    ) if sha256_sort2(b, c) == (p, q) => maj_map
+                        .get(&sha256_sort3(a, b, c))
+                        .copied()
+                        .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term),
+                    _ => Sha256ExprKind::Unknown,
+                };
+                Sha256SymVal { kind, clean32 }
+            }
+            Opcode::BitXor => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let clean32 = va.clean32 && vb.clean32;
+                let kind = if let (Some((b1, r1, s1)), Some((b2, r2, s2))) =
+                    (as_shift_xor(va.kind), as_shift_xor(vb.kind))
+                {
+                    if b1 == b2 && (r1 & r2) == 0 && (s1 & s2) == 0 {
+                        try_classify_shift_xor(b1, r1 | r2, s1 | s2)
+                    } else {
+                        Sha256ExprKind::Unknown
+                    }
+                } else {
+                    match (va.kind, vb.kind) {
+                        (Sha256ExprKind::Shr32(t1, r), Sha256ExprKind::Shl32(t2, l))
+                        | (Sha256ExprKind::Shl32(t2, l), Sha256ExprKind::Shr32(t1, r))
+                            if t1 == t2 && r.saturating_add(l) == 32 =>
+                        {
+                            Sha256ExprKind::ShiftXor {
+                                base: t1,
+                                rot_mask: 1u32 << r,
+                                shr_mask: 0,
+                            }
+                        }
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::Const(c))
+                        | (Sha256ExprKind::Const(c), Sha256ExprKind::Term(x))
+                            if (c as u32) == 0xFFFF_FFFF =>
+                        {
+                            Sha256ExprKind::Not32(x)
+                        }
+                        (Sha256ExprKind::Term(x), Sha256ExprKind::Term(y)) => {
+                            let (lo, hi) = sha256_sort2(x, y);
+                            Sha256ExprKind::BinXor(lo, hi)
+                        }
+                        // Ch Form 1: `g ^ (e & (f ^ g))`
+                        (Sha256ExprKind::Term(g), Sha256ExprKind::AndXor(e, u, v))
+                        | (Sha256ExprKind::AndXor(e, u, v), Sha256ExprKind::Term(g))
+                            if g == u || g == v =>
+                        {
+                            let f = if g == u { v } else { u };
+                            ch_map
+                                .get(&(e, f, g))
+                                .copied()
+                                .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                        }
+                        // Ch Form 2: `(e & f) ^ ((e ^ MASK32) & g)`
+                        (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndNot(e, g))
+                        | (Sha256ExprKind::AndNot(e, g), Sha256ExprKind::BinAnd(u, v))
+                            if u == e || v == e =>
+                        {
+                            let f = if u == e { v } else { u };
+                            ch_map
+                                .get(&(e, f, g))
+                                .copied()
+                                .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                        }
+                        // Maj Form 1: `(a & b) ^ (c & (a ^ b))`
+                        (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::AndXor(c, u2, v2))
+                        | (Sha256ExprKind::AndXor(c, u2, v2), Sha256ExprKind::BinAnd(u, v))
+                            if u == u2 && v == v2 =>
+                        {
+                            maj_map
+                                .get(&sha256_sort3(u, v, c))
+                                .copied()
+                                .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term)
+                        }
+                        // Maj Form 2: `(a & b) ^ (a & c) ^ (b & c)`
+                        (Sha256ExprKind::BinAnd(u, v), Sha256ExprKind::BinAnd(p, q)) => {
+                            if u == p && v != q {
+                                Sha256ExprKind::MajPartial {
+                                    a: u,
+                                    b: v,
+                                    c: q,
+                                    is_or: false,
+                                }
+                            } else if u == q && v != p {
+                                Sha256ExprKind::MajPartial {
+                                    a: u,
+                                    b: v,
+                                    c: p,
+                                    is_or: false,
+                                }
+                            } else if v == p && u != q {
+                                Sha256ExprKind::MajPartial {
+                                    a: v,
+                                    b: u,
+                                    c: q,
+                                    is_or: false,
+                                }
+                            } else if v == q && u != p {
+                                Sha256ExprKind::MajPartial {
+                                    a: v,
+                                    b: u,
+                                    c: p,
+                                    is_or: false,
+                                }
+                            } else {
+                                Sha256ExprKind::Unknown
+                            }
+                        }
+                        (
+                            Sha256ExprKind::MajPartial {
+                                a,
+                                b,
+                                c,
+                                is_or: false,
+                            },
+                            Sha256ExprKind::BinAnd(p, q),
+                        )
+                        | (
+                            Sha256ExprKind::BinAnd(p, q),
+                            Sha256ExprKind::MajPartial {
+                                a,
+                                b,
+                                c,
+                                is_or: false,
+                            },
+                        ) if sha256_sort2(b, c) == (p, q) => maj_map
+                            .get(&sha256_sort3(a, b, c))
+                            .copied()
+                            .map_or(Sha256ExprKind::Unknown, Sha256ExprKind::Term),
+                        _ => Sha256ExprKind::Unknown,
+                    }
+                };
+                Sha256SymVal { kind, clean32 }
+            }
+            Opcode::Add => {
+                let va = syms
+                    .get(frame.in_a as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let vb = syms
+                    .get(frame.in_b as usize)
+                    .copied()
+                    .unwrap_or(Sha256SymVal::UNKNOWN);
+                let kind = match (as_sum(va.kind), as_sum(vb.kind)) {
+                    (Some(sa), Some(sb)) => match sa.merge(sb) {
+                        Some(merged) => {
+                            if let Some(&tid) = sum_map.get(&merged) {
+                                Sha256ExprKind::Term(tid)
+                            } else if merged.len == 1 && merged.const_u32 == 0 {
+                                Sha256ExprKind::Term(merged.terms[0])
+                            } else {
+                                Sha256ExprKind::Sum(merged)
+                            }
+                        }
+                        None => Sha256ExprKind::Unknown,
+                    },
+                    _ => Sha256ExprKind::Unknown,
+                };
+                Sha256SymVal {
+                    kind,
+                    clean32: false,
+                }
+            }
+            _ => return None,
+        };
+        if let Some(slot) = syms.get_mut(idx) {
+            *slot = res;
+        }
+    }
+
+    // 4. Verify every one of the 8 `RegionStore`s writes `(H[i] + state_64[i]) & MASK32`
+    //    with proven zero upper 32 bits (`clean32 == true`).
+    for (i, opt_val_node) in store_val_nodes.iter().enumerate() {
+        let val_node = (*opt_val_node)?;
+        let sym = syms.get(val_node).copied()?;
+        if !sym.clean32 || sym.kind != Sha256ExprKind::Term(term_hout(i)) {
+            return None;
+        }
+    }
+
+    Some(Sha256CompressPlan {
+        h_slot,
+        h_base,
+        w_slot,
+        w_base,
+    })
+}
+
+/// Emits a one-time `x86_64` `CPUID` feature probe caching `SC_CPU_FEAT_PROBED` (`0x1`)
+/// and (when max leaf `>= 7`, `SSSE3` + `SSE4.1` + `SHA-NI` are present) `SC_CPU_FEAT_SHA256` (`0x2`)
+/// into `[r15 + SC_CPU_FEATURES_OFF]`.
+///
+/// Preserves `rbx`, `rdi`, `rsi`, `rbp`, `r8..r10`, `r12..r15`; clobbers `rax`, `rcx`, `rdx`, `r11`;
+/// returns the stored bitmask in `eax`.
+fn emit_sc_probe_cpu_features(code: &mut Vec<u8>) -> Result<(), AotError> {
+    code.push(0x53); // push rbx
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (leaf 0)
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.extend_from_slice(&[0x41, 0xBB, 0x01, 0x00, 0x00, 0x00]); // mov r11d, SC_CPU_FEAT_PROBED
+    code.extend_from_slice(&[0x83, 0xF8, 0x07]); // cmp eax, 7
+    code.extend_from_slice(&[0x72, 0x00]); // jb .store
+    let jb_leaf = code.len() - 1;
+
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (leaf 1)
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+                                           // Check SSSE3 (bit 9 = 0x0200) and SSE4.1 (bit 19 = 0x0008_0000).
+    code.extend_from_slice(&[0x81, 0xE1, 0x00, 0x02, 0x08, 0x00]); // and ecx, 0x0008_0200
+    code.extend_from_slice(&[0x81, 0xF9, 0x00, 0x02, 0x08, 0x00]); // cmp ecx, 0x0008_0200
+    code.extend_from_slice(&[0x75, 0x00]); // jne .store
+    let jne_sse41 = code.len() - 1;
+
+    code.extend_from_slice(&[0xB8, 0x07, 0x00, 0x00, 0x00]); // mov eax, 7 (leaf 7)
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx (subleaf 0)
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.extend_from_slice(&[0xF7, 0xC3, 0x00, 0x00, 0x00, 0x20]); // test ebx, (1 << 29) (SHA)
+    code.extend_from_slice(&[0x74, 0x00]); // jz .store
+    let jz_sha = code.len() - 1;
+
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x02]); // or r11d, SC_CPU_FEAT_SHA256
+
+    let store_pos = code.len();
+    patch_rel8(code, jb_leaf, store_pos)?;
+    patch_rel8(code, jne_sse41, store_pos)?;
+    patch_rel8(code, jz_sha, store_pos)?;
+
+    if test_force_sha256_scalar_fallback() {
+        code.extend_from_slice(&[0x41, 0x83, 0xE3, 0x01]); // and r11d, 1 (force scalar fallback)
+    }
+    emit_store_r15_reg(code, REG_R11, SC_CPU_FEATURES_OFF);
+    code.extend_from_slice(&[0x44, 0x89, 0xD8]); // mov eax, r11d
+    code.push(0x5B); // pop rbx
+    Ok(())
+}
+
+#[inline]
+fn emit_opt_rex(code: &mut Vec<u8>, w: bool, r: u8, b: u8) {
+    let rex = 0x40
+        | if w { 0x08 } else { 0 }
+        | if r >= 8 { 0x04 } else { 0 }
+        | if b >= 8 { 0x01 } else { 0 };
+    if rex != 0x40 {
+        code.push(rex);
+    }
+}
+
+fn emit_modrm_base_disp(code: &mut Vec<u8>, reg_field: u8, base: u8, disp: i32) {
+    let r = (reg_field & 7) << 3;
+    let b = base & 7;
+    if disp == 0 && b != 5 {
+        code.push(r | b);
+        if b == 4 {
+            code.push(0x24);
+        }
+    } else if let Ok(d8) = i8::try_from(disp) {
+        code.push(0x40 | r | b);
+        if b == 4 {
+            code.push(0x24);
+        }
+        code.push(d8 as u8);
+    } else {
+        code.push(0x80 | r | b);
+        if b == 4 {
+            code.push(0x24);
+        }
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+fn emit_movd_xmm_mem32(code: &mut Vec<u8>, xmm: u8, base: u8, disp: i32) {
+    code.push(0x66);
+    emit_opt_rex(code, false, xmm, base);
+    code.extend_from_slice(&[0x0F, 0x6E]);
+    emit_modrm_base_disp(code, xmm, base, disp);
+}
+
+fn emit_pinsrd_xmm_mem32(code: &mut Vec<u8>, xmm: u8, base: u8, disp: i32, lane: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, xmm, base);
+    code.extend_from_slice(&[0x0F, 0x3A, 0x22]);
+    emit_modrm_base_disp(code, xmm, base, disp);
+    code.push(lane & 3);
+}
+
+fn emit_pextrd_gpr32_xmm(code: &mut Vec<u8>, dst_gpr: u8, src_xmm: u8, lane: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, src_xmm, dst_gpr);
+    code.extend_from_slice(&[
+        0x0F,
+        0x3A,
+        0x16,
+        0xC0 | ((src_xmm & 7) << 3) | (dst_gpr & 7),
+        lane & 3,
+    ]);
+}
+
+fn emit_movdqa_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x6F, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_movdqu_xmm_mem(code: &mut Vec<u8>, dst: u8, base: u8, disp: i32) {
+    code.push(0xF3);
+    emit_opt_rex(code, false, dst, base);
+    code.extend_from_slice(&[0x0F, 0x6F]);
+    emit_modrm_base_disp(code, dst, base, disp);
+}
+
+fn emit_movdqu_mem_xmm(code: &mut Vec<u8>, base: u8, disp: i32, src: u8) {
+    code.push(0xF3);
+    emit_opt_rex(code, false, src, base);
+    code.extend_from_slice(&[0x0F, 0x7F]);
+    emit_modrm_base_disp(code, src, base, disp);
+}
+
+fn emit_paddd_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0xFE, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_pshufd_ri(code: &mut Vec<u8>, dst: u8, src: u8, imm8: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x70, 0xC0 | ((dst & 7) << 3) | (src & 7), imm8]);
+}
+
+fn emit_palignr_rri(code: &mut Vec<u8>, dst: u8, src: u8, imm8: u8) {
+    code.push(0x66);
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x3A, 0x0F, 0xC0 | ((dst & 7) << 3) | (src & 7), imm8]);
+}
+
+fn emit_sha256rnds2(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x38, 0xCB, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_sha256msg1(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x38, 0xCC, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_sha256msg2(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, dst, src);
+    code.extend_from_slice(&[0x0F, 0x38, 0xCD, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+}
+
+fn emit_mov32_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, src, dst);
+    code.extend_from_slice(&[0x89, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+fn emit_add32_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, src, dst);
+    code.extend_from_slice(&[0x01, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+fn emit_xor32_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, src, dst);
+    code.extend_from_slice(&[0x31, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+fn emit_and32_rr(code: &mut Vec<u8>, dst: u8, src: u8) {
+    emit_opt_rex(code, false, src, dst);
+    code.extend_from_slice(&[0x21, 0xC0 | ((src & 7) << 3) | (dst & 7)]);
+}
+
+fn emit_mov64_mem_r(code: &mut Vec<u8>, base: u8, disp: i32, src: u8) {
+    emit_opt_rex(code, true, src, base);
+    code.push(0x89);
+    emit_modrm_base_disp(code, src, base, disp);
+}
+
+fn emit_mov32_r_mem(code: &mut Vec<u8>, dst: u8, base: u8, disp: i32) {
+    emit_opt_rex(code, false, dst, base);
+    code.push(0x8B);
+    emit_modrm_base_disp(code, dst, base, disp);
+}
+
+fn emit_mov32_mem_r(code: &mut Vec<u8>, base: u8, disp: i32, src: u8) {
+    emit_opt_rex(code, false, src, base);
+    code.push(0x89);
+    emit_modrm_base_disp(code, src, base, disp);
+}
+
+fn emit_add32_r_mem(code: &mut Vec<u8>, dst: u8, base: u8, disp: i32) {
+    emit_opt_rex(code, false, dst, base);
+    code.push(0x03);
+    emit_modrm_base_disp(code, dst, base, disp);
+}
+
+/// Emits a lowered `x86_64` SHA-256 block compression function with:
+/// - Exact Rul `r14` depth + stack-unit budget accounting (`func_frame_units`),
+/// - Exact upfront `OOB (71)` bounds checks on `r_h` and `r_w`,
+/// - Runtime `CPUID` dispatch (including lazy one-time init for `rlfx`),
+/// - Hardware `SHA-NI` fast path (`sha256rnds2`, `sha256msg1`, `sha256msg2`) with full
+///   Windows x64 `xmm6..xmm9` callee-save compliance, and
+/// - Compact 64-round scalar loop fallback sharing the 256-byte `SHA256_K` rodata table.
+#[expect(
+    clippy::too_many_lines,
+    reason = "self-contained x86_64 SHA-NI fast path, lazy CPUID probe, and compact scalar fallback"
+)]
+fn emit_sc_sha256_compress_func(
+    code: &mut Vec<u8>,
+    unit_nodes: &[crate::bytecode::NodeFrame],
+    plan: Sha256CompressPlan,
+    sha256_k_rodata_off: u32,
+    stack_overflow_stub: usize,
+    depth_dominates_stack_units: bool,
+    patches: &mut AotPatchLists,
+) -> Result<(), AotError> {
+    let fn_frame_units = func_frame_units(unit_nodes.len());
+    let budget_delta_u32: u32 = (1u32 << 22) | fn_frame_units;
+
+    // 1. Exact Rul packed depth + stack-unit budget check.
+    emit_sc_budget_sub_check(
+        code,
+        REG_R14,
+        budget_delta_u32,
+        stack_overflow_stub,
+        depth_dominates_stack_units,
+        None,
+    )?;
+
+    // 2. Upfront bounds checks matching Tier 0 OOB trap (`exit(71)`).
+    let h_req = plan
+        .h_base
+        .checked_add(8)
+        .ok_or(AotError::UnsupportedGraph("SHA-256 H offset overflow"))?;
+    let w_req = plan
+        .w_base
+        .checked_add(16)
+        .ok_or(AotError::UnsupportedGraph("SHA-256 W offset overflow"))?;
+
+    let emit_len_check =
+        |code: &mut Vec<u8>, slot: usize, req: u64, patches: &mut AotPatchLists| {
+            emit_load_reg_r15(code, REG_RAX, sc_region_off(slot, 8));
+            if let Ok(req32) = i32::try_from(req) {
+                emit_alu64_ri(code, 7, REG_RAX, i64::from(req32)); // cmp rax, req32
+            } else {
+                emit_movabs_reg(code, REG_RDX, req);
+                emit_alu64_rr(code, 0x3B, REG_RAX, REG_RDX); // cmp rax, rdx
+            }
+            code.extend_from_slice(&[0x0F, 0x82, 0x00, 0x00, 0x00, 0x00]); // jb ExitOob71
+            patches
+                .stub_patches
+                .push((code.len() - 4, RuntimeStubKind::ExitOob71));
+        };
+
+    if plan.h_slot == plan.w_slot {
+        emit_len_check(code, plan.h_slot, h_req.max(w_req), patches);
+    } else {
+        emit_len_check(code, plan.h_slot, h_req, patches);
+        emit_len_check(code, plan.w_slot, w_req, patches);
+    }
+
+    // Compute `rdi = &H[0]` and `rsi = &W[0]` (both caller-saved in Rul ABI).
+    emit_load_reg_r15(code, REG_RDI, sc_region_off(plan.h_slot, 0));
+    if plan.h_base > 0 {
+        let h_bytes = plan
+            .h_base
+            .checked_mul(8)
+            .ok_or(AotError::UnsupportedGraph("SHA-256 H byte offset overflow"))?;
+        if let Ok(off32) = i32::try_from(h_bytes) {
+            emit_alu64_ri(code, 0, REG_RDI, i64::from(off32));
+        } else {
+            emit_movabs_reg(code, REG_RDX, h_bytes);
+            emit_alu64_rr(code, 0x03, REG_RDI, REG_RDX);
+        }
+    }
+    emit_load_reg_r15(code, REG_RSI, sc_region_off(plan.w_slot, 0));
+    if plan.w_base > 0 {
+        let w_bytes = plan
+            .w_base
+            .checked_mul(8)
+            .ok_or(AotError::UnsupportedGraph("SHA-256 W byte offset overflow"))?;
+        if let Ok(off32) = i32::try_from(w_bytes) {
+            emit_alu64_ri(code, 0, REG_RSI, i64::from(off32));
+        } else {
+            emit_movabs_reg(code, REG_RDX, w_bytes);
+            emit_alu64_rr(code, 0x03, REG_RSI, REG_RDX);
+        }
+    }
+
+    // 3. Runtime CPUID feature check (with cold lazy probe for `rlfx` shared libs).
+    emit_load_reg_r15(code, REG_RAX, SC_CPU_FEATURES_OFF);
+    code.extend_from_slice(&[0xA8, SC_CPU_FEAT_PROBED as u8]); // test al, 1
+    code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz .lazy_probe
+    let lazy_probe_patch = code.len() - 4;
+
+    let after_probe_pos = code.len();
+    // Load RIP-relative pointer to shared 256-byte `SHA256_K` table in `.rodata`/`.rdata`.
+    code.extend_from_slice(&[0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00]); // lea rdx, [rip + K]
+    patches
+        .rodata_patches
+        .push((code.len() - 4, sha256_k_rodata_off));
+
+    code.extend_from_slice(&[0xA8, SC_CPU_FEAT_SHA256 as u8]); // test al, 2
+    code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz .scalar_fallback
+    let fallback_patch = code.len() - 4;
+
+    // 4. Hardware `SHA-NI` fast path (`xmm0..xmm9`).
+    //    Register map:
+    //      xmm0 = MSG (implicit operand to `sha256rnds2`)
+    //      xmm1 = STATE0 = [F, E, B, A] (lane0=F, lane1=E, lane2=B, lane3=A)
+    //      xmm2 = STATE1 = [H, G, D, C] (lane0=H, lane1=G, lane2=D, lane3=C)
+    //      xmm3..xmm6 = MSG0..MSG3 (`W[0..16]` -> rolling schedule)
+    //      xmm7 = TMP (`palignr`), xmm8 = ABEF_SAVE, xmm9 = CDGH_SAVE
+    let win64 = is_win64_target();
+    if win64 {
+        // Microsoft x64 ABI requires preserving non-volatile `xmm6..xmm9` (64B + 8B align = 72B).
+        code.extend_from_slice(&[0x48, 0x83, 0xEC, 72]); // sub rsp, 72
+        for (i, xmm) in (6u8..=9u8).enumerate() {
+            emit_movdqu_mem_xmm(code, REG_RSP, i32::try_from(i * 16).unwrap_or(0), xmm);
+        }
+    }
+
+    // Load all 8 initial state words `H[0..8]` (low 32 bits of each `i64`).
+    emit_movd_xmm_mem32(code, 1, REG_RDI, 40); // lane0 = H5 (F)
+    emit_pinsrd_xmm_mem32(code, 1, REG_RDI, 32, 1); // lane1 = H4 (E)
+    emit_pinsrd_xmm_mem32(code, 1, REG_RDI, 8, 2); // lane2 = H1 (B)
+    emit_pinsrd_xmm_mem32(code, 1, REG_RDI, 0, 3); // lane3 = H0 (A)
+
+    emit_movd_xmm_mem32(code, 2, REG_RDI, 56); // lane0 = H7 (H)
+    emit_pinsrd_xmm_mem32(code, 2, REG_RDI, 48, 1); // lane1 = H6 (G)
+    emit_pinsrd_xmm_mem32(code, 2, REG_RDI, 24, 2); // lane2 = H3 (D)
+    emit_pinsrd_xmm_mem32(code, 2, REG_RDI, 16, 3); // lane3 = H2 (C)
+
+    emit_movdqa_rr(code, 8, 1); // xmm8 = ABEF_SAVE
+    emit_movdqa_rr(code, 9, 2); // xmm9 = CDGH_SAVE
+
+    // Load all 16 message words `W[0..16]` BEFORE any write to `H[0..8]` (exact aliasing parity).
+    for g in 0..4usize {
+        let mreg = u8::try_from(3 + g).unwrap_or(3);
+        let base_disp = i32::try_from(g * 32).unwrap_or(0);
+        emit_movd_xmm_mem32(code, mreg, REG_RSI, base_disp);
+        emit_pinsrd_xmm_mem32(code, mreg, REG_RSI, base_disp + 8, 1);
+        emit_pinsrd_xmm_mem32(code, mreg, REG_RSI, base_disp + 16, 2);
+        emit_pinsrd_xmm_mem32(code, mreg, REG_RSI, base_disp + 24, 3);
+    }
+
+    // 16 groups x 4 rounds = 64 rounds of FIPS 180-4 SHA-256 (`xmm3..xmm6` = `MSG0..MSG3`).
+    for k in 0..16usize {
+        let ma = 3u8 + (k & 3) as u8;
+        let mb = 3u8 + ((k + 1) & 3) as u8;
+        let mc = 3u8 + ((k + 2) & 3) as u8;
+        let md = 3u8 + ((k + 3) & 3) as u8;
+
+        emit_movdqu_xmm_mem(code, 0, REG_RDX, i32::try_from(k * 16).unwrap_or(0));
+        emit_paddd_rr(code, 0, ma);
+        emit_sha256rnds2(code, 2, 1);
+        if k < 12 {
+            emit_sha256msg1(code, ma, mb);
+            emit_movdqa_rr(code, 7, md);
+            emit_palignr_rri(code, 7, mc, 4);
+            emit_paddd_rr(code, ma, 7);
+            emit_sha256msg2(code, ma, md);
+        }
+        emit_pshufd_ri(code, 0, 0, 0x0E);
+        emit_sha256rnds2(code, 1, 2);
+    }
+
+    // Add initial state modulo 2^32 and store 8 zero-extended `u32 -> i64` words to `H[0..8]`.
+    emit_paddd_rr(code, 1, 8);
+    emit_paddd_rr(code, 2, 9);
+
+    let store_map: [(u8, u8, i32); 8] = [
+        (1, 3, 0),  // H0 = A
+        (1, 2, 8),  // H1 = B
+        (2, 3, 16), // H2 = C
+        (2, 2, 24), // H3 = D
+        (1, 1, 32), // H4 = E
+        (1, 0, 40), // H5 = F
+        (2, 1, 48), // H6 = G
+        (2, 0, 56), // H7 = H
+    ];
+    for (xmm, lane, disp) in store_map {
+        emit_pextrd_gpr32_xmm(code, REG_RAX, xmm, lane);
+        emit_mov64_mem_r(code, REG_RDI, disp, REG_RAX);
+    }
+
+    if win64 {
+        for (i, xmm) in (6u8..=9u8).enumerate() {
+            emit_movdqu_xmm_mem(code, xmm, REG_RSP, i32::try_from(i * 16).unwrap_or(0));
+        }
+        code.extend_from_slice(&[0x48, 0x83, 0xC4, 72]); // add rsp, 72
+    }
+
+    // Shared function epilogue: return 0 in `rax`, restore `r14` budget, `ret`.
+    let epilogue_pos = code.len();
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0x49, 0x81, 0xC6]); // add r14, budget_delta_u32
+    code.extend_from_slice(&budget_delta_u32.to_le_bytes());
+    code.push(0xC3); // ret
+
+    // 5. Cold lazy CPUID probe (executed at most once per `r15` context, e.g. `rlfx`).
+    let lazy_probe_pos = code.len();
+    patch_rel32(code, lazy_probe_patch, lazy_probe_pos)?;
+    emit_sc_probe_cpu_features(code)?;
+    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp .after_probe
+    let back_to_after_probe = code.len() - 4;
+    patch_rel32(code, back_to_after_probe, after_probe_pos)?;
+
+    // 6. Compact 64-round scalar loop fallback (for CPUs without `SHA-NI`).
+    //    Stack frame: `[rsp+0..256) = u32 W[64]`, `[rsp+256] = saved &H[0]`,
+    //    `[rsp+264..272) = 8-byte alignment pad`, `[rsp+272..304) = u32 H_init[8]`.
+    let fallback_pos = code.len();
+    patch_rel32(code, fallback_patch, fallback_pos)?;
+
+    let saved_gprs: [u8; 7] = [REG_RBX, REG_RBP, REG_R12, REG_R13, REG_R8, REG_R9, REG_R10];
+    for &r in &saved_gprs {
+        emit_push_gpr(code, r);
+    }
+    code.extend_from_slice(&[0x48, 0x81, 0xEC]); // sub rsp, 304
+    code.extend_from_slice(&304i32.to_le_bytes());
+    emit_store_rsp_gpr(code, 256, REG_RDI); // save &H[0]
+
+    // Copy `W[0..16]` (low 32 bits of `[rsi + rcx*8]`) into `[rsp + rcx*4]`.
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    let load_w_loop = code.len();
+    code.extend_from_slice(&[0x8B, 0x04, 0xCE]); // mov eax, [rsi + rcx*8]
+    code.extend_from_slice(&[0x89, 0x04, 0x8C]); // mov [rsp + rcx*4], eax
+    code.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx
+    code.extend_from_slice(&[0x48, 0x83, 0xF9, 16]); // cmp rcx, 16
+    code.extend_from_slice(&[0x72, 0x00]); // jb load_w_loop
+    let jb_load_w = code.len() - 1;
+    patch_rel8(code, jb_load_w, load_w_loop)?;
+
+    // Expand `W[16..64]` in `[rsp + rcx*4]` (`rcx` is already `16`).
+    let expand_w_loop = code.len();
+    // s0(W[rcx - 15]):
+    code.extend_from_slice(&[0x8B, 0x44, 0x8C, (-60i8) as u8]); // mov eax, [rsp + rcx*4 - 60]
+    emit_mov32_rr(code, REG_RSI, REG_RAX);
+    emit_mov32_rr(code, REG_R8, REG_RAX);
+    emit_shift32_ri(code, 1, REG_RAX, 7); // ror eax, 7
+    emit_shift32_ri(code, 1, REG_RSI, 18); // ror esi, 18
+    emit_shift32_ri(code, 5, REG_R8, 3); // shr r8d, 3
+    emit_xor32_rr(code, REG_RAX, REG_RSI);
+    emit_xor32_rr(code, REG_RAX, REG_R8);
+    // s1(W[rcx - 2]):
+    code.extend_from_slice(&[0x8B, 0x5C, 0x8C, (-8i8) as u8]); // mov ebx, [rsp + rcx*4 - 8]
+    emit_mov32_rr(code, REG_RSI, REG_RBX);
+    emit_mov32_rr(code, REG_R8, REG_RBX);
+    emit_shift32_ri(code, 1, REG_RBX, 17); // ror ebx, 17
+    emit_shift32_ri(code, 1, REG_RSI, 19); // ror esi, 19
+    emit_shift32_ri(code, 5, REG_R8, 10); // shr r8d, 10
+    emit_xor32_rr(code, REG_RBX, REG_RSI);
+    emit_xor32_rr(code, REG_RBX, REG_R8);
+    // W[rcx] = s0 + s1 + W[rcx - 16] + W[rcx - 7]
+    emit_add32_rr(code, REG_RAX, REG_RBX);
+    code.extend_from_slice(&[0x03, 0x44, 0x8C, (-64i8) as u8]); // add eax, [rsp + rcx*4 - 64]
+    code.extend_from_slice(&[0x03, 0x44, 0x8C, (-28i8) as u8]); // add eax, [rsp + rcx*4 - 28]
+    code.extend_from_slice(&[0x89, 0x04, 0x8C]); // mov [rsp + rcx*4], eax
+    code.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx
+    code.extend_from_slice(&[0x48, 0x83, 0xF9, 64]); // cmp rcx, 64
+    code.extend_from_slice(&[0x72, 0x00]); // jb expand_w_loop
+    let jb_expand_w = code.len() - 1;
+    patch_rel8(code, jb_expand_w, expand_w_loop)?;
+
+    // Load `a..h` into registers `[r8d, r9d, r10d, r11d, r12d, r13d, ebx, ebp]` and save `H_init[0..8]`.
+    let state_regs: [u8; 8] = [
+        REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_RBX, REG_RBP,
+    ];
+    for (i, &sreg) in state_regs.iter().enumerate() {
+        emit_mov32_r_mem(code, sreg, REG_RDI, i32::try_from(i * 8).unwrap_or(0));
+        emit_mov32_mem_r(code, REG_RSP, 272 + i32::try_from(i * 4).unwrap_or(0), sreg);
+    }
+
+    // 64-round compression loop (`rcx = 0..64`, `rdx = &K[0]`).
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    let round_loop = code.len();
+    // BigSigma1(e = r12d) -> eax
+    emit_mov32_rr(code, REG_RAX, REG_R12);
+    emit_shift32_ri(code, 1, REG_RAX, 6);
+    emit_mov32_rr(code, REG_RSI, REG_R12);
+    emit_shift32_ri(code, 1, REG_RSI, 11);
+    emit_xor32_rr(code, REG_RAX, REG_RSI);
+    emit_mov32_rr(code, REG_RSI, REG_R12);
+    emit_shift32_ri(code, 1, REG_RSI, 25);
+    emit_xor32_rr(code, REG_RAX, REG_RSI);
+    // Ch(e=r12d, f=r13d, g=ebx) = g ^ (e & (f ^ g)) -> esi
+    emit_mov32_rr(code, REG_RSI, REG_R13);
+    emit_xor32_rr(code, REG_RSI, REG_RBX);
+    emit_and32_rr(code, REG_RSI, REG_R12);
+    emit_xor32_rr(code, REG_RSI, REG_RBX);
+    // T1 = BigSigma1 + Ch + h(ebp) + K[rcx] + W[rcx] -> eax (ebp is dead after this add!)
+    emit_add32_rr(code, REG_RAX, REG_RSI);
+    emit_add32_rr(code, REG_RAX, REG_RBP);
+    code.extend_from_slice(&[0x03, 0x04, 0x8A]); // add eax, [rdx + rcx*4]
+    code.extend_from_slice(&[0x03, 0x04, 0x8C]); // add eax, [rsp + rcx*4]
+                                                 // BigSigma0(a = r8d) -> esi
+    emit_mov32_rr(code, REG_RSI, REG_R8);
+    emit_shift32_ri(code, 1, REG_RSI, 2);
+    emit_mov32_rr(code, REG_RDI, REG_R8);
+    emit_shift32_ri(code, 1, REG_RDI, 13);
+    emit_xor32_rr(code, REG_RSI, REG_RDI);
+    emit_mov32_rr(code, REG_RDI, REG_R8);
+    emit_shift32_ri(code, 1, REG_RDI, 22);
+    emit_xor32_rr(code, REG_RSI, REG_RDI);
+    // Maj(a=r8d, b=r9d, c=r10d) = (a & b) ^ (c & (a ^ b)) -> edi (using dead ebp as scratch)
+    emit_mov32_rr(code, REG_RBP, REG_R8);
+    emit_and32_rr(code, REG_RBP, REG_R9);
+    emit_mov32_rr(code, REG_RDI, REG_R8);
+    emit_xor32_rr(code, REG_RDI, REG_R9);
+    emit_and32_rr(code, REG_RDI, REG_R10);
+    emit_xor32_rr(code, REG_RDI, REG_RBP);
+    // T2 = BigSigma0 + Maj -> esi
+    emit_add32_rr(code, REG_RSI, REG_RDI);
+    // Shift working state `[a,b,c,d,e,f,g,h] = [T1+T2, a, b, c, d+T1, e, f, g]`
+    emit_mov32_rr(code, REG_RBP, REG_RBX); // h = g
+    emit_mov32_rr(code, REG_RBX, REG_R13); // g = f
+    emit_mov32_rr(code, REG_R13, REG_R12); // f = e
+    emit_mov32_rr(code, REG_R12, REG_R11); // e = d + T1
+    emit_add32_rr(code, REG_R12, REG_RAX);
+    emit_mov32_rr(code, REG_R11, REG_R10); // d = c
+    emit_mov32_rr(code, REG_R10, REG_R9); // c = b
+    emit_mov32_rr(code, REG_R9, REG_R8); // b = a
+    emit_mov32_rr(code, REG_R8, REG_RAX); // a = T1 + T2
+    emit_add32_rr(code, REG_R8, REG_RSI);
+
+    code.extend_from_slice(&[0x48, 0xFF, 0xC1]); // inc rcx
+    code.extend_from_slice(&[0x48, 0x83, 0xF9, 64]); // cmp rcx, 64
+    code.extend_from_slice(&[0x0F, 0x82, 0x00, 0x00, 0x00, 0x00]); // jb round_loop
+    let jb_round = code.len() - 4;
+    patch_rel32(code, jb_round, round_loop)?;
+
+    // Add `H_init[0..8]` (32-bit add zero-extends into 64-bit GPR) and store to `H[0..8]`.
+    emit_load_gpr_rsp(code, REG_RDI, 256);
+    for (i, &sreg) in state_regs.iter().enumerate() {
+        emit_add32_r_mem(code, sreg, REG_RSP, 272 + i32::try_from(i * 4).unwrap_or(0));
+        emit_mov64_mem_r(code, REG_RDI, i32::try_from(i * 8).unwrap_or(0), sreg);
+    }
+
+    code.extend_from_slice(&[0x48, 0x81, 0xC4]); // add rsp, 304
+    code.extend_from_slice(&304i32.to_le_bytes());
+    for &r in saved_gprs.iter().rev() {
+        emit_pop_gpr(code, r);
+    }
+    code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp .epilogue
+    let jmp_epilogue = code.len() - 4;
+    patch_rel32(code, jmp_epilogue, epilogue_pos)?;
+    Ok(())
+}
+
 /// Emits `SysClockGettime(clock_id)` with result in `REG_RAX`.
 ///
 /// On Linux ELF standalone binaries where `AT_SYSINFO_EHDR` resolved `__vdso_clock_gettime`,
@@ -10276,6 +11926,8 @@ fn emit_sc_task_spawn(
         emit_store_r9_disp(code, REG_RAX, SC_INIT_RSP_OFF);
         emit_load_reg_r15(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
         emit_store_r9_disp(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_CPU_FEATURES_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_CPU_FEATURES_OFF);
         emit_store_r9_disp(code, REG_R13, SC_TASK_SELF_OFF);
         emit_store_r9_disp(code, REG_RBX, SC_WORKER_SLOT_PTR_OFF);
 
@@ -10437,6 +12089,8 @@ fn emit_sc_task_spawn(
         emit_store_r9_disp(code, REG_RAX, SC_INIT_RSP_OFF);
         emit_load_reg_r15(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
         emit_store_r9_disp(code, REG_RAX, SC_VDSO_CLOCK_GETTIME_OFF);
+        emit_load_reg_r15(code, REG_RAX, SC_CPU_FEATURES_OFF);
+        emit_store_r9_disp(code, REG_RAX, SC_CPU_FEATURES_OFF);
         emit_store_r9_disp(code, REG_R13, SC_TASK_SELF_OFF);
 
         // 5. Build 64-byte startup frame at `rsi = stack_mmap_base + stack_total_bytes - 64`.
@@ -18004,7 +19658,6 @@ fn emit_x86_64_scalar_control_flow(
     let _trap_guard = SharedLibTrapGuard::enter(shared_lib);
     let node_count = program.nodes.len();
     let func_mode = flags.func_mode;
-    let has_const_data = !program.const_data.is_empty();
     let ffi_meta = program
         .decode_ffi_meta()
         .map_err(|_e| AotError::UnsupportedGraph("invalid Section 5c ffi_meta"))?;
@@ -18021,43 +19674,6 @@ fn emit_x86_64_scalar_control_flow(
     } else {
         (ffi_meta.clone(), None, None)
     };
-    let dyn_prep = if is_windows {
-        None
-    } else if let Some(exports) = export_meta {
-        Some(prepare_shared_lib_elf64_prefix(
-            &effective_ffi_meta,
-            exports,
-            has_const_data,
-        )?)
-    } else if !use_pthread_workers && program.ffi_meta.is_empty() {
-        None
-    } else {
-        Some(prepare_dynamic_elf64_prefix(
-            &effective_ffi_meta,
-            has_const_data,
-        )?)
-    };
-    let code_offset = if is_windows {
-        0
-    } else if let Some(ref prep) = dyn_prep {
-        prep.code_offset
-    } else if has_const_data {
-        ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
-    } else {
-        ELF_CODE_OFFSET
-    };
-    let mut code: Vec<u8> = Vec::with_capacity(code_offset + 512 + node_count.saturating_mul(8));
-    if let Some(ref prep) = dyn_prep {
-        code.extend_from_slice(&prep.prefix_bytes);
-    } else {
-        code.resize(code_offset, 0);
-    }
-    if is_windows && shared_lib {
-        // `DllMain(hinstDLL, fdwReason, lpvReserved)` at RVA 0x1000 (`AddressOfEntryPoint`):
-        // drains the shared `(meta, guarded_stack)` context pool on `DLL_PROCESS_DETACH` (`0`)
-        // with `lpvReserved == NULL` (`FreeLibrary`) via `VirtualFree`.
-        emit_win64_shared_dll_main(&mut code)?;
-    }
 
     let mut regions: [Option<AotRegionDecl>; MAX_REGION_SLOTS] = [None; MAX_REGION_SLOTS];
     let mut raw_chans: [Option<crate::bytecode::ChanDeclInfo>; MAX_CHAN_SLOTS] =
@@ -18264,6 +19880,83 @@ fn emit_x86_64_scalar_control_flow(
         func_proof_windows,
     };
 
+    let mut sha256_plans: Vec<Option<Sha256CompressPlan>> = vec![None; func_count];
+    let mut has_any_sha256 = false;
+    if func_mode {
+        for &(func_id, fn_start, fn_end, is_columnar_kernel) in func_spans {
+            if is_columnar_kernel {
+                continue;
+            }
+            if let (Some(sig), Some(unit_slice)) = (
+                func_sigs.get(func_id).copied().flatten(),
+                program.nodes.get(fn_start..=fn_end),
+            ) {
+                if let Some(plan) = detect_sha256_compress_func(unit_slice, &regions, sig) {
+                    if let Some(slot) = sha256_plans.get_mut(func_id) {
+                        *slot = Some(plan);
+                        has_any_sha256 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let (effective_const_data, sha256_k_rodata_off): (std::borrow::Cow<'_, [u8]>, Option<u32>) =
+        if has_any_sha256 {
+            let mut ro = Vec::with_capacity(program.const_data.len() + 272);
+            ro.extend_from_slice(&program.const_data);
+            while (ro.len() & 15) != 0 {
+                ro.push(0);
+            }
+            let k_off = u32::try_from(ro.len())
+                .map_err(|_e| AotError::UnsupportedGraph("SHA-256 K rodata offset overflow"))?;
+            for &k in &SHA256_K {
+                ro.extend_from_slice(&k.to_le_bytes());
+            }
+            (std::borrow::Cow::Owned(ro), Some(k_off))
+        } else {
+            (std::borrow::Cow::Borrowed(&program.const_data), None)
+        };
+    let has_const_data = !effective_const_data.is_empty();
+
+    let dyn_prep = if is_windows {
+        None
+    } else if let Some(exports) = export_meta {
+        Some(prepare_shared_lib_elf64_prefix(
+            &effective_ffi_meta,
+            exports,
+            has_const_data,
+        )?)
+    } else if !use_pthread_workers && program.ffi_meta.is_empty() {
+        None
+    } else {
+        Some(prepare_dynamic_elf64_prefix(
+            &effective_ffi_meta,
+            has_const_data,
+        )?)
+    };
+    let code_offset = if is_windows {
+        0
+    } else if let Some(ref prep) = dyn_prep {
+        prep.code_offset
+    } else if has_const_data {
+        ELF_EHDR_SIZE + 2 * ELF_PHDR_SIZE
+    } else {
+        ELF_CODE_OFFSET
+    };
+    let mut code: Vec<u8> = Vec::with_capacity(code_offset + 512 + node_count.saturating_mul(8));
+    if let Some(ref prep) = dyn_prep {
+        code.extend_from_slice(&prep.prefix_bytes);
+    } else {
+        code.resize(code_offset, 0);
+    }
+    if is_windows && shared_lib {
+        // `DllMain(hinstDLL, fdwReason, lpvReserved)` at RVA 0x1000 (`AddressOfEntryPoint`):
+        // drains the shared `(meta, guarded_stack)` context pool on `DLL_PROCESS_DETACH` (`0`)
+        // with `lpvReserved == NULL` (`FreeLibrary`) via `VirtualFree`.
+        emit_win64_shared_dll_main(&mut code)?;
+    }
+
     let mut func_offsets: Vec<Option<usize>> = vec![None; func_count];
     let mut patches = AotPatchLists {
         call_patches: Vec::new(),
@@ -18393,6 +20086,9 @@ fn emit_x86_64_scalar_control_flow(
                 {
                     emit_sc_resolve_vdso_clock_gettime(&mut code)?;
                 }
+            }
+            if has_any_sha256 {
+                emit_sc_probe_cpu_features(&mut code)?;
             }
 
             // 2. Map private stack (`8 * MAX_STACK_UNITS + 4096`) with bottom guard page.
@@ -18563,6 +20259,19 @@ fn emit_x86_64_scalar_control_flow(
                 if used_avx2 {
                     any_avx2_vectorized = true;
                 }
+            } else if let (Some(plan), Some(k_off)) = (
+                sha256_plans.get(func_id).copied().flatten(),
+                sha256_k_rodata_off,
+            ) {
+                emit_sc_sha256_compress_func(
+                    &mut code,
+                    unit_slice,
+                    plan,
+                    k_off,
+                    stack_overflow_stub,
+                    depth_dominates_stack_units,
+                    &mut patches,
+                )?;
             } else {
                 sc_emit_unit(
                     &mut code,
@@ -18852,7 +20561,7 @@ fn emit_x86_64_scalar_control_flow(
         let pe = crate::aot_windows::build_pe64_image(crate::aot_windows::Pe64BuildInput {
             text_code: code,
             entry_point_text_offset: 0,
-            const_data: &program.const_data,
+            const_data: &effective_const_data,
             rodata_patches: &patches.rodata_patches,
             ffi_meta: &effective_ffi_meta,
             got_patches: &patches.got_patches,
@@ -18881,8 +20590,8 @@ fn emit_x86_64_scalar_control_flow(
             let target_pos = rodata_file_offset.saturating_add(seg_offset as usize);
             patch_rel32(&mut code, patch_pos, target_pos)?;
         }
-        code.extend_from_slice(&program.const_data);
-        Some((rodata_file_offset as u64, program.const_data.len() as u64))
+        code.extend_from_slice(&effective_const_data);
+        Some((rodata_file_offset as u64, effective_const_data.len() as u64))
     } else {
         None
     };
