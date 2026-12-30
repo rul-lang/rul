@@ -18148,7 +18148,9 @@ pub(crate) fn sc_mark_swar_peepholes(
                 let slot = f.in_a as usize;
                 let rhs = f.in_b as usize;
                 let c_opt = unit_nodes.get(rhs).and_then(|rf| match rf.opcode {
-                    Opcode::ConstI64 => u8::try_from(rf.decode_const_i64() & 0xFF).ok(),
+                    // Exact value only: an I64 local holding `300` must never compare as byte `44`.
+                    // `Cast u8x1` below truncates by definition, so masking is correct there.
+                    Opcode::ConstI64 => u8::try_from(rf.decode_const_i64()).ok(),
                     Opcode::Cast if rf.type_lane.elem == ElemType::U8 => {
                         unit_nodes.get(rf.in_a as usize).and_then(|cf| {
                             if cf.opcode == Opcode::ConstI64 {

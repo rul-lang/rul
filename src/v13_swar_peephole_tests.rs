@@ -1848,6 +1848,137 @@ output $entry
     Ok(())
 }
 
+/// Builds a program returning `1` iff `region[0..width] == [%k, 2, 3, ..]`, where the region holds
+/// `[byte, 2, 3, ..]` and `%k` is an `I64` local set to `k`.
+fn build_i64_local_match(k: i64, byte: u8, width: usize) -> Result<RulProgram, String> {
+    let mut rul = String::from(
+        "cap 0x0\n\
+         proof auto rule=region_decl target=0 lo=0 hi=64 witness=u8:plain\n\
+         proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64\n\
+         $entry = Func 0\n\
+         local %k = 0\n\
+         RegionNew u8x1 0 32\n",
+    );
+    for i in 0..width {
+        let b = if i == 0 { usize::from(byte) } else { i + 1 };
+        let _ = writeln!(rul, "$b{i} = Cast u8x1 {b}\nRegionStore u8x1 0 {i} $b{i}");
+    }
+    let _ = writeln!(rul, "%k = {k}");
+    let _ = writeln!(
+        rul,
+        "$u0 = RegionLoad u8x1 0 0\n$c0 = Cast $u0\n$a0 = CmpEq $c0 %k"
+    );
+    for i in 1..width {
+        let (prev, b) = (i - 1, i + 1);
+        let _ = writeln!(rul, "$u{i} = RegionLoad u8x1 0 {i}\n$c{i} = Cast $u{i}");
+        let _ = writeln!(
+            rul,
+            "$m{i} = CmpEq $c{i} {b}\n$a{i} = MaskAnd $a{prev} $m{i}"
+        );
+    }
+    let _ = writeln!(
+        rul,
+        "$r = Cast $a{}\nReturn $r\nEnd 0\noutput $entry",
+        width - 1
+    );
+    let prog = assemble_rul(&rul).map_err(|e| format!("assemble i64 local match: {e}"))?;
+    verify_program(&prog).map_err(|e| format!("verify i64 local match: {e}"))?;
+    Ok(prog)
+}
+
+#[test]
+fn test_swar_literal_match_i64_local_compares_all_64_bits() -> Result<(), String> {
+    // A fused match compares bytes, so an I64 local may stand in for a literal byte only when its
+    // value is exactly `0..=255`. Each out-of-range `k` shares its low 8 bits with `byte`, so
+    // truncating it would fuse the match and return `1` where Tier 0 returns `0`.
+    let cases: [(i64, u8); 9] = [
+        (44, 44),
+        (45, 44),
+        (0, 0),
+        (255, 255),
+        (300, 44),
+        (256, 0),
+        (-1, 255),
+        (-212, 44),
+        (i64::MIN, 0),
+    ];
+    for width in [4, 8] {
+        for (k, byte) in cases {
+            let tag = format!("swar_i64_local_w{width}_k{k}");
+            let prog = build_i64_local_match(k, byte, width)?;
+            let stats = analyze_program_swar_stats(&prog).map_err(|e| format!("{tag}: {e}"))?;
+            assert_eq!(
+                stats.literal_match_4 + stats.literal_match_8,
+                usize::from(u8::try_from(k).is_ok()),
+                "{tag}: an I64 local fuses iff it holds 0..=255, got {stats:?}"
+            );
+            let expected = tier0_scalar_i64(&prog)?;
+            assert_eq!(expected, i64::from(k == i64::from(byte)), "{tag}: Tier 0");
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                let actual = run_host_scalar(&prog, &tag)?;
+                assert_eq!(actual, expected, "{tag}: Tier 0 != AOT");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_swar_u8_locals_keep_cast_truncation() -> Result<(), String> {
+    // `Cast u8x1` keeps the low 8 bits, so (unlike an I64 local) a U8 local set from a wide
+    // constant is a literal byte and still fuses. `%b` is narrowed from an out-of-range I64 local.
+    let rul = r"
+cap 0x0
+proof auto rule=region_decl target=0 lo=0 hi=64 witness=u8:plain
+proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64
+
+$entry = Func 0
+local %a = 0
+local %k = 1
+local %b = 2
+RegionNew u8x1 0 32
+%a = Cast u8x1 300
+$s1 = Cast u8x1 -254
+$s2 = Cast u8x1 3
+$s3 = Cast u8x1 -1
+RegionStore u8x1 0 0 %a
+RegionStore u8x1 0 1 $s1
+RegionStore u8x1 0 2 $s2
+RegionStore u8x1 0 3 $s3
+%k = 300
+%b = Cast u8x1 %k
+$u0 = RegionLoad u8x1 0 0
+$m0 = CmpEq $u0 %b
+$u1 = RegionLoad u8x1 0 1
+$c1 = Cast $u1
+$m1 = CmpEq $c1 2
+$a1 = MaskAnd $m0 $m1
+$u2 = RegionLoad u8x1 0 2
+$c2 = Cast $u2
+$m2 = CmpEq $c2 3
+$a2 = MaskAnd $a1 $m2
+$u3 = RegionLoad u8x1 0 3
+$c3 = Cast $u3
+$m3 = CmpEq $c3 255
+$a3 = MaskAnd $a2 $m3
+$r = Cast $a3
+Return $r
+End 0
+output $entry
+";
+    let prog = assemble_rul(rul).map_err(|e| format!("assemble u8 locals: {e}"))?;
+    verify_program(&prog).map_err(|e| format!("verify u8 locals: {e}"))?;
+    let stats = analyze_program_swar_stats(&prog).map_err(|e| e.to_string())?;
+    assert_eq!(stats.const_store_4, 1, "stats={stats:?}");
+    let expected = tier0_scalar_i64(&prog)?;
+    assert_eq!(expected, 1, "U8 locals must hold the truncated bytes");
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let actual = run_host_scalar(&prog, "swar_u8_locals")?;
+        assert_eq!(actual, expected, "U8 locals Tier 0 != AOT");
+    }
+    Ok(())
+}
+
 #[test]
 fn test_swar_proven_region_index_in_bounds_zero_checks() -> Result<(), String> {
     // When all W accesses carry `proof=region_index_in_bounds`, SWAR emits ZERO bounds checks.
