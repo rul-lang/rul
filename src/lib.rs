@@ -118,6 +118,8 @@ mod v13_cas_join_membership_tests;
 #[cfg(test)]
 mod v13_comparison_fusion_tests;
 #[cfg(test)]
+mod v13_dead_func_tests;
+#[cfg(test)]
 mod v13_group_by_tests;
 #[cfg(test)]
 mod v13_inherited_lease_tests;
@@ -136,9 +138,17 @@ mod v13_rotate_lowering_tests;
 #[cfg(test)]
 mod v13_sha256_hw_tests;
 #[cfg(test)]
+mod v13_swar_peephole_tests;
+#[cfg(test)]
 mod v13_target_cpu_native_tests;
 #[cfg(test)]
 mod v13_tile_decode_provider_tests;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod v13_uring_multishot_tests;
 #[cfg(test)]
 mod v13_vdso_clock_tests;
 #[cfg(test)]
