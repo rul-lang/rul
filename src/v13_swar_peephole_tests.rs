@@ -76,6 +76,16 @@ fn has_cc() -> bool {
     })
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn host_has_avx2() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+fn host_has_avx2() -> bool {
+    false
+}
+
 fn elf64_entry_vaddr(elf: &[u8], tag: &str) -> Result<u64, String> {
     let bytes: [u8; 8] = elf
         .get(24..32)
@@ -2462,7 +2472,7 @@ int main(void) {{
     );
 
     let mut cpus: Vec<(&str, TargetCpu)> = vec![("bulk_short_base", TargetCpu::Baseline)];
-    if std::is_x86_feature_detected!("avx2") {
+    if host_has_avx2() {
         cpus.push(("bulk_short_avx2", TargetCpu::X86_64V3));
     }
     for (tag, cpu) in cpus {
@@ -2842,7 +2852,7 @@ int main(void) {{
     );
 
     let mut cpus: Vec<(&str, TargetCpu)> = vec![("r2_probe_base", TargetCpu::Baseline)];
-    if std::is_x86_feature_detected!("avx2") {
+    if host_has_avx2() {
         cpus.push(("r2_probe_avx2", TargetCpu::X86_64V3));
     }
     for (tag, cpu) in cpus {

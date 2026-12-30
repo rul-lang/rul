@@ -2880,11 +2880,12 @@ fn test_v13_io_uring_st_lock_elision_and_gpr_memcpy() -> Result<(), String> {
         assert_eq!(off & 15, 0, "stub offset {off} not 16-byte aligned");
     }
 
-    let has_objdump = Command::new("objdump")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let has_objdump = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && Command::new("objdump")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
     if has_objdump {
         for (tag, bytes, expect_locks) in [
             ("x64_st_bundle", &st_code, false),

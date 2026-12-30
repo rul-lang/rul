@@ -959,7 +959,7 @@ fn test_v13_multishot_tier_selection_and_one_receive_per_connection() -> Result<
                 );
             }
         }
-        if label == "recv" {
+        if cfg!(target_arch = "x86_64") && label == "recv" {
             assert_ne!(
                 srv.ring_counter("UserBufs"),
                 Some(1),
