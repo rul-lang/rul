@@ -16,8 +16,9 @@
 //!    consecutive accesses (and `If` fallthrough) while invalidating on `RegionGrow`/`Call`/`Else`.
 //! 5. `BulkCopy < 32B` and zero-spill `BulkScan` match `Tier 0` bit-exact across baseline and
 //!    AVX2 (`x86-64-v3`) including traps `70`/`71` and live `f64` XMM preservation.
-//! 6. Negative safety checks: control-flow barriers, intervening stores, and modified base locals
-//!    prevent SWAR fusion and preserve exact `Tier 0` semantics.
+//! 6. Negative safety checks: control-flow barriers, intervening stores, and base locals modified
+//!    in between or by an earlier loop round prevent SWAR fusion and preserve exact `Tier 0`
+//!    semantics.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -236,6 +237,20 @@ fn run_host_scalar(prog: &RulProgram, tag: &str) -> Result<i64, String> {
     Ok(i64::from_le_bytes(arr))
 }
 
+/// Exit code of the standalone x86_64 Linux executable built from `prog`.
+fn run_host_exit_code(prog: &RulProgram, tag: &str) -> Result<Option<i32>, String> {
+    let exe = tmp_path(tag, "");
+    compile_rl_to_executable_with_options(
+        prog,
+        &exe,
+        AotCompileOptions::with_target_cpu(AotTarget::X86_64Linux, TargetCpu::Baseline),
+    )
+    .map_err(|e| format!("{tag}: compile: {e}"))?;
+    let out = Command::new(&exe).output();
+    let _ = fs::remove_file(&exe);
+    Ok(out.map_err(|e| format!("{tag}: run: {e}"))?.status.code())
+}
+
 fn fmt_c_i64(v: i64) -> String {
     if v == i64::MIN {
         "INT64_MIN".to_owned()
@@ -254,7 +269,7 @@ fn fmt_hex(buf: &[u8]) -> String {
 
 /// Builds an RLFX shared library exercising:
 /// - func 0 `st4_fwd(buf, off)`: 4B forward store `"ABCD"` at `off + 0..3`
-/// - func 1 `st4_sub(buf, body)`: 4B `Sub body 4..1` store `"\r\n\r\n"` (mirrors `enzy_wire::finish`)
+/// - func 1 `st4_sub(buf, body)`: 4B `Sub body 4..1` store `"\r\n\r\n"` (HTTP header terminator)
 /// - func 2 `st4_rev(buf, off)`: 4B reverse store at `off + 3, 2, 1, 0` (checks partial OOB prefix!)
 /// - func 3 `st8_fwd(buf, off)`: 8B forward store `"HTTP/1.1"` at `off + 0..7`
 /// - func 4 `st8_rev(buf, off)`: 8B reverse store at `off + 7..0`
@@ -588,19 +603,8 @@ output $z
 "#;
     let oob_prog = assemble_rul(oob_rul).map_err(|e| format!("assemble oob: {e}"))?;
     verify_program(&oob_prog).map_err(|e| format!("verify oob: {e}"))?;
-    let exe = tmp_path("swar_store_oob71", "");
-    compile_rl_to_executable_with_options(
-        &oob_prog,
-        &exe,
-        AotCompileOptions::with_target_cpu(AotTarget::X86_64Linux, TargetCpu::Baseline),
-    )
-    .map_err(|e| format!("compile oob: {e}"))?;
-    let out = Command::new(&exe)
-        .output()
-        .map_err(|e| format!("run oob: {e}"))?;
-    let _ = fs::remove_file(&exe);
     assert_eq!(
-        out.status.code(),
+        run_host_exit_code(&oob_prog, "swar_store_oob71")?,
         Some(AOT_EXIT_GATHER_OOB),
         "standalone SWAR ConstStore OOB must exit with trap 71"
     );
@@ -630,7 +634,7 @@ func_region_effect func=2 slot=0 pre=leased post=leased
 func_region_effect func=3 slot=0 pre=leased post=leased
 func_region_effect func=4 slot=0 pre=leased post=leased
 
-# Balanced MaskAnd with reverse Sub offsets (`enzy_wire` HTTP/1.1 shape: "P/1.")
+# Balanced MaskAnd with reverse Sub offsets (tail of an HTTP version: "P/1.")
 Func 0
 local %end = 0
 $v2 = Sub %end 2
@@ -1845,6 +1849,191 @@ output $entry
     let expected = tier0_scalar_i64(&prog)?;
     let actual = run_host_scalar(&prog, "swar_barriers_run")?;
     assert_eq!(actual, expected, "Barrier negative test Tier 0 != AOT");
+    Ok(())
+}
+
+/// Pattern that runs on the `width` bytes at `%off` in every round of a loop.
+#[derive(Clone, Copy, Debug)]
+enum LoopPattern {
+    ConstStore,
+    LiteralMatch,
+    LeWordLoad,
+    /// Byte copy whose source address is under test.
+    CopyFrom,
+    /// Byte copy whose destination address is under test.
+    CopyTo,
+}
+
+/// Builds a loop that runs `pattern` at `%off`, `rounds` times. With `advance`, every round ends by
+/// adding `width` to `%off`; without it, nothing in the loop writes `%off`.
+///
+/// Byte `j` uses the address `Add %off j`, computed inside the loop. `hoisted` replaces the address
+/// of byte 0 by an expression evaluated once, before the loop. The region under test holds two
+/// advancing rounds, so a third one is out of bounds. Region 0 starts as `1, 2, 3, ..` and region 1
+/// as zeros; the result folds every match or word, then the final bytes of region 1.
+fn build_loop_pattern(
+    pattern: LoopPattern,
+    hoisted: Option<&str>,
+    advance: bool,
+    width: usize,
+    rounds: usize,
+) -> Result<RulProgram, String> {
+    let (len0, len1) = match pattern {
+        LoopPattern::ConstStore | LoopPattern::CopyTo => (3 * width, 2 * width),
+        _ => (2 * width, 3 * width),
+    };
+    let mut rul = format!(
+        "cap 0x8\n\
+         proof auto rule=region_decl target=0 lo=0 hi=64 witness=u8:plain\n\
+         proof auto rule=region_decl target=1 lo=0 hi=64 witness=u8:plain\n\
+         proof auto rule=func_sig target=0 lo=0 hi=0 witness=i64\n\
+         $entry = Func 0\n\
+         local %off = 0\nlocal %h = 1\nlocal %i = 2\n\
+         RegionNew u8x1 0 {len0}\nRegionNew u8x1 1 {len1}\n\
+         %off = 0\n%h = 0\n%i = 0\n\
+         Loop\n\
+         $n = Add %i 1\n$v = Cast u8x1 $n\nRegionStore u8x1 0 %i $v\n%i = $n\n\
+         $more = CmpLt $n {len0}\nBrIf $more 0\n\
+         End\n\
+         %i = 0\n"
+    );
+    let _ = match hoisted {
+        Some(address) => writeln!(rul, "$a0 = {address}\nLoop"),
+        None => writeln!(rul, "Loop\n$a0 = Add %off 0"),
+    };
+    for j in 0..width {
+        if j > 0 {
+            let _ = writeln!(rul, "$a{j} = Add %off {j}");
+        }
+        // Matches and words: `$t{j}` combines the bytes `0..=j`.
+        let prev = j.saturating_sub(1);
+        let _ = match pattern {
+            LoopPattern::ConstStore => writeln!(
+                rul,
+                "$b{j} = Cast u8x1 {}\nRegionStore u8x1 1 $a{j} $b{j}",
+                101 + j
+            ),
+            LoopPattern::CopyFrom => writeln!(
+                rul,
+                "$q{j} = Add %off {j}\n$b{j} = RegionLoad u8x1 0 $a{j}\nRegionStore u8x1 1 $q{j} $b{j}"
+            ),
+            LoopPattern::CopyTo => writeln!(
+                rul,
+                "$q{j} = Add %off {j}\n$b{j} = RegionLoad u8x1 0 $q{j}\nRegionStore u8x1 1 $a{j} $b{j}"
+            ),
+            LoopPattern::LiteralMatch if j == 0 => writeln!(
+                rul,
+                "$b0 = RegionLoad u8x1 0 $a0\n$c0 = Cast $b0\n$t0 = CmpEq $c0 1"
+            ),
+            LoopPattern::LiteralMatch => writeln!(
+                rul,
+                "$b{j} = RegionLoad u8x1 0 $a{j}\n$c{j} = Cast $b{j}\n$m{j} = CmpEq $c{j} {}\n\
+                 $t{j} = MaskAnd $t{prev} $m{j}",
+                j + 1
+            ),
+            LoopPattern::LeWordLoad if j == 0 => {
+                writeln!(rul, "$b0 = RegionLoad u8x1 0 $a0\n$t0 = Cast $b0")
+            }
+            LoopPattern::LeWordLoad => writeln!(
+                rul,
+                "$b{j} = RegionLoad u8x1 0 $a{j}\n$c{j} = Cast $b{j}\n$m{j} = Shl $c{j} {}\n\
+                 $t{j} = BitOr $t{prev} $m{j}",
+                8 * j
+            ),
+        };
+    }
+    let last = width - 1;
+    let _ = match pattern {
+        LoopPattern::LiteralMatch => writeln!(
+            rul,
+            "$w = Cast $t{last}\n$x = Mul %h 31\n$y = Add $x $w\n%h = $y"
+        ),
+        LoopPattern::LeWordLoad => {
+            writeln!(rul, "$x = Mul %h 31\n$y = Add $x $t{last}\n%h = $y")
+        }
+        _ => Ok(()),
+    };
+    if advance {
+        let _ = writeln!(rul, "$on = Add %off {width}\n%off = $on");
+    }
+    let _ = write!(
+        rul,
+        "$in = Add %i 1\n%i = $in\n$go = CmpLt $in {rounds}\nBrIf $go 0\n\
+         End\n\
+         %i = 0\n\
+         Loop\n\
+         $rb = RegionLoad u8x1 1 %i\n$rc = Cast $rb\n$rx = Mul %h 31\n$ry = Add $rx $rc\n%h = $ry\n\
+         $rn = Add %i 1\n%i = $rn\n$rm = CmpLt $rn {len1}\nBrIf $rm 0\n\
+         End\n\
+         Return %h\n\
+         End 0\n\
+         output $entry\n"
+    );
+    let prog = assemble_rul(&rul).map_err(|e| format!("assemble {pattern:?}: {e}"))?;
+    verify_program(&prog).map_err(|e| format!("verify {pattern:?}: {e}"))?;
+    Ok(prog)
+}
+
+#[test]
+fn test_swar_address_from_before_the_loop() -> Result<(), String> {
+    // An address computed before the loop keeps the first value of `%off`. When the loop advances
+    // `%off`, that address is no longer next to the ones computed inside from round two on. The
+    // write comes after the pattern in program order and reaches it only through the loop back-edge.
+    // When the loop leaves `%off` alone, all addresses stay adjacent and must still fuse.
+    let patterns = [
+        LoopPattern::ConstStore,
+        LoopPattern::LiteralMatch,
+        LoopPattern::LeWordLoad,
+        LoopPattern::CopyFrom,
+        LoopPattern::CopyTo,
+    ];
+    let bases = [
+        ("in_loop", None),
+        ("add_before", Some("Add %off 0")),
+        ("local_get_before", Some("LocalGet %off")),
+    ];
+    for pattern in patterns {
+        for width in [4, 8] {
+            for (name, hoisted) in bases {
+                for advance in [true, false] {
+                    let tag = format!("swar_loop_{pattern:?}_w{width}_{name}_{advance}");
+                    let prog = build_loop_pattern(pattern, hoisted, advance, width, 2)?;
+                    let stats =
+                        analyze_program_swar_stats(&prog).map_err(|e| format!("{tag}: {e}"))?;
+                    let (w4, w8) = match pattern {
+                        LoopPattern::ConstStore => (stats.const_store_4, stats.const_store_8),
+                        LoopPattern::LiteralMatch => (stats.literal_match_4, stats.literal_match_8),
+                        LoopPattern::LeWordLoad => (stats.le_load_4, stats.le_load_8),
+                        LoopPattern::CopyFrom | LoopPattern::CopyTo => (stats.copy_4, stats.copy_8),
+                    };
+                    assert_eq!(
+                        if width == 8 { w8 } else { w4 },
+                        usize::from(hoisted.is_none() || !advance),
+                        "{tag}: only addresses that stay adjacent may fuse, got {stats:?}"
+                    );
+                    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                        continue;
+                    }
+                    let expected = tier0_scalar_i64(&prog)?;
+                    let actual = run_host_scalar(&prog, &tag)?;
+                    assert_eq!(actual, expected, "{tag}: Tier 0 != AOT");
+                    if !advance {
+                        continue;
+                    }
+                    let oob = build_loop_pattern(pattern, hoisted, advance, width, 3)?;
+                    assert!(
+                        execute_tier0_interpreter(&oob, &[]).is_err(),
+                        "{tag}: Tier 0 must trap in round three"
+                    );
+                    assert_eq!(
+                        run_host_exit_code(&oob, &tag)?,
+                        Some(AOT_EXIT_GATHER_OOB),
+                        "{tag}: native code must trap in round three"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
