@@ -155,8 +155,8 @@ End
 $so = SysSetsockopt i64x1 a=%srv b=$one c=$one
 $br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
 $c64 = ConstI64 i64x1 const_i64=64
-$lr = SysListen i64x1 a=%srv b=$c64
 %ep = SysEpollCreate i64x1 a=$z b=0
+$lr = SysListen i64x1 a=%srv b=$c64
 $ep_v = Add %ep 0
 $srv_v = Add %srv 0
 $ca_s = CallArg i64x1 a=$one b=$one
@@ -583,4 +583,75 @@ fn test_v13_uring_epoll_close_and_exit_keep_acked_bytes() -> Result<(), String> 
         }
     }
     run_cases(&cases, None)
+}
+
+/// Cap on the filler connections used to reach TCP memory pressure.
+const FILLER_CAP: usize = 420;
+
+/// Pages of memory held by all TCP sockets (`/proc/net/sockstat`, `TCP: ... mem`).
+fn tcp_pages() -> Result<u64, String> {
+    let stat = fs::read_to_string("/proc/net/sockstat").map_err(|e| format!("sockstat: {e}"))?;
+    stat.lines()
+        .find_map(|line| line.strip_prefix("TCP:"))
+        .and_then(|rest| rest.split_whitespace().skip_while(|w| *w != "mem").nth(1))
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| "sockstat: no TCP mem".to_string())
+}
+
+/// The kernel's TCP memory pressure threshold in pages (`tcp_mem[1]`).
+fn tcp_pressure_threshold() -> Result<u64, String> {
+    let mem = fs::read_to_string("/proc/sys/net/ipv4/tcp_mem").map_err(|e| format!("{e}"))?;
+    mem.split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| "tcp_mem: unreadable".to_string())
+}
+
+/// Connections whose buffers are full and never read; dropping them ends the pressure.
+fn build_tcp_pressure() -> Result<Vec<(TcpStream, TcpStream)>, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+    let target = tcp_pressure_threshold()?;
+    let target = target + target / 16;
+    let chunk = vec![0u8; 65536];
+    let mut pairs = Vec::new();
+    while tcp_pages()? < target {
+        if pairs.len() == FILLER_CAP {
+            return Err(format!(
+                "no TCP memory pressure: {} of {target} pages",
+                tcp_pages()?
+            ));
+        }
+        let mut tx = TcpStream::connect(addr).map_err(|e| format!("filler connect: {e}"))?;
+        let (rx, _) = listener
+            .accept()
+            .map_err(|e| format!("filler accept: {e}"))?;
+        tx.set_nonblocking(true).map_err(|e| format!("{e}"))?;
+        while tx.write(&chunk).is_ok_and(|n| n > 0) {}
+        pairs.push((tx, rx));
+    }
+    Ok(pairs)
+}
+
+/// Issue #150 under global TCP memory pressure, where the kernel refuses sends that the
+/// socket's own send buffer has room for. Puts the whole machine under pressure, so it
+/// is ignored by default; run it alone with `--ignored --test-threads=1`.
+#[test]
+#[ignore = "drives the whole machine into TCP memory pressure"]
+fn test_v13_uring_tcp_memory_pressure_keeps_acked_bytes() -> Result<(), String> {
+    let mut cases = Vec::new();
+    for len in [700u32, 4096] {
+        for (name, how) in [
+            ("close", Finish::CloseConns),
+            ("epfd", Finish::CloseEpollFirst),
+            ("exit", Finish::Exit),
+        ] {
+            let src = simple_guest(32, len, Fill::FirstEagain, how);
+            cases.push((format!("p_{name}_f{len}"), src, 32));
+        }
+    }
+    let pressure = build_tcp_pressure()?;
+    let result = run_cases(&cases, None);
+    drop(pressure);
+    result
 }

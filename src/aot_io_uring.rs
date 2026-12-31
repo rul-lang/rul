@@ -205,10 +205,13 @@ const SK_MEMINFO_SNDBUF: i32 = 3 * 4;
 const SK_MEMINFO_WMEM_QUEUED: i32 = 5 * 4;
 const IPPROTO_TCP: u32 = 6;
 const TCP_NOTSENT_LOWAT: u32 = 25;
-/// Twice the kernel's long-standing default `net.core.wmem_max`: `SO_SNDBUF` is only forced
-/// upwards on sockets whose buffer is still below this size.
-const SNDBUF_RAISE_BELOW: u32 = 425_984;
-const SNDBUF_RAISE_REQUEST: u32 = 0x3FFF_FFFF;
+const SO_BUF_LOCK: u32 = 72;
+/// Ceiling on the send buffer that credit is computed from. Just below twice the kernel's
+/// long-standing default `net.core.wmem_max`, so `send_staged` can always set `SO_SNDBUF`
+/// above the queue of a socket that still has staged bytes.
+const SEND_CREDIT_SNDBUF_CAP: u32 = 409_600;
+/// Consecutive refusals after which `send_staged` gives up and reports the bytes as lost.
+const SEND_REFUSAL_LIMIT: u32 = 16;
 /// `IoUringClose` result bit: the ring descriptor is owned by the instance release, the caller
 /// must not close it.
 pub(crate) const IOURING_CLOSE_SKIP_OS: u8 = 1;
@@ -3443,8 +3446,12 @@ fn emit_x64_staged_drain(
     let send_staged = a.pos();
     a.push(R12);
     a.push(R13);
+    a.push(R14);
+    // [0..36] option value / `SO_MEMINFO`, [40] its length, [44] saved `SO_BUF_LOCK`
+    a.alu64_ri(5, RSP, 64);
     a.mov_rr(R12, RSI); // entry
-    a.xor_rr32(R13, R13); // escalation stage
+    a.xor_rr32(R13, R13); // consecutive refusals
+    a.xor_rr32(R14, R14); // send buffer size to restore (0 = untouched)
     let lp = a.pos();
     a.movzx_rm16(RDX, R12, FDE_WR_LEN_OFF);
     a.alu32_rr(0x85, RDX, RDX);
@@ -3473,6 +3480,7 @@ fn emit_x64_staged_drain(
     a.mov_mr16(R12, FDE_WR_OFF_OFF, RDX);
     a.alu32_rr(0x29, RCX, RAX);
     a.mov_mr16(R12, FDE_WR_LEN_OFF, RCX);
+    a.xor_rr32(R13, R13);
     a.jmp_to(lp)?;
 
     let refused_pos = a.pos();
@@ -3483,32 +3491,51 @@ fn emit_x64_staged_drain(
     let gone1 = a.jcc_fwd(Jcc::Je);
     a.alu64_ri(7, RAX, -104); // -ECONNRESET
     let gone2 = a.jcc_fwd(Jcc::Je);
-    a.alu32_ri(7, R13, 1);
-    let second = a.jcc_fwd(Jcc::Je);
-    let give_up = a.jcc_fwd(Jcc::Ja);
+    a.alu32_rr(0x85, R13, R13);
+    let again = a.jcc_fwd(Jcc::Jne);
     // First refusal: lift a low TCP_NOTSENT_LOWAT, which caps the unsent queue below SO_SNDBUF.
     a.mov_ri32(R13, 1);
-    a.alu64_ri(5, RSP, 16);
     a.mov_mi32(RSP, 0, u32::MAX);
     emit_x64_entry_sockopt(a, 54, IPPROTO_TCP, TCP_NOTSENT_LOWAT, false);
-    a.alu64_ri(0, RSP, 16);
     a.jmp_to(lp)?;
-    // Second refusal: grow a send buffer that is still small (never shrink a large one).
-    let second_pos = a.pos();
-    a.patch(second, second_pos)?;
-    a.mov_ri32(R13, 2);
-    a.alu64_ri(5, RSP, 16);
+
+    // Further refusals: the send buffer is full, or TCP memory pressure refuses a socket that
+    // still has room. The kernel force-charges an allocation that reaches `sk_sndbuf`, so set
+    // the buffer just above what is queued and send again.
+    let again_pos = a.pos();
+    a.patch(again, again_pos)?;
+    a.alu32_ri(7, R13, SEND_REFUSAL_LIMIT as i32);
+    let give_up = a.jcc_fwd(Jcc::Jae);
+    a.alu32_ri(0, R13, 1);
+    a.alu32_rr(0x85, R14, R14);
+    let saved = a.jcc_fwd(Jcc::Jne);
+    a.mov_mi32(RSP, 0, u32::MAX); // stays -1 where SO_BUF_LOCK is not supported
+    a.mov_mi32(RSP, 8, 4);
+    emit_x64_entry_sockopt(a, 55, SOL_SOCKET, SO_BUF_LOCK, true);
+    a.mov_rm32(RAX, RSP, 0);
+    a.mov_mr32(RSP, 44, RAX);
     a.mov_mi32(RSP, 0, 0);
     a.mov_mi32(RSP, 8, 4);
     emit_x64_entry_sockopt(a, 55, SOL_SOCKET, SO_SNDBUF, true);
-    a.mov_rm32(RAX, RSP, 0);
-    a.alu32_ri(7, RAX, SNDBUF_RAISE_BELOW as i32);
-    let large = a.jcc_fwd(Jcc::Jae);
-    a.mov_mi32(RSP, 0, SNDBUF_RAISE_REQUEST);
+    a.mov_rm32(R14, RSP, 0);
+    let saved_pos = a.pos();
+    a.patch(saved, saved_pos)?;
+    a.mov_mi32(RSP, 40, SK_MEMINFO_BYTES);
+    a.mov_rm32(RDI, R12, FDE_OS_FD_OFF);
+    a.mov_ri32(RSI, SOL_SOCKET);
+    a.mov_ri32(RDX, SO_MEMINFO);
+    a.mov_rr(R10, RSP);
+    a.lea_disp(R8, RSP, 40);
+    a.mov_ri32(RAX, 55); // SYS_getsockopt
+    a.syscall();
+    a.alu64_rr(0x85, RAX, RAX);
+    a.jcc_to(Jcc::Jne, lp)?;
+    // SO_SNDBUF doubles its argument: wmem_queued / 2 + 1 gives wmem_queued + 1 or + 2.
+    a.mov_rm32(RAX, RSP, SK_MEMINFO_WMEM_QUEUED);
+    a.shr64_ri(RAX, 1);
+    a.alu32_ri(0, RAX, 1);
+    a.mov_mr32(RSP, 0, RAX);
     emit_x64_entry_sockopt(a, 54, SOL_SOCKET, SO_SNDBUF, false);
-    let large_pos = a.pos();
-    a.patch(large, large_pos)?;
-    a.alu64_ri(0, RSP, 16);
     a.jmp_to(lp)?;
 
     let give_up_pos = a.pos();
@@ -3528,6 +3555,25 @@ fn emit_x64_staged_drain(
     a.xor_rr32(RAX, RAX);
     let out_pos = a.pos();
     a.patch(out1, out_pos)?;
+    // Put back the send buffer size and its lock: the socket may stay open.
+    a.alu32_rr(0x85, R14, R14);
+    let untouched = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(R13, RAX); // result
+    a.shr64_ri(R14, 1);
+    a.mov_mr32(RSP, 0, R14);
+    emit_x64_entry_sockopt(a, 54, SOL_SOCKET, SO_SNDBUF, false);
+    a.mov_rm32(RAX, RSP, 44);
+    a.alu32_ri(7, RAX, -1);
+    let no_lock = a.jcc_fwd(Jcc::Je);
+    a.mov_mr32(RSP, 0, RAX);
+    emit_x64_entry_sockopt(a, 54, SOL_SOCKET, SO_BUF_LOCK, false);
+    let no_lock_pos = a.pos();
+    a.patch(no_lock, no_lock_pos)?;
+    a.mov_rr(RAX, R13);
+    let untouched_pos = a.pos();
+    a.patch(untouched, untouched_pos)?;
+    a.alu64_ri(0, RSP, 64);
+    a.pop(R14);
     a.pop(R13);
     a.pop(R12);
     a.ret();
@@ -6105,6 +6151,11 @@ fn emit_x64_refresh_send_credit(a: &mut X64Buf<'_>) -> Result<usize, AotError> {
     let queued_is_max_pos = a.pos();
     a.patch(queued_is_max, queued_is_max_pos)?;
     a.mov_rm32(RCX, RSP, SK_MEMINFO_SNDBUF);
+    a.alu32_ri(7, RCX, SEND_CREDIT_SNDBUF_CAP as i32);
+    let capped = a.jcc_fwd(Jcc::Jbe);
+    a.mov_ri32(RCX, SEND_CREDIT_SNDBUF_CAP);
+    let capped_pos = a.pos();
+    a.patch(capped, capped_pos)?;
     a.alu64_rr(0x29, RCX, RAX);
     let not_negative = a.jcc_fwd(Jcc::Jns);
     a.xor_rr32(RCX, RCX);
@@ -9233,10 +9284,13 @@ fn emit_a64_staged_drain(
 ) -> Result<(usize, usize), AotError> {
     a.align16();
     let send_staged = a.pos();
-    a.sub_imm(SP, SP, 32);
-    a.stp_x(X20, X21, SP, 0);
+    // [0..36] option value / `SO_MEMINFO`, [40] its length, [44] saved `SO_BUF_LOCK`
+    a.sub_imm(SP, SP, 80);
+    a.stp_x(X20, X21, SP, 48);
+    a.stp_x(X22, X23, SP, 64);
     a.mov_x(X20, X1); // entry
-    a.movz(X21, 0, 0); // escalation stage
+    a.movz(X21, 0, 0); // consecutive refusals
+    a.movz(X22, 0, 0); // send buffer size to restore (0 = untouched)
     let lp = a.pos();
     a.ldrh(X9, X20, FDE_WR_LEN_OFF as u32);
     let empty = a.cbz_fwd(X9);
@@ -9265,6 +9319,7 @@ fn emit_a64_staged_drain(
     a.strh(X9, X20, FDE_WR_OFF_OFF as u32);
     a.sub_x(X10, X10, X0);
     a.strh(X10, X20, FDE_WR_LEN_OFF as u32);
+    a.movz(X21, 0, 0);
     a.b_to(lp)?;
 
     let refused_pos = a.pos();
@@ -9275,36 +9330,53 @@ fn emit_a64_staged_drain(
     let gone1 = a.b_cond_fwd(CC_EQ);
     a.cmn_imm(X0, 104); // -ECONNRESET
     let gone2 = a.b_cond_fwd(CC_EQ);
-    a.cmp_imm(X21, 1);
-    let second = a.b_cond_fwd(CC_EQ);
-    let give_up = a.b_cond_fwd(CC_HI);
+    let again = a.cbnz_fwd(X21);
     // First refusal: lift a low TCP_NOTSENT_LOWAT, which caps the unsent queue below SO_SNDBUF.
     a.movz(X21, 1, 0);
-    a.sub_imm(SP, SP, 16);
     a.movn(X9, 0, 0);
     a.str_w(X9, SP, 0);
     emit_a64_entry_sockopt(a, A64_SYS_SETSOCKOPT, IPPROTO_TCP, TCP_NOTSENT_LOWAT);
-    a.add_imm(SP, SP, 16);
     a.b_to(lp)?;
-    // Second refusal: grow a send buffer that is still small (never shrink a large one).
-    let second_pos = a.pos();
-    a.patch_cond(second, second_pos)?;
-    a.movz(X21, 2, 0);
-    a.sub_imm(SP, SP, 16);
+
+    // Further refusals: set the send buffer just above what is queued (see the x86_64 helper).
+    let again_pos = a.pos();
+    a.patch_cond(again, again_pos)?;
+    a.cmp_imm(X21, SEND_REFUSAL_LIMIT as u16);
+    let give_up = a.b_cond_fwd(CC_HS);
+    a.add_imm(X21, X21, 1);
+    let saved = a.cbnz_fwd(X22);
+    a.movn(X9, 0, 0); // stays -1 where SO_BUF_LOCK is not supported
+    a.str_w(X9, SP, 0);
+    a.movz(X9, 4, 0);
+    a.str_w(X9, SP, 8);
+    emit_a64_entry_sockopt(a, A64_SYS_GETSOCKOPT, SOL_SOCKET, SO_BUF_LOCK);
+    a.ldr_w(X9, SP, 0);
+    a.str_w(X9, SP, 44);
     a.str_w(XZR, SP, 0);
     a.movz(X9, 4, 0);
     a.str_w(X9, SP, 8);
     emit_a64_entry_sockopt(a, A64_SYS_GETSOCKOPT, SOL_SOCKET, SO_SNDBUF);
-    a.ldr_w(X9, SP, 0);
-    a.mov_imm64(X10, u64::from(SNDBUF_RAISE_BELOW));
-    a.cmp_x(X9, X10);
-    let large = a.b_cond_fwd(CC_HS);
-    a.mov_imm64(X9, u64::from(SNDBUF_RAISE_REQUEST));
+    a.ldr_w(X22, SP, 0);
+    let saved_pos = a.pos();
+    a.patch_cond(saved, saved_pos)?;
+    a.movz(X9, SK_MEMINFO_BYTES as u16, 0);
+    a.str_w(X9, SP, 40);
+    a.ldrsw(X0, X20, FDE_OS_FD_OFF as u32);
+    a.movz(X1, SOL_SOCKET as u16, 0);
+    a.movz(X2, SO_MEMINFO as u16, 0);
+    a.add_imm(X3, SP, 0);
+    a.add_imm(X4, SP, 40);
+    a.movz(X8, A64_SYS_GETSOCKOPT, 0);
+    a.svc0();
+    let unreadable = a.cbnz_fwd(X0);
+    // SO_SNDBUF doubles its argument: wmem_queued / 2 + 1 gives wmem_queued + 1 or + 2.
+    a.ldr_w(X9, SP, SK_MEMINFO_WMEM_QUEUED as u32);
+    a.lsr_imm(X9, X9, 1);
+    a.add_imm(X9, X9, 1);
     a.str_w(X9, SP, 0);
     emit_a64_entry_sockopt(a, A64_SYS_SETSOCKOPT, SOL_SOCKET, SO_SNDBUF);
-    let large_pos = a.pos();
-    a.patch_cond(large, large_pos)?;
-    a.add_imm(SP, SP, 16);
+    let unreadable_pos = a.pos();
+    a.patch_cond(unreadable, unreadable_pos)?;
     a.b_to(lp)?;
 
     let give_up_pos = a.pos();
@@ -9325,8 +9397,26 @@ fn emit_a64_staged_drain(
     a.movz(X0, 0, 0);
     let out_pos = a.pos();
     a.patch_b(out1, out_pos)?;
-    a.ldp_x(X20, X21, SP, 0);
-    a.add_imm(SP, SP, 32);
+    // Put back the send buffer size and its lock: the socket may stay open.
+    let untouched = a.cbz_fwd(X22);
+    a.mov_x(X23, X0); // result
+    a.lsr_imm(X22, X22, 1);
+    a.str_w(X22, SP, 0);
+    emit_a64_entry_sockopt(a, A64_SYS_SETSOCKOPT, SOL_SOCKET, SO_SNDBUF);
+    a.ldr_w(X9, SP, 44);
+    a.str_w(X9, SP, 0);
+    a.add_imm(X9, X9, 1); // the saved value is at most 3, or u32::MAX for "not supported"
+    a.lsr_imm(X9, X9, 32);
+    let no_lock = a.cbnz_fwd(X9);
+    emit_a64_entry_sockopt(a, A64_SYS_SETSOCKOPT, SOL_SOCKET, SO_BUF_LOCK);
+    let no_lock_pos = a.pos();
+    a.patch_cond(no_lock, no_lock_pos)?;
+    a.mov_x(X0, X23);
+    let untouched_pos = a.pos();
+    a.patch_cond(untouched, untouched_pos)?;
+    a.ldp_x(X20, X21, SP, 48);
+    a.ldp_x(X22, X23, SP, 64);
+    a.add_imm(SP, SP, 80);
     a.ret();
 
     // exit_drain
@@ -9434,6 +9524,12 @@ fn emit_a64_refresh_send_credit(a: &mut A64Buf<'_>) -> Result<usize, AotError> {
     let queued_is_max_pos = a.pos();
     a.patch_cond(queued_is_max, queued_is_max_pos)?;
     a.ldr_w(X11, SP, SK_MEMINFO_SNDBUF as u32);
+    a.mov_imm64(X8, u64::from(SEND_CREDIT_SNDBUF_CAP));
+    a.cmp_x(X11, X8);
+    let capped = a.b_cond_fwd(CC_LS);
+    a.mov_x(X11, X8);
+    let capped_pos = a.pos();
+    a.patch_cond(capped, capped_pos)?;
     a.cmp_x(X11, X10);
     let exhausted = a.b_cond_fwd(CC_LS);
     a.sub_x(X9, X11, X10);
