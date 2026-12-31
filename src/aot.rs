@@ -2765,8 +2765,6 @@ pub(crate) struct ScUnitScratch {
     swar_load_epoch: Vec<u32>,
     swar_store_epoch: Vec<u32>,
     swar_const_u8: Vec<Option<u8>>,
-    /// First later node that can change the local read by each `LocalGet` (`u32::MAX` if none).
-    swar_next_write: Vec<u32>,
     /// Exact operand use count per node (`ScNodeInfo` only keeps a saturated one).
     total_uses: Vec<u32>,
     /// Uses that discard bits `32..64` of the operand.
@@ -2815,7 +2813,6 @@ impl ScUnitScratch {
             swar_load_epoch: Vec::new(),
             swar_store_epoch: Vec::new(),
             swar_const_u8: Vec::new(),
-            swar_next_write: Vec::new(),
             total_uses: Vec::new(),
             low_uses: Vec::new(),
             local_get_head: [u32::MAX; 64],
@@ -17839,18 +17836,23 @@ fn swar_parse_addr(
 
 /// Whether every `LocalGet` feeding `addr` still holds its local's current value at `emit_idx`.
 /// Only then do addresses that share a [`SwarBaseKey`] local differ by their displacements alone.
+///
+/// `aux` is the next `LocalSet` in linear order, so it misses a write that reaches `emit_idx`
+/// through a loop back-edge. Requiring the `LocalGet` in the same basic block closes that gap:
+/// within one block, linear order is execution order.
 #[inline]
 fn swar_local_gets_unmodified(
     scratch: &ScUnitScratch,
     addr: &SwarParsedAddr,
     emit_idx: usize,
 ) -> bool {
+    let emit_bb = scratch.swar_bb_id.get(emit_idx);
     let n = usize::from(addr.local_get_len);
     for lg in addr.local_gets.iter().take(n) {
-        let Some(next_write) = scratch.swar_next_write.get(*lg as usize) else {
+        let Some(info) = scratch.nodes.get(*lg as usize) else {
             return false;
         };
-        if (*next_write as usize) <= emit_idx {
+        if (info.aux as usize) <= emit_idx || scratch.swar_bb_id.get(*lg as usize) != emit_bb {
             return false;
         }
     }
@@ -18176,44 +18178,6 @@ pub(crate) fn sc_mark_swar_peepholes(
                 });
                 if let Some(slot_ref) = local_const_u8.get_mut(slot) {
                     *slot_ref = c_opt;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Pass 0b (`O(N)`, backwards): the next node that can change the local read by each `LocalGet`.
-    // A write anywhere in a loop body reaches the next round through the back-edge, so a `Loop`
-    // header counts as a write of every local its body writes.
-    scratch.swar_next_write.clear();
-    scratch.swar_next_write.resize(len, u32::MAX);
-    let mut next_write = [u32::MAX; 64];
-    let mut loops = scratch.loop_infos.iter().rev();
-    for (i, f) in unit_nodes.iter().enumerate().rev() {
-        match f.opcode {
-            Opcode::Loop => {
-                let mut dirty = loops
-                    .next()
-                    .filter(|l| l.loop_node_idx as usize == i)
-                    .map_or(u64::MAX, |l| l.dirty_mask);
-                while dirty != 0 {
-                    if let Some(w) = next_write.get_mut(dirty.trailing_zeros() as usize) {
-                        *w = i as u32;
-                    }
-                    dirty &= dirty - 1;
-                }
-            }
-            Opcode::LocalSet => {
-                if let Some(w) = next_write.get_mut(f.in_a as usize) {
-                    *w = i as u32;
-                }
-            }
-            Opcode::LocalGet => {
-                if let (Some(dst), Some(w)) = (
-                    scratch.swar_next_write.get_mut(i),
-                    next_write.get(f.in_a as usize),
-                ) {
-                    *dst = *w;
                 }
             }
             _ => {}

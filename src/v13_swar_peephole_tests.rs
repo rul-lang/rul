@@ -1864,17 +1864,15 @@ enum LoopPattern {
     CopyTo,
 }
 
-/// Builds a loop that runs `pattern` at `%off`, `rounds` times. With `advance`, every round ends by
-/// adding `width` to `%off`; without it, nothing in the loop writes `%off`.
+/// Builds a loop that runs `pattern` at `%off`, then advances `%off` by `width`, `rounds` times.
 ///
 /// Byte `j` uses the address `Add %off j`, computed inside the loop. `hoisted` replaces the address
 /// of byte 0 by an expression evaluated once, before the loop. The region under test holds two
-/// advancing rounds, so a third one is out of bounds. Region 0 starts as `1, 2, 3, ..` and region 1
-/// as zeros; the result folds every match or word, then the final bytes of region 1.
+/// rounds, so a third round is out of bounds. Region 0 starts as `1, 2, 3, ..` and region 1 as
+/// zeros; the result folds every match or word, then the final bytes of region 1.
 fn build_loop_pattern(
     pattern: LoopPattern,
     hoisted: Option<&str>,
-    advance: bool,
     width: usize,
     rounds: usize,
 ) -> Result<RulProgram, String> {
@@ -1953,12 +1951,10 @@ fn build_loop_pattern(
         }
         _ => Ok(()),
     };
-    if advance {
-        let _ = writeln!(rul, "$on = Add %off {width}\n%off = $on");
-    }
     let _ = write!(
         rul,
-        "$in = Add %i 1\n%i = $in\n$go = CmpLt $in {rounds}\nBrIf $go 0\n\
+        "$on = Add %off {width}\n%off = $on\n$in = Add %i 1\n%i = $in\n\
+         $go = CmpLt $in {rounds}\nBrIf $go 0\n\
          End\n\
          %i = 0\n\
          Loop\n\
@@ -1975,11 +1971,10 @@ fn build_loop_pattern(
 }
 
 #[test]
-fn test_swar_address_from_before_the_loop() -> Result<(), String> {
-    // An address computed before the loop keeps the first value of `%off`. When the loop advances
-    // `%off`, that address is no longer next to the ones computed inside from round two on. The
-    // write comes after the pattern in program order and reaches it only through the loop back-edge.
-    // When the loop leaves `%off` alone, all addresses stay adjacent and must still fuse.
+fn test_swar_rejects_address_from_before_the_loop() -> Result<(), String> {
+    // An address computed before the loop keeps the first value of `%off`, so from round two on it
+    // is no longer next to the addresses computed inside the loop. The write to `%off` comes after
+    // the pattern in program order and reaches it only through the loop back-edge.
     let patterns = [
         LoopPattern::ConstStore,
         LoopPattern::LiteralMatch,
@@ -1995,42 +1990,37 @@ fn test_swar_address_from_before_the_loop() -> Result<(), String> {
     for pattern in patterns {
         for width in [4, 8] {
             for (name, hoisted) in bases {
-                for advance in [true, false] {
-                    let tag = format!("swar_loop_{pattern:?}_w{width}_{name}_{advance}");
-                    let prog = build_loop_pattern(pattern, hoisted, advance, width, 2)?;
-                    let stats =
-                        analyze_program_swar_stats(&prog).map_err(|e| format!("{tag}: {e}"))?;
-                    let (w4, w8) = match pattern {
-                        LoopPattern::ConstStore => (stats.const_store_4, stats.const_store_8),
-                        LoopPattern::LiteralMatch => (stats.literal_match_4, stats.literal_match_8),
-                        LoopPattern::LeWordLoad => (stats.le_load_4, stats.le_load_8),
-                        LoopPattern::CopyFrom | LoopPattern::CopyTo => (stats.copy_4, stats.copy_8),
-                    };
-                    assert_eq!(
-                        if width == 8 { w8 } else { w4 },
-                        usize::from(hoisted.is_none() || !advance),
-                        "{tag}: only addresses that stay adjacent may fuse, got {stats:?}"
-                    );
-                    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-                        continue;
-                    }
-                    let expected = tier0_scalar_i64(&prog)?;
-                    let actual = run_host_scalar(&prog, &tag)?;
-                    assert_eq!(actual, expected, "{tag}: Tier 0 != AOT");
-                    if !advance {
-                        continue;
-                    }
-                    let oob = build_loop_pattern(pattern, hoisted, advance, width, 3)?;
-                    assert!(
-                        execute_tier0_interpreter(&oob, &[]).is_err(),
-                        "{tag}: Tier 0 must trap in round three"
-                    );
-                    assert_eq!(
-                        run_host_exit_code(&oob, &tag)?,
-                        Some(AOT_EXIT_GATHER_OOB),
-                        "{tag}: native code must trap in round three"
-                    );
+                let tag = format!("swar_loop_{pattern:?}_w{width}_{name}");
+                let prog = build_loop_pattern(pattern, hoisted, width, 2)?;
+                let stats = analyze_program_swar_stats(&prog).map_err(|e| format!("{tag}: {e}"))?;
+                let (w4, w8) = match pattern {
+                    LoopPattern::ConstStore => (stats.const_store_4, stats.const_store_8),
+                    LoopPattern::LiteralMatch => (stats.literal_match_4, stats.literal_match_8),
+                    LoopPattern::LeWordLoad => (stats.le_load_4, stats.le_load_8),
+                    LoopPattern::CopyFrom | LoopPattern::CopyTo => (stats.copy_4, stats.copy_8),
+                };
+                assert_eq!(
+                    if width == 8 { w8 } else { w4 },
+                    usize::from(hoisted.is_none()),
+                    "{tag}: only addresses of the same round may fuse, got {stats:?}"
+                );
+                if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                    continue;
                 }
+                let expected = tier0_scalar_i64(&prog)?;
+                let actual = run_host_scalar(&prog, &tag)?;
+                assert_eq!(actual, expected, "{tag}: Tier 0 != AOT");
+
+                let oob = build_loop_pattern(pattern, hoisted, width, 3)?;
+                assert!(
+                    execute_tier0_interpreter(&oob, &[]).is_err(),
+                    "{tag}: Tier 0 must trap in round three"
+                );
+                assert_eq!(
+                    run_host_exit_code(&oob, &tag)?,
+                    Some(AOT_EXIT_GATHER_OOB),
+                    "{tag}: native code must trap in round three"
+                );
             }
         }
     }
