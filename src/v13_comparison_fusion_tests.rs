@@ -10,11 +10,16 @@
 //! - AC-6: `comparison_fusion_all_value_exprs_and_multicore_concurrent_reuse`
 //! - AC-7: `comparison_fusion_seeded_differential_fuzz_unaligned_lengths`
 //! - AC-8 (manual): `comparison_fusion_1m_release_speedup` (`#[ignore]`)
+//!
+//! Tile-fold parity (#134):
+//! - `tile_fold_parity_zoned_unzoned_provider_on_heavy_cancellation`
+//! - `tile_fold_parity_ieee754_specials_and_unaligned_lengths`
+//! - `tile_fold_parity_multicore_zoned_and_unzoned`
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::bytecode::{Opcode, RulProgram, ScheduleHint, TypeLane, CAP_NONE};
+use crate::bytecode::{ExecPolicy, Opcode, RulProgram, ScheduleHint, TypeLane, CAP_NONE};
 use crate::engine::{
     execute_tier0_interpreter, execute_tier1_stencil, execute_tier2_fused,
     execute_tier2_with_zonemaps, ArenaZoneMap, RuntimeValue, TileDecodeError, TileDecodeProvider,
@@ -743,5 +748,182 @@ fn comparison_fusion_1m_release_speedup() -> Result<(), String> {
             m_nozm_ns as f64 / m_zm_ns.max(1) as f64
         );
     }
+    Ok(())
+}
+
+// ============================================================================
+// #134: Zoned, Unzoned, and Provider-Backed Reductions Fold Tile by Tile
+// ============================================================================
+
+/// Two full 262,144-row blocks plus an unaligned tail.
+const TILE_FOLD_ROWS: usize = 262_144 * 2 + 17;
+
+const TILE_FOLD_VALS: [ValKind; 5] = [
+    ValKind::Identity,
+    ValKind::Square,
+    ValKind::MulConst(2.5),
+    ValKind::DivConst(3.0),
+    ValKind::AddConst(1.25),
+];
+
+/// `1e15` / `-1e15` cancel at stride 7; the small inexact values in between make
+/// the result depend on the order in which partial sums are folded.
+fn cancelling_data(len: usize) -> Vec<f64> {
+    (0..len)
+        .map(|i| match i % 14 {
+            0 => 1e15,
+            7 => -1e15,
+            k => k as f64 + 0.1,
+        })
+        .collect()
+}
+
+/// Runs the unzoned, zoned, and provider-backed paths and returns one line per
+/// path whose result differs from the zoned one in any bit. NaN results only
+/// need to be NaN on every path.
+fn tile_fold_mismatches(
+    x: &[f64],
+    kind: CmpKind,
+    val_kind: ValKind,
+    thr: f64,
+    policy: ExecPolicy,
+) -> Result<Vec<String>, String> {
+    let mut prog = build_cmp_program(CmpProgSpec {
+        len: u32::try_from(x.len()).map_err(|e| e.to_string())?,
+        arena_count: 1,
+        target_arena: 0,
+        kind,
+        val_kind,
+        cmp_thr: thr,
+        eq_thr: thr,
+        const_on_lhs: false,
+        eq_first_in_or: false,
+    })?;
+    for frame in &mut prog.nodes {
+        frame.schedule.policy = policy;
+    }
+    let vp = VerifiedProgram::verify(prog).map_err(|e| e.to_string())?;
+    let zm = ArenaZoneMap::build(x);
+    let scalar = |output: RuntimeValue| match output {
+        RuntimeValue::Scalar(v) => Ok(v),
+        other => Err(format!("expected a scalar output, got {other:?}")),
+    };
+
+    let zoned = scalar(
+        vp.execute_tier2_with_zonemaps(&[x], &[Some(&zm)])
+            .map_err(|e| e.to_string())?
+            .output,
+    )?;
+    let unzoned = scalar(
+        vp.execute_tier2_with_zonemaps(&[x], &[None])
+            .map_err(|e| e.to_string())?
+            .output,
+    )?;
+    let provider = CountingProvider {
+        data: x.to_vec(),
+        decoded_tiles: AtomicUsize::new(0),
+    };
+    let empty: [f64; 0] = [];
+    let mut provided = Vec::new();
+    for (name, zonemap) in [("provider", None), ("provider+zonemap", Some(&zm))] {
+        let out = vp
+            .execute_tier2_with_tile_providers(&[&empty], &[zonemap], &[Some(&provider)])
+            .map_err(|e| e.to_string())?;
+        provided.push((name, scalar(out.output)?));
+    }
+
+    // Providers always decode and fold on the calling thread, so they are only
+    // comparable with the zoned path when that path is single-core too.
+    if policy == ExecPolicy::MultiCore {
+        provided.clear();
+    }
+
+    Ok(std::iter::once(("unzoned", unzoned))
+        .chain(provided)
+        .filter(|&(_, v)| v.to_bits() != zoned.to_bits() && !(v.is_nan() && zoned.is_nan()))
+        .map(|(name, v)| {
+            format!(
+                "{kind:?}/{val_kind:?} thr={thr:?} len={} {name}={v:?} zoned={zoned:?} ({} ULP)",
+                x.len(),
+                v.to_bits().abs_diff(zoned.to_bits()),
+            )
+        })
+        .collect())
+}
+
+#[test]
+fn tile_fold_parity_zoned_unzoned_provider_on_heavy_cancellation() -> Result<(), String> {
+    let x = cancelling_data(TILE_FOLD_ROWS);
+    let mut mismatches = Vec::new();
+    for (kind, thr) in [
+        (CmpKind::Gt, 0.0),
+        (CmpKind::Ge, 1.1),
+        (CmpKind::Lt, 5.0),
+        (CmpKind::Le, 6.1),
+    ] {
+        for val_kind in TILE_FOLD_VALS {
+            let policy = ExecPolicy::SimdStream;
+            mismatches.extend(tile_fold_mismatches(&x, kind, val_kind, thr, policy)?);
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn tile_fold_parity_ieee754_specials_and_unaligned_lengths() -> Result<(), String> {
+    let mut mismatches = Vec::new();
+    for len in [
+        1,
+        7,
+        L1_TILE_LEN - 1,
+        L1_TILE_LEN + 1,
+        L1_TILE_LEN * 3 + 173,
+    ] {
+        let plain = cancelling_data(len);
+        let mut specials = plain.clone();
+        for (i, slot) in specials.iter_mut().enumerate() {
+            match i % 101 {
+                3 => *slot = f64::NAN,
+                5 => *slot = f64::INFINITY,
+                11 => *slot = f64::NEG_INFINITY,
+                13 => *slot = -0.0,
+                _ => {}
+            }
+        }
+        let negative_zeros = vec![-0.0f64; len];
+        for x in [&plain, &specials, &negative_zeros] {
+            for kind in [CmpKind::Gt, CmpKind::Ge, CmpKind::Lt, CmpKind::Le] {
+                // The infinite thresholds cover both all-pass and all-skip tiles.
+                for thr in [f64::NEG_INFINITY, -0.0, 5.0, f64::INFINITY, f64::NAN] {
+                    for val_kind in TILE_FOLD_VALS {
+                        let policy = ExecPolicy::SimdStream;
+                        mismatches.extend(tile_fold_mismatches(x, kind, val_kind, thr, policy)?);
+                    }
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn tile_fold_parity_multicore_zoned_and_unzoned() -> Result<(), String> {
+    // Well above the 16-tile threshold that selects the multicore kernel.
+    let x = cancelling_data(TILE_FOLD_ROWS);
+    let mut mismatches = Vec::new();
+    for (kind, thr) in [
+        (CmpKind::Gt, 0.0),
+        (CmpKind::Ge, 1.1),
+        (CmpKind::Lt, 5.0),
+        (CmpKind::Le, 6.1),
+    ] {
+        for val_kind in TILE_FOLD_VALS {
+            let policy = ExecPolicy::MultiCore;
+            mismatches.extend(tile_fold_mismatches(&x, kind, val_kind, thr, policy)?);
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     Ok(())
 }

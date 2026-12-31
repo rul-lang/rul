@@ -10696,7 +10696,8 @@ struct L1TilePlan {
     domain_start: usize,
     domain_len: usize,
     multicore: bool,
-    /// Optional exact-edge fast path for single-column `SelectZero(CmpGt(col, thr), expr)`.
+    /// Optional exact-edge fast path for a `ReduceSum` over a single-column
+    /// `SelectZero(col <op> thr, expr)`, where `<op>` is `>`, `>=`, `<`, or `<=`.
     fast_predicated: Option<ExactPredicatedKernel>,
     /// Optional multi-column zone-map tile skip plan proving when every reduction's
     /// `SelectZero` input evaluates identically to `0.0` across an entire tile.
@@ -11738,6 +11739,12 @@ fn run_fast_predicated_multicore(
     })
 }
 
+/// Single-core fast-predicated reduction, folded once per [`L1_TILE_LEN`] tile with
+/// or without a zone map, so attaching one never changes the `f64` result.
+///
+/// On heavy-cancellation inputs this tile-by-tile fold can still differ by a few
+/// ULPs (more when the true sum is near zero) from the Tier 0 / Tier 1
+/// whole-column reduction or from another partitioning such as `MultiCore`.
 #[inline(never)]
 fn run_fast_predicated_range(
     slice: &[f64],
@@ -11772,7 +11779,10 @@ fn run_fast_predicated_range(
         return total;
     }
 
-    eval_predicated_slice_f64x8(slice, fast.cmp_op, fast.threshold, fast.expr)
+    // Start from `+0.0`, like the zone-map loop above.
+    slice.chunks(L1_TILE_LEN).fold(0.0f64, |total, tile| {
+        total + eval_predicated_slice_f64x8(tile, fast.cmp_op, fast.threshold, fast.expr)
+    })
 }
 
 #[inline(always)]
@@ -11853,7 +11863,8 @@ fn fast_cmp_holds<const OP: u8>(x: f64, threshold: f64) -> bool {
     }
 }
 
-#[inline(always)]
+// Out of line so that each call site in the tile loops does not duplicate the SIMD loops.
+#[inline(never)]
 fn eval_predicated_slice_op<const OP: u8>(
     slice: &[f64],
     threshold: f64,
