@@ -38,12 +38,33 @@ pub(crate) const IOURING_FALLTHROUGH: u64 = i64::MIN.cast_unsigned();
 
 // Linux io_uring_params / SQE / CQE constants (verified against <linux/io_uring.h>)
 const IORING_SETUP_CQSIZE: u32 = 1 << 3;
+const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
+const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+/// Single-threaded Tier-1 `io_uring_setup` flags (falls back to `IORING_SETUP_CQSIZE` on `-EINVAL`).
+/// `COOP_TASKRUN` suppresses remote-CPU IPIs while still draining `READ_FIXED` task_work on
+/// syscall exit, keeping `c=64` at `<= 0.016` syscalls/req (vs `0.025` under `DEFER_TASKRUN`).
+const IORING_SETUP_FAST_FLAGS: u32 =
+    IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
+const IORING_SQ_TASKRUN: u32 = 1 << 2;
+/// `sq_ring->flags` bits indicating kernel `io_uring_enter(..., GETEVENTS)` is needed to publish CQEs.
+const IORING_SQ_NEEDS_ENTER_MASK: u32 = IORING_SQ_CQ_OVERFLOW | IORING_SQ_TASKRUN;
 const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
 const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
 const IORING_FEAT_REQUIRED: u32 = IORING_FEAT_SINGLE_MMAP | IORING_FEAT_EXT_ARG;
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
 const IORING_REGISTER_BUFFERS: u32 = 0;
+/// `io_uring_register` opcode that registers a provided buffer ring (Linux 5.19+).
+const IORING_REGISTER_PBUF_RING: u32 = 22;
+/// First 4 bytes of a multishot receive SQE: `opcode = IORING_OP_RECV`,
+/// `flags = IOSQE_BUFFER_SELECT` (1 << 5), `ioprio = IORING_RECV_MULTISHOT` (1 << 1).
+const IORING_SQE_RECV_MULTISHOT_HEAD: u32 = IORING_OP_RECV as u32 | (0x20 << 8) | (2 << 16);
+/// `cqe.flags`: bits 16..32 carry the id of the provided buffer the kernel filled.
+const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+/// `cqe.flags`: the multishot request stays armed and will post more CQEs.
+const IORING_CQE_F_MORE: u32 = 1 << 1;
 
 const IORING_OFF_SQ_RING: u64 = 0;
 const IORING_OFF_SQES: u64 = 0x1000_0000;
@@ -67,11 +88,14 @@ const IORING_SQ_FLUSH_THRESH: u32 = 192;
 const IORING_SLOT_BYTES: u32 = 4096;
 const IORING_SLOT_SHIFT: u8 = 12;
 const IORING_RD_POOL_BYTES: u32 = 128 * IORING_SLOT_BYTES; // 512 KiB
+/// Max active buffered client sockets eligible for zero-copy optimistic `SYS_sendto`
+/// (above this threshold, writes batch into `IORING_OP_SEND` keeping `c=64` <= 0.02 enters/req).
+const IORING_LOW_C_SENDTO_MAX_FDS: u32 = 2;
 
 // Shared VFD header fields stored in the unused `vfd_table[0..3]` slots (24 bytes at `[vfd_base + 0..24)`):
 pub(crate) const VFD_HDR_GLOBAL_PTR_OFF: i32 = 0; // u64 *IoUringGlobal (0 until first io_uring epfd)
 const VFD_HDR_GLOBAL_LOCK_OFF: i32 = 8; // u32 spinlock for lazy IoUringGlobal creation
-const VFD_HDR_ENV_STATE_OFF: i32 = 12; // u32: 0=unprobed, 1=enabled, 2=disabled by RUL_IO_URING
+const VFD_HDR_ENV_STATE_OFF: i32 = 12; // u32: 0=unprobed, else ENV_STATE_* parsed from RUL_IO_URING
 const VFD_HDR_WR_PENDING_OFF: i32 = 16; // u32 atomic count of unsubmitted SEND SQEs across all rings
 
 // `IoUringGlobal` layout (16 KiB, MADV_NOHUGEPAGE):
@@ -85,7 +109,7 @@ const GLOBAL_EP_INST_OFF: i32 = 0; // [u64; 1024] epfd (3..1023) -> *IoUringInst
 const GLOBAL_FD_OWNER_OFF: i32 = 8192; // [u64; 1024] target vfd (3..1023) -> *IoUringInst
 
 // `IoUringInst` layout (1,122,304 bytes = 0x112000, MADV_NOHUGEPAGE):
-const INST_RING_FD_OFF: i32 = 0; // i32
+pub(crate) const INST_RING_FD_OFF: i32 = 0; // i32
 const INST_LOCK_OFF: i32 = 4; // u32 spinlock
 const INST_SQ_RING_PTR_OFF: i32 = 8; // u64
 const INST_SQ_RING_SZ_OFF: i32 = 16; // u64
@@ -93,12 +117,12 @@ const INST_SQES_PTR_OFF: i32 = 24; // u64
 const INST_SQES_SZ_OFF: i32 = 32; // u64
 const INST_SQ_HEAD_PTR_OFF: i32 = 40; // u64
 const INST_SQ_TAIL_PTR_OFF: i32 = 48; // u64
-const INST_SQ_MASK_OFF: i32 = 56; // u32
+pub(crate) const INST_SQ_MASK_OFF: i32 = 56; // u32
 const INST_SQ_ENTRIES_OFF: i32 = 60; // u32
 const INST_SQ_ARRAY_PTR_OFF: i32 = 64; // u64
 const INST_CQ_HEAD_PTR_OFF: i32 = 72; // u64
 const INST_CQ_TAIL_PTR_OFF: i32 = 80; // u64
-const INST_CQ_MASK_OFF: i32 = 88; // u32
+pub(crate) const INST_CQ_MASK_OFF: i32 = 88; // u32
 const INST_CQ_ENTRIES_OFF: i32 = 92; // u32
 const INST_CQES_PTR_OFF: i32 = 96; // u64
 const INST_SQ_PENDING_OFF: i32 = 104; // u32
@@ -107,7 +131,7 @@ const INST_RD_FREE_BM0_OFF: i32 = 112; // u64
 const INST_RD_FREE_BM1_OFF: i32 = 120; // u64
 const INST_WR_FREE_BM0_OFF: i32 = 128; // u64
 const INST_WR_FREE_BM1_OFF: i32 = 136; // u64
-const INST_HAS_FIXED_BUFS_OFF: i32 = 144; // u32
+const INST_RD_MODE_OFF: i32 = 144; // u32: RD_MODE_* receive tier chosen by IoUringCreate
 const INST_TOTAL_INFLIGHT_OFF: i32 = 148; // u32
 const INST_READY_HEAD_OFF: i32 = 152; // u32
 const INST_READY_TAIL_OFF: i32 = 156; // u32
@@ -115,23 +139,36 @@ const INST_REARM_HEAD_OFF: i32 = 160; // u32
 const INST_REARM_TAIL_OFF: i32 = 164; // u32
 const INST_GEN_COUNTER_OFF: i32 = 168; // u32
 const INST_WR_PENDING_OFF: i32 = 172; // u32
+const INST_PBUF_TAIL_OFF: i32 = 176; // u32: private tail of the provided buffer ring (low 16 bits published)
 const INST_SQ_TAIL_SHADOW_OFF: i32 = 180; // u32
 const INST_AUX_EPFD_OFF: i32 = 184; // i32 (-1 = uncreated, >= 3 = lazy aux epoll fd)
 const INST_AUX_POLL_INFLIGHT_OFF: i32 = 188; // u32 (0/1: POLL_ADD(aux_epfd, POLLIN) inflight)
 const INST_AUX_COUNT_OFF: i32 = 192; // u32 (active FDF_AUX_REGISTERED members in aux_epfd)
 const INST_REFCNT_OFF: i32 = 196; // u32 atomic reference count (initialized to 1; 1->0 frees inst)
 const INST_CLOSING_OFF: i32 = 200; // u32 (0 = live, 1 = closing)
+const INST_PBUF_COUNT_OFF: i32 = 204; // u32: receive buffers handed to the ring so far (0..=128)
+const INST_SQ_FLAGS_PTR_OFF: i32 = 208; // u64: sq_ring_ptr + sq_off.flags (56)
+const INST_LAST_WAIT_EVENTS_OFF: i32 = 216; // u32: events delivered in previous IoUringWait
+const INST_ACTIVE_BUF_FDS_OFF: i32 = 220; // u32: active registered FDF_CAN_BUF_IO sockets
+const INST_SETUP_FLAGS_OFF: i32 = 224; // u32: io_uring_setup flags accepted by kernel
 const INST_IOVEC_OFF: i32 = 232; // 16B iovec scratch during setup
 const INST_PARAMS_OFF: i32 = 256; // 128B io_uring_params scratch during setup
+const INST_PBUF_REG_OFF: i32 = 384; // 40B io_uring_buf_reg scratch during setup (384..424)
+pub(crate) const INST_SPIN_NEED_OFF: i32 = 432; // u32: short waits in a row required before polling, 0 = never poll
+pub(crate) const INST_SPIN_STREAK_OFF: i32 = 436; // u32: short blocking waits seen in a row
+const INST_SPIN_T0_OFF: i32 = 440; // u32: low TSC half | 1 when a timed wait started, 0 = not timed
 const INST_AUX_CTL_EV_OFF: i32 = 496; // 16B single epoll_event scratch for aux_sync_fd (496..512)
 const INST_AUX_EV_BUF_OFF: i32 = 512; // 256B scratch for 16 epoll_event structs (512..768)
 
+const INST_BID_NEXT_OFF: i32 = 768; // [u16; 128]: next buffer id of the same socket (0xFFFF = none)
+const INST_BID_LEN_OFF: i32 = 1024; // [u16; 128]: byte count of a chained (non-head) buffer
 const INST_READY_Q_OFF: i32 = 2048; // [u16; 1024] = 2048B (2048..4096)
 const INST_REARM_Q_OFF: i32 = 4096; // [u16; 1024] = 2048B (4096..6144)
 const INST_ENTRIES_OFF: i32 = 8192; // [FdEntry; 1024] = 65536B (8192..73728)
 const INST_RD_POOL_OFF: i32 = 73728; // 512 KiB (0x12000..0x92000)
 const INST_WR_POOL_OFF: i32 = 598016; // 512 KiB (0x92000..0x112000)
-const INST_MMAP_BYTES: u32 = 1_122_304; // 0x112000 (~1.07 MiB)
+const INST_PBUF_RING_OFF: i32 = 1_122_304; // 0x112000: 128 x 16B io_uring_buf entries (own page)
+pub(crate) const INST_MMAP_BYTES: u32 = 1_126_400; // 0x113000 (~1.07 MiB)
 
 // `FdEntry` layout (64 bytes per VFD, stride = 1 << 6):
 const FDE_TOKEN_OFF: i32 = 0; // u64
@@ -147,6 +184,7 @@ const FDE_WR_OFF_OFF: i32 = 32; // u16
 const FDE_WR_LEN_OFF: i32 = 34; // u16
 const FDE_RD_ERR_OFF: i32 = 36; // i32
 const FDE_WR_ERR_OFF: i32 = 40; // i32
+const FDE_RD_TAIL_OFF: i32 = 44; // u16: last buffer id of the multishot chain (valid while rd_len > 0)
 const FDE_RD_UD_GEN_OFF: i32 = 48; // u32
 const FDE_WR_UD_GEN_OFF: i32 = 52; // u32
 const FDE_PIN_UD_GEN_OFF: i32 = 56; // u32
@@ -180,6 +218,40 @@ const UD_OP_POLL_IN: u32 = 3;
 const UD_OP_POLL_OUT: u32 = 4;
 const UD_OP_CANCEL: u32 = 5;
 const UD_OP_AUX_EPOLL: u32 = 6;
+const UD_OP_RECV_MS: u32 = 7;
+
+/// Receive tiers stored at `INST_RD_MODE_OFF`. Tier 1 is only reachable from single-threaded
+/// `x86_64` programs whose ring accepted `IORING_SETUP_FAST_FLAGS`; every other ring (and any
+/// kernel that rejects the registration) uses the one-shot tiers below it.
+const RD_MODE_READ_FIXED: u32 = 1;
+const RD_MODE_MULTISHOT: u32 = 2;
+
+/// Values cached at `VFD_HDR_ENV_STATE_OFF` after parsing `RUL_IO_URING`.
+const ENV_STATE_ENABLED: u32 = 1;
+const ENV_STATE_DISABLED: u32 = 2;
+/// `RUL_IO_URING=oneshot`: skip multishot, start at `READ_FIXED`.
+const ENV_STATE_ONESHOT: u32 = 3;
+/// `RUL_IO_URING=recv`: skip multishot and `READ_FIXED`, use one-shot `RECV`.
+const ENV_STATE_RECV: u32 = 4;
+/// `RUL_IO_URING=nospin`: the default tiers, but a wait never polls before it sleeps.
+const ENV_STATE_NOSPIN: u32 = 5;
+
+/// Longest poll before a blocking wait, and the longest wait that counts as short, in TSC ticks
+/// (10 to 20 us on 2 to 4 GHz parts). See `emit_x64_spin_wait`.
+const SPIN_TICKS: u32 = 40_000;
+/// Bound on poll rounds that holds even if the TSC stands still.
+const SPIN_MAX_ROUNDS: u32 = 2048;
+/// Consecutive short waits required before polling: at first, and at most after misses.
+pub(crate) const SPIN_NEED_MIN: u32 = 8;
+pub(crate) const SPIN_NEED_MAX: u32 = 128;
+
+/// Provided buffer ring entries (power of two); one buffer per 4 KiB read pool slot.
+const IORING_PBUF_ENTRIES: u32 = 128;
+/// Buffers provided when the ring is created; each buffered socket adds one more. Keeping the
+/// circulating set close to the number of sockets keeps the read pool cache- and RSS-compact.
+const IORING_PBUF_INITIAL: u32 = 4;
+/// End-of-chain marker in `INST_BID_NEXT_OFF`.
+const BID_NONE: u32 = 0xFFFF;
 
 const VFD_KIND_MASK: u32 = 0x0F;
 const VFD_KIND_SOCKET: u32 = 2;
@@ -188,14 +260,30 @@ const VFD_KIND_EVENTFD: u32 = 4;
 const VFD_SOCK_DGRAM: u32 = 0x80;
 
 // Compile-time layout sanity proofs
-const _IO_URING_LAYOUT_PROOF: [(); 1] = [(); (INST_PARAMS_OFF + 128 <= INST_AUX_CTL_EV_OFF
+const _IO_URING_LAYOUT_PROOF: [(); 1] = [(); (INST_SETUP_FLAGS_OFF + 4 <= INST_IOVEC_OFF
+    && INST_PARAMS_OFF + 128 <= INST_AUX_CTL_EV_OFF
     && INST_AUX_CTL_EV_OFF + 16 == INST_AUX_EV_BUF_OFF
-    && INST_AUX_EV_BUF_OFF + 256 <= INST_READY_Q_OFF
+    && INST_PBUF_TAIL_OFF + 4 == INST_SQ_TAIL_SHADOW_OFF
+    && INST_CLOSING_OFF + 4 == INST_PBUF_COUNT_OFF
+    && INST_PBUF_COUNT_OFF + 4 == INST_SQ_FLAGS_PTR_OFF
+    && INST_PARAMS_OFF + 128 <= INST_PBUF_REG_OFF
+    && INST_PBUF_REG_OFF + 40 <= INST_SPIN_NEED_OFF
+    && INST_SPIN_T0_OFF + 4 <= INST_AUX_CTL_EV_OFF
+    && SPIN_NEED_MIN > 0
+    && INST_AUX_EV_BUF_OFF + 256 <= INST_BID_NEXT_OFF
+    && INST_BID_NEXT_OFF + 2 * IORING_PBUF_ENTRIES as i32 <= INST_BID_LEN_OFF
+    && INST_BID_LEN_OFF + 2 * IORING_PBUF_ENTRIES as i32 <= INST_READY_Q_OFF
+    && FDE_WR_ERR_OFF + 4 <= FDE_RD_TAIL_OFF
+    && FDE_RD_TAIL_OFF + 2 <= FDE_RD_UD_GEN_OFF
     && INST_READY_Q_OFF + 2048 == INST_REARM_Q_OFF
     && INST_REARM_Q_OFF + 2048 <= INST_ENTRIES_OFF
     && INST_ENTRIES_OFF + 1024 * 64 == INST_RD_POOL_OFF
     && INST_RD_POOL_OFF + IORING_RD_POOL_BYTES as i32 == INST_WR_POOL_OFF
-    && INST_WR_POOL_OFF + (128 * IORING_SLOT_BYTES) as i32 == INST_MMAP_BYTES as i32
+    && INST_WR_POOL_OFF + (128 * IORING_SLOT_BYTES) as i32 == INST_PBUF_RING_OFF
+    && IORING_PBUF_ENTRIES * IORING_SLOT_BYTES == IORING_RD_POOL_BYTES
+    && IORING_PBUF_ENTRIES * 16 <= 4096
+    && INST_PBUF_RING_OFF + 4096 == INST_MMAP_BYTES as i32
+    && (INST_PBUF_RING_OFF & 4095) == 0
     && (INST_RD_POOL_OFF & 4095) == 0
     && (INST_WR_POOL_OFF & 4095) == 0
     && (INST_MMAP_BYTES & 4095) == 0) as usize];
@@ -355,9 +443,19 @@ impl<'a> X64Buf<'a> {
         self.code.extend_from_slice(&[0xF3, 0x90]);
     }
 
+    /// `edx:eax = TSC`.
     #[inline]
-    fn rep_movsb(&mut self) {
-        self.code.extend_from_slice(&[0xFC, 0xF3, 0xA4]);
+    fn rdtsc(&mut self) {
+        self.code.extend_from_slice(&[0x0F, 0x31]);
+    }
+
+    #[inline]
+    fn mov_mr8(&mut self, base: u8, disp: i32, src: u8) {
+        if src >= 4 || base >= 8 {
+            self.code.push(0x40 | ((src >> 3) << 2) | (base >> 3));
+        }
+        self.code.push(0x88);
+        self.modrm_mem(src, base, disp);
     }
 
     #[inline]
@@ -741,8 +839,7 @@ impl<'a> X64Buf<'a> {
         self.xor_rr32(R9, R9); // off = 0
         self.mov_ri32(RAX, 9); // SYS_mmap
         self.syscall();
-        self.mov_ri64(RCX, (-4095_i64).cast_unsigned());
-        self.alu64_rr(0x39, RAX, RCX); // cmp rax, -4095
+        self.alu64_ri(7, RAX, -4095); // cmp rax, -4095
         let fail = self.jcc_fwd(Jcc::Jae);
         // Best-effort madvise(rax, rsi, MADV_NOHUGEPAGE)
         self.mov_rr(RDI, RAX);
@@ -756,11 +853,24 @@ impl<'a> X64Buf<'a> {
     }
 }
 
+/// Provided-buffer-ring helper offsets, emitted for single-threaded programs only.
+#[derive(Clone, Copy)]
+struct X64PbufHelpers {
+    /// Returns buffer `rdi` to the kernel (no syscall).
+    recycle: usize,
+    /// Hands one more never-used buffer to the kernel while fewer than 128 circulate.
+    provide: usize,
+    /// Bounded poll before a blocking wait, see `emit_x64_spin_wait`.
+    spin_wait: usize,
+}
+
 /// Core ring & bitmap helper offsets inside the x86_64 `io_uring` bundle.
 struct X64CoreHelpers {
     lock_inst: usize,
     unlock_inst: usize,
     flush_sq: usize,
+    flush_sq_or_taskrun: usize,
+    fast_memcpy: usize,
     alloc_sqe: usize,
     enqueue_ready: usize,
     enqueue_rearm: usize,
@@ -775,6 +885,7 @@ struct X64CoreHelpers {
     release_inst: usize,
     aux_sync_fd: usize,
     mono_now_ns: usize,
+    pbuf: Option<X64PbufHelpers>,
 }
 
 /// Internal helper offsets inside the x86_64 `io_uring` bundle.
@@ -782,6 +893,8 @@ struct X64Helpers {
     lock_inst: usize,
     unlock_inst: usize,
     flush_sq: usize,
+    flush_sq_or_taskrun: usize,
+    fast_memcpy: usize,
     alloc_sqe: usize,
     enqueue_ready: usize,
     enqueue_rearm: usize,
@@ -795,6 +908,7 @@ struct X64Helpers {
     release_inst: usize,
     aux_sync_fd: usize,
     mono_now_ns: usize,
+    pbuf: Option<X64PbufHelpers>,
     queue_poll_in: usize,
     queue_poll_out: usize,
     queue_read: usize,
@@ -807,19 +921,33 @@ struct X64Helpers {
 
 /// Emits the complete Linux `x86_64` `io_uring` runtime helper bundle into `code`
 /// and returns the entry offsets of the 7 public hooks.
+///
+/// When `single_threaded` is `true` (`!has_task_spawn_or_join && !shared_lib`),
+/// atomic `lock` spinlocks and per-call refcount churn are elided, and Tier-1
+/// `IORING_SETUP_SINGLE_ISSUER` + `TASKRUN` flags are attempted with 3-tier fallback.
 pub(crate) fn emit_x86_64_io_uring_bundle(
     code: &mut Vec<u8>,
+    single_threaded: bool,
 ) -> Result<IoUringStubOffsets, AotError> {
     let mut a = X64Buf::new(code);
-    let c = emit_x64_core_helpers(&mut a)?;
-    let (queue_poll_in, queue_poll_out, queue_read, queue_send) = emit_x64_op_helpers(&mut a, &c)?;
-    let reap_cqes = emit_x64_reap_cqes(&mut a, &c, queue_poll_in, queue_poll_out, queue_send)?;
+    let c = emit_x64_core_helpers(&mut a, single_threaded)?;
+    let (queue_poll_in, queue_poll_out, queue_read, queue_send) =
+        emit_x64_op_helpers(&mut a, &c, single_threaded)?;
+    let ops = X64QueueOps {
+        poll_in: queue_poll_in,
+        poll_out: queue_poll_out,
+        read: queue_read,
+        send: queue_send,
+    };
+    let reap_cqes = emit_x64_reap_cqes(&mut a, &c, &ops)?;
     let (cancel_and_drain, probe_env, flush_all) =
-        emit_x64_cancel_env_flush(&mut a, &c, reap_cqes)?;
+        emit_x64_cancel_env_flush(&mut a, &c, reap_cqes, single_threaded)?;
     let h = X64Helpers {
         lock_inst: c.lock_inst,
         unlock_inst: c.unlock_inst,
         flush_sq: c.flush_sq,
+        flush_sq_or_taskrun: c.flush_sq_or_taskrun,
+        fast_memcpy: c.fast_memcpy,
         alloc_sqe: c.alloc_sqe,
         enqueue_ready: c.enqueue_ready,
         enqueue_rearm: c.enqueue_rearm,
@@ -833,6 +961,7 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
         release_inst: c.release_inst,
         aux_sync_fd: c.aux_sync_fd,
         mono_now_ns: c.mono_now_ns,
+        pbuf: c.pbuf,
         queue_poll_in,
         queue_poll_out,
         queue_read,
@@ -842,12 +971,12 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
         probe_env,
         flush_all,
     };
-    let create = emit_x64_stub_create(&mut a, &h)?;
-    let ctl = emit_x64_stub_ctl(&mut a, &h)?;
-    let wait = emit_x64_stub_wait(&mut a, &h)?;
-    let read = emit_x64_stub_read(&mut a, &h)?;
-    let write = emit_x64_stub_write(&mut a, &h)?;
-    let close = emit_x64_stub_close(&mut a, &h)?;
+    let create = emit_x64_stub_create(&mut a, &h, single_threaded)?;
+    let ctl = emit_x64_stub_ctl(&mut a, &h, single_threaded)?;
+    let wait = emit_x64_stub_wait(&mut a, &h, single_threaded)?;
+    let read = emit_x64_stub_read(&mut a, &h, single_threaded)?;
+    let write = emit_x64_stub_write(&mut a, &h, single_threaded)?;
+    let close = emit_x64_stub_close(&mut a, &h, single_threaded)?;
     Ok(IoUringStubOffsets {
         create,
         ctl,
@@ -859,41 +988,62 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     })
 }
 
-fn emit_x64_core_helpers(a: &mut X64Buf<'_>) -> Result<X64CoreHelpers, AotError> {
-    // ---------------------------------------------------------------------
-    // Helper 1: lock_inst (rbx = inst). Preserves rbx, r12..r15, rdi, rsi, r8..r10. Clobbers rax, rcx, rdx.
-    // ---------------------------------------------------------------------
-    a.align16();
-    let lock_inst = a.pos();
-    a.mov_ri32(RDX, 1);
-    let spin_lp = a.pos();
-    a.xor_rr32(RAX, RAX);
-    a.lock_cmpxchg32(RBX, INST_LOCK_OFF, RDX);
-    let locked = a.jcc_fwd(Jcc::Je);
-    a.pause();
-    a.jmp_to(spin_lp)?;
-    let locked_pos = a.pos();
-    a.patch(locked, locked_pos)?;
-    a.ret();
+fn emit_x64_core_helpers(
+    a: &mut X64Buf<'_>,
+    single_threaded: bool,
+) -> Result<X64CoreHelpers, AotError> {
+    // Helper 1 & 2: lock_inst / unlock_inst (elided in single_threaded mode)
+    let (lock_inst, unlock_inst) = if single_threaded {
+        let p = a.pos();
+        a.ret();
+        (p, p)
+    } else {
+        a.align16();
+        let lock_inst = a.pos();
+        a.mov_ri32(RDX, 1);
+        let spin_lp = a.pos();
+        a.xor_rr32(RAX, RAX);
+        a.lock_cmpxchg32(RBX, INST_LOCK_OFF, RDX);
+        let locked = a.jcc_fwd(Jcc::Je);
+        a.pause();
+        a.jmp_to(spin_lp)?;
+        let locked_pos = a.pos();
+        a.patch(locked, locked_pos)?;
+        a.ret();
+
+        a.align16();
+        let unlock_inst = a.pos();
+        a.mov_mi32(RBX, INST_LOCK_OFF, 0);
+        a.ret();
+        (lock_inst, unlock_inst)
+    };
 
     // ---------------------------------------------------------------------
-    // Helper 2: unlock_inst (rbx = inst). Preserves all regs.
-    // ---------------------------------------------------------------------
-    a.align16();
-    let unlock_inst = a.pos();
-    a.mov_mi32(RBX, INST_LOCK_OFF, 0);
-    a.ret();
-
-    // ---------------------------------------------------------------------
-    // Helper 3: flush_sq (rbx = inst, r15 = meta; caller holds inst.lock).
-    // Submits all `sq_pending` SQEs with `min_complete = 0`, `IORING_ENTER_GETEVENTS`.
+    // Helper 3: flush_sq / flush_sq_or_taskrun (rbx = inst, r15 = meta; caller holds inst.lock).
+    // `flush_sq` submits all `sq_pending` SQEs with `min_complete = 0`, `IORING_ENTER_GETEVENTS`.
+    // `flush_sq_or_taskrun` also enters the kernel with `to_submit = 0` when `sq_ring->flags`
+    // has `IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW` set (required by COOP/DEFER_TASKRUN).
     // Preserves rbx, rbp, r12..r15, rdi, rsi, rdx, r8, r9, r10.
     // ---------------------------------------------------------------------
+    a.align16();
+    let flush_sq_or_taskrun = a.pos();
+    a.mov_rm32(RAX, RBX, INST_SQ_PENDING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let fl_tr_do = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm64(RCX, RBX, INST_SQ_FLAGS_PTR_OFF);
+    a.mov_rm32(RCX, RCX, 0);
+    a.test32_ri(RCX, IORING_SQ_NEEDS_ENTER_MASK);
+    let fl_tr_none = a.jcc_fwd(Jcc::Je);
+    let fl_tr_enter = a.jmp_fwd();
+
     a.align16();
     let flush_sq = a.pos();
     a.mov_rm32(RAX, RBX, INST_SQ_PENDING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let fl_none = a.jcc_fwd(Jcc::Je);
+    let fl_do_pos = a.pos();
+    a.patch(fl_tr_do, fl_do_pos)?;
+    a.patch(fl_tr_enter, fl_do_pos)?;
     a.push(RDI);
     a.push(RSI);
     a.push(RDX);
@@ -906,9 +1056,15 @@ fn emit_x64_core_helpers(a: &mut X64Buf<'_>) -> Result<X64CoreHelpers, AotError>
     let no_wrp = a.jcc_fwd(Jcc::Je);
     a.mov_mi32(RBX, INST_WR_PENDING_OFF, 0);
     a.mov_rm64(RDX, R15, SC_VFD_BASE_OFF);
-    a.xor_rr32(R8, R8);
-    a.alu32_rr(0x29, R8, RCX); // r8d = -wr_pending
-    a.lock_xadd32(RDX, VFD_HDR_WR_PENDING_OFF, R8);
+    if single_threaded {
+        a.mov_rm32(R8, RDX, VFD_HDR_WR_PENDING_OFF);
+        a.alu32_rr(0x29, R8, RCX);
+        a.mov_mr32(RDX, VFD_HDR_WR_PENDING_OFF, R8);
+    } else {
+        a.xor_rr32(R8, R8);
+        a.alu32_rr(0x29, R8, RCX); // r8d = -wr_pending
+        a.lock_xadd32(RDX, VFD_HDR_WR_PENDING_OFF, R8);
+    }
     let no_wrp_pos = a.pos();
     a.patch(no_wrp, no_wrp_pos)?;
     // Publish sq_tail_shadow -> *sq_tail_ptr and clear sq_pending
@@ -936,6 +1092,64 @@ fn emit_x64_core_helpers(a: &mut X64Buf<'_>) -> Result<X64CoreHelpers, AotError>
     a.pop(RDI);
     let fl_done = a.pos();
     a.patch(fl_none, fl_done)?;
+    a.patch(fl_tr_none, fl_done)?;
+    a.ret();
+
+    // ---------------------------------------------------------------------
+    // Helper 3b: fast_memcpy (rdi = dst, rsi = src, rcx = len <= 4096).
+    // 16B/8B/4B/2B/1B non-overlapping GPR copy avoiding microcode `rep movsb` startup
+    // latency on small HTTP buffers. Clobbers ONLY rdi, rsi, rcx, rax, r11; preserves
+    // rbx, rbp, rdx, r8..r15 so ST fast-paths need minimal callee-saved spills.
+    // ---------------------------------------------------------------------
+    a.align16();
+    let fast_memcpy = a.pos();
+    a.alu64_ri(7, RCX, 16);
+    let mc_lt16 = a.jcc_fwd(Jcc::Jb);
+    let mc_lp16 = a.pos();
+    a.mov_rm64(RAX, RSI, 0);
+    a.mov_rm64(R11, RSI, 8);
+    a.mov_mr64(RDI, 0, RAX);
+    a.mov_mr64(RDI, 8, R11);
+    a.alu64_ri(0, RSI, 16);
+    a.alu64_ri(0, RDI, 16);
+    a.alu64_ri(5, RCX, 16);
+    a.alu64_ri(7, RCX, 16);
+    a.jcc_to(Jcc::Jae, mc_lp16)?;
+    let mc_lt16_pos = a.pos();
+    a.patch(mc_lt16, mc_lt16_pos)?;
+    a.alu64_ri(7, RCX, 8);
+    let mc_lt8 = a.jcc_fwd(Jcc::Jb);
+    a.mov_rm64(RAX, RSI, 0);
+    a.mov_mr64(RDI, 0, RAX);
+    a.alu64_ri(0, RSI, 8);
+    a.alu64_ri(0, RDI, 8);
+    a.alu64_ri(5, RCX, 8);
+    let mc_lt8_pos = a.pos();
+    a.patch(mc_lt8, mc_lt8_pos)?;
+    a.alu64_ri(7, RCX, 4);
+    let mc_lt4 = a.jcc_fwd(Jcc::Jb);
+    a.mov_rm32(RAX, RSI, 0);
+    a.mov_mr32(RDI, 0, RAX);
+    a.alu64_ri(0, RSI, 4);
+    a.alu64_ri(0, RDI, 4);
+    a.alu64_ri(5, RCX, 4);
+    let mc_lt4_pos = a.pos();
+    a.patch(mc_lt4, mc_lt4_pos)?;
+    a.alu64_ri(7, RCX, 2);
+    let mc_lt2 = a.jcc_fwd(Jcc::Jb);
+    a.movzx_rm16(RAX, RSI, 0);
+    a.mov_mr16(RDI, 0, RAX);
+    a.alu64_ri(0, RSI, 2);
+    a.alu64_ri(0, RDI, 2);
+    a.alu64_ri(5, RCX, 2);
+    let mc_lt2_pos = a.pos();
+    a.patch(mc_lt2, mc_lt2_pos)?;
+    a.alu64_rr(0x85, RCX, RCX);
+    let mc_done = a.jcc_fwd(Jcc::Je);
+    a.movzx_rm8(RAX, RSI, 0);
+    a.mov_mr8(RDI, 0, RAX);
+    let mc_done_pos = a.pos();
+    a.patch(mc_done, mc_done_pos)?;
     a.ret();
 
     // ---------------------------------------------------------------------
@@ -994,7 +1208,6 @@ fn emit_x64_core_helpers(a: &mut X64Buf<'_>) -> Result<X64CoreHelpers, AotError>
     // ---------------------------------------------------------------------
     // Helper 6: enqueue_rearm (rbx = inst, rdi = vfd). Preserves rbx, rbp, r12..r15, rdi, rsi, rdx, r8, r9, r10.
     // ---------------------------------------------------------------------
-    a.align16();
     let enqueue_rearm = a.pos();
     a.lea_fde(RAX, RBX, RDI, RCX);
     a.mov_rm32(RCX, RAX, FDE_FLAGS_OFF);
@@ -1013,107 +1226,75 @@ fn emit_x64_core_helpers(a: &mut X64Buf<'_>) -> Result<X64CoreHelpers, AotError>
     a.ret();
 
     // ---------------------------------------------------------------------
-    // Helper 7: alloc_rd_slot (rbx = inst) -> rax = 0..127 or -1. Clobbers rcx.
+    // Helper 7 & 9: alloc_rd_slot / alloc_wr_slot (rbx = inst) -> rax = 0..127 or -1. Clobbers rcx.
     // ---------------------------------------------------------------------
-    a.align16();
     let alloc_rd_slot = a.pos();
-    a.mov_rm64(RCX, RBX, INST_RD_FREE_BM0_OFF);
-    a.alu64_rr(0x85, RCX, RCX);
-    let rd_try1 = a.jcc_fwd(Jcc::Je);
-    a.bsf64(RAX, RCX);
-    a.btr64_mr(RBX, INST_RD_FREE_BM0_OFF, RAX);
-    a.ret();
-    let rd_try1_pos = a.pos();
-    a.patch(rd_try1, rd_try1_pos)?;
-    a.mov_rm64(RCX, RBX, INST_RD_FREE_BM1_OFF);
-    a.alu64_rr(0x85, RCX, RCX);
-    let rd_full = a.jcc_fwd(Jcc::Je);
-    a.bsf64(RAX, RCX);
-    a.btr64_mr(RBX, INST_RD_FREE_BM1_OFF, RAX);
-    a.alu64_ri(0, RAX, 64);
-    a.ret();
-    let rd_full_pos = a.pos();
-    a.patch(rd_full, rd_full_pos)?;
-    a.mov_ri64(RAX, u64::MAX);
-    a.ret();
-
-    // ---------------------------------------------------------------------
-    // Helper 8: free_rd_slot (rbx = inst, rdi = slot i64; no-op if < 0 or >= 128). Clobbers rax.
-    // ---------------------------------------------------------------------
-    a.align16();
-    let free_rd_slot = a.pos();
-    a.alu64_rr(0x85, RDI, RDI);
-    let fr_skip1 = a.jcc_fwd(Jcc::Js);
-    a.alu64_ri(7, RDI, 128);
-    let fr_skip2 = a.jcc_fwd(Jcc::Jae);
-    a.alu64_ri(7, RDI, 64);
-    let fr_hi = a.jcc_fwd(Jcc::Jae);
-    a.bts64_mr(RBX, INST_RD_FREE_BM0_OFF, RDI);
-    a.ret();
-    let fr_hi_pos = a.pos();
-    a.patch(fr_hi, fr_hi_pos)?;
-    a.mov_rr(RAX, RDI);
-    a.alu64_ri(5, RAX, 64);
-    a.bts64_mr(RBX, INST_RD_FREE_BM1_OFF, RAX);
-    let fr_done = a.pos();
-    a.patch(fr_skip1, fr_done)?;
-    a.patch(fr_skip2, fr_done)?;
-    a.ret();
-
-    // ---------------------------------------------------------------------
-    // Helper 9: alloc_wr_slot (rbx = inst) -> rax = 0..127 or -1. Clobbers rcx.
-    // ---------------------------------------------------------------------
-    a.align16();
+    a.lea_disp(RAX, RBX, INST_RD_FREE_BM0_OFF);
+    let alloc_slot_jmp = a.jmp_fwd();
     let alloc_wr_slot = a.pos();
-    a.mov_rm64(RCX, RBX, INST_WR_FREE_BM0_OFF);
+    a.lea_disp(RAX, RBX, INST_WR_FREE_BM0_OFF);
+    let alloc_slot_common = a.pos();
+    a.patch(alloc_slot_jmp, alloc_slot_common)?;
+    a.mov_rm64(RCX, RAX, 0);
     a.alu64_rr(0x85, RCX, RCX);
-    let wr_try1 = a.jcc_fwd(Jcc::Je);
-    a.bsf64(RAX, RCX);
-    a.btr64_mr(RBX, INST_WR_FREE_BM0_OFF, RAX);
+    let sl_try1 = a.jcc_fwd(Jcc::Je);
+    a.bsf64(RCX, RCX);
+    a.btr64_mr(RAX, 0, RCX);
+    a.mov_rr(RAX, RCX);
     a.ret();
-    let wr_try1_pos = a.pos();
-    a.patch(wr_try1, wr_try1_pos)?;
-    a.mov_rm64(RCX, RBX, INST_WR_FREE_BM1_OFF);
+    let sl_try1_pos = a.pos();
+    a.patch(sl_try1, sl_try1_pos)?;
+    a.mov_rm64(RCX, RAX, 8);
     a.alu64_rr(0x85, RCX, RCX);
-    let wr_full = a.jcc_fwd(Jcc::Je);
-    a.bsf64(RAX, RCX);
-    a.btr64_mr(RBX, INST_WR_FREE_BM1_OFF, RAX);
+    let sl_full = a.jcc_fwd(Jcc::Je);
+    a.bsf64(RCX, RCX);
+    a.btr64_mr(RAX, 8, RCX);
+    a.mov_rr(RAX, RCX);
     a.alu64_ri(0, RAX, 64);
     a.ret();
-    let wr_full_pos = a.pos();
-    a.patch(wr_full, wr_full_pos)?;
+    let sl_full_pos = a.pos();
+    a.patch(sl_full, sl_full_pos)?;
     a.mov_ri64(RAX, u64::MAX);
     a.ret();
 
     // ---------------------------------------------------------------------
-    // Helper 10: free_wr_slot (rbx = inst, rdi = slot i64; no-op if < 0 or >= 128). Clobbers rax.
+    // Helper 8 & 10: free_rd_slot / free_wr_slot (rbx = inst, rdi = slot i64; no-op if <0 or >=128).
+    // Uses x86_64 64-bit memory `bts [base], rdi` which indexes across the 128-bit bitmap directly.
+    // Clobbers rax.
     // ---------------------------------------------------------------------
-    a.align16();
+    let pbuf = if single_threaded {
+        Some(emit_x64_pbuf_helpers(a)?)
+    } else {
+        None
+    };
+    let free_rd_slot = a.pos();
+    if let Some(pb) = pbuf {
+        emit_x64_free_bid_chain(a, pb)?;
+    }
+    a.lea_disp(RAX, RBX, INST_RD_FREE_BM0_OFF);
+    let free_slot_jmp = a.jmp_fwd();
     let free_wr_slot = a.pos();
+    a.lea_disp(RAX, RBX, INST_WR_FREE_BM0_OFF);
+    let free_slot_common = a.pos();
+    a.patch(free_slot_jmp, free_slot_common)?;
     a.alu64_rr(0x85, RDI, RDI);
-    let fw_skip1 = a.jcc_fwd(Jcc::Js);
+    let fs_skip1 = a.jcc_fwd(Jcc::Js);
     a.alu64_ri(7, RDI, 128);
-    let fw_skip2 = a.jcc_fwd(Jcc::Jae);
-    a.alu64_ri(7, RDI, 64);
-    let fw_hi = a.jcc_fwd(Jcc::Jae);
-    a.bts64_mr(RBX, INST_WR_FREE_BM0_OFF, RDI);
-    a.ret();
-    let fw_hi_pos = a.pos();
-    a.patch(fw_hi, fw_hi_pos)?;
-    a.mov_rr(RAX, RDI);
-    a.alu64_ri(5, RAX, 64);
-    a.bts64_mr(RBX, INST_WR_FREE_BM1_OFF, RAX);
-    let fw_done = a.pos();
-    a.patch(fw_skip1, fw_done)?;
-    a.patch(fw_skip2, fw_done)?;
+    let fs_skip2 = a.jcc_fwd(Jcc::Jae);
+    a.bts64_mr(RAX, 0, RDI);
+    let fs_done = a.pos();
+    a.patch(fs_skip1, fs_done)?;
+    a.patch(fs_skip2, fs_done)?;
     a.ret();
 
-    let ra = emit_x64_ref_aux_helpers(a, alloc_sqe)?;
+    let ra = emit_x64_ref_aux_helpers(a, alloc_sqe, single_threaded)?;
 
     Ok(X64CoreHelpers {
         lock_inst,
         unlock_inst,
         flush_sq,
+        flush_sq_or_taskrun,
+        fast_memcpy,
         alloc_sqe,
         enqueue_ready,
         enqueue_rearm,
@@ -1128,7 +1309,208 @@ fn emit_x64_core_helpers(a: &mut X64Buf<'_>) -> Result<X64CoreHelpers, AotError>
         release_inst: ra.release_inst,
         aux_sync_fd: ra.aux_sync_fd,
         mono_now_ns: ra.mono_now_ns,
+        pbuf,
     })
+}
+
+/// Emits the provided-buffer-ring helpers (`rbx = inst`).
+///
+/// * `recycle` (`rdi = bid`, 0..=127): writes one 16-byte `io_uring_buf` entry and publishes the
+///   ring tail. Clobbers rax, rcx, rdx.
+/// * `provide`: gives the kernel the next never-used read pool slot; no-op outside the multishot
+///   tier or once all 128 circulate. Clobbers rax, rcx, rdx, rdi.
+fn emit_x64_pbuf_helpers(a: &mut X64Buf<'_>) -> Result<X64PbufHelpers, AotError> {
+    a.align16();
+    let recycle = a.pos();
+    a.mov_rm32(RAX, RBX, INST_PBUF_TAIL_OFF);
+    a.mov_rr32(RCX, RAX);
+    a.alu32_ri(4, RCX, (IORING_PBUF_ENTRIES - 1) as i32);
+    a.shl64_ri(RCX, 4);
+    a.lea_sib(RCX, RBX, RCX, 0, INST_PBUF_RING_OFF); // rcx = &ring[tail & 127]
+    a.mov_rr(RDX, RDI);
+    a.shl64_ri(RDX, IORING_SLOT_SHIFT);
+    a.lea_sib(RDX, RBX, RDX, 0, INST_RD_POOL_OFF);
+    a.mov_mr64(RCX, 0, RDX); // buf.addr
+    a.mov_mi32(RCX, 8, IORING_SLOT_BYTES); // buf.len
+                                           // buf.bid only: bytes 14..16 of entry 0 are the shared ring tail itself.
+    a.mov_mr16(RCX, 12, RDI);
+    a.alu32_ri(0, RAX, 1);
+    a.mov_mr32(RBX, INST_PBUF_TAIL_OFF, RAX);
+    a.mov_mr16(RBX, INST_PBUF_RING_OFF + 14, RAX); // store-release under x86 TSO
+    a.ret();
+
+    let provide = a.pos();
+    a.mov_rm32(RAX, RBX, INST_RD_MODE_OFF);
+    a.alu32_ri(7, RAX, RD_MODE_MULTISHOT as i32);
+    let pv_skip1 = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm32(RDI, RBX, INST_PBUF_COUNT_OFF);
+    a.alu32_ri(7, RDI, IORING_PBUF_ENTRIES as i32);
+    let pv_skip2 = a.jcc_fwd(Jcc::Jae);
+    a.mov_rr32(RAX, RDI);
+    a.alu32_ri(0, RAX, 1);
+    a.mov_mr32(RBX, INST_PBUF_COUNT_OFF, RAX);
+    a.jmp_to(recycle)?;
+    let pv_done = a.pos();
+    a.patch(pv_skip1, pv_done)?;
+    a.patch(pv_skip2, pv_done)?;
+    a.ret();
+    let spin_wait = emit_x64_spin_wait(a)?;
+    Ok(X64PbufHelpers {
+        recycle,
+        provide,
+        spin_wait,
+    })
+}
+
+/// Emits the bounded poll that may precede a blocking `io_uring_enter` in the multishot tier.
+///
+/// Sleeping and waking up takes several microseconds, often longer than a fast peer needs to send
+/// its next request. After `INST_SPIN_NEED` blocking waits in a row that each ended within
+/// `SPIN_TICKS`, the next wait first polls the ring for up to `SPIN_TICKS`. A poll that finds
+/// nothing doubles the number of short waits required before the next one, up to `SPIN_NEED_MAX`;
+/// each successful poll lowers it by one. An idle or slow server therefore never polls, and a peer
+/// that needs this very CPU to run loses next to nothing.
+///
+/// In: `rbx = inst`, `rdi = ring fd`, `rsi = 0` (nothing to submit). Out: `eax = 1` when the CQ
+/// holds an entry, 0 when the caller has to block. Preserves rdi and rsi; clobbers rax, rcx, rdx,
+/// rbp and r8..r11.
+fn emit_x64_spin_wait(a: &mut X64Buf<'_>) -> Result<usize, AotError> {
+    a.align16();
+    let spin_wait = a.pos();
+    a.mov_rm32(RDX, RBX, INST_SPIN_NEED_OFF);
+    a.alu32_rr(0x85, RDX, RDX);
+    let sw_off = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RCX, RBX, INST_SPIN_STREAK_OFF);
+    a.alu32_rr(0x39, RCX, RDX);
+    let sw_poll = a.jcc_fwd(Jcc::Jae);
+    // Not yet: have `emit_x64_note_wait` time the blocking wait that follows
+    a.rdtsc();
+    a.alu32_ri(1, RAX, 1);
+    a.mov_mr32(RBX, INST_SPIN_T0_OFF, RAX);
+    let sw_off_pos = a.pos();
+    a.patch(sw_off, sw_off_pos)?;
+    a.xor_rr32(RAX, RAX);
+    a.ret();
+
+    let sw_poll_pos = a.pos();
+    a.patch(sw_poll, sw_poll_pos)?;
+    a.rdtsc();
+    a.mov_rr32(RBP, RAX); // t0
+    a.mov_ri32(RSI, SPIN_MAX_ROUNDS);
+    let sw_lp = a.pos();
+    a.alu32_ri(5, RSI, 1);
+    let sw_miss_rounds = a.jcc_fwd(Jcc::Je);
+    a.mov_rm64(RCX, RBX, INST_CQ_HEAD_PTR_OFF);
+    a.mov_rm32(RCX, RCX, 0);
+    a.mov_rm64(RAX, RBX, INST_CQ_TAIL_PTR_OFF);
+    a.mov_rm32(RAX, RAX, 0);
+    a.alu32_rr(0x39, RAX, RCX);
+    let sw_hit = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm64(RAX, RBX, INST_SQ_FLAGS_PTR_OFF);
+    a.mov_rm32(RAX, RAX, 0);
+    a.test32_ri(RAX, IORING_SQ_NEEDS_ENTER_MASK);
+    let sw_quiet = a.jcc_fwd(Jcc::Je);
+    // COOP_TASKRUN: the completion is posted once this thread enters the kernel
+    a.push(RSI);
+    a.xor_rr32(RSI, RSI);
+    a.xor_rr32(RDX, RDX);
+    a.mov_ri32(R10, IORING_ENTER_GETEVENTS);
+    a.xor_rr32(R8, R8);
+    a.xor_rr32(R9, R9);
+    a.mov_ri32(RAX, SYS_IO_URING_ENTER);
+    a.syscall();
+    a.pop(RSI);
+    a.jmp_to(sw_lp)?;
+    let sw_quiet_pos = a.pos();
+    a.patch(sw_quiet, sw_quiet_pos)?;
+    a.rdtsc();
+    a.alu32_rr(0x29, RAX, RBP);
+    a.alu32_ri(7, RAX, SPIN_TICKS as i32);
+    let sw_miss_time = a.jcc_fwd(Jcc::Jae);
+    a.pause();
+    a.jmp_to(sw_lp)?;
+
+    let sw_miss_pos = a.pos();
+    a.patch_all(&[sw_miss_rounds, sw_miss_time], sw_miss_pos)?;
+    a.xor_rr32(RSI, RSI);
+    a.mov_mr32(RBX, INST_SPIN_STREAK_OFF, RSI);
+    a.mov_rm32(RAX, RBX, INST_SPIN_NEED_OFF);
+    a.alu32_rr(0x01, RAX, RAX);
+    a.alu32_ri(7, RAX, SPIN_NEED_MAX as i32);
+    let sw_need_ok = a.jcc_fwd(Jcc::Jbe);
+    a.mov_ri32(RAX, SPIN_NEED_MAX);
+    let sw_need_ok_pos = a.pos();
+    a.patch(sw_need_ok, sw_need_ok_pos)?;
+    a.mov_mr32(RBX, INST_SPIN_NEED_OFF, RAX);
+    a.xor_rr32(RAX, RAX);
+    a.ret();
+
+    let sw_hit_pos = a.pos();
+    a.patch(sw_hit, sw_hit_pos)?;
+    a.xor_rr32(RSI, RSI);
+    a.mov_rm32(RAX, RBX, INST_SPIN_NEED_OFF);
+    a.alu32_ri(7, RAX, SPIN_NEED_MIN as i32);
+    let sw_at_min = a.jcc_fwd(Jcc::Jbe);
+    a.alu32_ri(5, RAX, 1);
+    a.mov_mr32(RBX, INST_SPIN_NEED_OFF, RAX);
+    let sw_at_min_pos = a.pos();
+    a.patch(sw_at_min, sw_at_min_pos)?;
+    a.mov_ri32(RAX, 1);
+    a.ret();
+    Ok(spin_wait)
+}
+
+/// After a blocking wait that `spin_wait` asked to time: counts it as short or restarts the count.
+/// Clobbers rax, rcx, rdx and r9.
+fn emit_x64_note_wait(a: &mut X64Buf<'_>) -> Result<(), AotError> {
+    a.mov_rm32(R9, RBX, INST_SPIN_T0_OFF);
+    a.alu32_rr(0x85, R9, R9);
+    let nw_untimed = a.jcc_fwd(Jcc::Je);
+    a.rdtsc();
+    a.alu32_rr(0x29, RAX, R9);
+    a.xor_rr32(RCX, RCX);
+    a.mov_mr32(RBX, INST_SPIN_T0_OFF, RCX);
+    a.alu32_ri(7, RAX, SPIN_TICKS as i32);
+    let nw_long = a.jcc_fwd(Jcc::Jae);
+    a.mov_rm32(RCX, RBX, INST_SPIN_STREAK_OFF);
+    a.alu32_ri(0, RCX, 1);
+    let nw_long_pos = a.pos();
+    a.patch(nw_long, nw_long_pos)?;
+    a.mov_mr32(RBX, INST_SPIN_STREAK_OFF, RCX);
+    let nw_untimed_pos = a.pos();
+    a.patch(nw_untimed, nw_untimed_pos)?;
+    Ok(())
+}
+
+/// Emits the multishot prologue of `free_rd_slot` (`rbx = inst`, `rdi = head bid` or negative):
+/// unlinks and recycles every buffer of the chain, then returns. In the one-shot tiers control
+/// falls through to the bitmap path that follows. Clobbers rax, rdi.
+fn emit_x64_free_bid_chain(a: &mut X64Buf<'_>, pb: X64PbufHelpers) -> Result<(), AotError> {
+    a.mov_rm32(RAX, RBX, INST_RD_MODE_OFF);
+    a.alu32_ri(7, RAX, RD_MODE_MULTISHOT as i32);
+    let fc_oneshot = a.jcc_fwd(Jcc::Jne);
+    for r in [RCX, RDX, RSI] {
+        a.push(r);
+    }
+    let fc_lp = a.pos();
+    // Unsigned compare also stops on -1 (no head) and on BID_NONE (end of chain).
+    a.alu64_ri(7, RDI, IORING_PBUF_ENTRIES as i32);
+    let fc_done = a.jcc_fwd(Jcc::Jae);
+    a.movzx_rm16_sib(RSI, RBX, RDI, 1, INST_BID_NEXT_OFF);
+    a.mov_ri32(RAX, BID_NONE);
+    a.mov_mr16_sib(RBX, RDI, 1, INST_BID_NEXT_OFF, RAX);
+    a.call_to(pb.recycle)?;
+    a.mov_rr(RDI, RSI);
+    a.jmp_to(fc_lp)?;
+    let fc_done_pos = a.pos();
+    a.patch(fc_done, fc_done_pos)?;
+    for r in [RSI, RDX, RCX] {
+        a.pop(r);
+    }
+    a.ret();
+    let fc_oneshot_pos = a.pos();
+    a.patch(fc_oneshot, fc_oneshot_pos)?;
+    Ok(())
 }
 
 /// Shared refcount, aux-epoll, and monotonic clock helper offsets.
@@ -1145,71 +1527,88 @@ struct RefAuxHelpers {
 fn emit_x64_ref_aux_helpers(
     a: &mut X64Buf<'_>,
     alloc_sqe: usize,
+    single_threaded: bool,
 ) -> Result<RefAuxHelpers, AotError> {
-    // Helper 10a: lock_global_tbl (rdi = global). Preserves rbx, rbp, r12..r15, rdi, rsi, rdx, rcx, r8..r11. Clobbers rax.
-    a.align16();
-    let lock_global_tbl = a.pos();
-    a.push(RDX);
-    a.mov_ri32(RDX, 1);
-    let gl_lp = a.pos();
-    a.xor_rr32(RAX, RAX);
-    a.lock_cmpxchg32(RDI, GLOBAL_TABLE_LOCK_OFF, RDX);
-    let gl_ok = a.jcc_fwd(Jcc::Je);
-    a.pause();
-    a.jmp_to(gl_lp)?;
-    let gl_ok_pos = a.pos();
-    a.patch(gl_ok, gl_ok_pos)?;
-    a.pop(RDX);
-    a.ret();
+    // Helpers 10a..10d: global table locks & refcnt acquires (elided in single_threaded mode)
+    let (lock_global_tbl, unlock_global_tbl, acquire_inst_ep, acquire_inst_fd) = if single_threaded
+    {
+        let p = a.pos();
+        a.ret();
+        (p, p, p, p)
+    } else {
+        a.align16();
+        let lock_global_tbl = a.pos();
+        a.push(RDX);
+        a.mov_ri32(RDX, 1);
+        let gl_lp = a.pos();
+        a.xor_rr32(RAX, RAX);
+        a.lock_cmpxchg32(RDI, GLOBAL_TABLE_LOCK_OFF, RDX);
+        let gl_ok = a.jcc_fwd(Jcc::Je);
+        a.pause();
+        a.jmp_to(gl_lp)?;
+        let gl_ok_pos = a.pos();
+        a.patch(gl_ok, gl_ok_pos)?;
+        a.pop(RDX);
+        a.ret();
 
-    // Helper 10b: unlock_global_tbl (rdi = global). Preserves all regs.
-    a.align16();
-    let unlock_global_tbl = a.pos();
-    a.mov_mi32(RDI, GLOBAL_TABLE_LOCK_OFF, 0);
-    a.ret();
+        a.align16();
+        let unlock_global_tbl = a.pos();
+        a.mov_mi32(RDI, GLOBAL_TABLE_LOCK_OFF, 0);
+        a.ret();
 
-    // Helper 10c: acquire_inst_ep (rdi = global, rsi = epfd) -> rax = inst (refcnt += 1) or 0.
-    // Preserves rbx, rbp, r12..r15, rdi, rsi, rdx, rcx, r8..r11.
-    a.align16();
-    let acquire_inst_ep = a.pos();
-    a.push(RDX);
-    a.call_to(lock_global_tbl)?;
-    a.mov_rm64_sib(RAX, RDI, RSI, 3, GLOBAL_EP_INST_OFF);
-    a.alu64_rr(0x85, RAX, RAX);
-    let aep_null = a.jcc_fwd(Jcc::Je);
-    a.mov_ri32(RDX, 1);
-    a.lock_xadd32(RAX, INST_REFCNT_OFF, RDX);
-    let aep_null_pos = a.pos();
-    a.patch(aep_null, aep_null_pos)?;
-    a.call_to(unlock_global_tbl)?;
-    a.pop(RDX);
-    a.ret();
+        a.align16();
+        let acquire_inst_ep = a.pos();
+        a.push(RDX);
+        a.call_to(lock_global_tbl)?;
+        a.mov_rm64_sib(RAX, RDI, RSI, 3, GLOBAL_EP_INST_OFF);
+        a.alu64_rr(0x85, RAX, RAX);
+        let aep_null = a.jcc_fwd(Jcc::Je);
+        a.mov_ri32(RDX, 1);
+        a.lock_xadd32(RAX, INST_REFCNT_OFF, RDX);
+        let aep_null_pos = a.pos();
+        a.patch(aep_null, aep_null_pos)?;
+        a.call_to(unlock_global_tbl)?;
+        a.pop(RDX);
+        a.ret();
 
-    // Helper 10d: acquire_inst_fd (rdi = global, rsi = vfd) -> rax = inst (refcnt += 1) or 0.
-    // Preserves rbx, rbp, r12..r15, rdi, rsi, rdx, rcx, r8..r11.
-    a.align16();
-    let acquire_inst_fd = a.pos();
-    a.push(RDX);
-    a.call_to(lock_global_tbl)?;
-    a.mov_rm64_sib(RAX, RDI, RSI, 3, GLOBAL_FD_OWNER_OFF);
-    a.alu64_rr(0x85, RAX, RAX);
-    let afd_null = a.jcc_fwd(Jcc::Je);
-    a.mov_ri32(RDX, 1);
-    a.lock_xadd32(RAX, INST_REFCNT_OFF, RDX);
-    let afd_null_pos = a.pos();
-    a.patch(afd_null, afd_null_pos)?;
-    a.call_to(unlock_global_tbl)?;
-    a.pop(RDX);
-    a.ret();
+        a.align16();
+        let acquire_inst_fd = a.pos();
+        a.push(RDX);
+        a.call_to(lock_global_tbl)?;
+        a.mov_rm64_sib(RAX, RDI, RSI, 3, GLOBAL_FD_OWNER_OFF);
+        a.alu64_rr(0x85, RAX, RAX);
+        let afd_null = a.jcc_fwd(Jcc::Je);
+        a.mov_ri32(RDX, 1);
+        a.lock_xadd32(RAX, INST_REFCNT_OFF, RDX);
+        let afd_null_pos = a.pos();
+        a.patch(afd_null, afd_null_pos)?;
+        a.call_to(unlock_global_tbl)?;
+        a.pop(RDX);
+        a.ret();
 
-    // Helper 10e: release_inst (rbx = inst). Atomically decrements inst.refcnt; on 1->0 frees all
+        (
+            lock_global_tbl,
+            unlock_global_tbl,
+            acquire_inst_ep,
+            acquire_inst_fd,
+        )
+    };
+
+    // Helper 10e: release_inst (rbx = inst). Decrements inst.refcnt; on 1->0 frees all
     // ring resources & unmaps inst. Preserves rax (caller return value), rbp, r12..r15.
-    a.align16();
     let release_inst = a.pos();
-    a.mov_ri32(RDX, (-1_i32).cast_unsigned());
-    a.lock_xadd32(RBX, INST_REFCNT_OFF, RDX);
-    a.alu32_ri(7, RDX, 1);
-    let rel_alive = a.jcc_fwd(Jcc::Jne);
+    let rel_alive = if single_threaded {
+        a.mov_rm32(RDX, RBX, INST_REFCNT_OFF);
+        a.alu32_ri(5, RDX, 1);
+        a.mov_mr32(RBX, INST_REFCNT_OFF, RDX);
+        a.alu32_rr(0x85, RDX, RDX);
+        a.jcc_fwd(Jcc::Jne)
+    } else {
+        a.mov_ri32(RDX, (-1_i32).cast_unsigned());
+        a.lock_xadd32(RBX, INST_REFCNT_OFF, RDX);
+        a.alu32_ri(7, RDX, 1);
+        a.jcc_fwd(Jcc::Jne)
+    };
     a.push(RAX);
     a.push(RCX);
     a.push(RDI);
@@ -1250,7 +1649,6 @@ fn emit_x64_ref_aux_helpers(
     // Synchronizes `os_fd` membership in lazy `aux_epfd` from `FDF_AUX_POLL_IN | FDF_AUX_POLL_OUT`.
     // Relocates `aux_epfd >= 3` via `F_DUPFD_CLOEXEC` (N3) and uses `INST_AUX_CTL_EV_OFF` (no alias
     // with `INST_AUX_EV_BUF_OFF`). Preserves rbx, rbp, r12..r15, rdi, rsi.
-    a.align16();
     let aux_sync_fd = a.pos();
     a.push(RDI); // [rsp+8] = vfd
     a.push(RSI); // [rsp+0] = entry
@@ -1421,7 +1819,6 @@ fn emit_x64_ref_aux_helpers(
     // Helper 10g: mono_now_ns (rdi = &tmp_ts, r15 = meta) -> rax = CLOCK_MONOTONIC nanoseconds.
     // Uses cached vDSO `__vdso_clock_gettime` (0 syscalls!) when resolved, else SYS_clock_gettime(228).
     // Preserves rbx, rbp, r12..r15.
-    a.align16();
     let mono_now_ns = a.pos();
     a.push(RDI); // [rsp] = &tmp_ts
     a.mov_rr(RSI, RDI);
@@ -1464,6 +1861,7 @@ fn emit_x64_ref_aux_helpers(
 fn emit_x64_op_helpers(
     a: &mut X64Buf<'_>,
     c: &X64CoreHelpers,
+    single_threaded: bool,
 ) -> Result<(usize, usize, usize, usize), AotError> {
     let alloc_sqe = c.alloc_sqe;
     let alloc_rd_slot = c.alloc_rd_slot;
@@ -1476,7 +1874,6 @@ fn emit_x64_op_helpers(
     // through `aux_epfd`; accepted client sockets in pool-full fallback use direct POLL_ADD.
     // Preserves rbx, rbp, r12..r15, rdi, rsi.
     // ---------------------------------------------------------------------
-    a.align16();
     let queue_poll_in = a.pos();
     a.mov_rm32(RAX, RSI, FDE_FLAGS_OFF);
     a.test32_ri(RAX, FDF_POLL_IN_INFLIGHT | FDF_AUX_POLL_IN | FDF_CLOSING);
@@ -1529,7 +1926,6 @@ fn emit_x64_op_helpers(
     // Routes non-buffered sockets (B6) and half-closed FDF_PEER_RDHUP sockets (Linux 5.x/6.x
     // POLL_ADD EPOLLRDHUP quirk) through `aux_epfd`.
     // ---------------------------------------------------------------------
-    a.align16();
     let queue_poll_out = a.pos();
     a.mov_rm32(RAX, RSI, FDE_FLAGS_OFF);
     a.test32_ri(RAX, FDF_POLL_OUT_INFLIGHT | FDF_AUX_POLL_OUT | FDF_CLOSING);
@@ -1580,6 +1976,9 @@ fn emit_x64_op_helpers(
     a.mov_rm32(RAX, RSI, FDE_FLAGS_OFF);
     a.test32_ri(RAX, FDF_RD_INFLIGHT | FDF_CLOSING | FDF_RD_EOF);
     let qr_skip = a.jcc_fwd(Jcc::Jne);
+    if c.pbuf.is_some() {
+        emit_x64_queue_recv_ms(a, alloc_sqe)?;
+    }
     a.movsx_rm16(RDX, RSI, FDE_RD_SLOT_OFF);
     a.alu64_rr(0x85, RDX, RDX);
     let qr_has_slot = a.jcc_fwd(Jcc::Jns);
@@ -1590,12 +1989,10 @@ fn emit_x64_op_helpers(
     a.mov_rr(RDX, RAX);
     let qr_has_slot_pos = a.pos();
     a.patch(qr_has_slot, qr_has_slot_pos)?;
-    // rdx = rd_slot (0..127)
-    a.push(RDX);
+    // rdx = rd_slot (0..127); alloc_sqe preserves rdx
     a.call_to(alloc_sqe)?; // rax = sqe
-    a.pop(RDX);
-    // opcode = has_fixed_bufs ? IORING_OP_READ_FIXED : IORING_OP_RECV
-    a.mov_rm32(RCX, RBX, INST_HAS_FIXED_BUFS_OFF);
+                           // opcode = has_fixed_bufs ? IORING_OP_READ_FIXED : IORING_OP_RECV
+    a.mov_rm32(RCX, RBX, INST_RD_MODE_OFF);
     a.alu32_rr(0x85, RCX, RCX);
     let qr_recv_op = a.jcc_fwd(Jcc::Je);
     a.mov_mi8(RAX, 0, IORING_OP_READ_FIXED);
@@ -1685,20 +2082,212 @@ fn emit_x64_op_helpers(
     a.alu32_ri(0, RCX, 1);
     a.mov_mr32(RBX, INST_WR_PENDING_OFF, RCX);
     a.mov_rm64(RDX, R15, SC_VFD_BASE_OFF);
-    a.mov_ri32(RCX, 1);
-    a.lock_xadd32(RDX, VFD_HDR_WR_PENDING_OFF, RCX);
+    if single_threaded {
+        a.mov_rm32(RCX, RDX, VFD_HDR_WR_PENDING_OFF);
+        a.alu32_ri(0, RCX, 1);
+        a.mov_mr32(RDX, VFD_HDR_WR_PENDING_OFF, RCX);
+    } else {
+        a.mov_ri32(RCX, 1);
+        a.lock_xadd32(RDX, VFD_HDR_WR_PENDING_OFF, RCX);
+    }
     a.ret();
 
     Ok((queue_poll_in, queue_poll_out, queue_read, queue_send))
 }
 
+/// Emits the multishot tier of `queue_read` (`rbx = inst`, `rdi = vfd`, `rsi = entry`): one
+/// `IORING_OP_RECV` that posts a CQE per filled buffer until it is cancelled, the peer closes or
+/// the buffer ring runs dry. Falls through to the one-shot tiers in every other mode.
+fn emit_x64_queue_recv_ms(a: &mut X64Buf<'_>, alloc_sqe: usize) -> Result<(), AotError> {
+    a.mov_rm32(RAX, RBX, INST_RD_MODE_OFF);
+    a.alu32_ri(7, RAX, RD_MODE_MULTISHOT as i32);
+    let qm_oneshot = a.jcc_fwd(Jcc::Jne);
+    a.call_to(alloc_sqe)?; // rax = zeroed sqe (addr = len = 0: the kernel picks a ring buffer)
+    a.mov_mi32(RAX, 0, IORING_SQE_RECV_MULTISHOT_HEAD);
+    a.mov_rm32(RCX, RSI, FDE_OS_FD_OFF);
+    a.mov_mr32(RAX, 4, RCX); // sqe.fd
+                             // ud = (gen << 32) | (0xFF << 24) | (UD_OP_RECV_MS << 16) | vfd
+    a.mov_rm32(RCX, RBX, INST_GEN_COUNTER_OFF);
+    a.alu32_ri(0, RCX, 1);
+    a.mov_mr32(RBX, INST_GEN_COUNTER_OFF, RCX);
+    a.mov_mr32(RSI, FDE_RD_UD_GEN_OFF, RCX);
+    a.shl64_ri(RCX, 32);
+    a.mov_ri32(RDX, (0xFF << 24) | (UD_OP_RECV_MS << 16));
+    a.alu64_rr(0x09, RDX, RDI);
+    a.alu64_rr(0x09, RCX, RDX);
+    a.mov_mr64(RAX, 32, RCX); // sqe.user_data
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.alu32_ri(1, RCX, FDF_RD_INFLIGHT as i32);
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    a.mov_rm32(RCX, RBX, INST_TOTAL_INFLIGHT_OFF);
+    a.alu32_ri(0, RCX, 1);
+    a.mov_mr32(RBX, INST_TOTAL_INFLIGHT_OFF, RCX);
+    a.ret();
+    let qm_oneshot_pos = a.pos();
+    a.patch(qm_oneshot, qm_oneshot_pos)?;
+    Ok(())
+}
+
+/// Queue helper offsets used by `reap_cqes`.
+struct X64QueueOps {
+    poll_in: usize,
+    poll_out: usize,
+    read: usize,
+    send: usize,
+}
+
+/// Branch targets of `reap_cqes` shared with its multishot receive branch.
+struct X64ReapLabels {
+    /// Next CQE.
+    next: usize,
+    /// Record EPOLLIN and enqueue the entry when the user watches it.
+    mark_in: usize,
+    /// Record EOF, then `mark_in`.
+    eof: usize,
+    /// Record the socket error in `r13`.
+    error: usize,
+}
+
+/// Emits the `UD_OP_RECV_MS` branch of `reap_cqes`.
+///
+/// In: `r9 = cqe.flags`, `r12 = user_data`, `r13 = res`. Every CQE with `IORING_CQE_F_BUFFER`
+/// carries a buffer id that is either linked to the socket's chain (bytes for `SysRead`) or
+/// returned to the ring here; no path drops one.
+fn emit_x64_reap_recv_ms(
+    a: &mut X64Buf<'_>,
+    ops: &X64QueueOps,
+    pb: X64PbufHelpers,
+    l: &X64ReapLabels,
+) -> Result<(), AotError> {
+    // The request stays in flight until its first CQE without IORING_CQE_F_MORE.
+    a.test32_ri(R9, IORING_CQE_F_MORE);
+    let ms_more1 = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm32(RCX, RBX, INST_TOTAL_INFLIGHT_OFF);
+    a.alu32_rr(0x85, RCX, RCX);
+    let ms_ti_zero = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(5, RCX, 1);
+    a.mov_mr32(RBX, INST_TOTAL_INFLIGHT_OFF, RCX);
+    let ms_ti_done = a.pos();
+    a.patch(ms_more1, ms_ti_done)?;
+    a.patch(ms_ti_zero, ms_ti_done)?;
+    // rdi = vfd, rsi = &entries[vfd], ecx = flags; stale CQEs only give their buffer back
+    a.mov_rr(RDI, R12);
+    a.alu32_ri(4, RDI, 0xFFFF);
+    a.alu32_ri(7, RDI, 1024);
+    let ms_stale1 = a.jcc_fwd(Jcc::Jae);
+    a.lea_fde(RSI, RBX, RDI, RCX);
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    a.test32_ri(RCX, FDF_RD_INFLIGHT);
+    let ms_stale2 = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(R14, R12);
+    a.shr64_ri(R14, 32);
+    a.mov_rm32(RDX, RSI, FDE_RD_UD_GEN_OFF);
+    a.alu32_rr(0x39, RDX, R14);
+    let ms_stale3 = a.jcc_fwd(Jcc::Jne);
+    a.test32_ri(R9, IORING_CQE_F_MORE);
+    let ms_more2 = a.jcc_fwd(Jcc::Jne);
+    a.alu32_ri(4, RCX, !(FDF_RD_INFLIGHT as i32));
+    a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    let ms_more2_pos = a.pos();
+    a.patch(ms_more2, ms_more2_pos)?;
+    a.alu64_rr(0x85, R13, R13);
+    let ms_le0 = a.jcc_fwd(Jcc::Jle);
+
+    // res > 0: eax = bid becomes the head of the chain, or is appended behind the current tail
+    a.mov_rr32(RAX, R9);
+    a.shr64_ri(RAX, 16);
+    a.movzx_rm16(RDX, RSI, FDE_RD_LEN_OFF);
+    a.alu32_rr(0x85, RDX, RDX);
+    let ms_append = a.jcc_fwd(Jcc::Jne);
+    a.mov_mr16(RSI, FDE_RD_SLOT_OFF, RAX);
+    a.mov_mi32(RSI, FDE_RD_OFF_OFF, 0); // clears rd_off & rd_len
+    a.mov_mr16(RSI, FDE_RD_LEN_OFF, R13);
+    let ms_linked = a.jmp_fwd();
+    let ms_append_pos = a.pos();
+    a.patch(ms_append, ms_append_pos)?;
+    a.mov_mr16_sib(RBX, RAX, 1, INST_BID_LEN_OFF, R13);
+    a.movzx_rm16(RDX, RSI, FDE_RD_TAIL_OFF);
+    a.mov_mr16_sib(RBX, RDX, 1, INST_BID_NEXT_OFF, RAX);
+    let ms_linked_pos = a.pos();
+    a.patch(ms_linked, ms_linked_pos)?;
+    a.mov_mr16(RSI, FDE_RD_TAIL_OFF, RAX);
+    a.test32_ri(RCX, FDF_CLOSING); // bytes stay readable after SysEpollCtl(DEL)
+    a.jcc_to(Jcc::Jne, l.next)?;
+    a.jmp_to(l.mark_in)?;
+
+    // res <= 0: the request ended
+    let ms_le0_pos = a.pos();
+    a.patch(ms_le0, ms_le0_pos)?;
+    a.test32_ri(R9, IORING_CQE_F_BUFFER);
+    let ms_no_buf = a.jcc_fwd(Jcc::Je);
+    a.push(RDI);
+    a.mov_rr32(RDI, R9);
+    a.shr64_ri(RDI, 16);
+    a.call_to(pb.recycle)?;
+    a.pop(RDI);
+    a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
+    let ms_no_buf_pos = a.pos();
+    a.patch(ms_no_buf, ms_no_buf_pos)?;
+    a.test32_ri(RCX, FDF_CLOSING);
+    a.jcc_to(Jcc::Jne, l.next)?;
+    a.alu64_rr(0x85, R13, R13);
+    a.jcc_to(Jcc::Je, l.eof)?;
+    let mut ms_wait_in = Vec::with_capacity(3);
+    for errno in [-105, -11, -22] {
+        // -ENOBUFS (ring dry), -EAGAIN, -EINVAL
+        a.alu64_ri(7, R13, errno);
+        ms_wait_in.push(a.jcc_fwd(Jcc::Je));
+    }
+    a.alu64_ri(7, R13, -125); // -ECANCELED: SysEpollCtl(MOD) paused the receive
+    a.jcc_to(Jcc::Jne, l.error)?;
+    a.mov_rm32(RCX, RSI, FDE_REG_EVENTS_OFF);
+    a.test32_ri(RCX, FDE_REG_REGISTERED);
+    a.jcc_to(Jcc::Je, l.next)?;
+    a.test32_ri(RCX, 5);
+    let ms_watch_err = a.jcc_fwd(Jcc::Je); // neither IN nor OUT: keep watching ERR/HUP
+    a.test32_ri(RCX, 1);
+    a.jcc_to(Jcc::Je, l.next)?;
+    a.movzx_rm16(RCX, RSI, FDE_RD_LEN_OFF);
+    a.alu32_rr(0x85, RCX, RCX);
+    a.jcc_to(Jcc::Jne, l.next)?; // the SysRead that drains the chain re-arms
+    a.call_to(ops.read)?; // EPOLLIN was re-enabled while the cancel was in flight
+    a.jmp_to(l.next)?;
+
+    // Out of buffers: fall back to readiness + direct SYS_read for this one round. Buffered bytes
+    // already announce EPOLLIN, and the SysRead that drains them re-arms the multishot receive.
+    let ms_wait_in_pos = a.pos();
+    a.patch_all(&ms_wait_in, ms_wait_in_pos)?;
+    a.movzx_rm16(RCX, RSI, FDE_RD_LEN_OFF);
+    a.alu32_rr(0x85, RCX, RCX);
+    a.jcc_to(Jcc::Jne, l.next)?;
+    a.mov_rm32(RCX, RSI, FDE_REG_EVENTS_OFF);
+    a.alu32_ri(4, RCX, (FDE_REG_REGISTERED | 1) as i32);
+    a.alu32_ri(7, RCX, (FDE_REG_REGISTERED | 1) as i32);
+    a.jcc_to(Jcc::Jne, l.next)?;
+    let ms_watch_err_pos = a.pos();
+    a.patch(ms_watch_err, ms_watch_err_pos)?;
+    a.call_to(ops.poll_in)?;
+    a.jmp_to(l.next)?;
+
+    let ms_stale_pos = a.pos();
+    a.patch_all(&[ms_stale1, ms_stale2, ms_stale3], ms_stale_pos)?;
+    a.test32_ri(R9, IORING_CQE_F_BUFFER);
+    a.jcc_to(Jcc::Je, l.next)?;
+    a.mov_rr32(RDI, R9);
+    a.shr64_ri(RDI, 16);
+    a.call_to(pb.recycle)?;
+    a.jmp_to(l.next)?;
+    Ok(())
+}
+
 fn emit_x64_reap_cqes(
     a: &mut X64Buf<'_>,
     c: &X64CoreHelpers,
-    queue_poll_in: usize,
-    queue_poll_out: usize,
-    queue_send: usize,
+    ops: &X64QueueOps,
 ) -> Result<usize, AotError> {
+    let queue_poll_in = ops.poll_in;
+    let queue_poll_out = ops.poll_out;
+    let queue_send = ops.send;
     let enqueue_ready = c.enqueue_ready;
     let enqueue_rearm = c.enqueue_rearm;
     let free_wr_slot = c.free_wr_slot;
@@ -1728,7 +2317,10 @@ fn emit_x64_reap_cqes(
     a.alu64_rr(0x01, R8, R9);
     a.mov_rm64(R12, R8, 0); // r12 = user_data
     a.movsx_rm32(R13, R8, 8); // r13 = res (i64 sign-extended)
-                              // Advance *cq_head_ptr = head + 1
+    if c.pbuf.is_some() {
+        a.mov_rm32(R9, R8, 12); // r9 = cqe.flags; the slot is reusable once cq_head advances
+    }
+    // Advance *cq_head_ptr = head + 1
     a.alu32_ri(0, RCX, 1);
     a.mov_mr32(RAX, 0, RCX);
 
@@ -1738,6 +2330,12 @@ fn emit_x64_reap_cqes(
     a.alu32_ri(4, RAX, 0xFF);
     a.alu32_ri(7, RAX, UD_OP_CANCEL as i32);
     a.jcc_to(Jcc::Je, reap_lp)?;
+    let is_ms = if c.pbuf.is_some() {
+        a.alu32_ri(7, RAX, UD_OP_RECV_MS as i32);
+        Some(a.jcc_fwd(Jcc::Je))
+    } else {
+        None
+    };
 
     // Decrement total_inflight (guard > 0)
     a.mov_rm32(RCX, RBX, INST_TOTAL_INFLIGHT_OFF);
@@ -1783,32 +2381,31 @@ fn emit_x64_reap_cqes(
     // Clear FDF_RD_INFLIGHT
     a.alu32_ri(4, RCX, !(FDF_RD_INFLIGHT as i32));
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
-    // If closing or -ECANCELED (-125), done
-    a.test32_ri(RCX, FDF_CLOSING);
-    a.jcc_to(Jcc::Jne, reap_lp)?;
-    a.alu64_ri(7, R13, -125);
-    a.jcc_to(Jcc::Je, reap_lp)?;
-    // res > 0 -> buffered bytes ready
+    // res > 0 -> buffered bytes ready. They already left the socket, so record them even when the
+    // completion races SysEpollCtl(DEL): the next SysRead must return them (SysClose resets rd_len).
     a.alu64_rr(0x85, R13, R13);
     let rd_le0 = a.jcc_fwd(Jcc::Jle);
     a.mov_mi32(RSI, FDE_RD_OFF_OFF, 0); // clears rd_off & rd_len
     a.mov_mr16(RSI, FDE_RD_LEN_OFF, R13);
-    a.mov_rm32(RCX, RSI, FDE_READY_EVENTS_OFF);
-    a.alu32_ri(1, RCX, 1); // EPOLLIN
-    a.mov_mr32(RSI, FDE_READY_EVENTS_OFF, RCX);
-    a.mov_rm32(RCX, RSI, FDE_REG_EVENTS_OFF);
-    a.alu32_ri(4, RCX, (FDE_REG_REGISTERED | 1) as i32);
-    a.alu32_ri(7, RCX, (FDE_REG_REGISTERED | 1) as i32);
+    a.test32_ri(RCX, FDF_CLOSING);
     a.jcc_to(Jcc::Jne, reap_lp)?;
-    a.call_to(enqueue_ready)?;
-    a.jmp_to(reap_lp)?;
-    // res == 0 -> EOF
+    let rd_mark_in = a.jmp_fwd();
+    // If closing or -ECANCELED (-125), done
     let rd_le0_pos = a.pos();
     a.patch(rd_le0, rd_le0_pos)?;
+    a.test32_ri(RCX, FDF_CLOSING);
+    a.jcc_to(Jcc::Jne, reap_lp)?;
+    a.alu64_ri(7, R13, -125);
+    a.jcc_to(Jcc::Je, reap_lp)?;
+    a.alu64_rr(0x85, R13, R13);
     let rd_neg = a.jcc_fwd(Jcc::Jl);
+    // res == 0 -> EOF
+    let rd_eof_pos = a.pos();
     a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
     a.alu32_ri(1, RCX, FDF_RD_EOF as i32);
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
+    let rd_mark_in_pos = a.pos();
+    a.patch(rd_mark_in, rd_mark_in_pos)?;
     a.mov_rm32(RCX, RSI, FDE_READY_EVENTS_OFF);
     a.alu32_ri(1, RCX, 1); // EPOLLIN
     a.mov_mr32(RSI, FDE_READY_EVENTS_OFF, RCX);
@@ -1840,6 +2437,19 @@ fn emit_x64_reap_cqes(
     a.jcc_to(Jcc::Je, reap_lp)?;
     a.call_to(enqueue_ready)?;
     a.jmp_to(reap_lp)?;
+
+    // --- CQE: OP_KIND_RECV_MS ---
+    if let (Some(is_ms), Some(pb)) = (is_ms, c.pbuf) {
+        let is_ms_pos = a.pos();
+        a.patch(is_ms, is_ms_pos)?;
+        let labels = X64ReapLabels {
+            next: reap_lp,
+            mark_in: rd_mark_in_pos,
+            eof: rd_eof_pos,
+            error: rd_real_err_pos,
+        };
+        emit_x64_reap_recv_ms(a, ops, pb, &labels)?;
+    }
 
     // --- CQE: OP_KIND_WRITE ---
     let is_wr_pos = a.pos();
@@ -2395,6 +3005,7 @@ fn emit_x64_cancel_env_flush(
     a: &mut X64Buf<'_>,
     c: &X64CoreHelpers,
     reap_cqes: usize,
+    single_threaded: bool,
 ) -> Result<(usize, usize, usize), AotError> {
     let lock_inst = c.lock_inst;
     let unlock_inst = c.unlock_inst;
@@ -2480,6 +3091,19 @@ fn emit_x64_cancel_env_flush(
         a.patch(skip, done)?;
         Ok(())
     };
+    // The pending receive is either one multishot RECV or one one-shot READ
+    let cd_ms = if c.pbuf.is_some() {
+        a.mov_rm32(RAX, RBX, INST_RD_MODE_OFF);
+        a.alu32_ri(7, RAX, RD_MODE_MULTISHOT as i32);
+        let cd_oneshot = a.jcc_fwd(Jcc::Jne);
+        cd_emit_cancel(a, FDF_RD_INFLIGHT, UD_OP_RECV_MS, FDE_RD_UD_GEN_OFF, None)?;
+        let cd_rd_done = a.jmp_fwd();
+        let cd_oneshot_pos = a.pos();
+        a.patch(cd_oneshot, cd_oneshot_pos)?;
+        Some(cd_rd_done)
+    } else {
+        None
+    };
     cd_emit_cancel(
         a,
         FDF_RD_INFLIGHT,
@@ -2487,6 +3111,10 @@ fn emit_x64_cancel_env_flush(
         FDE_RD_UD_GEN_OFF,
         Some(FDE_RD_SLOT_OFF),
     )?;
+    if let Some(cd_rd_done) = cd_ms {
+        let cd_rd_done_pos = a.pos();
+        a.patch(cd_rd_done, cd_rd_done_pos)?;
+    }
     cd_emit_cancel(
         a,
         FDF_WR_INFLIGHT,
@@ -2542,8 +3170,10 @@ fn emit_x64_cancel_env_flush(
     a.ret();
 
     // ---------------------------------------------------------------------
-    // Helper 17: probe_env (r15 = meta) -> eax = 1 (enabled) or 2 (disabled).
-    // Scans `init_rsp` envp once for `RUL_IO_URING=0|off|OFF|false|FALSE`, caches in `[vfd_base + 12]`.
+    // Helper 17: probe_env (r15 = meta) -> eax = ENV_STATE_*.
+    // Scans `init_rsp` envp once for `RUL_IO_URING=0|off|OFF|false|FALSE` (epoll), `oneshot` or `recv`
+    // (lower io_uring receive tiers) or `nospin` (no poll before a blocking wait), the last three
+    // matched by prefix; caches in `[vfd_base + 12]`.
     // Preserves rbx, rbp, r12..r15.
     // ---------------------------------------------------------------------
     a.align16();
@@ -2609,6 +3239,8 @@ fn emit_x64_cancel_env_flush(
     let not_off = a.jcc_fwd(Jcc::Jne);
     a.movzx_rm8(RAX, RDI, 14);
     a.alu32_ri(1, RAX, 0x20);
+    a.alu32_ri(7, RAX, b'n' as i32);
+    let env_on = a.jcc_fwd(Jcc::Je);
     a.alu32_ri(7, RAX, b'f' as i32);
     env_enable_patches.push(a.jcc_fwd(Jcc::Jne));
     a.movzx_rm8(RAX, RDI, 15);
@@ -2623,7 +3255,7 @@ fn emit_x64_cancel_env_flush(
     let not_off_pos = a.pos();
     a.patch(not_off, not_off_pos)?;
     a.alu32_ri(7, RAX, b'f' as i32);
-    env_enable_patches.push(a.jcc_fwd(Jcc::Jne));
+    let not_false = a.jcc_fwd(Jcc::Jne);
     for (idx, &ch) in b"alse".iter().enumerate() {
         a.movzx_rm8(RAX, RDI, 14 + idx as i32);
         a.alu32_ri(1, RAX, 0x20);
@@ -2635,15 +3267,49 @@ fn emit_x64_cancel_env_flush(
     env_disable_patches.push(a.jcc_fwd(Jcc::Je));
     env_enable_patches.push(a.jmp_fwd());
 
+    // "on" keeps the default, "one..." selects the one-shot tier
+    let env_on_pos = a.pos();
+    a.patch(env_on, env_on_pos)?;
+    a.movzx_rm8(RAX, RDI, 15);
+    a.alu32_ri(1, RAX, 0x20);
+    a.alu32_ri(7, RAX, b'e' as i32);
+    env_enable_patches.push(a.jcc_fwd(Jcc::Jne));
+    a.mov_ri32(RAX, ENV_STATE_ONESHOT);
+    let mut env_store = vec![a.jmp_fwd()];
+    // "nospin"
+    let not_false_pos = a.pos();
+    a.patch(not_false, not_false_pos)?;
+    a.alu32_ri(7, RAX, b'n' as i32);
+    let not_nospin = a.jcc_fwd(Jcc::Jne);
+    for (idx, &ch) in b"osp".iter().enumerate() {
+        a.movzx_rm8(RAX, RDI, 14 + idx as i32);
+        a.alu32_ri(1, RAX, 0x20);
+        a.alu32_ri(7, RAX, i32::from(ch));
+        env_enable_patches.push(a.jcc_fwd(Jcc::Jne));
+    }
+    a.mov_ri32(RAX, ENV_STATE_NOSPIN);
+    env_store.push(a.jmp_fwd());
+    // "recv"
+    let not_nospin_pos = a.pos();
+    a.patch(not_nospin, not_nospin_pos)?;
+    for (idx, &ch) in b"recv".iter().enumerate() {
+        a.movzx_rm8(RAX, RDI, 13 + idx as i32);
+        a.alu32_ri(1, RAX, 0x20);
+        a.alu32_ri(7, RAX, i32::from(ch));
+        env_enable_patches.push(a.jcc_fwd(Jcc::Jne));
+    }
+    a.mov_ri32(RAX, ENV_STATE_RECV);
+    env_store.push(a.jmp_fwd());
+
     let env_en_pos = a.pos();
     a.patch_all(&env_enable_patches, env_en_pos)?;
-    a.mov_ri32(RAX, 1);
-    let env_store = a.jmp_fwd();
+    a.mov_ri32(RAX, ENV_STATE_ENABLED);
+    env_store.push(a.jmp_fwd());
     let env_dis_pos = a.pos();
     a.patch_all(&env_disable_patches, env_dis_pos)?;
-    a.mov_ri32(RAX, 2);
+    a.mov_ri32(RAX, ENV_STATE_DISABLED);
     let env_store_pos = a.pos();
-    a.patch(env_store, env_store_pos)?;
+    a.patch_all(&env_store, env_store_pos)?;
     a.mov_mr32(RDX, VFD_HDR_ENV_STATE_OFF, RAX);
     let env_cached_pos = a.pos();
     a.patch(env_cached, env_cached_pos)?;
@@ -2677,21 +3343,29 @@ fn emit_x64_cancel_env_flush(
     let fa_done = a.jcc_fwd(Jcc::Je);
     a.mov_ri32(R13, 3);
     let fa_lp = a.pos();
-    a.mov_rr(RDI, R12);
-    a.mov_rr(RSI, R13);
-    a.call_to(acquire_inst_ep)?;
+    if single_threaded {
+        a.mov_rm64_sib(RAX, R12, R13, 3, GLOBAL_EP_INST_OFF);
+    } else {
+        a.mov_rr(RDI, R12);
+        a.mov_rr(RSI, R13);
+        a.call_to(acquire_inst_ep)?;
+    }
     a.alu64_rr(0x85, RAX, RAX);
     let fa_next = a.jcc_fwd(Jcc::Je);
     a.mov_rr(RBX, RAX);
-    a.call_to(lock_inst)?;
+    if !single_threaded {
+        a.call_to(lock_inst)?;
+    }
     a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let fa_closing = a.jcc_fwd(Jcc::Jne);
     a.call_to(flush_sq)?;
     let fa_closing_pos = a.pos();
     a.patch(fa_closing, fa_closing_pos)?;
-    a.call_to(unlock_inst)?;
-    a.call_to(release_inst)?;
+    if !single_threaded {
+        a.call_to(unlock_inst)?;
+        a.call_to(release_inst)?;
+    }
     let fa_next_pos = a.pos();
     a.patch(fa_next, fa_next_pos)?;
     a.alu32_ri(0, R13, 1);
@@ -2717,7 +3391,85 @@ fn emit_x64_cancel_env_flush(
     Ok((cancel_and_drain, probe_env, flush_all))
 }
 
-fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
+/// Step 9 of `IoUringCreate` (`rbx = inst`, `r13 = ring_fd`, `r15 = meta`): selects the best receive
+/// tier that `RUL_IO_URING` and the kernel allow and records it at `INST_RD_MODE_OFF`.
+///
+/// 1. `RD_MODE_MULTISHOT`: multishot RECV over a 128-entry provided buffer ring.
+/// 2. `RD_MODE_READ_FIXED`: one-shot `READ_FIXED` on the registered 512 KiB read pool.
+/// 3. 0: one-shot `RECV` (registration refused, e.g. by `RLIMIT_MEMLOCK`).
+///
+/// Tier 4 (epoll) applies when the ring itself cannot be created. Clobbers rax, rcx, rdx, rsi,
+/// rdi, r10, r11.
+fn emit_x64_create_recv_tier(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<(), AotError> {
+    let mut tier_done = Vec::with_capacity(4);
+    a.mov_rm64(RAX, R15, SC_VFD_BASE_OFF);
+    a.mov_rm32(RCX, RAX, VFD_HDR_ENV_STATE_OFF);
+    a.alu32_ri(7, RCX, ENV_STATE_RECV as i32);
+    tier_done.push(a.jcc_fwd(Jcc::Je));
+    if let Some(pb) = h.pbuf {
+        let mut to_oneshot = Vec::with_capacity(3);
+        a.alu32_ri(7, RCX, ENV_STATE_ONESHOT as i32);
+        to_oneshot.push(a.jcc_fwd(Jcc::Je));
+        // SINGLE_ISSUER and multishot RECV both arrived in Linux 6.0
+        a.mov_rm32(RCX, RBX, INST_SETUP_FLAGS_OFF);
+        a.test32_ri(RCX, IORING_SETUP_SINGLE_ISSUER);
+        to_oneshot.push(a.jcc_fwd(Jcc::Je));
+        // io_uring_buf_reg { ring_addr, ring_entries, bgid = 0, flags = 0, resv = 0 }
+        a.lea_disp(RDX, RBX, INST_PBUF_REG_OFF);
+        a.lea_disp(RAX, RBX, INST_PBUF_RING_OFF);
+        a.mov_mr64(RDX, 0, RAX);
+        a.mov_mi32(RDX, 8, IORING_PBUF_ENTRIES);
+        a.mov_rr(RDI, R13);
+        a.mov_ri32(RSI, IORING_REGISTER_PBUF_RING);
+        a.mov_ri32(R10, 1);
+        a.mov_ri32(RAX, SYS_IO_URING_REGISTER);
+        a.syscall();
+        a.alu64_rr(0x85, RAX, RAX);
+        to_oneshot.push(a.jcc_fwd(Jcc::Jne));
+        a.mov_mi32(RBX, INST_RD_MODE_OFF, RD_MODE_MULTISHOT);
+        // bid_next[*] = BID_NONE
+        a.mov_ri64(RAX, u64::MAX);
+        a.mov_ri32(RCX, IORING_PBUF_ENTRIES / 4);
+        let bn_lp = a.pos();
+        a.mov_mr64_sib(RBX, RCX, 3, INST_BID_NEXT_OFF - 8, RAX);
+        a.alu32_ri(5, RCX, 1);
+        a.jcc_to(Jcc::Jne, bn_lp)?;
+        for _ in 0..IORING_PBUF_INITIAL {
+            a.call_to(pb.provide)?;
+        }
+        a.mov_rm64(RAX, R15, SC_VFD_BASE_OFF);
+        a.mov_rm32(RCX, RAX, VFD_HDR_ENV_STATE_OFF);
+        a.alu32_ri(7, RCX, ENV_STATE_NOSPIN as i32);
+        tier_done.push(a.jcc_fwd(Jcc::Je));
+        a.mov_mi32(RBX, INST_SPIN_NEED_OFF, SPIN_NEED_MIN);
+        tier_done.push(a.jmp_fwd());
+        let to_oneshot_pos = a.pos();
+        a.patch_all(&to_oneshot, to_oneshot_pos)?;
+    }
+    // Best-effort IORING_REGISTER_BUFFERS for the contiguous 512 KiB read pool (buf_index = 0)
+    a.lea_disp(RAX, RBX, INST_RD_POOL_OFF);
+    a.mov_mr64(RBX, INST_IOVEC_OFF, RAX);
+    a.mov_ri64(RAX, u64::from(IORING_RD_POOL_BYTES));
+    a.mov_mr64(RBX, INST_IOVEC_OFF + 8, RAX);
+    a.mov_rr(RDI, R13);
+    a.mov_ri32(RSI, IORING_REGISTER_BUFFERS);
+    a.lea_disp(RDX, RBX, INST_IOVEC_OFF);
+    a.mov_ri32(R10, 1);
+    a.mov_ri32(RAX, SYS_IO_URING_REGISTER);
+    a.syscall();
+    a.alu64_rr(0x85, RAX, RAX);
+    tier_done.push(a.jcc_fwd(Jcc::Jne));
+    a.mov_mi32(RBX, INST_RD_MODE_OFF, RD_MODE_READ_FIXED);
+    let tier_done_pos = a.pos();
+    a.patch_all(&tier_done, tier_done_pos)?;
+    Ok(())
+}
+
+fn emit_x64_stub_create(
+    a: &mut X64Buf<'_>,
+    h: &X64Helpers,
+    single_threaded: bool,
+) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 1: IoUringCreate
     // In: rdi = epfd vfd (3..1023), r15 = meta.
@@ -2733,26 +3485,68 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
 
     // 1. Check RUL_IO_URING env var
     a.call_to(h.probe_env)?;
-    a.alu32_ri(7, RAX, 1);
-    let cr_fail_early = a.jcc_fwd(Jcc::Jne);
+    a.alu32_ri(7, RAX, ENV_STATE_DISABLED as i32);
+    let cr_fail_early = a.jcc_fwd(Jcc::Je);
 
-    // 2. Allocate IoUringInst (1,122,304 B, MADV_NOHUGEPAGE)
+    // 2. Allocate IoUringInst (1,126,400 B, MADV_NOHUGEPAGE)
     a.mov_ri32(RSI, INST_MMAP_BYTES);
-    a.emit_mmap_anon_nohuge()?;
-    a.mov_ri64(RCX, (-4095_i64).cast_unsigned());
-    a.alu64_rr(0x39, RAX, RCX);
+    let cr_call_mmap1 = a.call_fwd();
+    a.alu64_ri(7, RAX, -4095);
     let cr_fail_early2 = a.jcc_fwd(Jcc::Jae);
     a.mov_rr(RBX, RAX); // rbx = inst
 
-    // 3. Call SYS_io_uring_setup(256, &inst.params) with IORING_SETUP_CQSIZE
+    // 3. 3-tier SYS_io_uring_setup(256, &inst.params):
+    //    Tier 1 (ST only): IORING_SETUP_CQSIZE | IORING_SETUP_FAST_FLAGS
+    //    Tier 2 (on -EINVAL or MT): zero 128B params, retry IORING_SETUP_CQSIZE
+    //    Tier 3 (on error): clean up & return -1 -> full epoll fallback.
     a.lea_disp(RSI, RBX, INST_PARAMS_OFF);
-    a.mov_mi32(RSI, 4, IORING_CQ_ENTRIES); // cq_entries
-    a.mov_mi32(RSI, 8, IORING_SETUP_CQSIZE); // flags
-    a.mov_ri32(RDI, IORING_SQ_ENTRIES);
-    a.mov_ri32(RAX, SYS_IO_URING_SETUP);
-    a.syscall();
-    a.alu64_rr(0x85, RAX, RAX);
-    let cr_fail_unmap_inst1 = a.jcc_fwd(Jcc::Js);
+    let mut cr_fail_unmap_inst_t1 = None;
+    let cr_fail_unmap_inst1;
+    if single_threaded {
+        let tier1_flags = IORING_SETUP_CQSIZE | IORING_SETUP_FAST_FLAGS;
+        a.mov_mi32(RSI, 4, IORING_CQ_ENTRIES); // cq_entries
+        a.mov_mi32(RSI, 8, tier1_flags); // flags
+        a.mov_ri32(RDI, IORING_SQ_ENTRIES);
+        a.mov_ri32(RAX, SYS_IO_URING_SETUP);
+        a.syscall();
+        a.alu64_rr(0x85, RAX, RAX);
+        let cr_t1_neg = a.jcc_fwd(Jcc::Js);
+        a.mov_mi32(RBX, INST_SETUP_FLAGS_OFF, tier1_flags);
+        let cr_t1_ok = a.jmp_fwd();
+
+        let cr_t1_neg_pos = a.pos();
+        a.patch(cr_t1_neg, cr_t1_neg_pos)?;
+        // Only fall back to Tier 2 on -EINVAL (-22); other errors (-EPERM/-ENOSYS/-ENOMEM) go to Tier 3!
+        a.alu64_ri(7, RAX, -22);
+        cr_fail_unmap_inst_t1 = Some(a.jcc_fwd(Jcc::Jne));
+        // Zero 128B params cleanly before Tier-2 retry (4-insn loop: compact & cold path)
+        a.xor_rr32(RCX, RCX);
+        a.mov_ri32(RDX, 16);
+        let z_lp = a.pos();
+        a.alu32_ri(5, RDX, 1);
+        a.mov_mr64_sib(RSI, RDX, 3, 0, RCX);
+        a.alu32_rr(0x85, RDX, RDX);
+        a.jcc_to(Jcc::Jne, z_lp)?;
+        a.mov_mi32(RSI, 4, IORING_CQ_ENTRIES);
+        a.mov_mi32(RSI, 8, IORING_SETUP_CQSIZE);
+        a.mov_ri32(RDI, IORING_SQ_ENTRIES);
+        a.mov_ri32(RAX, SYS_IO_URING_SETUP);
+        a.syscall();
+        a.alu64_rr(0x85, RAX, RAX);
+        cr_fail_unmap_inst1 = a.jcc_fwd(Jcc::Js);
+        a.mov_mi32(RBX, INST_SETUP_FLAGS_OFF, IORING_SETUP_CQSIZE);
+        let cr_t1_ok_pos = a.pos();
+        a.patch(cr_t1_ok, cr_t1_ok_pos)?;
+    } else {
+        a.mov_mi32(RSI, 4, IORING_CQ_ENTRIES); // cq_entries
+        a.mov_mi32(RSI, 8, IORING_SETUP_CQSIZE); // flags
+        a.mov_ri32(RDI, IORING_SQ_ENTRIES);
+        a.mov_ri32(RAX, SYS_IO_URING_SETUP);
+        a.syscall();
+        a.alu64_rr(0x85, RAX, RAX);
+        cr_fail_unmap_inst1 = a.jcc_fwd(Jcc::Js);
+        a.mov_mi32(RBX, INST_SETUP_FLAGS_OFF, IORING_SETUP_CQSIZE);
+    }
     a.mov_rr(R13, RAX); // r13 = ring_fd
 
     // Relocate ring_fd >= 3 if 0..=2 (same safety invariant as SysEpollCreate)
@@ -2810,8 +3604,7 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
     a.mov_ri64(R9, IORING_OFF_SQ_RING);
     a.mov_ri32(RAX, 9);
     a.syscall();
-    a.mov_ri64(RCX, (-4095_i64).cast_unsigned());
-    a.alu64_rr(0x39, RAX, RCX);
+    a.alu64_ri(7, RAX, -4095);
     let cr_fail_close_fd2 = a.jcc_fwd(Jcc::Jae);
     a.mov_mr64(RBX, INST_SQ_RING_PTR_OFF, RAX);
 
@@ -2826,8 +3619,7 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
     a.mov_ri64(R9, IORING_OFF_SQES);
     a.mov_ri32(RAX, 9);
     a.syscall();
-    a.mov_ri64(RCX, (-4095_i64).cast_unsigned());
-    a.alu64_rr(0x39, RAX, RCX);
+    a.alu64_ri(7, RAX, -4095);
     let cr_fail_unmap_ring1 = a.jcc_fwd(Jcc::Jae);
     a.mov_mr64(RBX, INST_SQES_PTR_OFF, RAX);
 
@@ -2848,6 +3640,10 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
     a.alu64_rr(0x01, RAX, R8);
     a.mov_rm32(RAX, RAX, 0);
     a.mov_mr32(RBX, INST_SQ_MASK_OFF, RAX);
+    // sq_flags_ptr = r8 + sq_off.flags(56) (for IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW checks)
+    a.mov_rm32(RAX, R14, 56);
+    a.alu64_rr(0x01, RAX, R8);
+    a.mov_mr64(RBX, INST_SQ_FLAGS_PTR_OFF, RAX);
     // sq_array_ptr = r8 + sq_off.array(64); pre-populate identity mapping sq_array[i] = i
     a.mov_rm32(RAX, R14, 64);
     a.alu64_rr(0x01, RAX, R8);
@@ -2894,57 +3690,53 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
     a.alu32_ri(5, RDX, 1);
     a.jcc_to(Jcc::Jne, fde_init_lp)?;
 
-    // 9. Best-effort IORING_REGISTER_BUFFERS for the contiguous 512 KiB read pool (buf_index = 0).
-    // If RLIMIT_MEMLOCK blocks registration, has_fixed_bufs stays 0 and IORING_OP_RECV is used instead.
-    a.lea_disp(RAX, RBX, INST_RD_POOL_OFF);
-    a.mov_mr64(RBX, INST_IOVEC_OFF, RAX);
-    a.mov_ri64(RAX, u64::from(IORING_RD_POOL_BYTES));
-    a.mov_mr64(RBX, INST_IOVEC_OFF + 8, RAX);
-    a.mov_rr(RDI, R13);
-    a.mov_ri32(RSI, IORING_REGISTER_BUFFERS);
-    a.lea_disp(RDX, RBX, INST_IOVEC_OFF);
-    a.mov_ri32(R10, 1);
-    a.mov_ri32(RAX, SYS_IO_URING_REGISTER);
-    a.syscall();
-    a.alu64_rr(0x85, RAX, RAX);
-    let cr_reg_fail = a.jcc_fwd(Jcc::Jne);
-    a.mov_mi32(RBX, INST_HAS_FIXED_BUFS_OFF, 1);
-    let cr_reg_done = a.pos();
-    a.patch(cr_reg_fail, cr_reg_done)?;
+    // 9. Pick the receive tier (never fails: plain one-shot RECV needs no registration)
+    emit_x64_create_recv_tier(a, h)?;
 
-    // 10. Lazily allocate shared IoUringGlobal (16 KiB) at `[vfd_base + 0]` under `[vfd_base + 8]` spinlock.
+    // 10. Lazily allocate shared IoUringGlobal (16 KiB) at `[vfd_base + 0]`.
     a.mov_rm64(R14, R15, SC_VFD_BASE_OFF);
     a.mov_rm64(R8, R14, VFD_HDR_GLOBAL_PTR_OFF);
     a.alu64_rr(0x85, R8, R8);
     let cr_has_global = a.jcc_fwd(Jcc::Jne);
-    a.mov_ri32(RDX, 1);
-    let g_spin = a.pos();
-    a.xor_rr32(RAX, RAX);
-    a.lock_cmpxchg32(R14, VFD_HDR_GLOBAL_LOCK_OFF, RDX);
-    let g_locked = a.jcc_fwd(Jcc::Je);
-    a.pause();
-    a.jmp_to(g_spin)?;
-    let g_locked_pos = a.pos();
-    a.patch(g_locked, g_locked_pos)?;
-    a.mov_rm64(R8, R14, VFD_HDR_GLOBAL_PTR_OFF);
-    a.alu64_rr(0x85, R8, R8);
-    let g_already = a.jcc_fwd(Jcc::Jne);
+    if !single_threaded {
+        a.mov_ri32(RDX, 1);
+        let g_spin = a.pos();
+        a.xor_rr32(RAX, RAX);
+        a.lock_cmpxchg32(R14, VFD_HDR_GLOBAL_LOCK_OFF, RDX);
+        let g_locked = a.jcc_fwd(Jcc::Je);
+        a.pause();
+        a.jmp_to(g_spin)?;
+        let g_locked_pos = a.pos();
+        a.patch(g_locked, g_locked_pos)?;
+        a.mov_rm64(R8, R14, VFD_HDR_GLOBAL_PTR_OFF);
+        a.alu64_rr(0x85, R8, R8);
+    }
+    let g_already = if single_threaded {
+        None
+    } else {
+        Some(a.jcc_fwd(Jcc::Jne))
+    };
     a.mov_ri32(RSI, GLOBAL_MMAP_BYTES);
-    a.emit_mmap_anon_nohuge()?;
-    a.mov_ri64(RCX, (-4095_i64).cast_unsigned());
-    a.alu64_rr(0x39, RAX, RCX);
+    let cr_call_mmap2 = a.call_fwd();
+    a.alu64_ri(7, RAX, -4095);
     let cr_g_oom = a.jcc_fwd(Jcc::Jae);
     a.mov_mr64(R14, VFD_HDR_GLOBAL_PTR_OFF, RAX);
     a.mov_rr(R8, RAX);
-    let g_already_pos = a.pos();
-    a.patch(g_already, g_already_pos)?;
-    a.mov_mi32(R14, VFD_HDR_GLOBAL_LOCK_OFF, 0);
+    if let Some(p) = g_already {
+        let g_already_pos = a.pos();
+        a.patch(p, g_already_pos)?;
+    }
+    if !single_threaded {
+        a.mov_mi32(R14, VFD_HDR_GLOBAL_LOCK_OFF, 0);
+    }
 
     let cr_has_global_pos = a.pos();
     a.patch(cr_has_global, cr_has_global_pos)?;
-    // Publish global.ep_inst[epfd] = inst and update active-epfd metadata under global_table_lock
-    a.mov_rr(RDI, R8);
-    a.call_to(h.lock_global_tbl)?;
+    // Publish global.ep_inst[epfd] = inst and update active-epfd metadata
+    if !single_threaded {
+        a.mov_rr(RDI, R8);
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_mr64_sib(R8, R12, 3, GLOBAL_EP_INST_OFF, RBX);
     a.mov_rm32(RAX, R8, GLOBAL_ACTIVE_EP_CNT_OFF);
     a.alu32_ri(0, RAX, 1);
@@ -2960,14 +3752,18 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
     a.mov_mr32(R8, GLOBAL_ACTIVE_HI_CNT_OFF, RAX);
     let cr_ep_bm_done_pos = a.pos();
     a.patch(cr_ep_bm_done, cr_ep_bm_done_pos)?;
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
     a.mov_rr(RAX, R13); // return ring_fd >= 3
     let cr_ret_ok = a.jmp_fwd();
 
     // Error cleanup cascade (frees every partial allocation cleanly, zero leaks!)
     let cr_g_oom_pos = a.pos();
     a.patch(cr_g_oom, cr_g_oom_pos)?;
-    a.mov_mi32(R14, VFD_HDR_GLOBAL_LOCK_OFF, 0);
+    if !single_threaded {
+        a.mov_mi32(R14, VFD_HDR_GLOBAL_LOCK_OFF, 0);
+    }
     // munmap sqes
     a.mov_rm64(RDI, RBX, INST_SQES_PTR_OFF);
     a.mov_rm64(RSI, RBX, INST_SQES_SZ_OFF);
@@ -2986,6 +3782,9 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
     a.mov_ri32(RAX, 3);
     a.syscall();
     let cr_fail_unmap_inst_pos = a.pos();
+    if let Some(p) = cr_fail_unmap_inst_t1 {
+        a.patch(p, cr_fail_unmap_inst_pos)?;
+    }
     a.patch(cr_fail_unmap_inst1, cr_fail_unmap_inst_pos)?;
     a.patch(cr_fail_unmap_inst3, cr_fail_unmap_inst_pos)?;
     a.mov_rr(RDI, RBX);
@@ -3003,10 +3802,46 @@ fn emit_x64_stub_create(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, Aot
         a.pop(r);
     }
     a.ret();
+    let cr_mmap_helper_pos = a.pos();
+    a.patch(cr_call_mmap1, cr_mmap_helper_pos)?;
+    a.patch(cr_call_mmap2, cr_mmap_helper_pos)?;
+    a.emit_mmap_anon_nohuge()?;
+    a.ret();
     Ok(create)
 }
 
-fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
+/// `SysEpollCtl(MOD)` without EPOLLIN (`rbx = inst`, `r12 = vfd`, `r13 = entry`): cancels the
+/// multishot receive so that a paused reader pushes back through the TCP window instead of filling
+/// the shared buffer ring. `reap_cqes` re-arms on `-ECANCELED` if EPOLLIN returned meanwhile.
+/// Clobbers rax, rcx, rdx.
+fn emit_x64_pause_recv_ms(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<(), AotError> {
+    a.mov_rm32(RAX, RBX, INST_RD_MODE_OFF);
+    a.alu32_ri(7, RAX, RD_MODE_MULTISHOT as i32);
+    let pr_skip1 = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
+    a.test32_ri(RAX, FDF_RD_INFLIGHT);
+    let pr_skip2 = a.jcc_fwd(Jcc::Je);
+    a.call_to(h.alloc_sqe)?;
+    a.mov_mi8(RAX, 0, IORING_OP_ASYNC_CANCEL);
+    a.mov_rm32(RCX, R13, FDE_RD_UD_GEN_OFF);
+    a.shl64_ri(RCX, 32);
+    a.mov_ri32(RDX, (0xFF << 24) | (UD_OP_RECV_MS << 16));
+    a.alu64_rr(0x09, RDX, R12);
+    a.alu64_rr(0x09, RCX, RDX);
+    a.mov_mr64(RAX, 16, RCX); // sqe.addr = user_data of the multishot receive
+    a.mov_ri32(RDX, UD_OP_CANCEL << 16);
+    a.mov_mr64(RAX, 32, RDX);
+    let pr_done = a.pos();
+    a.patch(pr_skip1, pr_done)?;
+    a.patch(pr_skip2, pr_done)?;
+    Ok(())
+}
+
+fn emit_x64_stub_ctl(
+    a: &mut X64Buf<'_>,
+    h: &X64Helpers,
+    single_threaded: bool,
+) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 2: IoUringCtl
     // In: rdi=epfd, rsi=op(1..3), rdx=target_vfd, rcx=os_target_fd, r8=events, r9=token, r10=target_tag_flags, r15=meta.
@@ -3021,14 +3856,18 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.mov_rm64(R11, RAX, VFD_HDR_GLOBAL_PTR_OFF);
     a.alu64_rr(0x85, R11, R11);
     let ctl_ft1 = a.jcc_fwd(Jcc::Je);
-    // B1: acquire owning reference to inst under global_table_lock before using inst
-    a.push(RDI);
-    a.push(RSI);
-    a.mov_rr(RSI, RDI); // epfd
-    a.mov_rr(RDI, R11); // global
-    a.call_to(h.acquire_inst_ep)?;
-    a.pop(RSI);
-    a.pop(RDI);
+    // B1: acquire owning reference to inst under global_table_lock before using inst (elided in ST)
+    if single_threaded {
+        a.mov_rm64_sib(RAX, R11, RDI, 3, GLOBAL_EP_INST_OFF);
+    } else {
+        a.push(RDI);
+        a.push(RSI);
+        a.mov_rr(RSI, RDI); // epfd
+        a.mov_rr(RDI, R11); // global
+        a.call_to(h.acquire_inst_ep)?;
+        a.pop(RSI);
+        a.pop(RDI);
+    }
     a.alu64_rr(0x85, RAX, RAX);
     let ctl_ft2 = a.jcc_fwd(Jcc::Je);
     a.mov_rr(RBX, RAX);
@@ -3044,7 +3883,9 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.mov_rr(R14, RSI); // op (1=ADD, 2=DEL, 3=MOD)
     a.lea_fde(R13, RBX, R12, RAX);
 
-    a.call_to(h.lock_inst)?;
+    if !single_threaded {
+        a.call_to(h.lock_inst)?;
+    }
     a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let ctl_ebadf = a.jcc_fwd(Jcc::Jne);
@@ -3132,6 +3973,10 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.patch(mod_no_aux_del2, mod_keep_out_pos)?;
     a.test32_ri(RDX, 1);
     let mod_keep_in = a.jcc_fwd(Jcc::Jne);
+    if h.pbuf.is_some() {
+        emit_x64_pause_recv_ms(a, h)?;
+        a.mov_rm32(RDX, RSP, 16); // reload new_events
+    }
     // If switching to EPOLLOUT-only (events & 5 != 0) while FDF_AUX_POLL_IN is set, detach IN from aux_epfd
     a.test32_ri(RDX, 5);
     let mod_keep_aux_in1 = a.jcc_fwd(Jcc::Je);
@@ -3286,10 +4131,14 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     let ctl_eexist = a.jcc_fwd(Jcc::Jne);
     // B3: Reset stale FdEntry fields unconditionally unless this exact (inst, os_fd) kept buffered data across DEL!
     a.mov_rm64(R8, RSP, 0); // global
-    a.mov_rr(RDI, R8);
-    a.call_to(h.lock_global_tbl)?;
+    if !single_threaded {
+        a.mov_rr(RDI, R8);
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_rm64_sib(RAX, R8, R12, 3, GLOBAL_FD_OWNER_OFF);
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
     a.alu64_rr(0x39, RAX, RBX);
     let add_must_reset1 = a.jcc_fwd(Jcc::Jne);
     a.mov_rm32(RCX, RSP, 8); // new os_fd
@@ -3333,17 +4182,23 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     let add_no_buf3 = a.jcc_fwd(Jcc::Jne);
     // Claim global.fd_owner[vfd] under global_table_lock (inst.lock -> global_table_lock order)
     a.mov_rm64(R8, RSP, 0); // global
-    a.mov_rr(RDI, R8);
-    a.call_to(h.lock_global_tbl)?;
+    if !single_threaded {
+        a.mov_rr(RDI, R8);
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_rm64_sib(RAX, R8, R12, 3, GLOBAL_FD_OWNER_OFF);
     a.alu64_rr(0x85, RAX, RAX);
     let add_chk_same = a.jcc_fwd(Jcc::Jne);
     a.mov_mr64_sib(R8, R12, 3, GLOBAL_FD_OWNER_OFF, RBX);
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
     let add_owner_ok1 = a.jmp_fwd();
     let add_chk_same_pos = a.pos();
     a.patch(add_chk_same, add_chk_same_pos)?;
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
     a.alu64_rr(0x39, RAX, RBX);
     let add_no_buf4 = a.jcc_fwd(Jcc::Jne);
     let add_owner_ok_pos = a.pos();
@@ -3351,6 +4206,19 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
     a.alu32_ri(1, RAX, FDF_CAN_BUF_IO as i32);
     a.mov_mr32(R13, FDE_FLAGS_OFF, RAX);
+    a.mov_rm32(RAX, RBX, INST_ACTIVE_BUF_FDS_OFF);
+    a.alu32_ri(0, RAX, 1);
+    a.mov_mr32(RBX, INST_ACTIVE_BUF_FDS_OFF, RAX);
+    if let Some(pb) = h.pbuf {
+        // Circulate about one receive buffer per buffered socket (bounded, so churn never grows it)
+        a.alu32_ri(0, RAX, IORING_PBUF_INITIAL as i32 - 1);
+        a.mov_rm32(RCX, RBX, INST_PBUF_COUNT_OFF);
+        a.alu32_rr(0x39, RCX, RAX);
+        let add_pb_enough = a.jcc_fwd(Jcc::Jae);
+        a.call_to(pb.provide)?;
+        let add_pb_enough_pos = a.pos();
+        a.patch(add_pb_enough, add_pb_enough_pos)?;
+    }
     a.jmp_to(ctl_arm_common)?;
     // Non-buffered socket/eventfd (B6: routed via aux_epfd; B4 cleans all epfds on SysClose)
     let add_no_buf_pos = a.pos();
@@ -3369,6 +4237,17 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.mov_rm32(RAX, R13, FDE_REG_EVENTS_OFF);
     a.test32_ri(RAX, FDE_REG_REGISTERED);
     let ctl_enoent2 = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
+    a.test32_ri(RAX, FDF_CAN_BUF_IO);
+    let del_not_buf_cnt = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RAX, RBX, INST_ACTIVE_BUF_FDS_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let del_buf_cnt_z = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(5, RAX, 1);
+    a.mov_mr32(RBX, INST_ACTIVE_BUF_FDS_OFF, RAX);
+    let del_not_buf_cnt_pos = a.pos();
+    a.patch(del_not_buf_cnt, del_not_buf_cnt_pos)?;
+    a.patch(del_buf_cnt_z, del_not_buf_cnt_pos)?;
     a.mov_mi32(R13, FDE_REG_EVENTS_OFF, 0);
     a.mov_mi32(R13, FDE_READY_EVENTS_OFF, 0);
     // Cancel & drain inflight ops (flushing any pending write first!)
@@ -3398,8 +4277,10 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.alu32_ri(4, RAX, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as i32);
     a.mov_mr32(R13, FDE_FLAGS_OFF, RAX);
     a.mov_rm64(R8, RSP, 0);
-    a.mov_rr(RDI, R8);
-    a.call_to(h.lock_global_tbl)?;
+    if !single_threaded {
+        a.mov_rr(RDI, R8);
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_rm64_sib(RAX, R8, R12, 3, GLOBAL_FD_OWNER_OFF);
     a.alu64_rr(0x39, RAX, RBX);
     let del_not_owner = a.jcc_fwd(Jcc::Jne);
@@ -3407,7 +4288,9 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.mov_mr64_sib(R8, R12, 3, GLOBAL_FD_OWNER_OFF, RCX);
     let del_not_owner_pos = a.pos();
     a.patch(del_not_owner, del_not_owner_pos)?;
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
     let del_done = a.pos();
     a.patch(del_keep_rd, del_done)?;
     a.patch(del_keep_wr, del_done)?;
@@ -3433,8 +4316,10 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     a.patch(ctl_ok2, ctl_unlock_pos)?;
     a.patch(ctl_err0, ctl_unlock_pos)?;
     a.patch(ctl_err1, ctl_unlock_pos)?;
-    a.call_to(h.unlock_inst)?;
-    a.call_to(h.release_inst)?;
+    if !single_threaded {
+        a.call_to(h.unlock_inst)?;
+        a.call_to(h.release_inst)?;
+    }
     a.alu64_ri(0, RSP, 40); // pop 5 stack slots
     let ctl_ret = a.jmp_fwd();
 
@@ -3452,7 +4337,11 @@ fn emit_x64_stub_ctl(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotErr
     Ok(ctl)
 }
 
-fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
+fn emit_x64_stub_wait(
+    a: &mut X64Buf<'_>,
+    h: &X64Helpers,
+    single_threaded: bool,
+) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 3: IoUringWait
     // In: rdi=epfd, rsi=out_ptr, rdx=max_events(1..=1024), rcx=timeout_ms([-1, i32::MAX]), r15=meta.
@@ -3467,14 +4356,18 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.mov_rm64(R11, RAX, VFD_HDR_GLOBAL_PTR_OFF);
     a.alu64_rr(0x85, R11, R11);
     let wt_ft1 = a.jcc_fwd(Jcc::Je);
-    // B1: acquire owning reference to inst under global_table_lock
-    a.push(RDI);
-    a.push(RSI);
-    a.mov_rr(RSI, RDI); // epfd
-    a.mov_rr(RDI, R11); // global
-    a.call_to(h.acquire_inst_ep)?;
-    a.pop(RSI);
-    a.pop(RDI);
+    // B1: acquire owning reference to inst under global_table_lock (elided in ST)
+    if single_threaded {
+        a.mov_rm64_sib(RAX, R11, RDI, 3, GLOBAL_EP_INST_OFF);
+    } else {
+        a.push(RDI);
+        a.push(RSI);
+        a.mov_rr(RSI, RDI); // epfd
+        a.mov_rr(RDI, R11); // global
+        a.call_to(h.acquire_inst_ep)?;
+        a.pop(RSI);
+        a.pop(RDI);
+    }
     a.alu64_rr(0x85, RAX, RAX);
     let wt_ft2 = a.jcc_fwd(Jcc::Je);
     a.mov_rr(RBX, RAX);
@@ -3493,16 +4386,25 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.mov_rr(R13, RDX); // max_events
     a.mov_rr(R14, RCX); // timeout_ms
 
-    a.call_to(h.lock_inst)?;
+    if !single_threaded {
+        a.call_to(h.lock_inst)?;
+    }
     a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let wt_ebadf0 = a.jcc_fwd(Jcc::Jne);
 
     let wt_outer_lp = a.pos();
-    // 1. Reap any already-completed CQEs first so rearm requests queued by reap_cqes
-    //    (e.g. FDF_NEED_REARM_POLL_OUT after SEND completion, or POLL_IN after -EAGAIN)
-    //    are drained into the SQ immediately before checking ready_q / entering io_uring_enter.
+    // 1. Reap any already-completed CQEs first (inline empty-CQ guard avoids call/push/pop
+    //    when CQ is empty before io_uring_enter!).
+    a.mov_rm64(RAX, RBX, INST_CQ_HEAD_PTR_OFF);
+    a.mov_rm32(RAX, RAX, 0);
+    a.mov_rm64(RCX, RBX, INST_CQ_TAIL_PTR_OFF);
+    a.mov_rm32(RCX, RCX, 0);
+    a.alu32_rr(0x39, RAX, RCX);
+    let wt_skip_reap = a.jcc_fwd(Jcc::Je);
     a.call_to(h.reap_cqes)?;
+    let wt_skip_reap_pos = a.pos();
+    a.patch(wt_skip_reap, wt_skip_reap_pos)?;
     // 2. Drain rearm_q
     let rearm_lp = a.pos();
     a.mov_rm32(RAX, RBX, INST_REARM_HEAD_OFF);
@@ -3585,22 +4487,10 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     let rearm_done_pos = a.pos();
     a.patch(rearm_done, rearm_done_pos)?;
 
-    // 3. If ready_q is non-empty AND sq_pending > 0, flush SQ non-blocking first so
-    //    queued SENDs transmit promptly and newly arrived READs join this batch!
-    a.mov_rm32(RAX, RBX, INST_READY_HEAD_OFF);
-    a.mov_rm32(RCX, RBX, INST_READY_TAIL_OFF);
-    a.alu32_rr(0x39, RAX, RCX);
-    let wt_no_pre_flush = a.jcc_fwd(Jcc::Je);
-    a.mov_rm32(RAX, RBX, INST_SQ_PENDING_OFF);
-    a.alu32_rr(0x85, RAX, RAX);
-    let wt_no_pre_flush2 = a.jcc_fwd(Jcc::Je);
-    a.call_to(h.flush_sq)?;
-    a.call_to(h.reap_cqes)?;
-    let wt_no_pre_flush_pos = a.pos();
-    a.patch(wt_no_pre_flush, wt_no_pre_flush_pos)?;
-    a.patch(wt_no_pre_flush2, wt_no_pre_flush_pos)?;
-
-    // 4. Try delivering up to max_events (r13) from ready_q into out_ptr (r12).
+    // 3. Deliver up to max_events (r13) from ready_q into out_ptr (r12).
+    //    Ghost entries (whose EPOLLIN was drained by SysRead) are skipped with 0 syscalls!
+    //    Queued SQEs are flushed at `wt_have_events` (only when n_ready > 0) or combined
+    //    into Step 5's single io_uring_enter (when n_ready == 0).
     //    r8 = n_ready, r9 = remaining initial_ready_count (prevents delivering same vfd twice!)
     let wt_deliver_entry = a.pos();
     a.xor_rr32(R8, R8);
@@ -3759,9 +4649,15 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     let wt_no_wrp = a.jcc_fwd(Jcc::Je);
     a.mov_mi32(RBX, INST_WR_PENDING_OFF, 0);
     a.mov_rm64(RDX, R15, SC_VFD_BASE_OFF);
-    a.xor_rr32(RAX, RAX);
-    a.alu32_rr(0x29, RAX, RCX);
-    a.lock_xadd32(RDX, VFD_HDR_WR_PENDING_OFF, RAX);
+    if single_threaded {
+        a.mov_rm32(RAX, RDX, VFD_HDR_WR_PENDING_OFF);
+        a.alu32_rr(0x29, RAX, RCX);
+        a.mov_mr32(RDX, VFD_HDR_WR_PENDING_OFF, RAX);
+    } else {
+        a.xor_rr32(RAX, RAX);
+        a.alu32_rr(0x29, RAX, RCX);
+        a.lock_xadd32(RDX, VFD_HDR_WR_PENDING_OFF, RAX);
+    }
     let wt_no_wrp_pos = a.pos();
     a.patch(wt_no_wrp, wt_no_wrp_pos)?;
     a.mov_rm32(RCX, RBX, INST_SQ_TAIL_SHADOW_OFF);
@@ -3770,7 +4666,25 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     let wt_no_pub_pos = a.pos();
     a.patch(wt_no_pub, wt_no_pub_pos)?;
     a.movsx_rm32(RDI, RBX, INST_RING_FD_OFF);
-    a.call_to(h.unlock_inst)?;
+    if !single_threaded {
+        a.call_to(h.unlock_inst)?;
+    }
+
+    // Nothing to submit and allowed to block: poll briefly if the recent waits were short
+    let mut wt_polled = None;
+    if let Some(pb) = h.pbuf {
+        a.alu32_rr(0x85, RSI, RSI);
+        let wt_submits = a.jcc_fwd(Jcc::Jne);
+        a.alu64_rr(0x85, R14, R14);
+        let wt_no_wait = a.jcc_fwd(Jcc::Je);
+        a.call_to(pb.spin_wait)?;
+        a.alu32_rr(0x85, RAX, RAX);
+        let wt_must_block = a.jcc_fwd(Jcc::Je);
+        a.mov_mi32(RSP, 40, 1); // N2: a blocking enter after this one anchors the deadline
+        wt_polled = Some(a.jmp_fwd());
+        let wt_block_pos = a.pos();
+        a.patch_all(&[wt_submits, wt_no_wait, wt_must_block], wt_block_pos)?;
+    }
 
     // Branch on timeout_ms (r14): == 0, < 0, > 0
     a.alu64_rr(0x85, R14, R14);
@@ -3786,7 +4700,9 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.mov_ri32(RAX, SYS_IO_URING_ENTER);
     a.syscall();
     a.mov_mi32(RSP, 40, 2); // final check after reap
-    a.call_to(h.lock_inst)?;
+    if !single_threaded {
+        a.call_to(h.lock_inst)?;
+    }
     a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let wt_ebadf1 = a.jcc_fwd(Jcc::Jne);
@@ -3802,9 +4718,11 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.xor_rr32(R9, R9);
     a.mov_ri32(RAX, SYS_IO_URING_ENTER);
     a.syscall();
-    a.push(RAX);
-    a.call_to(h.lock_inst)?;
-    a.pop(RAX);
+    if !single_threaded {
+        a.push(RAX);
+        a.call_to(h.lock_inst)?;
+        a.pop(RAX);
+    }
     a.mov_rm32(RCX, RBX, INST_CLOSING_OFF);
     a.alu32_rr(0x85, RCX, RCX);
     let wt_ebadf2 = a.jcc_fwd(Jcc::Jne);
@@ -3812,11 +4730,45 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.jcc_to(Jcc::Je, wt_outer_lp)?;
     a.alu64_rr(0x85, RAX, RAX);
     let wt_err1 = a.jcc_fwd(Jcc::Js);
-    a.jmp_to(wt_outer_lp)?;
+    let wt_neg_after_ok = a.jmp_fwd();
 
-    // timeout_ms > 0: EXT_ARG with remaining CLOCK_MONOTONIC deadline (N2; vDSO = 0 syscalls)
+    // timeout_ms > 0: EXT_ARG with lazy CLOCK_MONOTONIC deadline (0 vDSO + 0 DIV on 1st enter!)
     let wt_to_pos_pos = a.pos();
     a.patch(wt_to_pos, wt_to_pos_pos)?;
+    a.mov_rm32(RAX, RSP, 40); // did_enter
+    a.alu32_rr(0x85, RAX, RAX);
+    let wt_pos_reenter = a.jcc_fwd(Jcc::Jne);
+    // First enter: compute ts directly from timeout_ms (r14) without vDSO clock_gettime or DIV!
+    a.mov_mi32(RSP, 40, 1);
+    a.alu64_ri(7, R14, 1000);
+    let wt_ms_ge1000 = a.jcc_fwd(Jcc::Jae);
+    a.xor_rr32(RAX, RAX);
+    a.mov_mr64(RSP, 24, RAX); // ts.tv_sec = 0
+    a.imul64_ri(RDX, R14, 1_000_000);
+    a.mov_mr64(RSP, 32, RDX); // ts.tv_nsec = timeout_ms * 1_000_000
+    let wt_ts_ready1 = a.jmp_fwd();
+    let wt_ms_ge1000_pos = a.pos();
+    a.patch(wt_ms_ge1000, wt_ms_ge1000_pos)?;
+    let wt_ms_gt1000 = a.jcc_fwd(Jcc::Ja);
+    a.mov_ri32(RAX, 1);
+    a.mov_mr64(RSP, 24, RAX); // ts.tv_sec = 1
+    a.xor_rr32(RDX, RDX);
+    a.mov_mr64(RSP, 32, RDX); // ts.tv_nsec = 0
+    let wt_ts_ready2 = a.jmp_fwd();
+    let wt_ms_gt1000_pos = a.pos();
+    a.patch(wt_ms_gt1000, wt_ms_gt1000_pos)?;
+    a.mov_rr(RAX, R14);
+    a.xor_rr32(RDX, RDX);
+    a.mov_ri32(RCX, 1000);
+    a.div64_r(RCX); // rax = sec, rdx = rem_ms
+    a.mov_mr64(RSP, 24, RAX);
+    a.imul64_ri(RDX, RDX, 1_000_000);
+    a.mov_mr64(RSP, 32, RDX);
+    let wt_ts_ready3 = a.jmp_fwd();
+
+    // Re-enter after -EINTR or internal CQE: anchor/check CLOCK_MONOTONIC deadline (N2/B7)
+    let wt_pos_reenter_pos = a.pos();
+    a.patch(wt_pos_reenter, wt_pos_reenter_pos)?;
     a.push(RDI); // [rsp+8] = ring_fd
     a.push(RSI); // [rsp+0] = to_submit
     a.lea_disp(RDI, RSP, 56 + 16); // &tmp_ts
@@ -3824,7 +4776,7 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.mov_rm64(RCX, RSP, 48 + 16); // deadline_ns
     a.alu64_rr(0x85, RCX, RCX);
     let wt_has_dl = a.jcc_fwd(Jcc::Jne);
-    // First enter: rem_ns = timeout_ms * 1_000_000; deadline_ns = now_ns + rem_ns
+    // Anchor deadline_ns = now_ns + timeout_ms * 1_000_000
     a.imul64_ri(RDX, R14, 1_000_000);
     a.alu64_rr(0x01, RAX, RDX);
     a.mov_mr64(RSP, 48 + 16, RAX);
@@ -3832,7 +4784,6 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     let wt_have_rem = a.jmp_fwd();
     let wt_has_dl_pos = a.pos();
     a.patch(wt_has_dl, wt_has_dl_pos)?;
-    // Re-enter after internal CQE / -EINTR: check now_ns >= deadline_ns
     a.alu64_rr(0x39, RAX, RCX);
     let wt_dl_expired = a.jcc_fwd(Jcc::Jae);
     a.alu64_rr(0x29, RCX, RAX); // rcx = deadline_ns - now_ns
@@ -3845,23 +4796,30 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.div64_r(RCX);
     a.mov_mr64(RSP, 24 + 16, RAX); // ts.tv_sec
     a.mov_mr64(RSP, 32 + 16, RDX); // ts.tv_nsec
-                                   // getevents_arg = { 0, 0, 0, &ts }
-    a.xor_rr32(RAX, RAX);
-    a.mov_mr64(RSP, 16, RAX);
-    a.mov_mr64(RSP, 8 + 16, RAX);
-    a.lea_disp(RAX, RSP, 24 + 16);
-    a.mov_mr64(RSP, 16 + 16, RAX);
     a.pop(RSI);
     a.pop(RDI);
+
+    let wt_ts_ready_pos = a.pos();
+    a.patch(wt_ts_ready1, wt_ts_ready_pos)?;
+    a.patch(wt_ts_ready2, wt_ts_ready_pos)?;
+    a.patch(wt_ts_ready3, wt_ts_ready_pos)?;
+    // getevents_arg = { 0, 0, 0, &ts }
+    a.xor_rr32(RAX, RAX);
+    a.mov_mr64(RSP, 0, RAX);
+    a.mov_mr64(RSP, 8, RAX);
+    a.lea_disp(RAX, RSP, 24);
+    a.mov_mr64(RSP, 16, RAX);
     a.mov_ri32(RDX, 1);
     a.mov_ri32(R10, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG);
     a.mov_rr(R8, RSP); // &getevents_arg
     a.mov_ri32(R9, 24);
     a.mov_ri32(RAX, SYS_IO_URING_ENTER);
     a.syscall();
-    a.push(RAX);
-    a.call_to(h.lock_inst)?;
-    a.pop(RAX);
+    if !single_threaded {
+        a.push(RAX);
+        a.call_to(h.lock_inst)?;
+        a.pop(RAX);
+    }
     a.mov_rm32(RCX, RBX, INST_CLOSING_OFF);
     a.alu32_rr(0x85, RCX, RCX);
     let wt_ebadf3 = a.jcc_fwd(Jcc::Jne);
@@ -3883,7 +4841,123 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.patch(wt_not_etime, wt_not_etime_pos)?;
     a.alu64_rr(0x85, RAX, RAX);
     let wt_err2 = a.jcc_fwd(Jcc::Js);
-    a.jmp_to(wt_outer_lp)?;
+
+    let wt_after_ok_pos = a.pos();
+    a.patch(wt_neg_after_ok, wt_after_ok_pos)?;
+    if let Some(polled) = wt_polled {
+        emit_x64_note_wait(a)?;
+        let wt_polled_pos = a.pos();
+        a.patch(polled, wt_polled_pos)?;
+    }
+    // ST Single-Event Direct Delivery (c=1 fast-path): Step 5 is only reached after
+    // ready_q, rearm_q, and sq_pending are all drained to 0! When exactly 1 UD_OP_READ
+    // (res > 0) CQE arrives, write [EPOLLIN, token] directly to out_ptr without reap_cqes/deliv_lp.
+    let mut wt_direct_ret = None;
+    if single_threaded {
+        a.alu64_ri(7, R13, 1); // max_events >= 1
+        a.jcc_to(Jcc::Jb, wt_outer_lp)?;
+        a.mov_rm64(R8, RBX, INST_CQ_HEAD_PTR_OFF);
+        a.mov_rm32(RAX, R8, 0); // cq_head
+        a.mov_rm64(RCX, RBX, INST_CQ_TAIL_PTR_OFF);
+        a.mov_rm32(RCX, RCX, 0); // cq_tail
+        a.alu32_rr(0x29, RCX, RAX); // count = cq_tail - cq_head
+        a.alu32_ri(7, RCX, 1);
+        a.jcc_to(Jcc::Jne, wt_outer_lp)?;
+        // Read CQE at cqes + ((cq_head & cq_mask) << 4)
+        a.mov_rr32(RDX, RAX);
+        a.mov_rm32(RCX, RBX, INST_CQ_MASK_OFF);
+        a.alu32_rr(0x21, RDX, RCX);
+        a.shl64_ri(RDX, 4);
+        a.mov_rm64(RCX, RBX, INST_CQES_PTR_OFF);
+        a.alu64_rr(0x01, RDX, RCX);
+        a.mov_rm64(R9, RDX, 0); // r9 = user_data
+        a.movsx_rm32(R10, RDX, 8); // r10 = res
+        a.alu64_rr(0x85, R10, R10);
+        a.jcc_to(Jcc::Jle, wt_outer_lp)?;
+        // A one-shot READ, or a multishot RECV CQE that carries a buffer and stays armed
+        a.mov_rr(RCX, R9);
+        a.shr64_ri(RCX, 16);
+        a.alu32_ri(4, RCX, 0xFF);
+        a.alu32_ri(7, RCX, UD_OP_READ as i32);
+        let wd_is_oneshot = a.jcc_fwd(Jcc::Je);
+        a.alu32_ri(7, RCX, UD_OP_RECV_MS as i32);
+        a.jcc_to(Jcc::Jne, wt_outer_lp)?;
+        a.mov_rm32(RCX, RDX, 12); // cqe.flags
+        a.mov_rr32(R11, RCX);
+        a.alu32_ri(4, R11, (IORING_CQE_F_BUFFER | IORING_CQE_F_MORE) as i32);
+        a.alu32_ri(7, R11, (IORING_CQE_F_BUFFER | IORING_CQE_F_MORE) as i32);
+        a.jcc_to(Jcc::Jne, wt_outer_lp)?;
+        a.shr64_ri(RCX, 16);
+        a.shl64_ri(RCX, 32);
+        a.alu64_rr(0x09, R10, RCX); // r10 = (bid << 32) | res
+        let wd_is_oneshot_pos = a.pos();
+        a.patch(wd_is_oneshot, wd_is_oneshot_pos)?;
+        // vfd = r9 & 0xFFFF (< 1024)
+        a.mov_rr(RDI, R9);
+        a.alu32_ri(4, RDI, 0xFFFF);
+        a.alu32_ri(7, RDI, 1024);
+        a.jcc_to(Jcc::Jae, wt_outer_lp)?;
+        a.lea_fde(RSI, RBX, RDI, RCX);
+        a.mov_rm32(R11, RSI, FDE_FLAGS_OFF);
+        a.mov_rr32(RCX, R11);
+        a.alu32_ri(
+            4,
+            RCX,
+            (FDF_RD_INFLIGHT | FDF_CLOSING | FDF_IN_READY_Q) as i32,
+        );
+        a.alu32_ri(7, RCX, FDF_RD_INFLIGHT as i32);
+        a.jcc_to(Jcc::Jne, wt_outer_lp)?;
+        a.mov_rr(RCX, R9);
+        a.shr64_ri(RCX, 32); // ud_gen
+        a.mov_rm32(RDX, RSI, FDE_RD_UD_GEN_OFF);
+        a.alu32_rr(0x39, RDX, RCX);
+        a.jcc_to(Jcc::Jne, wt_outer_lp)?;
+        a.mov_rm32(RCX, RSI, FDE_REG_EVENTS_OFF);
+        a.alu32_ri(4, RCX, (FDE_REG_REGISTERED | 1) as i32);
+        a.alu32_ri(7, RCX, (FDE_REG_REGISTERED | 1) as i32);
+        a.jcc_to(Jcc::Jne, wt_outer_lp)?;
+        a.mov_rm32(RCX, RSI, FDE_READY_EVENTS_OFF);
+        a.alu32_rr(0x85, RCX, RCX);
+        a.jcc_to(Jcc::Jne, wt_outer_lp)?;
+        // Buffered bytes that are still unread go first (multishot only)
+        a.movzx_rm16(RCX, RSI, FDE_RD_LEN_OFF);
+        a.alu32_rr(0x85, RCX, RCX);
+        a.jcc_to(Jcc::Jne, wt_outer_lp)?;
+        // Commit CQE consumption & deliver 1 EPOLLIN event directly to out_ptr (r12)!
+        a.alu32_ri(0, RAX, 1);
+        a.mov_mr32(R8, 0, RAX); // *cq_head_ptr = cq_head + 1
+        a.test32_ri(R9, (UD_OP_RECV_MS & !UD_OP_READ) << 16);
+        let wd_commit_one = a.jcc_fwd(Jcc::Je);
+        // Multishot: still in flight; the buffer becomes a one-element chain
+        a.mov_rr(RCX, R10);
+        a.shr64_ri(RCX, 32);
+        a.mov_mr16(RSI, FDE_RD_SLOT_OFF, RCX);
+        a.mov_mr16(RSI, FDE_RD_TAIL_OFF, RCX);
+        let wd_commit_len = a.jmp_fwd();
+        let wd_commit_one_pos = a.pos();
+        a.patch(wd_commit_one, wd_commit_one_pos)?;
+        a.mov_rm32(RCX, RBX, INST_TOTAL_INFLIGHT_OFF);
+        a.alu32_ri(5, RCX, 1);
+        a.mov_mr32(RBX, INST_TOTAL_INFLIGHT_OFF, RCX);
+        a.alu32_ri(4, R11, !(FDF_RD_INFLIGHT as i32));
+        a.mov_mr32(RSI, FDE_FLAGS_OFF, R11);
+        let wd_commit_len_pos = a.pos();
+        a.patch(wd_commit_len, wd_commit_len_pos)?;
+        a.mov_mi32(RSI, FDE_RD_OFF_OFF, 0);
+        a.mov_mr16(RSI, FDE_RD_LEN_OFF, R10);
+        a.mov_mi32(RSI, FDE_READY_EVENTS_OFF, 1);
+        // Push vfd to ready_q for LT persistence (popped O(1) by IoUringRead on full drain)
+        a.call_to(h.enqueue_ready)?;
+        // Write [1, token] to out_ptr (r12)
+        a.mov_ri32(RAX, 1);
+        a.mov_mr64(R12, 0, RAX);
+        a.mov_rm64(RDX, RSI, FDE_TOKEN_OFF);
+        a.mov_mr64(R12, 8, RDX);
+        a.mov_mr32(RBX, INST_LAST_WAIT_EVENTS_OFF, RAX);
+        wt_direct_ret = Some(a.jmp_fwd());
+    } else {
+        a.jmp_to(wt_outer_lp)?;
+    }
 
     // B1: epfd was closed concurrently -> domino-wake any other sleeper if refcnt > 1, return -EBADF!
     let wt_ebadf_pos = a.pos();
@@ -3903,18 +4977,32 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
 
     let wt_have_events_pos = a.pos();
     a.patch(wt_have_events, wt_have_events_pos)?;
+    // Flush any queued SEND/READ SQEs non-blocking when returning ready events so writes transmit promptly.
+    a.mov_rm32(RAX, RBX, INST_SQ_PENDING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let wt_no_post_flush = a.jcc_fwd(Jcc::Je);
+    a.call_to(h.flush_sq)?;
+    let wt_no_post_flush_pos = a.pos();
+    a.patch(wt_no_post_flush, wt_no_post_flush_pos)?;
+    a.mov_mr32(RBX, INST_LAST_WAIT_EVENTS_OFF, R8);
     a.mov_rr(RAX, R8);
     let wt_unlock_jmp1 = a.jmp_fwd();
     let wt_ret_zero_pos = a.pos();
     a.patch(wt_ret_zero, wt_ret_zero_pos)?;
+    a.mov_mi32(RBX, INST_LAST_WAIT_EVENTS_OFF, 0);
     a.xor_rr32(RAX, RAX);
     let wt_unlock_pos = a.pos();
     a.patch(wt_unlock_jmp0, wt_unlock_pos)?;
     a.patch(wt_unlock_jmp1, wt_unlock_pos)?;
+    if let Some(p) = wt_direct_ret {
+        a.patch(p, wt_unlock_pos)?;
+    }
     a.patch(wt_err1, wt_unlock_pos)?;
     a.patch(wt_err2, wt_unlock_pos)?;
-    a.call_to(h.unlock_inst)?;
-    a.call_to(h.release_inst)?;
+    if !single_threaded {
+        a.call_to(h.unlock_inst)?;
+        a.call_to(h.release_inst)?;
+    }
     a.alu64_ri(0, RSP, 72);
     let wt_ret = a.jmp_fwd();
 
@@ -3932,7 +5020,66 @@ fn emit_x64_stub_wait(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     Ok(wait)
 }
 
-fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
+/// Multishot half of the buffered `SysRead` (`rbx = inst`, `rbp = entry`, `r13 = dst`, `r14 = len > 0`,
+/// `rd_len > 0`): copies across chained buffers and returns each drained one to the ring.
+/// Out: `r8 = bytes copied`, `ecx = rd_len` of the new head (0 = empty). Clobbers rax, rdx, rsi, rdi, r9, r11.
+fn emit_x64_read_bid_chain(
+    a: &mut X64Buf<'_>,
+    fast_memcpy: usize,
+    pb: X64PbufHelpers,
+) -> Result<(), AotError> {
+    a.xor_rr32(R8, R8);
+    let rc_lp = a.pos();
+    a.mov_rr(R9, R14);
+    a.alu64_rr(0x29, R9, R8);
+    a.movzx_rm16(RCX, RBP, FDE_RD_LEN_OFF);
+    a.alu64_rr(0x39, R9, RCX);
+    let rc_take_ok = a.jcc_fwd(Jcc::Jbe);
+    a.mov_rr(R9, RCX);
+    let rc_take_ok_pos = a.pos();
+    a.patch(rc_take_ok, rc_take_ok_pos)?; // r9 = chunk
+    a.lea_sib(RDI, R13, R8, 0, 0);
+    a.movzx_rm16(RSI, RBP, FDE_RD_SLOT_OFF);
+    a.shl64_ri(RSI, IORING_SLOT_SHIFT);
+    a.lea_sib(RSI, RBX, RSI, 0, INST_RD_POOL_OFF);
+    a.movzx_rm16(RAX, RBP, FDE_RD_OFF_OFF);
+    a.alu64_rr(0x01, RSI, RAX);
+    a.mov_rr(RCX, R9);
+    a.call_to(fast_memcpy)?;
+    a.alu64_rr(0x01, R8, R9);
+    a.movzx_rm16(RAX, RBP, FDE_RD_OFF_OFF);
+    a.alu32_rr(0x01, RAX, R9);
+    a.mov_mr16(RBP, FDE_RD_OFF_OFF, RAX);
+    a.movzx_rm16(RCX, RBP, FDE_RD_LEN_OFF);
+    a.alu32_rr(0x29, RCX, R9);
+    a.mov_mr16(RBP, FDE_RD_LEN_OFF, RCX);
+    a.alu32_rr(0x85, RCX, RCX);
+    let rc_partial = a.jcc_fwd(Jcc::Jne);
+    a.movzx_rm16(RDI, RBP, FDE_RD_SLOT_OFF);
+    a.movzx_rm16_sib(R9, RBX, RDI, 1, INST_BID_NEXT_OFF); // next
+    a.mov_ri32(RAX, BID_NONE);
+    a.mov_mr16_sib(RBX, RDI, 1, INST_BID_NEXT_OFF, RAX);
+    a.call_to(pb.recycle)?;
+    a.mov_mi32(RBP, FDE_RD_OFF_OFF, 0); // rd_off = rd_len = 0
+    a.mov_mr16(RBP, FDE_RD_SLOT_OFF, R9); // BID_NONE reads back as -1
+    a.xor_rr32(RCX, RCX);
+    a.alu32_ri(7, R9, IORING_PBUF_ENTRIES as i32);
+    let rc_empty = a.jcc_fwd(Jcc::Jae);
+    a.movzx_rm16_sib(RCX, RBX, R9, 1, INST_BID_LEN_OFF);
+    a.mov_mr16(RBP, FDE_RD_LEN_OFF, RCX);
+    a.alu64_rr(0x39, R8, R14);
+    a.jcc_to(Jcc::Jb, rc_lp)?;
+    let rc_done = a.pos();
+    a.patch(rc_partial, rc_done)?;
+    a.patch(rc_empty, rc_done)?;
+    Ok(())
+}
+
+fn emit_x64_stub_read(
+    a: &mut X64Buf<'_>,
+    h: &X64Helpers,
+    single_threaded: bool,
+) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 4: IoUringRead
     // In: rdi=vfd, rsi=dst_ptr, rdx=len, rcx=vfd_tag_flags, r15=meta.
@@ -3949,22 +5096,144 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.alu64_rr(0x85, RAX, RAX);
     let rd_not_owned = a.jcc_fwd(Jcc::Je);
 
-    for &r in &[RBX, RBP, R8, R9, R10, R12, R13, R14] {
-        a.push(r);
-    }
-    a.mov_rr(R12, RDI); // vfd
-    a.mov_rr(R13, RSI); // dst_ptr
-    a.mov_rr(R14, RDX); // len
-                        // B1: acquire owning ref under global_table_lock
-    a.mov_rr(RDI, R11); // global
-    a.mov_rr(RSI, R12); // vfd
-    a.call_to(h.acquire_inst_fd)?;
-    a.alu64_rr(0x85, RAX, RAX);
-    let rd_race_null = a.jcc_fwd(Jcc::Je);
-    a.mov_rr(RBX, RAX); // inst
-    a.lea_fde(RBP, RBX, R12, RAX); // rbp = entry
+    // ST 3-push fast-path (99.9% of buffered HTTP reads: full drain of rd_slot, re-arm READ_FIXED,
+    // O(1) ghost ready_q head-pop, avoiding 5 callee-saved spills + branches!).
+    let rd_race_null = if single_threaded {
+        for &r in &[RBX, RBP, R12] {
+            a.push(r);
+        }
+        a.mov_rr(RBX, RAX); // inst
+        a.mov_rr(R12, RDI); // vfd
+        a.lea_fde(RBP, RBX, R12, RAX);
+        a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
+        a.alu32_rr(0x85, RAX, RAX);
+        let rd_st_s1 = a.jcc_fwd(Jcc::Jne);
+        a.movzx_rm16(RCX, RBP, FDE_RD_LEN_OFF);
+        a.alu32_rr(0x85, RCX, RCX);
+        let rd_st_s2 = a.jcc_fwd(Jcc::Je);
+        a.alu64_rr(0x39, RDX, RCX); // len >= rd_len?
+        let rd_st_s3 = a.jcc_fwd(Jcc::Jb);
+        a.mov_rm32(RAX, RBP, FDE_FLAGS_OFF);
+        a.alu32_ri(4, RAX, (FDF_CAN_BUF_IO | FDF_RD_EOF | FDF_CLOSING) as i32);
+        a.alu32_ri(7, RAX, FDF_CAN_BUF_IO as i32);
+        let rd_st_s4 = a.jcc_fwd(Jcc::Jne);
+        a.mov_rm32(RAX, RBP, FDE_RD_ERR_OFF);
+        a.alu32_rr(0x85, RAX, RAX);
+        let rd_st_s5 = a.jcc_fwd(Jcc::Jne);
+        a.mov_rm32(RAX, RBP, FDE_READY_EVENTS_OFF);
+        a.alu32_ri(7, RAX, 1);
+        let rd_st_s6 = a.jcc_fwd(Jcc::Jne);
+        a.mov_rm32(RAX, RBP, FDE_REG_EVENTS_OFF);
+        a.alu32_ri(4, RAX, (FDE_REG_REGISTERED | 1) as i32);
+        a.alu32_ri(7, RAX, (FDE_REG_REGISTERED | 1) as i32);
+        let rd_st_s7 = a.jcc_fwd(Jcc::Jne);
+        a.movsx_rm16(RAX, RBP, FDE_RD_SLOT_OFF);
+        a.alu64_rr(0x85, RAX, RAX);
+        let rd_st_s8 = a.jcc_fwd(Jcc::Js);
+        // Multishot: only a single-buffer chain takes the fast path
+        a.mov_rm32(R11, RBX, INST_RD_MODE_OFF);
+        a.alu32_ri(7, R11, RD_MODE_MULTISHOT as i32);
+        let rd_st_one = a.jcc_fwd(Jcc::Jne);
+        a.movzx_rm16(R11, RBP, FDE_RD_TAIL_OFF);
+        a.alu32_rr(0x39, R11, RAX);
+        let rd_st_s9 = a.jcc_fwd(Jcc::Jne);
+        let rd_st_one_pos = a.pos();
+        a.patch(rd_st_one, rd_st_one_pos)?;
+        // Pack take (rcx) into upper 32 bits of r12: r12 = (take << 32) | vfd
+        a.mov_rr(R11, RCX);
+        a.shl64_ri(R11, 32);
+        a.alu64_rr(0x09, R12, R11);
+        // fast_memcpy(dst=rsi, src=inst + RD_POOL + (rd_slot << 12) + rd_off, len=rcx)
+        a.mov_rr(RDI, RSI);
+        a.shl64_ri(RAX, IORING_SLOT_SHIFT);
+        a.lea_sib(RSI, RBX, RAX, 0, INST_RD_POOL_OFF);
+        a.movzx_rm16(RAX, RBP, FDE_RD_OFF_OFF);
+        a.alu64_rr(0x01, RSI, RAX);
+        a.call_to(h.fast_memcpy)?;
+        // Clear rd_off/rd_len and EPOLLIN
+        a.mov_mi32(RBP, FDE_RD_OFF_OFF, 0);
+        a.mov_mi32(RBP, FDE_READY_EVENTS_OFF, 0);
+        // O(1) ghost ready_q head-pop: if ready_q[ready_head] == vfd, pop it now!
+        a.mov_rr32(RDI, R12); // zero-extended vfd
+        a.mov_rm32(RAX, RBP, FDE_FLAGS_OFF);
+        a.test32_ri(RAX, FDF_IN_READY_Q);
+        let rd_st_no_pop1 = a.jcc_fwd(Jcc::Je);
+        a.mov_rm32(RCX, RBX, INST_READY_HEAD_OFF);
+        a.mov_rm32(RDX, RBX, INST_READY_TAIL_OFF);
+        a.alu32_rr(0x39, RCX, RDX);
+        let rd_st_no_pop2 = a.jcc_fwd(Jcc::Je);
+        a.mov_rr32(RDX, RCX);
+        a.alu32_ri(4, RDX, 1023);
+        a.movzx_rm16_sib(R11, RBX, RDX, 1, INST_READY_Q_OFF);
+        a.alu32_rr(0x39, R11, RDI);
+        let rd_st_no_pop3 = a.jcc_fwd(Jcc::Jne);
+        a.alu32_ri(0, RCX, 1);
+        a.mov_mr32(RBX, INST_READY_HEAD_OFF, RCX);
+        a.alu32_ri(4, RAX, !(FDF_IN_READY_Q as i32));
+        a.mov_mr32(RBP, FDE_FLAGS_OFF, RAX);
+        let rd_st_no_pop_pos = a.pos();
+        a.patch(rd_st_no_pop1, rd_st_no_pop_pos)?;
+        a.patch(rd_st_no_pop2, rd_st_no_pop_pos)?;
+        a.patch(rd_st_no_pop3, rd_st_no_pop_pos)?;
+        if let Some(pb) = h.pbuf {
+            // Multishot: the drained buffer goes back to the kernel through shared memory
+            a.mov_rm32(RAX, RBX, INST_RD_MODE_OFF);
+            a.alu32_ri(7, RAX, RD_MODE_MULTISHOT as i32);
+            let rd_st_no_bid = a.jcc_fwd(Jcc::Jne);
+            a.movzx_rm16(RDI, RBP, FDE_RD_SLOT_OFF);
+            a.mov_ri32(RAX, BID_NONE);
+            a.mov_mr16(RBP, FDE_RD_SLOT_OFF, RAX);
+            a.call_to(pb.recycle)?;
+            a.mov_rr32(RDI, R12); // vfd
+            let rd_st_no_bid_pos = a.pos();
+            a.patch(rd_st_no_bid, rd_st_no_bid_pos)?;
+        }
+        // Re-arm READ_FIXED (0 syscalls; queue_read preserves rbx, rbp, r12, r8..r10)
+        a.mov_rr(RSI, RBP);
+        a.call_to(h.queue_read)?;
+        a.mov_rr(RAX, R12);
+        a.shr64_ri(RAX, 32); // return take
+        for &r in [RBX, RBP, R12].iter().rev() {
+            a.pop(r);
+        }
+        a.ret();
 
-    a.call_to(h.lock_inst)?;
+        // Cold bailout from ST fast-path: push remaining 5 regs to match slow-path stack layout
+        let rd_st_slow_pos = a.pos();
+        a.patch_all(
+            &[
+                rd_st_s1, rd_st_s2, rd_st_s3, rd_st_s4, rd_st_s5, rd_st_s6, rd_st_s7, rd_st_s8,
+                rd_st_s9,
+            ],
+            rd_st_slow_pos,
+        )?;
+        for &r in &[R8, R9, R10, R13, R14] {
+            a.push(r);
+        }
+        a.mov_rr(R13, RSI); // dst_ptr
+        a.mov_rr(R14, RDX); // len
+        None
+    } else {
+        for &r in &[RBX, RBP, R12, R8, R9, R10, R13, R14] {
+            a.push(r);
+        }
+        a.mov_rr(R12, RDI); // vfd
+        a.mov_rr(R13, RSI); // dst_ptr
+        a.mov_rr(R14, RDX); // len
+                            // B1: acquire owning ref under global_table_lock
+        a.mov_rr(RDI, R11); // global
+        a.mov_rr(RSI, R12); // vfd
+        a.call_to(h.acquire_inst_fd)?;
+        a.alu64_rr(0x85, RAX, RAX);
+        let p = a.jcc_fwd(Jcc::Je);
+        a.mov_rr(RBX, RAX); // inst
+        a.lea_fde(RBP, RBX, R12, RAX); // rbp = entry
+        Some(p)
+    };
+
+    if !single_threaded {
+        a.call_to(h.lock_inst)?;
+    }
     a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let rd_closing = a.jcc_fwd(Jcc::Jne);
@@ -3982,6 +5251,18 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.movzx_rm16(RCX, RBP, FDE_RD_LEN_OFF);
     a.alu32_rr(0x85, RCX, RCX);
     let rd_no_buf = a.jcc_fwd(Jcc::Je);
+    let rd_ms_join = if let Some(pb) = h.pbuf {
+        a.mov_rm32(RAX, RBX, INST_RD_MODE_OFF);
+        a.alu32_ri(7, RAX, RD_MODE_MULTISHOT as i32);
+        let rd_oneshot = a.jcc_fwd(Jcc::Jne);
+        emit_x64_read_bid_chain(a, h.fast_memcpy, pb)?;
+        let join = a.jmp_fwd();
+        let rd_oneshot_pos = a.pos();
+        a.patch(rd_oneshot, rd_oneshot_pos)?;
+        Some(join)
+    } else {
+        None
+    };
     // take = min(len, rd_len)
     a.mov_rr(R8, R14);
     a.alu64_rr(0x39, R8, RCX);
@@ -3997,7 +5278,7 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.movzx_rm16(RAX, RBP, FDE_RD_OFF_OFF);
     a.alu64_rr(0x01, RSI, RAX);
     a.mov_rr(RCX, R8);
-    a.rep_movsb();
+    a.call_to(h.fast_memcpy)?;
     // Update rd_off += take, rd_len -= take
     a.movzx_rm16(RAX, RBP, FDE_RD_OFF_OFF);
     a.alu32_rr(0x01, RAX, R8);
@@ -4005,6 +5286,10 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.movzx_rm16(RCX, RBP, FDE_RD_LEN_OFF);
     a.alu32_rr(0x29, RCX, R8);
     a.mov_mr16(RBP, FDE_RD_LEN_OFF, RCX);
+    if let Some(join) = rd_ms_join {
+        let rd_ms_join_pos = a.pos();
+        a.patch(join, rd_ms_join_pos)?;
+    }
     // If rd_len > 0 (partial read): keep EPOLLIN latched & ensure in ready_q!
     a.alu32_rr(0x85, RCX, RCX);
     let rd_drained = a.jcc_fwd(Jcc::Je);
@@ -4066,8 +5351,10 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.mov_mr32(RBP, FDE_FLAGS_OFF, RAX);
     a.mov_rm64(RAX, R15, SC_VFD_BASE_OFF);
     a.mov_rm64(R9, RAX, VFD_HDR_GLOBAL_PTR_OFF);
-    a.mov_rr(RDI, R9);
-    a.call_to(h.lock_global_tbl)?;
+    if !single_threaded {
+        a.mov_rr(RDI, R9);
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_rm64_sib(RAX, R9, R12, 3, GLOBAL_FD_OWNER_OFF);
     a.alu64_rr(0x39, RAX, RBX);
     let rd_not_own_clr = a.jcc_fwd(Jcc::Jne);
@@ -4075,7 +5362,9 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.mov_mr64_sib(R9, R12, 3, GLOBAL_FD_OWNER_OFF, RCX);
     let rd_not_own_clr_pos = a.pos();
     a.patch(rd_not_own_clr, rd_not_own_clr_pos)?;
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
     let rd_done_ret_pos = a.pos();
     a.patch(rd_done_ret1, rd_done_ret_pos)?;
     a.patch(rd_done_ret2, rd_done_ret_pos)?;
@@ -4120,11 +5409,17 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.mov_rm32(RAX, RBP, FDE_FLAGS_OFF);
     a.test32_ri(RAX, FDF_RD_EOF);
     a.jcc_to(Jcc::Jne, rd_check_buf)?;
-    // If sq_pending > 0 (e.g., loopback SEND or freshly re-armed READ_FIXED), flush once and re-check!
+    // If sq_pending > 0 or deferred task_work/CQ overflow is flagged, enter kernel once and re-check!
     a.mov_rm32(RAX, RBX, INST_SQ_PENDING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
+    let rd_do_flush = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm64(RAX, RBX, INST_SQ_FLAGS_PTR_OFF);
+    a.mov_rm32(RAX, RAX, 0);
+    a.test32_ri(RAX, IORING_SQ_NEEDS_ENTER_MASK);
     let rd_eagain = a.jcc_fwd(Jcc::Je);
-    a.call_to(h.flush_sq)?;
+    let rd_do_flush_pos = a.pos();
+    a.patch(rd_do_flush, rd_do_flush_pos)?;
+    a.call_to(h.flush_sq_or_taskrun)?;
     a.call_to(h.reap_cqes)?;
     a.movzx_rm16(RAX, RBP, FDE_RD_LEN_OFF);
     a.alu32_rr(0x85, RAX, RAX);
@@ -4137,7 +5432,7 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.jcc_to(Jcc::Jne, rd_check_buf)?;
     let rd_eagain_pos = a.pos();
     a.patch(rd_eagain, rd_eagain_pos)?;
-    a.mov_ri64(RAX, (-11_i64).cast_unsigned()); // -EAGAIN (0 syscalls when sq_pending == 0!)
+    a.mov_ri64(RAX, (-11_i64).cast_unsigned()); // -EAGAIN (0 syscalls when sq_pending == 0 & no TASKRUN!)
     let rd_unlock6 = a.jmp_fwd();
 
     // Not inflight (poll-only socket/eventfd): flush pending SQ so loopback writes are visible, then fallthrough!
@@ -4156,15 +5451,19 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     a.patch(rd_unlock4, rd_unlock_pos)?;
     a.patch(rd_unlock5, rd_unlock_pos)?;
     a.patch(rd_unlock6, rd_unlock_pos)?;
-    a.call_to(h.unlock_inst)?;
-    a.call_to(h.release_inst)?;
-    let rd_pop_ret = a.jmp_fwd();
-    let rd_race_null_pos = a.pos();
-    a.patch(rd_race_null, rd_race_null_pos)?;
-    a.mov_ri64(RAX, IOURING_FALLTHROUGH);
-    let rd_pop_ret_pos = a.pos();
-    a.patch(rd_pop_ret, rd_pop_ret_pos)?;
-    for &r in [RBX, RBP, R8, R9, R10, R12, R13, R14].iter().rev() {
+    if !single_threaded {
+        a.call_to(h.unlock_inst)?;
+        a.call_to(h.release_inst)?;
+    }
+    if let Some(p) = rd_race_null {
+        let rd_pop_ret = a.jmp_fwd();
+        let rd_race_null_pos = a.pos();
+        a.patch(p, rd_race_null_pos)?;
+        a.mov_ri64(RAX, IOURING_FALLTHROUGH);
+        let rd_pop_ret_pos = a.pos();
+        a.patch(rd_pop_ret, rd_pop_ret_pos)?;
+    }
+    for &r in [RBX, RBP, R12, R8, R9, R10, R13, R14].iter().rev() {
         a.pop(r);
     }
     a.ret();
@@ -4185,7 +5484,11 @@ fn emit_x64_stub_read(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotEr
     Ok(read)
 }
 
-fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
+fn emit_x64_stub_write(
+    a: &mut X64Buf<'_>,
+    h: &X64Helpers,
+    single_threaded: bool,
+) -> Result<usize, AotError> {
     // =====================================================================
     // Public Stub 5: IoUringWrite
     // In: rdi=vfd, rsi=src_ptr, rdx=len, rcx=vfd_tag_flags, r15=meta.
@@ -4201,21 +5504,58 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.alu64_rr(0x85, RAX, RAX);
     let wr_fast_ft2 = a.jcc_fwd(Jcc::Je);
 
+    // Adaptive Optimistic SYS_sendto fast-path at low concurrency (active_buf_fds <= 2):
+    // When no prior async write is in-flight/staged/errored, fall straight through to
+    // SysWrite's zero-copy SYS_sendto(MSG_NOSIGNAL) with 0 register spills, 0 wr_slot copy,
+    // and 0 SEND SQE/CQE — client receives reply before server enters io_uring_enter!
+    let mut wr_fast_ft3 = None;
+    if single_threaded {
+        a.mov_rm32(R11, RAX, INST_ACTIVE_BUF_FDS_OFF);
+        a.alu32_ri(7, R11, IORING_LOW_C_SENDTO_MAX_FDS as i32);
+        let wr_not_low_c = a.jcc_fwd(Jcc::Ja);
+        // rcx = &inst.entries[vfd] (rcx is caller-saved tag_flags, unused in IoUringWrite!)
+        a.lea_fde(RCX, RAX, RDI, R11);
+        a.mov_rm32(R11, RCX, FDE_WR_ERR_OFF);
+        a.alu32_rr(0x85, R11, R11);
+        let wr_low_c_slow1 = a.jcc_fwd(Jcc::Jne);
+        a.mov_rm32(R11, RCX, FDE_FLAGS_OFF);
+        a.test32_ri(R11, FDF_WR_INFLIGHT);
+        let wr_low_c_slow2 = a.jcc_fwd(Jcc::Jne);
+        a.movzx_rm16(R11, RCX, FDE_WR_LEN_OFF);
+        a.alu32_rr(0x85, R11, R11);
+        let wr_low_c_slow3 = a.jcc_fwd(Jcc::Jne);
+        wr_fast_ft3 = Some(a.jmp_fwd());
+        let wr_low_c_slow_pos = a.pos();
+        a.patch(wr_not_low_c, wr_low_c_slow_pos)?;
+        a.patch(wr_low_c_slow1, wr_low_c_slow_pos)?;
+        a.patch(wr_low_c_slow2, wr_low_c_slow_pos)?;
+        a.patch(wr_low_c_slow3, wr_low_c_slow_pos)?;
+    }
+
     for &r in &[RBX, RBP, R8, R9, R10, R12, R13, R14] {
         a.push(r);
     }
     a.mov_rr(R12, RDI); // vfd
     a.mov_rr(R13, RSI); // src_ptr
     a.mov_rr(R14, RDX); // len
-    a.mov_rr(RDI, R11); // global
-    a.mov_rr(RSI, R12); // vfd
-    a.call_to(h.acquire_inst_fd)?;
-    a.alu64_rr(0x85, RAX, RAX);
-    let wr_race_null = a.jcc_fwd(Jcc::Je);
-    a.mov_rr(RBX, RAX); // inst
+    let wr_race_null = if single_threaded {
+        // RAX already holds `inst` from `GLOBAL_FD_OWNER_OFF[vfd]`
+        a.mov_rr(RBX, RAX);
+        None
+    } else {
+        a.mov_rr(RDI, R11); // global
+        a.mov_rr(RSI, R12); // vfd
+        a.call_to(h.acquire_inst_fd)?;
+        a.alu64_rr(0x85, RAX, RAX);
+        let p = a.jcc_fwd(Jcc::Je);
+        a.mov_rr(RBX, RAX); // inst
+        Some(p)
+    };
     a.lea_fde(RBP, RBX, R12, RAX);
 
-    a.call_to(h.lock_inst)?;
+    if !single_threaded {
+        a.call_to(h.lock_inst)?;
+    }
     a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let wr_ft_unlock0 = a.jcc_fwd(Jcc::Jne);
@@ -4243,8 +5583,14 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     let wr_not_inflight2 = a.jcc_fwd(Jcc::Je);
     a.mov_rm32(RAX, RBX, INST_SQ_PENDING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
+    let wr_do_flush = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm64(RAX, RBX, INST_SQ_FLAGS_PTR_OFF);
+    a.mov_rm32(RAX, RAX, 0);
+    a.test32_ri(RAX, IORING_SQ_NEEDS_ENTER_MASK);
     let wr_not_inflight3 = a.jcc_fwd(Jcc::Je);
-    a.call_to(h.flush_sq)?;
+    let wr_do_flush_pos = a.pos();
+    a.patch(wr_do_flush, wr_do_flush_pos)?;
+    a.call_to(h.flush_sq_or_taskrun)?;
     a.call_to(h.reap_cqes)?;
     let wr_not_inflight_pos = a.pos();
     a.patch(wr_not_inflight, wr_not_inflight_pos)?;
@@ -4312,7 +5658,9 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.mov_mr32(RBP, FDE_FLAGS_OFF, RCX);
     a.mov_rm64(RAX, R15, SC_VFD_BASE_OFF);
     a.mov_rm64(RDI, RAX, VFD_HDR_GLOBAL_PTR_OFF);
-    a.call_to(h.lock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_rm64_sib(RAX, RDI, R12, 3, GLOBAL_FD_OWNER_OFF);
     a.alu64_rr(0x39, RAX, RBX);
     let wr_dr_not_own = a.jcc_fwd(Jcc::Jne);
@@ -4320,7 +5668,9 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.mov_mr64_sib(RDI, R12, 3, GLOBAL_FD_OWNER_OFF, RAX);
     let wr_dr_not_own_pos = a.pos();
     a.patch(wr_dr_not_own, wr_dr_not_own_pos)?;
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
     let wr_dr_still_rd_pos = a.pos();
     a.patch(wr_dr_still_rd, wr_dr_still_rd_pos)?;
     let wr_ft_drained_del = a.jmp_fwd();
@@ -4379,14 +5729,18 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.test32_ri(RAX, 0x18);
     let wr_ft_unlock3 = a.jcc_fwd(Jcc::Jne);
 
-    // 5. If len > 4096 (e.g., 1 MB Gate 3 response) or no free wr_slot -> fall through to direct SYS_sendto!
+    // 5. At low concurrency (active_buf_fds <= IORING_LOW_C_SENDTO_MAX_FDS) fall through to direct zero-copy SYS_sendto!
+    a.mov_rm32(RAX, RBX, INST_ACTIVE_BUF_FDS_OFF);
+    a.alu32_ri(7, RAX, IORING_LOW_C_SENDTO_MAX_FDS as i32);
+    let wr_ft_low_c = a.jcc_fwd(Jcc::Jbe);
+    // 6. If len > 4096 (e.g., 1 MB Gate 3 response) or no free wr_slot -> fall through to direct SYS_sendto!
     a.alu64_ri(7, R14, IORING_SLOT_BYTES as i32);
     let wr_ft_unlock4 = a.jcc_fwd(Jcc::Ja);
     a.call_to(h.alloc_wr_slot)?;
     a.alu64_rr(0x85, RAX, RAX);
     let wr_ft_unlock5 = a.jcc_fwd(Jcc::Js);
 
-    // Copy len bytes from guest src_ptr (r13) -> wr_pool[slot << 12]
+    // Copy len bytes from guest src_ptr (r13) -> wr_pool[slot << 12] via GPR fast_memcpy
     a.mov_mr16(RBP, FDE_WR_SLOT_OFF, RAX);
     a.mov_mi32(RBP, FDE_WR_OFF_OFF, 0);
     a.mov_mr16(RBP, FDE_WR_LEN_OFF, R14);
@@ -4394,7 +5748,7 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.lea_sib(RDI, RBX, RAX, 0, INST_WR_POOL_OFF);
     a.mov_rr(RSI, R13);
     a.mov_rr(RCX, R14);
-    a.rep_movsb();
+    a.call_to(h.fast_memcpy)?;
     // Queue IORING_OP_SEND into SQ (0 syscalls!)
     a.mov_rr(RDI, R12);
     a.mov_rr(RSI, RBP);
@@ -4419,6 +5773,7 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
             wr_ft_after_del,
             wr_ft_unlock2,
             wr_ft_unlock3,
+            wr_ft_low_c,
             wr_ft_unlock4,
             wr_ft_unlock5,
         ],
@@ -4438,14 +5793,18 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
         ],
         wr_unlock_pos,
     )?;
-    a.call_to(h.unlock_inst)?;
-    a.call_to(h.release_inst)?;
-    let wr_pop_ret = a.jmp_fwd();
-    let wr_race_null_pos = a.pos();
-    a.patch(wr_race_null, wr_race_null_pos)?;
-    a.mov_ri64(RAX, IOURING_FALLTHROUGH);
-    let wr_pop_ret_pos = a.pos();
-    a.patch(wr_pop_ret, wr_pop_ret_pos)?;
+    if !single_threaded {
+        a.call_to(h.unlock_inst)?;
+        a.call_to(h.release_inst)?;
+    }
+    if let Some(p) = wr_race_null {
+        let wr_pop_ret = a.jmp_fwd();
+        let wr_race_null_pos = a.pos();
+        a.patch(p, wr_race_null_pos)?;
+        a.mov_ri64(RAX, IOURING_FALLTHROUGH);
+        let wr_pop_ret_pos = a.pos();
+        a.patch(wr_pop_ret, wr_pop_ret_pos)?;
+    }
     for &r in [RBX, RBP, R8, R9, R10, R12, R13, R14].iter().rev() {
         a.pop(r);
     }
@@ -4454,19 +5813,28 @@ fn emit_x64_stub_write(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     let wr_fast_ft_pos = a.pos();
     a.patch(wr_fast_ft1, wr_fast_ft_pos)?;
     a.patch(wr_fast_ft2, wr_fast_ft_pos)?;
+    if let Some(p) = wr_fast_ft3 {
+        a.patch(p, wr_fast_ft_pos)?;
+    }
     a.mov_ri64(RAX, IOURING_FALLTHROUGH);
     a.ret();
     Ok(write)
 }
 
-fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotError> {
-    // Internal helper: clean_vfd_in_inst (rbx = inst [refcnt owned], r12 = vfd, r13 = global, r15 = meta).
+fn emit_x64_stub_close(
+    a: &mut X64Buf<'_>,
+    h: &X64Helpers,
+    single_threaded: bool,
+) -> Result<usize, AotError> {
+    // Internal helper: clean_vfd_in_inst (rbx = inst [refcnt owned in MT], r12 = vfd, r13 = global, r15 = meta).
     // Locks inst, cancels/drains/resets entries[vfd] if registered/inflight/owned, unlocks & releases inst.
     // Preserves rbp, r12, r13, r15.
     a.align16();
     let clean_vfd_in_inst = a.pos();
     a.push(R14);
-    a.call_to(h.lock_inst)?;
+    if !single_threaded {
+        a.call_to(h.lock_inst)?;
+    }
     a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
     a.alu32_rr(0x85, RAX, RAX);
     let cvi_skip = a.jcc_fwd(Jcc::Jne);
@@ -4490,6 +5858,22 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
 
     let cvi_do_pos = a.pos();
     a.patch_all(&[cvi_do1, cvi_do2, cvi_do3, cvi_do4], cvi_do_pos)?;
+    // Decrement INST_ACTIVE_BUF_FDS_OFF if entry was registered with FDF_CAN_BUF_IO
+    a.mov_rm32(RAX, R14, FDE_REG_EVENTS_OFF);
+    a.test32_ri(RAX, FDE_REG_REGISTERED);
+    let cvi_not_buf1 = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RAX, R14, FDE_FLAGS_OFF);
+    a.test32_ri(RAX, FDF_CAN_BUF_IO);
+    let cvi_not_buf2 = a.jcc_fwd(Jcc::Je);
+    a.mov_rm32(RAX, RBX, INST_ACTIVE_BUF_FDS_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let cvi_not_buf3 = a.jcc_fwd(Jcc::Je);
+    a.alu32_ri(5, RAX, 1);
+    a.mov_mr32(RBX, INST_ACTIVE_BUF_FDS_OFF, RAX);
+    let cvi_not_buf_pos = a.pos();
+    a.patch(cvi_not_buf1, cvi_not_buf_pos)?;
+    a.patch(cvi_not_buf2, cvi_not_buf_pos)?;
+    a.patch(cvi_not_buf3, cvi_not_buf_pos)?;
     a.mov_mi32(R14, FDE_REG_EVENTS_OFF, 0);
     a.mov_mi32(R14, FDE_READY_EVENTS_OFF, 0);
     a.mov_rr(RDI, R12);
@@ -4510,8 +5894,10 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.alu32_ri(4, RAX, (FDF_IN_READY_Q | FDF_IN_REARM_Q) as i32);
     a.mov_mr32(R14, FDE_FLAGS_OFF, RAX);
     // Clear fd_owner[vfd] under global_table_lock if == inst
-    a.mov_rr(RDI, R13);
-    a.call_to(h.lock_global_tbl)?;
+    if !single_threaded {
+        a.mov_rr(RDI, R13);
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_rm64_sib(RAX, R13, R12, 3, GLOBAL_FD_OWNER_OFF);
     a.alu64_rr(0x39, RAX, RBX);
     let cvi_not_owner = a.jcc_fwd(Jcc::Jne);
@@ -4519,13 +5905,17 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.mov_mr64_sib(R13, R12, 3, GLOBAL_FD_OWNER_OFF, RCX);
     let cvi_not_owner_pos = a.pos();
     a.patch(cvi_not_owner, cvi_not_owner_pos)?;
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
 
     let cvi_skip_pos = a.pos();
     a.patch(cvi_skip, cvi_skip_pos)?;
     a.patch(cvi_skip2, cvi_skip_pos)?;
-    a.call_to(h.unlock_inst)?;
-    a.call_to(h.release_inst)?;
+    if !single_threaded {
+        a.call_to(h.unlock_inst)?;
+        a.call_to(h.release_inst)?;
+    }
     a.pop(R14);
     a.ret();
 
@@ -4560,12 +5950,16 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     let cl_is_sock_pos = a.pos();
     a.patch(cl_is_sock, cl_is_sock_pos)?;
     // Snapshot active epfd metadata under global_table_lock
-    a.mov_rr(RDI, R13);
-    a.call_to(h.lock_global_tbl)?;
+    if !single_threaded {
+        a.mov_rr(RDI, R13);
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_rm32(RAX, R13, GLOBAL_ACTIVE_EP_CNT_OFF);
     a.mov_rm64(RBP, R13, GLOBAL_ACTIVE_BM_LO_OFF);
     a.mov_rm32(R14, R13, GLOBAL_ACTIVE_HI_CNT_OFF);
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
     a.alu32_rr(0x85, RAX, RAX);
     let cl_done_zero2 = a.jcc_fwd(Jcc::Je);
     a.alu32_rr(0x85, R14, R14);
@@ -4578,8 +5972,12 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.mov_rr(RDX, RBP);
     a.alu64_ri(5, RDX, 1);
     a.alu64_rr(0x21, RBP, RDX); // bm &= bm - 1
-    a.mov_rr(RDI, R13);
-    a.call_to(h.acquire_inst_ep)?;
+    if single_threaded {
+        a.mov_rm64_sib(RAX, R13, RSI, 3, GLOBAL_EP_INST_OFF);
+    } else {
+        a.mov_rr(RDI, R13);
+        a.call_to(h.acquire_inst_ep)?;
+    }
     a.alu64_rr(0x85, RAX, RAX);
     a.jcc_to(Jcc::Je, cl_bm_lp)?;
     a.mov_rr(RBX, RAX);
@@ -4590,9 +5988,13 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.patch(cl_scan_all, cl_scan_all_pos)?;
     a.mov_ri32(RBP, 3);
     let cl_all_lp = a.pos();
-    a.mov_rr(RDI, R13);
-    a.mov_rr(RSI, RBP);
-    a.call_to(h.acquire_inst_ep)?;
+    if single_threaded {
+        a.mov_rm64_sib(RAX, R13, RBP, 3, GLOBAL_EP_INST_OFF);
+    } else {
+        a.mov_rr(RDI, R13);
+        a.mov_rr(RSI, RBP);
+        a.call_to(h.acquire_inst_ep)?;
+    }
     a.alu64_rr(0x85, RAX, RAX);
     let cl_all_next = a.jcc_fwd(Jcc::Je);
     a.mov_rr(RBX, RAX);
@@ -4611,8 +6013,10 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     let cl_is_epoll_pos = a.pos();
     a.patch(cl_is_epoll, cl_is_epoll_pos)?;
     // Detach global.ep_inst[epfd] = 0 under global_table_lock, transferring table's +1 ref to us!
-    a.mov_rr(RDI, R13);
-    a.call_to(h.lock_global_tbl)?;
+    if !single_threaded {
+        a.mov_rr(RDI, R13);
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_rm64_sib(RBX, R13, R12, 3, GLOBAL_EP_INST_OFF);
     a.alu64_rr(0x85, RBX, RBX);
     let cl_ep_not_uring = a.jcc_fwd(Jcc::Je);
@@ -4640,13 +6044,16 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.patch(cl_hi_z, cl_hi_z_pos)?;
     let cl_ep_bm_done_pos = a.pos();
     a.patch(cl_ep_bm_done, cl_ep_bm_done_pos)?;
-    a.call_to(h.unlock_global_tbl)?;
-
-    // Acquire inst.lock, mark INST_CLOSING = 1, and clear all global.fd_owner[*] == inst
-    a.call_to(h.lock_inst)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+        // Acquire inst.lock, mark INST_CLOSING = 1, and clear all global.fd_owner[*] == inst
+        a.call_to(h.lock_inst)?;
+    }
     a.mov_mi32(RBX, INST_CLOSING_OFF, 1);
-    a.mov_rr(RDI, R13);
-    a.call_to(h.lock_global_tbl)?;
+    if !single_threaded {
+        a.mov_rr(RDI, R13);
+        a.call_to(h.lock_global_tbl)?;
+    }
     a.mov_ri32(R14, 3);
     let ep_clr_own_lp = a.pos();
     a.mov_rm64_sib(RAX, R13, R14, 3, GLOBAL_FD_OWNER_OFF);
@@ -4659,7 +6066,9 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     a.alu32_ri(0, R14, 1);
     a.alu32_ri(7, R14, 1024);
     a.jcc_to(Jcc::Jb, ep_clr_own_lp)?;
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
 
     // Cancel & drain every VFD 3..1024 inflight or registered in aux_epfd in this inst!
     a.mov_ri32(R14, 3);
@@ -4724,14 +6133,18 @@ fn emit_x64_stub_close(a: &mut X64Buf<'_>, h: &X64Helpers) -> Result<usize, AotE
     let ep_no_wake_pos = a.pos();
     a.patch(ep_no_wake, ep_no_wake_pos)?;
 
-    a.call_to(h.unlock_inst)?;
+    if !single_threaded {
+        a.call_to(h.unlock_inst)?;
+    }
     a.mov_ri32(RAX, 1); // ring_fd teardown owned by release_inst (1->0) -> skip SYS_close in caller!
     a.call_to(h.release_inst)?;
     let cl_ret_jmp2 = a.jmp_fwd();
 
     let cl_ep_not_uring_pos = a.pos();
     a.patch(cl_ep_not_uring, cl_ep_not_uring_pos)?;
-    a.call_to(h.unlock_global_tbl)?;
+    if !single_threaded {
+        a.call_to(h.unlock_global_tbl)?;
+    }
     let cl_done_zero_pos = a.pos();
     a.patch(cl_done_zero1, cl_done_zero_pos)?;
     a.patch(cl_done_zero2, cl_done_zero_pos)?;
@@ -5511,6 +6924,7 @@ struct A64Helpers {
 /// of [`emit_x86_64_io_uring_bundle`].
 pub(crate) fn emit_aarch64_io_uring_bundle(
     code: &mut Vec<u8>,
+    _single_threaded: bool,
 ) -> Result<IoUringStubOffsets, AotError> {
     let mut a = A64Buf::new(code);
     let c = emit_a64_core_helpers(&mut a)?;
@@ -6338,7 +7752,7 @@ fn emit_a64_op_helpers(
     a.bl_to(alloc_sqe)?; // X0 = sqe
     a.ldp_x(X12, X13, SP, 0);
     a.ldr_x(X14, SP, 24);
-    a.ldr_w(X9, X19, INST_HAS_FIXED_BUFS_OFF as u32);
+    a.ldr_w(X9, X19, INST_RD_MODE_OFF as u32);
     let qr_recv = a.cbz_fwd(X9);
     a.movz(X9, u16::from(IORING_OP_READ_FIXED), 0);
     let qr_op_ok = a.b_fwd();
@@ -6525,6 +7939,13 @@ fn emit_a64_reap_cqes(
     a.b_cond_to(CC_NE, reap_lp)?;
     a.bic_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
+    // Received bytes are kept even while CLOSING: `SysEpollCtl(DEL)` must leave them for `SysRead`
+    a.cmp_imm(X21, 0);
+    let rd_no_bytes = a.b_cond_fwd(CC_LE);
+    a.str_w(XZR, X23, FDE_RD_OFF_OFF as u32);
+    a.strh(X21, X23, FDE_RD_LEN_OFF as u32);
+    let rd_no_bytes_pos = a.pos();
+    a.patch_cond(rd_no_bytes, rd_no_bytes_pos)?;
     a.movz(X10, FDF_CLOSING as u16, 0);
     a.tst_x(X9, X10);
     a.b_cond_to(CC_NE, reap_lp)?;
@@ -6532,8 +7953,6 @@ fn emit_a64_reap_cqes(
     a.b_cond_to(CC_EQ, reap_lp)?;
     a.cmp_imm(X21, 0);
     let rd_le0 = a.b_cond_fwd(CC_LE);
-    a.str_w(XZR, X23, FDE_RD_OFF_OFF as u32);
-    a.strh(X21, X23, FDE_RD_LEN_OFF as u32);
     a.ldr_w(X9, X23, FDE_READY_EVENTS_OFF as u32);
     a.movz(X10, 1, 0);
     a.orr_x(X9, X9, X10);
@@ -7646,7 +9065,7 @@ fn emit_a64_stub_create(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, Aot
     a.svc0();
     let reg_fail = a.cbnz_fwd(X0);
     a.movz(X9, 1, 0);
-    a.str_w(X9, X19, INST_HAS_FIXED_BUFS_OFF as u32);
+    a.str_w(X9, X19, INST_RD_MODE_OFF as u32);
     let reg_done = a.pos();
     a.patch_cond(reg_fail, reg_done)?;
 

@@ -68,6 +68,8 @@ pub struct OptimizeReport {
     pub inlined_calls: usize,
     /// Number of intra-block redundant `LocalGet` reads forwarded to dominating SSA values.
     pub forwarded_locals: usize,
+    /// Number of functions dropped because the executable entry can never reach them.
+    pub eliminated_dead_funcs: usize,
     /// Wall-clock optimization duration in nanoseconds (including postcondition verification).
     pub elapsed_ns: u64,
 }
@@ -2972,6 +2974,15 @@ enum InlinePolicy {
     Disabled,
 }
 
+/// Whether [`optimize_verified_impl`] may drop functions that no execution can reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadFuncPolicy {
+    /// Keep every function under its original id.
+    Keep,
+    /// Drop unreachable functions from self-contained executables.
+    Prune,
+}
+
 /// Optimizes a verified executable, module, or `RLFX` shared-library [`RulProgram`] in $O(N)$ time
 /// without introducing any new opcodes.
 ///
@@ -2985,13 +2996,21 @@ pub fn optimize_program(
     let t0 = Instant::now();
     // Fail-closed upfront verification BEFORE DCE so dead invalid nodes are never silently stripped.
     let verified_mode = verify_input_program(program)?;
-    let (optimized, report, _summary) =
-        optimize_verified_impl(program, verified_mode, InlinePolicy::Enabled, t0)?;
+    let (optimized, report, _summary) = optimize_verified_impl(
+        program,
+        verified_mode,
+        InlinePolicy::Enabled,
+        DeadFuncPolicy::Keep,
+        t0,
+    )?;
     Ok((optimized, report))
 }
 
 /// Verifies `program` strictly as an executable ([`verify_program`]), optimizes it in $O(N)$ time,
 /// and re-verifies the optimized output as an executable, returning the final [`VerifiedSummary`].
+///
+/// Functions the entry can never reach are dropped and the remaining ones renumbered, unless the
+/// program names functions in `link_meta` or `export_meta`.
 ///
 /// # Errors
 /// Returns [`OptimizeError::InputVerifyFailed`] if `program` fails [`verify_program`],
@@ -3002,7 +3021,13 @@ pub fn optimize_executable_program(
 ) -> Result<(RulProgram, OptimizeReport, VerifiedSummary), OptimizeError> {
     let t0 = Instant::now();
     let _ = verify_program(program).map_err(OptimizeError::InputVerifyFailed)?;
-    optimize_verified_impl(program, VerifyMode::Executable, InlinePolicy::Enabled, t0)
+    optimize_verified_impl(
+        program,
+        VerifyMode::Executable,
+        InlinePolicy::Enabled,
+        DeadFuncPolicy::Prune,
+        t0,
+    )
 }
 
 /// Verifies `program` strictly under `mode` ([`VerifyMode::Executable`], [`VerifyMode::Module`],
@@ -3020,7 +3045,13 @@ pub(crate) fn optimize_program_with_mode(
 ) -> Result<(RulProgram, OptimizeReport, VerifiedSummary), OptimizeError> {
     let t0 = Instant::now();
     let _ = verify_with_mode(program, mode).map_err(OptimizeError::InputVerifyFailed)?;
-    optimize_verified_impl(program, mode, InlinePolicy::Disabled, t0)
+    optimize_verified_impl(
+        program,
+        mode,
+        InlinePolicy::Disabled,
+        DeadFuncPolicy::Keep,
+        t0,
+    )
 }
 
 /// Verifies `program` strictly as an `RLFX` shared library ([`verify_shared_library`]), optimizes
@@ -3040,14 +3071,226 @@ pub fn optimize_shared_library_program(
         program,
         VerifyMode::SharedLibrary,
         InlinePolicy::Enabled,
+        DeadFuncPolicy::Keep,
         t0,
     )
+}
+
+/// Marks the units that can run when execution starts at any unit in `roots`.
+///
+/// `None` means the program has callers outside this file, so every unit stays live.
+fn mark_live_units<'a>(
+    roots: Option<&[usize]>,
+    fid_to_unit: &[Option<usize>],
+    num_units: usize,
+    unit_nodes: impl Fn(usize) -> &'a [NodeFrame],
+) -> Vec<bool> {
+    let Some(roots) = roots else {
+        return vec![true; num_units];
+    };
+    let mut reachable = vec![false; num_units];
+    let mut pending: Vec<usize> = roots.to_vec();
+    while let Some(u) = pending.pop() {
+        match reachable.get_mut(u) {
+            Some(seen) if !*seen => *seen = true,
+            _ => continue,
+        }
+        for f in unit_nodes(u) {
+            if matches!(f.opcode, Opcode::Call | Opcode::TaskSpawn) {
+                if let Some(Some(target)) = fid_to_unit.get(f.in_a as usize).copied() {
+                    pending.push(target);
+                }
+            }
+        }
+    }
+    reachable
+}
+
+/// Program sections rebuilt by [`assemble_live_units`].
+struct LiveSections {
+    nodes: Vec<NodeFrame>,
+    proofs: Vec<ProofEntry>,
+    const_data: Vec<u8>,
+    output_node: u32,
+}
+
+/// Concatenates the `live` units and renumbers their functions densely in the original order.
+///
+/// Drops the signature, region-effect and proof-window entries of removed functions, plus node
+/// proofs outside every remaining proof window. Surviving function ids (`Func`, `Call`,
+/// `TaskSpawn`, `CallTable` payloads) and proof references are rewritten to match; everything else
+/// is kept as it is.
+fn assemble_live_units(
+    program: &RulProgram,
+    unit_spans: &[(u16, usize, usize)],
+    opt_units: &[Vec<NodeFrame>],
+    live: &[bool],
+) -> Result<LiveSections, OptimizeError> {
+    let fail = |reason: &'static str| OptimizeError::OperandIndexOverflow {
+        node_idx: program.output_node as usize,
+        reason,
+    };
+    let live_units = || {
+        unit_spans.iter().zip(opt_units).zip(live).filter_map(
+            |((&(fid, start, _), nodes), &is_live)| {
+                is_live.then_some((usize::from(fid), start, nodes))
+            },
+        )
+    };
+
+    let func_slots = unit_spans.len();
+    let mut new_fids: Vec<Option<u16>> = vec![None; func_slots];
+    for (new_fid, (fid, _, _)) in live_units().enumerate() {
+        let slot = new_fids
+            .get_mut(fid)
+            .ok_or_else(|| fail("function id outside the dense 0..N range"))?;
+        *slot = u16::try_from(new_fid).ok();
+    }
+    let map_fid = |fid: u32| -> Result<u16, OptimizeError> {
+        new_fids
+            .get(fid as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| fail("reachable code refers to a removed function"))
+    };
+
+    // A function sees node proofs only through its window: its FuncProofBase entry when it has
+    // one, else the first 255 table entries.
+    let mut windows: Vec<(usize, usize)> = vec![(0, program.proofs.len().min(255)); func_slots];
+    for proof in &program.proofs {
+        if proof.rule_kind == ProofRuleKind::FuncProofBase {
+            if let Some(window) = windows.get_mut(usize::from(proof.target_arena)) {
+                let lo = proof.bound_lo as usize;
+                *window = (lo, lo.saturating_add(proof.bound_hi as usize));
+            }
+        }
+    }
+    let mut visible = vec![false; program.proofs.len()];
+    for (fid, _, _) in live_units() {
+        if let Some(&(lo, hi)) = windows.get(fid) {
+            if let Some(range) = visible.get_mut(lo..hi) {
+                range.fill(true);
+            }
+        }
+    }
+
+    // `kept_before[i]` counts surviving entries ahead of table index `i`, which is also the new
+    // index of entry `i` when it survives.
+    let mut kept_before: Vec<usize> = Vec::with_capacity(program.proofs.len().saturating_add(1));
+    let mut kept = 0usize;
+    kept_before.push(0);
+    for (proof, &is_visible) in program.proofs.iter().zip(&visible) {
+        let keep = match proof.rule_kind {
+            ProofRuleKind::FuncSig
+            | ProofRuleKind::FuncRegionEffect
+            | ProofRuleKind::FuncProofBase => map_fid(u32::from(proof.target_arena)).is_ok(),
+            ProofRuleKind::SliceBounds
+            | ProofRuleKind::GatherIndexInBounds
+            | ProofRuleKind::BlockSig
+            | ProofRuleKind::LoopBound
+            | ProofRuleKind::RegionIndexInBounds
+            | ProofRuleKind::ConstDataInBounds => is_visible,
+            ProofRuleKind::RegionDecl
+            | ProofRuleKind::ChanDecl
+            | ProofRuleKind::ConstDataSeg
+            | ProofRuleKind::BrTableSpec
+            | ProofRuleKind::CallTable => true,
+        };
+        kept = kept.saturating_add(usize::from(keep));
+        kept_before.push(kept);
+    }
+    let new_proof_index = |old: usize| -> Result<usize, OptimizeError> {
+        match (kept_before.get(old), kept_before.get(old.saturating_add(1))) {
+            (Some(&before), Some(&after)) if after > before => Ok(before),
+            _ => Err(fail("reachable code refers to a removed proof entry")),
+        }
+    };
+
+    let mut proofs: Vec<ProofEntry> = Vec::with_capacity(kept);
+    for (old, &proof) in program.proofs.iter().enumerate() {
+        if new_proof_index(old).is_err() {
+            continue;
+        }
+        let mut entry = proof;
+        match entry.rule_kind {
+            ProofRuleKind::FuncSig | ProofRuleKind::FuncRegionEffect => {
+                entry.target_arena = map_fid(u32::from(proof.target_arena))?;
+            }
+            ProofRuleKind::FuncProofBase => {
+                entry.target_arena = map_fid(u32::from(proof.target_arena))?;
+                let window_start = proof.bound_lo as usize;
+                let window_end = window_start.saturating_add(proof.bound_hi as usize);
+                let (Some(&lo), Some(&hi)) =
+                    (kept_before.get(window_start), kept_before.get(window_end))
+                else {
+                    return Err(fail("FuncProofBase window exceeds the proof table"));
+                };
+                // A window must hold at least one entry even if nothing in it survived.
+                let len = hi.saturating_sub(lo).max(1);
+                entry.bound_lo = u32::try_from(lo.min(kept.saturating_sub(len)))
+                    .map_err(|_e| fail("proof table exceeds u32::MAX entries"))?;
+                entry.bound_hi =
+                    u32::try_from(len).map_err(|_e| fail("proof window exceeds u32::MAX"))?;
+            }
+            _ => {}
+        }
+        proofs.push(entry);
+    }
+
+    let mut const_data = program.const_data.clone();
+    for proof in &program.proofs {
+        if proof.rule_kind != ProofRuleKind::CallTable {
+            continue;
+        }
+        let lo = proof.bound_lo as usize;
+        let hi = lo.saturating_add((proof.bound_hi as usize).saturating_mul(4));
+        let payload = const_data
+            .get_mut(lo..hi)
+            .ok_or_else(|| fail("CallTable payload out of bounds"))?;
+        for entry in payload.as_chunks_mut::<4>().0 {
+            *entry = u32::from(map_fid(u32::from_le_bytes(*entry))?).to_le_bytes();
+        }
+    }
+
+    let mut nodes: Vec<NodeFrame> = Vec::with_capacity(live_units().map(|(_, _, n)| n.len()).sum());
+    let mut output_node: Option<u32> = None;
+    for (fid, start, unit) in live_units() {
+        if start == program.output_node as usize {
+            output_node = u32::try_from(nodes.len()).ok();
+        }
+        let window_start = windows.get(fid).map_or(0, |&(lo, _)| lo);
+        let new_window_start = kept_before.get(window_start).copied().unwrap_or(0);
+        for &frame in unit {
+            let mut node = frame;
+            if matches!(node.opcode, Opcode::Func | Opcode::Call | Opcode::TaskSpawn) {
+                node.in_a = u32::from(map_fid(node.in_a)?);
+            }
+            // `CallArg` uses `proof_idx` as an operand-layout flag, not as a proof reference.
+            if node.proof_idx != 0 && node.opcode != Opcode::CallArg {
+                let old = window_start.saturating_add(usize::from(node.proof_idx) - 1);
+                let in_window = new_proof_index(old)?
+                    .saturating_sub(new_window_start)
+                    .saturating_add(1);
+                node.proof_idx = u8::try_from(in_window)
+                    .map_err(|_e| fail("proof index exceeds its 255-entry window"))?;
+            }
+            nodes.push(node);
+        }
+    }
+
+    Ok(LiveSections {
+        nodes,
+        proofs,
+        const_data,
+        output_node: output_node.ok_or_else(|| fail("entry function is not a live unit"))?,
+    })
 }
 
 fn optimize_verified_impl(
     program: &RulProgram,
     verified_mode: VerifyMode,
     inline_policy: InlinePolicy,
+    dead_func_policy: DeadFuncPolicy,
     t0: Instant,
 ) -> Result<(RulProgram, OptimizeReport, VerifiedSummary), OptimizeError> {
     let original_nodes = program.nodes.len();
@@ -3065,6 +3308,8 @@ fn optimize_verified_impl(
     let mut total_sunk = 0usize;
     let mut total_inlined = 0usize;
     let mut total_forwarded = 0usize;
+    let mut total_dead_funcs = 0usize;
+    let mut pruned_const_data: Option<Vec<u8>> = None;
     let mut scratch = UnitOptScratch::default();
 
     let (optimized_nodes, optimized_proofs, optimized_output_node) = if has_func_nodes {
@@ -3122,11 +3367,39 @@ fn optimize_verified_impl(
             let func_sigs = collect_func_sigs(program);
             let call_tables = collect_call_tables(program);
             let br_table_depths = collect_br_table_depths(program);
+
+            // Named functions are an outside interface, so only programs without any are pruned.
+            // Every CallTable target is a root because the verifier checks all table entries.
+            let prune_roots: Option<Vec<usize>> = (dead_func_policy == DeadFuncPolicy::Prune
+                && verified_mode == VerifyMode::Executable
+                && program.link_meta.is_empty()
+                && program.export_meta.is_empty())
+            .then(|| {
+                let entry = unit_spans
+                    .iter()
+                    .position(|&(_, start, _)| start == program.output_node as usize);
+                let table_targets = call_tables
+                    .values()
+                    .flatten()
+                    .filter_map(|&fid| fid_to_unit.get(usize::from(fid)).copied().flatten());
+                entry.into_iter().chain(table_targets).collect()
+            });
+            let live_input =
+                mark_live_units(prune_roots.as_deref(), &fid_to_unit, num_units, |u| {
+                    unit_spans
+                        .get(u)
+                        .and_then(|&(_, start, end_excl)| program.nodes.get(start..end_excl))
+                        .unwrap_or_default()
+                });
+
             let mut edges: Vec<Vec<usize>> = vec![Vec::new(); num_units];
             let mut direct_call_sites: Vec<usize> = vec![0; num_units];
             let mut seen_call_tables: HashSet<u16> = HashSet::new();
 
             for (u, &(_, start, end_excl)) in unit_spans.iter().enumerate() {
+                if !live_input.get(u).copied().unwrap_or(true) {
+                    continue;
+                }
                 let unit_slice = program.nodes.get(start..end_excl).unwrap_or(&[]);
                 let Some(adj) = edges.get_mut(u) else {
                     continue;
@@ -3173,6 +3446,9 @@ fn optimize_verified_impl(
             let mut dummy_map: Vec<u32> = Vec::new();
 
             for &u in &topo_bottom_up {
+                if !live_input.get(u).copied().unwrap_or(true) {
+                    continue;
+                }
                 let Some(&(fid, start, end_excl)) = unit_spans.get(u) else {
                     continue;
                 };
@@ -3236,26 +3512,38 @@ fn optimize_verified_impl(
                 }
             }
 
-            let total_out_nodes: usize = opt_units.iter().map(Vec::len).sum();
-            let mut out_nodes: Vec<NodeFrame> = Vec::with_capacity(total_out_nodes);
-            let mut new_output_node = program.output_node;
-            let orig_out_idx = program.output_node as usize;
+            // Inlining leaves more functions without callers, so reachability is computed again.
+            let live_output =
+                mark_live_units(prune_roots.as_deref(), &fid_to_unit, num_units, |u| {
+                    opt_units.get(u).map(Vec::as_slice).unwrap_or_default()
+                });
+            total_dead_funcs = live_output.iter().filter(|&&is_live| !is_live).count();
+            if total_dead_funcs > 0 {
+                let sections = assemble_live_units(program, &unit_spans, &opt_units, &live_output)?;
+                pruned_const_data = Some(sections.const_data);
+                (sections.nodes, sections.proofs, sections.output_node)
+            } else {
+                let total_out_nodes: usize = opt_units.iter().map(Vec::len).sum();
+                let mut out_nodes: Vec<NodeFrame> = Vec::with_capacity(total_out_nodes);
+                let mut new_output_node = program.output_node;
+                let orig_out_idx = program.output_node as usize;
 
-            for (u, &(_, orig_start, _)) in unit_spans.iter().enumerate() {
-                if orig_start == orig_out_idx {
-                    new_output_node = u32::try_from(out_nodes.len()).map_err(|_e| {
-                        OptimizeError::OperandIndexOverflow {
-                            node_idx: orig_out_idx,
-                            reason: "optimized program node count exceeds u32::MAX",
-                        }
-                    })?;
+                for (u, &(_, orig_start, _)) in unit_spans.iter().enumerate() {
+                    if orig_start == orig_out_idx {
+                        new_output_node = u32::try_from(out_nodes.len()).map_err(|_e| {
+                            OptimizeError::OperandIndexOverflow {
+                                node_idx: orig_out_idx,
+                                reason: "optimized program node count exceeds u32::MAX",
+                            }
+                        })?;
+                    }
+                    if let Some(u_nodes) = opt_units.get(u) {
+                        out_nodes.extend_from_slice(u_nodes);
+                    }
                 }
-                if let Some(u_nodes) = opt_units.get(u) {
-                    out_nodes.extend_from_slice(u_nodes);
-                }
+
+                (out_nodes, program.proofs.clone(), new_output_node)
             }
-
-            (out_nodes, program.proofs.clone(), new_output_node)
         } else {
             // Module mode (or rare non-Func interstitial nodes): optimize each function
             // independently without cross-function code expansion.
@@ -3385,7 +3673,7 @@ fn optimize_verified_impl(
         proofs: optimized_proofs,
         nodes: optimized_nodes,
         output_node: optimized_output_node,
-        const_data: program.const_data.clone(),
+        const_data: pruned_const_data.unwrap_or_else(|| program.const_data.clone()),
         link_meta: program.link_meta.clone(),
         ffi_meta: program.ffi_meta.clone(),
         export_meta: program.export_meta.clone(),
@@ -3410,6 +3698,7 @@ fn optimize_verified_impl(
         sunk_branch_cmps: total_sunk,
         inlined_calls: total_inlined,
         forwarded_locals: total_forwarded,
+        eliminated_dead_funcs: total_dead_funcs,
         elapsed_ns,
     };
 

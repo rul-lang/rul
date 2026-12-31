@@ -750,9 +750,12 @@ fn cmd_link(args: &[String]) -> Result<ExitCode, String> {
             optimize_executable_program(&report.program)
         };
         match opt_res {
-            Ok((opt_prog, _opt_rep, summary)) => {
+            Ok((opt_prog, opt_rep, summary)) => {
                 report.program = opt_prog;
                 report.summary = summary;
+                report.func_count = report
+                    .func_count
+                    .saturating_sub(opt_rep.eliminated_dead_funcs);
             }
             Err(opt_err) => {
                 let msg = opt_err.to_string();

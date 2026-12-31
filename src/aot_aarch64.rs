@@ -20212,7 +20212,9 @@ fn compile_aarch64_structured(
     }
     let mut stub_offsets: [Option<usize>; A64_STUB_COUNT] = [None; A64_STUB_COUNT];
     if flags.has_epoll_create && !is_macos {
-        let io_uring_offs = crate::aot_io_uring::emit_aarch64_io_uring_bundle(&mut asm.code)?;
+        let single_threaded = !flags.has_task_spawn_or_join && !shared_lib;
+        let io_uring_offs =
+            crate::aot_io_uring::emit_aarch64_io_uring_bundle(&mut asm.code, single_threaded)?;
         if let Some(s) = stub_offsets.get_mut(A64StubKind::IoUringCreate as usize) {
             *s = Some(io_uring_offs.create);
         }

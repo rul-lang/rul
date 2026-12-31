@@ -59,9 +59,9 @@ fn tmp_path(tag: &str) -> PathBuf {
 fn test_v13_io_uring_bundle_codegen_and_disasm() -> Result<(), String> {
     let mut x64_code = Vec::new();
     let x64_offs =
-        emit_x86_64_io_uring_bundle(&mut x64_code).map_err(|e| format!("x64 bundle: {e}"))?;
+        emit_x86_64_io_uring_bundle(&mut x64_code, true).map_err(|e| format!("x64 bundle: {e}"))?;
     assert!(
-        x64_code.len() < 12 * 1024,
+        x64_code.len() < 14 * 1024,
         "x64 bundle too large: {}B",
         x64_code.len()
     );
@@ -79,8 +79,8 @@ fn test_v13_io_uring_bundle_codegen_and_disasm() -> Result<(), String> {
     }
 
     let mut a64_code = Vec::new();
-    let a64_offs =
-        emit_aarch64_io_uring_bundle(&mut a64_code).map_err(|e| format!("a64 bundle: {e}"))?;
+    let a64_offs = emit_aarch64_io_uring_bundle(&mut a64_code, true)
+        .map_err(|e| format!("a64 bundle: {e}"))?;
     assert_eq!(a64_code.len() & 3, 0, "a64 code length not 4-byte aligned");
     assert!(
         a64_code.len() < 16 * 1024,
@@ -2832,6 +2832,640 @@ output $entry
                 "{label} r={round}: expected hit_eag=1, got {ret_val}"
             );
         }
+    }
+
+    let _ = fs::remove_file(&exe);
+    Ok(())
+}
+
+/// Verifies v3.2b single-threaded lock elision and GPR `fast_memcpy` replacement:
+/// - `single_threaded = true` emits zero `lock` atomic prefixes and zero `rep movsb`.
+/// - `single_threaded = false` retains full atomic locks (`>= 8` `lock` instructions) for
+///   `TaskSpawn` and `shared_lib` safety, with zero `rep movsb`.
+#[test]
+fn test_v13_io_uring_st_lock_elision_and_gpr_memcpy() -> Result<(), String> {
+    let mut st_code = Vec::new();
+    let st_offs = emit_x86_64_io_uring_bundle(&mut st_code, true)
+        .map_err(|e| format!("x64 st bundle: {e}"))?;
+    let mut mt_code = Vec::new();
+    let mt_offs = emit_x86_64_io_uring_bundle(&mut mt_code, false)
+        .map_err(|e| format!("x64 mt bundle: {e}"))?;
+
+    assert!(
+        st_code.len() < 14 * 1024,
+        "x64 ST bundle too large: {}B",
+        st_code.len()
+    );
+    assert!(
+        mt_code.len() < 14 * 1024,
+        "x64 MT bundle too large: {}B",
+        mt_code.len()
+    );
+    for off in [
+        st_offs.create,
+        st_offs.ctl,
+        st_offs.wait,
+        st_offs.read,
+        st_offs.write,
+        st_offs.close,
+        st_offs.flush_all,
+        mt_offs.create,
+        mt_offs.ctl,
+        mt_offs.wait,
+        mt_offs.read,
+        mt_offs.write,
+        mt_offs.close,
+        mt_offs.flush_all,
+    ] {
+        assert_eq!(off & 15, 0, "stub offset {off} not 16-byte aligned");
+    }
+
+    let has_objdump = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && Command::new("objdump")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    if has_objdump {
+        for (tag, bytes, expect_locks) in [
+            ("x64_st_bundle", &st_code, false),
+            ("x64_mt_bundle", &mt_code, true),
+        ] {
+            let p = tmp_path(tag);
+            fs::write(&p, bytes).map_err(|e| format!("write {tag}: {e}"))?;
+            let out = Command::new("objdump")
+                .args(["-D", "-b", "binary", "-m", "i386:x86-64"])
+                .arg(&p)
+                .output()
+                .map_err(|e| format!("objdump {tag}: {e}"))?;
+            let _ = fs::remove_file(&p);
+            assert!(
+                out.status.success(),
+                "objdump {tag} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let txt = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !txt.contains("(bad)"),
+                "{tag}: invalid x86_64 instruction in disassembly"
+            );
+            let lock_cnt = txt
+                .lines()
+                .filter(|l| l.contains("\tlock ") || l.contains(" lock "))
+                .count();
+            let rep_movsb_cnt = txt.lines().filter(|l| l.contains("rep movsb")).count();
+            assert_eq!(
+                rep_movsb_cnt, 0,
+                "{tag}: expected 0 rep movsb instructions (GPR fast_memcpy), got {rep_movsb_cnt}"
+            );
+            if expect_locks {
+                assert!(
+                    lock_cnt >= 8,
+                    "{tag}: expected >= 8 atomic lock instructions in MT bundle, got {lock_cnt}"
+                );
+            } else {
+                assert_eq!(
+                    lock_cnt, 0,
+                    "{tag}: expected 0 atomic lock instructions in ST bundle, got {lock_cnt}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies v3.2b 3-tier `io_uring_setup` fallback and `SINGLE_ISSUER | TASKRUN` flags:
+/// 1. Single-threaded binary probes Tier 1 (`IORING_SETUP_CQSIZE | SINGLE_ISSUER | TASKRUN_FLAG | (COOP|DEFER)_TASKRUN`).
+/// 2. Injecting `-EINVAL` on Tier 1 forces zeroing `params` and retrying Tier 2 (`IORING_SETUP_CQSIZE`),
+///    staying on active `io_uring` with exact `Tier 0` parity.
+/// 3. Injecting `-EINVAL` on both Tier 1 and Tier 2 cleanly falls back to Tier 3 (`epoll`).
+/// 4. Multi-threaded (`TaskSpawn`) binary skips Tier 1 and probes `IORING_SETUP_CQSIZE` only.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn test_v13_io_uring_3tier_setup_fallback_and_single_issuer_flags() -> Result<(), String> {
+    let st_prog = assemble_rul(loopback_keepalive_rul_source()).map_err(|e| e.to_string())?;
+    verify_program(&st_prog).map_err(|e| e.to_string())?;
+    let st_exe = tmp_path("3tier_st");
+    compile_rl_to_executable(&st_prog, &st_exe).map_err(|e| format!("compile st: {e}"))?;
+
+    let mt_src = r#"
+cap NET|TASK|DIVERGE
+proof 1 rule=func_sig target=0 lo=1 hi=i64 witness=i64
+proof 2 rule=func_sig target=1 lo=0 hi=0 witness=i64
+Func 0
+$arg = LocalGet i64x1 a=0 b=0
+$ret = Add $arg 7
+Return $ret
+End 0
+$entry = Func 1
+$z = ConstI64 i64x1 const_i64=0
+$t = TaskSpawn i64x1 a=0 b=$z c=none
+$r = TaskJoin i64x1 a=$t
+$ep = SysEpollCreate i64x1 a=$z b=0
+$cl = SysClose i64x1 a=$ep b=0
+Return $r
+End 0
+output $entry
+"#;
+    let mt_prog = assemble_rul(mt_src).map_err(|e| e.to_string())?;
+    verify_program(&mt_prog).map_err(|e| e.to_string())?;
+    let mt_exe = tmp_path("3tier_mt");
+    compile_rl_to_executable(&mt_prog, &mt_exe).map_err(|e| format!("compile mt: {e}"))?;
+
+    let py = r#"
+import ctypes, json, os, signal, struct, sys
+
+class UserRegs(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_ulonglong) for n in (
+        "r15","r14","r13","r12","rbp","rbx","r11","r10","r9","r8",
+        "rax","rcx","rdx","rsi","rdi","orig_rax","rip","cs","eflags",
+        "rsp","ss","fs_base","gs_base","ds","es","fs","gs")]
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+libc.ptrace.restype = ctypes.c_long
+
+PTRACE_TRACEME = 0
+PTRACE_GETREGS = 12
+PTRACE_SETREGS = 13
+PTRACE_SYSCALL = 24
+PTRACE_SETOPTIONS = 0x4200
+PTRACE_O_TRACESYSGOOD = 1
+
+exe = sys.argv[1]
+inject_einval_count = int(sys.argv[2])
+
+r_fd, w_fd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r_fd)
+    os.dup2(w_fd, 1)
+    os.close(w_fd)
+    os.environ.pop("RUL_IO_URING", None)
+    libc.ptrace(PTRACE_TRACEME, 0, None, None)
+    os.kill(os.getpid(), signal.SIGSTOP)
+    os.execv(exe, [exe])
+
+os.close(w_fd)
+_, st = os.waitpid(pid, 0)
+libc.ptrace(PTRACE_SETOPTIONS, pid, None, ctypes.c_void_p(PTRACE_O_TRACESYSGOOD))
+libc.ptrace(PTRACE_SYSCALL, pid, None, None)
+
+setup_flags = []
+enter_cnt = 0
+epoll_create_cnt = 0
+in_sys = False
+injected = 0
+injecting_now = False
+regs = UserRegs()
+exit_code = -1
+
+while True:
+    _, st = os.waitpid(pid, 0)
+    if os.WIFEXITED(st):
+        exit_code = os.WEXITSTATUS(st)
+        break
+    if os.WIFSIGNALED(st):
+        exit_code = -os.WTERMSIG(st)
+        break
+    if os.WIFSTOPPED(st):
+        sig = os.WSTOPSIG(st)
+        if sig == (signal.SIGTRAP | 0x80):
+            libc.ptrace(PTRACE_GETREGS, pid, None, ctypes.byref(regs))
+            if not in_sys:
+                nr = int(regs.orig_rax)
+                if nr == 425:
+                    with open(f"/proc/{pid}/mem", "rb") as mf:
+                        mf.seek(int(regs.rsi) + 8)
+                        fl = struct.unpack("<I", mf.read(4))[0]
+                    setup_flags.append(fl)
+                    if injected < inject_einval_count:
+                        injected += 1
+                        injecting_now = True
+                        regs.orig_rax = ctypes.c_ulonglong(-1 & ((1 << 64) - 1)).value
+                        libc.ptrace(PTRACE_SETREGS, pid, None, ctypes.byref(regs))
+                elif nr == 426:
+                    enter_cnt += 1
+                elif nr == 291:
+                    epoll_create_cnt += 1
+            else:
+                if injecting_now:
+                    injecting_now = False
+                    regs.rax = ctypes.c_ulonglong(-22 & ((1 << 64) - 1)).value
+                    libc.ptrace(PTRACE_SETREGS, pid, None, ctypes.byref(regs))
+            in_sys = not in_sys
+            libc.ptrace(PTRACE_SYSCALL, pid, None, None)
+        elif sig == signal.SIGTRAP:
+            libc.ptrace(PTRACE_SYSCALL, pid, None, None)
+        else:
+            libc.ptrace(PTRACE_SYSCALL, pid, None, ctypes.c_void_p(sig))
+
+out = b""
+while True:
+    c = os.read(r_fd, 4096)
+    if not c:
+        break
+    out += c
+os.close(r_fd)
+val = int.from_bytes(out[:8], "little", signed=True) if len(out) >= 8 else None
+print(json.dumps({
+    "exit_code": exit_code,
+    "val": val,
+    "setup_flags": setup_flags,
+    "enter_cnt": enter_cnt,
+    "epoll_create_cnt": epoll_create_cnt,
+}))
+"#;
+
+    let run_case = |exe: &PathBuf, inject: &str| -> Result<String, String> {
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .arg(exe)
+            .arg(inject)
+            .output()
+            .map_err(|e| format!("ptrace 3tier inject={inject}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "ptrace 3tier inject={inject} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+
+    // Case 1: normal ST run
+    let c1 = run_case(&st_exe, "0")?;
+    let val1 = extract_json_i64(&c1, "\"val\":").ok_or_else(|| format!("c1 missing val: {c1}"))?;
+    assert_eq!(
+        extract_json_i64(&c1, "\"exit_code\":"),
+        Some(0),
+        "c1 exit: {c1}"
+    );
+    // Verify Tier 1 includes CQSIZE(0x8) | SINGLE_ISSUER(0x1000) | TASKRUN_FLAG(0x200)
+    assert!(
+        c1.contains("\"setup_flags\": [4872") || c1.contains("\"setup_flags\": [12808"),
+        "expected ST Tier-1 flags (0x1308=4872 COOP or 0x3208=12808 DEFER), got: {c1}"
+    );
+
+    // Case 2: Tier 1 returns -EINVAL -> Tier 2 retries with CQSIZE (8) and succeeds on io_uring!
+    let c2 = run_case(&st_exe, "1")?;
+    assert_eq!(
+        extract_json_i64(&c2, "\"exit_code\":"),
+        Some(0),
+        "c2 exit: {c2}"
+    );
+    assert_eq!(
+        extract_json_i64(&c2, "\"val\":"),
+        Some(val1),
+        "c2 val mismatch: {c2}"
+    );
+    assert!(
+        c2.contains(", 8]"),
+        "expected Tier-2 retry with IORING_SETUP_CQSIZE (8) after -EINVAL, got: {c2}"
+    );
+    let c2_enter = extract_json_i64(&c2, "\"enter_cnt\":").unwrap_or(0);
+    assert!(
+        c2_enter >= 1,
+        "expected active Tier-2 io_uring (enter_cnt >= 1), got: {c2}"
+    );
+
+    // Case 3: Both Tier 1 and Tier 2 return -EINVAL -> Tier 3 falls back cleanly to epoll!
+    let c3 = run_case(&st_exe, "2")?;
+    assert_eq!(
+        extract_json_i64(&c3, "\"exit_code\":"),
+        Some(0),
+        "c3 exit: {c3}"
+    );
+    assert_eq!(
+        extract_json_i64(&c3, "\"val\":"),
+        Some(val1),
+        "c3 val mismatch: {c3}"
+    );
+    let c3_enter = extract_json_i64(&c3, "\"enter_cnt\":").unwrap_or(0);
+    let c3_ep = extract_json_i64(&c3, "\"epoll_create_cnt\":").unwrap_or(0);
+    assert_eq!(c3_enter, 0, "c3 must not enter io_uring: {c3}");
+    assert!(c3_ep >= 1, "c3 must fall back to epoll_create1: {c3}");
+
+    // Case 4: TaskSpawn (MT) binary must skip Tier 1 and call io_uring_setup with CQSIZE (8) only!
+    let c4 = run_case(&mt_exe, "0")?;
+    assert_eq!(
+        extract_json_i64(&c4, "\"exit_code\":"),
+        Some(0),
+        "c4 exit: {c4}"
+    );
+    assert_eq!(
+        extract_json_i64(&c4, "\"val\":"),
+        Some(7),
+        "c4 val mismatch: {c4}"
+    );
+    assert!(
+        c4.contains("\"setup_flags\": [8]"),
+        "MT TaskSpawn binary must use IORING_SETUP_CQSIZE (8) only (no SINGLE_ISSUER), got: {c4}"
+    );
+
+    let _ = fs::remove_file(&st_exe);
+    let _ = fs::remove_file(&mt_exe);
+    Ok(())
+}
+
+/// Verifies v3.2b `c=1` low-concurrency fast-path across all GPR `fast_memcpy` edge sizes
+/// (`1..=4096`), partial write / `-EAGAIN` saturation, and peer half-close (`SHUT_WR` / `EPOLLRDHUP`)
+/// under both `RUL_IO_URING=1` and `RUL_IO_URING=0`.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn test_v13_io_uring_c1_fast_path_varied_lengths_eagain_and_rdhup() -> Result<(), String> {
+    let src = r#"
+cap NET|STDIO|DIVERGE
+proof 1 rule=region_decl target=0 lo=64 hi=64 witness=u8:plain
+proof 2 rule=region_decl target=1 lo=8192 hi=8192 witness=u8:plain
+proof 3 rule=region_decl target=2 lo=64 hi=64 witness=i64:plain
+proof 4 rule=func_sig target=0 lo=0 hi=0 witness=i64
+proof 5 rule=func_sig target=1 lo=0 hi=0 witness=i64
+
+Func 0
+local %port = 0
+local %srv = 1
+local %ep = 2
+local %acc = 3
+local %i = 4
+local %arglen = 5
+local %n = 6
+local %off = 7
+local %w = 8
+local %total_rx = 9
+
+$z = ConstI64 i64x1 const_i64=0
+$one = ConstI64 i64x1 const_i64=1
+$two = ConstI64 i64x1 const_i64=2
+$three = ConstI64 i64x1 const_i64=3
+$four = ConstI64 i64x1 const_i64=4
+$five = ConstI64 i64x1 const_i64=5
+$c16 = ConstI64 i64x1 const_i64=16
+$c32 = ConstI64 i64x1 const_i64=32
+$c4096 = ConstI64 i64x1 const_i64=4096
+$c5000 = ConstI64 i64x1 const_i64=5000
+$nb = ConstI64 i64x1 const_i64=2048
+
+%arglen = SysArgv i64x1 a=$z b=0 c=$c32 d=$c16
+%port = 0
+%i = 0
+Block
+  Loop
+    $lt = CmpLt %i %arglen
+    $nlt = MaskNot $lt
+    BrIf $nlt 1
+    $pos = Add 32 %i
+    $ch = RegionLoad u8x1 0 $pos
+    $chi = Cast $ch
+    $dig = Sub $chi 48
+    $p10 = Mul %port 10
+    %port = Add $p10 $dig
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$u_af = Cast u8x1 2
+$u_127 = Cast u8x1 127
+$u_1 = Cast u8x1 1
+RegionStore u8x1 0 0 $u_af
+$phi = ShrU %port 8
+$plo = BitAnd %port 255
+$uhi = Cast u8x1 $phi
+$ulo = Cast u8x1 $plo
+RegionStore u8x1 0 2 $uhi
+RegionStore u8x1 0 3 $ulo
+RegionStore u8x1 0 4 $u_127
+RegionStore u8x1 0 7 $u_1
+
+%srv = SysSocket i64x1 a=$two b=$one c=$nb
+$so = SysSetsockopt i64x1 a=%srv b=$one c=$one
+$br = SysBind i64x1 a=%srv b=0 c=$z d=$c16
+$lr = SysListen i64x1 a=%srv b=$c16
+%ep = SysEpollCreate i64x1 a=$z b=0
+$ep_v = Add %ep 0
+$srv_v = Add %srv 0
+$ca_s = CallArg i64x1 a=$one b=$one
+$cs = SysEpollCtl i64x1 a=$ep_v b=$one c=$srv_v
+$ca_w = CallArg i64x1 a=$four b=$c5000
+$nw = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+%acc = SysAccept i64x1 a=%srv b=none c=none d=$nb
+$acc_v = Add %acc 0
+$ca_a = CallArg i64x1 a=$one b=$two
+$ca = SysEpollCtl i64x1 a=$ep_v b=$one c=$acc_v
+
+# Echo every read chunk back until peer sends EOF (SHUT_WR), then send a 360KB burst
+# while peer is half-closed (exercises c=1 partial write / -EAGAIN + EPOLLRDHUP!).
+%total_rx = 0
+Block
+  Loop
+    $ca_w2 = CallArg i64x1 a=$four b=$c5000
+    $nw2 = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+    $nw_le = CmpLt $nw2 1
+    If $nw_le
+      Return -10
+    End
+    %n = SysRead i64x1 a=%acc b=1 c=$z d=$c4096
+    $is_eag = CmpEq %n -11
+    If $is_eag
+      Br 1
+    End
+    $is_eof = CmpEq %n 0
+    If $is_eof
+      Br 2
+    End
+    $is_err = CmpLt %n 0
+    If $is_err
+      Return -11
+    End
+    %total_rx = Add %total_rx %n
+    %off = 0
+    Block
+      Loop
+        $olt = CmpLt %off %n
+        $onlt = MaskNot $olt
+        BrIf $onlt 1
+        $rem = Sub %n %off
+        %w = SysWrite i64x1 a=%acc b=1 c=%off d=$rem
+        $weag = CmpEq %w -11
+        If $weag
+          $ca_m = CallArg i64x1 a=$five b=$two
+          $cm = SysEpollCtl i64x1 a=$ep_v b=$three c=$acc_v
+          $ca_wo = CallArg i64x1 a=$four b=$c5000
+          $nwo = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+          Br 1
+        End
+        $wneg = CmpLt %w 0
+        If $wneg
+          Return -12
+        End
+        %off = Add %off %w
+        Br 0
+      End
+    End
+    Br 0
+  End
+End
+
+# Half-closed burst: 120 * 3000B = 360,000B of 0x5A while peer is SHUT_WR!
+$u_5a = Cast u8x1 90
+%i = 0
+Block
+  Loop
+    $ilt = CmpLt %i 3000
+    $inlt = MaskNot $ilt
+    BrIf $inlt 1
+    RegionStore u8x1 1 %i $u_5a
+    %i = Add %i 1
+    Br 0
+  End
+End
+%i = 0
+Block
+  Loop
+    $flt = CmpLt %i 120
+    $fnlt = MaskNot $flt
+    BrIf $fnlt 1
+    %off = 0
+    Block
+      Loop
+        $olt2 = CmpLt %off 3000
+        $onlt2 = MaskNot $olt2
+        BrIf $onlt2 1
+        $rem2 = Sub 3000 %off
+        %w = SysWrite i64x1 a=%acc b=1 c=%off d=$rem2
+        $weag2 = CmpEq %w -11
+        If $weag2
+          $ca_m2 = CallArg i64x1 a=$four b=$two
+          $cm2 = SysEpollCtl i64x1 a=$ep_v b=$three c=$acc_v
+          $ca_wo2 = CallArg i64x1 a=$four b=$c5000
+          $nwo2 = SysEpollWait i64x1 a=$ep_v b=2 c=$z
+          Br 1
+        End
+        $wneg2 = CmpLt %w 0
+        If $wneg2
+          Return -13
+        End
+        %off = Add %off %w
+        Br 0
+      End
+    End
+    %i = Add %i 1
+    Br 0
+  End
+End
+
+$cl1 = SysClose i64x1 a=%acc b=0
+$cl2 = SysClose i64x1 a=%srv b=0
+$cl3 = SysClose i64x1 a=%ep b=0
+Return %total_rx
+End 0
+
+$entry = Func 1
+$ans = Call 0()
+End $ans
+output $entry
+"#;
+    let prog = assemble_rul(src).map_err(|e| e.to_string())?;
+    verify_program(&prog).map_err(|e| e.to_string())?;
+    let exe = tmp_path("c1_fastpath_edge");
+    compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
+
+    let sizes: &[usize] = &[
+        1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 513, 1024,
+        2048, 4096,
+    ];
+    let total_echo_bytes: usize = sizes.iter().sum();
+
+    for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?
+            .port();
+        drop(listener);
+
+        let child = Command::new(&exe)
+            .arg(port.to_string())
+            .env("RUL_IO_URING", env_val)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{label} spawn: {e}"))?;
+
+        let mut stream = None;
+        for _ in 0..100 {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        let mut s = stream.ok_or_else(|| format!("{label}: connect failed"))?;
+        let _ = s.set_nodelay(true);
+        let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+
+        for (idx, &sz) in sizes.iter().enumerate() {
+            let payload: Vec<u8> = (0..sz)
+                .map(|j| ((idx.wrapping_mul(37).wrapping_add(j.wrapping_mul(13))) & 0xFF) as u8)
+                .collect();
+            s.write_all(&payload)
+                .map_err(|e| format!("{label} write sz={sz}: {e}"))?;
+            let mut got = vec![0u8; sz];
+            s.read_exact(&mut got)
+                .map_err(|e| format!("{label} read sz={sz}: {e}"))?;
+            assert_eq!(got, payload, "{label}: echo mismatch at sz={sz}");
+        }
+
+        // Half-close write direction (triggers EPOLLRDHUP) & pause briefly to provoke backpressure
+        s.shutdown(std::net::Shutdown::Write)
+            .map_err(|e| format!("{label} shutdown: {e}"))?;
+        std::thread::sleep(Duration::from_millis(40));
+
+        let mut burst = Vec::with_capacity(120 * 3000);
+        let mut buf = [0u8; 8192];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(sl) = buf.get(..n) {
+                        burst.extend_from_slice(sl);
+                    }
+                }
+                Err(e) => return Err(format!("{label}: burst read error: {e}")),
+            }
+        }
+        assert_eq!(
+            burst.len(),
+            120 * 3000,
+            "{label}: expected 360000 burst bytes, got {}",
+            burst.len()
+        );
+        assert!(
+            burst.iter().all(|&b| b == 0x5A),
+            "{label}: corrupted byte in half-closed burst"
+        );
+
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{label} wait: {e}"))?;
+        assert!(out.status.success(), "{label}: exited {:?}", out.status);
+        let ret_bytes: [u8; 8] = out
+            .stdout
+            .get(..8)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| format!("{label}: short stdout"))?;
+        assert_eq!(
+            i64::from_le_bytes(ret_bytes),
+            total_echo_bytes as i64,
+            "{label}: server total_rx mismatch"
+        );
     }
 
     let _ = fs::remove_file(&exe);
