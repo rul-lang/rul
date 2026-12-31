@@ -7670,7 +7670,12 @@ fn emit_a64_sys_close_body(
                     .stub_patches
                     .push((bl_pos, A64StubKind::IoUringClose, false));
                 asm.mov_x(X10, X23);
-                skip_os_close_p = Some(asm.cbnz_placeholder(X0));
+                // x23 = -EIO when acknowledged bytes could not be sent (result bit 1), else 0.
+                asm.movn(X9, 4, 0);
+                asm.tst_bit(X0, 1);
+                asm.csel_x(X23, X9, XZR, CC_NE);
+                asm.tst_bit(X0, 0); // bit 0: ring fd already closed
+                skip_os_close_p = Some(asm.b_cond_placeholder(CC_NE));
             }
             if has_chan_bind_eventfd && chans.iter().any(Option::is_some) {
                 asm.and_w_low_bits(X11, X10, 4);
@@ -7703,6 +7708,8 @@ fn emit_a64_sys_close_body(
                 asm.movz(X0, 0, 0);
                 let release_slot_pos = asm.pos();
                 asm.patch_b(release_slot_b, release_slot_pos)?;
+                asm.cmp_imm(X23, 0);
+                asm.csel_x(X0, X23, X0, CC_NE);
                 asm.add_imm(X9, X20, 4);
                 asm.stlr_w(XZR, X9);
             }
@@ -9607,10 +9614,16 @@ fn emit_a64_sys_sendto_or_recvfrom(
         asm.ldr_x_uoff(X20, X28_META, A64_SYS_ARG1_OFF);
         asm.add_x(X19, X19, X20); // buf_ptr
         asm.ldr_x_uoff(X21, X28_META, A64_SYS_ARG2_OFF); // buf_len
-        if !asm.is_macos && has_epoll_create && addr_slot_opt.is_none() {
+                                                         // A send with an address also enters `IoUringWrite`, with `len = -1`: the stub drains any
+                                                         // staged bytes first, forgets the socket's send credit and falls through.
+        if !asm.is_macos && has_epoll_create && (is_send || addr_slot_opt.is_none()) {
             asm.mov_x(X0, X22); // guest vfd
             asm.mov_x(X1, X19); // buf_ptr
-            asm.mov_x(X2, X21); // buf_len
+            if addr_slot_opt.is_some() {
+                asm.movn(X2, 0, 0); // -1
+            } else {
+                asm.mov_x(X2, X21); // buf_len
+            }
             asm.mov_x(X3, X9); // tag_flags
             let bl_pos = asm.bl_placeholder();
             patches.stub_patches.push((
@@ -13153,7 +13166,8 @@ fn emit_a64_shared_trap_and_epilogue(
                 patches
                     .stub_patches
                     .push((bl_pos, A64StubKind::IoUringClose, false));
-                skip_vfd_io_uring = Some(asm.cbnz_placeholder(X0));
+                asm.tst_bit(X0, 0); // bit 0: ring fd already closed
+                skip_vfd_io_uring = Some(asm.b_cond_placeholder(CC_NE));
             }
             asm.ldrsw_uoff(X0, X21, 0); // os_fd (sign-extended)
             asm.tst_bit(X0, 31);

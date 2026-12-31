@@ -7072,6 +7072,14 @@ fn emit_sc_sys_close(
     )
 }
 
+/// Turns the `IoUringClose` result in `rax` into the value `SysClose` adds to it: `-EIO` when
+/// bytes already acknowledged to the guest could not be sent, else 0.
+fn emit_io_uring_close_error(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x48, 0xD1, 0xE8]); // shr rax, 1
+    code.extend_from_slice(&[0x48, 0xF7, 0xD8]); // neg rax
+    code.extend_from_slice(&[0x48, 0x83, 0xE0, 0xFB]); // and rax, -5
+}
+
 fn emit_sc_sys_close_body(
     code: &mut Vec<u8>,
     has_vfd_table: bool,
@@ -7217,14 +7225,18 @@ fn emit_sc_sys_close_body(
             emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringClose);
             code.push(0x5A); // pop rdx (old tag_flags)
             code.push(0x59); // pop rcx (&vfd_table[vfd])
-            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // test rax, rax; jz do_os_close
+            code.extend_from_slice(&[0xA8, crate::aot_io_uring::IOURING_CLOSE_SKIP_OS]); // test al, 1
+            code.extend_from_slice(&[0x0F, 0x84, 0x00, 0x00, 0x00, 0x00]); // jz do_os_close
             let do_os_close_patch = code.len() - 4;
-            // IoUringClose already closed ring_fd: release VFD slot & return 0.
+            // IoUringClose already closed ring_fd: release VFD slot & return 0 or -EIO.
+            emit_io_uring_close_error(code);
             code.extend_from_slice(&[0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00]); // mov qword ptr [rcx], 0
-            code.extend_from_slice(&[0x31, 0xC0, 0xE9, 0x00, 0x00, 0x00, 0x00]); // xor eax, eax; jmp done
+            code.extend_from_slice(&[0xE9, 0x00, 0x00, 0x00, 0x00]); // jmp done
             done_patches.push(code.len() - 4);
             let do_os_close_pos = code.len();
             patch_rel32(code, do_os_close_patch, do_os_close_pos)?;
+            emit_io_uring_close_error(code);
+            code.push(0x50); // push rax (0 or -EIO) across SYS_close
             code.extend_from_slice(&[0x48, 0x63, 0x39]); // movsxd rdi, dword ptr [rcx] (os_fd)
             code.push(0x51); // push rcx (&vfd_table[vfd]) across SYS_close
         } else {
@@ -7278,6 +7290,9 @@ fn emit_sc_sys_close_body(
             code.push(0x59); // pop rcx (&vfd_table[vfd])
             code.extend_from_slice(&[0x48, 0xC7, 0x01, 0x00, 0x00, 0x00, 0x00]);
             // mov qword ptr [rcx], 0 (release slot)
+            code.push(0x5A); // pop rdx (0 or -EIO from IoUringClose)
+            code.extend_from_slice(&[0x48, 0x85, 0xD2]); // test rdx, rdx
+            code.extend_from_slice(&[0x48, 0x0F, 0x45, 0xC2]); // cmovnz rax, rdx
         }
         // Treat -EINTR (-4) as 0 per Linux close(2) semantics.
         code.extend_from_slice(&[0x48, 0x83, 0xF8, 0xFC, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // cmp rax, -4; jne done
@@ -10845,10 +10860,16 @@ fn emit_sc_sys_sendto_or_recvfrom(
         emit_load_reg_r15(code, REG_RCX, SC_SYS_ARG1_OFF);
         emit_alu64_rr(code, 0x03, REG_RSI, REG_RCX); // buf_ptr
         emit_load_reg_r15(code, REG_RDX, SC_SYS_ARG2_OFF); // buf_len
-        if has_epoll_create && addr_slot_opt.is_none() {
+                                                           // A send with an address also enters `IoUringWrite`, with `len = -1`: the stub drains any
+                                                           // staged bytes first, forgets the socket's send credit and falls through.
+        if has_epoll_create && (is_send || addr_slot_opt.is_none()) {
             code.push(0x57); // push rdi (os_fd)
             code.push(0x56); // push rsi (buf_ptr)
             code.push(0x52); // push rdx (buf_len)
+            if addr_slot_opt.is_some() {
+                code.extend_from_slice(&[0x48, 0xC7, 0xC2, 0xFF, 0xFF, 0xFF, 0xFF]);
+                // mov rdx, -1
+            }
             emit_mov_gpr_gpr(code, REG_RCX, REG_RAX); // tag_flags
             emit_mov_gpr_gpr(code, REG_RDI, REG_R14); // guest vfd
             emit_call_runtime_stub(
@@ -10867,8 +10888,10 @@ fn emit_sc_sys_sendto_or_recvfrom(
             emit_alu64_rr(code, 0x3B, REG_RAX, REG_R11);
             code.extend_from_slice(&[0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]); // jne done
             done_patches.push(code.len() - 4);
-            // Restore r8 = 0, r9 = 0 for fallback SYS_sendto/SYS_recvfrom (addr=none).
-            code.extend_from_slice(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+            if addr_slot_opt.is_none() {
+                // Restore r8 = 0, r9 = 0 for fallback SYS_sendto/SYS_recvfrom (addr=none).
+                code.extend_from_slice(&[0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9]);
+            }
         }
         if is_send {
             code.extend_from_slice(&[0x41, 0xBA, 0x00, 0x40, 0x00, 0x00]); // mov r10d, 0x4000 (MSG_NOSIGNAL)
@@ -30106,7 +30129,8 @@ fn emit_sc_shared_trap_and_epilogue(
             emit_mov_gpr_gpr(code, REG_RDI, REG_RBX); // guest vfd
             emit_mov_gpr_gpr(code, REG_RSI, REG_RAX); // tag_flags
             emit_call_runtime_stub(code, patches, RuntimeStubKind::IoUringClose);
-            code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85, 0, 0, 0, 0]); // test rax, rax; jnz vfd_next
+            code.extend_from_slice(&[0xA8, crate::aot_io_uring::IOURING_CLOSE_SKIP_OS]); // test al, 1
+            code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz vfd_next
             skip_vfd_io_uring = Some(code.len() - 4);
         }
         code.extend_from_slice(&[0x49, 0x63, 0x3E]); // movsxd rdi, dword ptr [r14] (os_fd)
