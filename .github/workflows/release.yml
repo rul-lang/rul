@@ -614,3 +614,74 @@ jobs:
               --generate-notes \
               $PRERELEASE_FLAG
           fi
+
+  publish-crates-io:
+    name: Publish Crate to crates.io (Trusted Publishing)
+    runs-on: ubuntu-latest
+    needs: [build-x86_64, build-aarch64, build-macos-aarch64, build-windows-x86_64, publish-release]
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Verify tag matches Cargo.toml version and check crates.io
+        id: crate-check
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          META_JSON="$(cargo metadata --no-deps --format-version 1)"
+          PKG_NAME="$(printf '%s\n' "$META_JSON" | jq -er 'if (.packages | length) == 1 then .packages[0].name else error("expected single package") end')"
+          PKG_VERSION="$(printf '%s\n' "$META_JSON" | jq -er 'if (.packages | length) == 1 then .packages[0].version else error("expected single package") end')"
+          if [ "$PKG_NAME" != "rul" ]; then
+            echo "ERROR: expected package name 'rul', got '$PKG_NAME'" >&2
+            exit 1
+          fi
+          if ! [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Cargo.toml version '$PKG_VERSION' is not a stable X.Y.Z version" >&2
+            exit 1
+          fi
+          if [ "v${PKG_VERSION}" != "${TAG_NAME}" ]; then
+            echo "ERROR: git tag '${TAG_NAME}' does not match Cargo.toml version 'v${PKG_VERSION}'" >&2
+            exit 1
+          fi
+          HTTP_CODE="$(curl -sS --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30 \
+            -H 'User-Agent: rul-release-workflow (https://github.com/rul-lang/rul)' \
+            -o /dev/null -w '%{http_code}' \
+            "https://crates.io/api/v1/crates/${PKG_NAME}/${PKG_VERSION}")"
+          case "$HTTP_CODE" in
+            200)
+              echo "Crate ${PKG_NAME} v${PKG_VERSION} is already published on crates.io; skipping publish."
+              echo "already_published=true" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "Crate ${PKG_NAME} v${PKG_VERSION} is not yet published on crates.io; proceeding."
+              echo "already_published=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "ERROR: unexpected HTTP status '${HTTP_CODE}' from crates.io API for ${PKG_NAME} v${PKG_VERSION}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Authenticate with crates.io via OIDC Trusted Publishing
+        id: crates-io-auth
+        if: steps.crate-check.outputs.already_published != 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish crate to crates.io
+        if: steps.crate-check.outputs.already_published != 'true'
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          test -n "${CARGO_REGISTRY_TOKEN:-}" || { echo "ERROR: CARGO_REGISTRY_TOKEN is empty" >&2; exit 1; }
+          cargo publish --locked
