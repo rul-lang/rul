@@ -20394,7 +20394,10 @@ fn sc_emit_unit(
             || scratch.has_any_chan_op
             || scratch.has_any_task_op
             || scratch.has_any_ffi_op
-            || tables.total_chan_bytes > 0;
+            || tables.total_chan_bytes > 0
+            // A checked FMA site caches the CPU features in the context.
+            || (crate::aot_fma::checks_cpu()
+                && unit_nodes.iter().any(|n| n.opcode == Opcode::Fma));
         if map_r15 {
             // Preserve original `_start` rsp before stack alignment for SysArgc/SysArgv.
             code.extend_from_slice(&[0x49, 0x89, 0xE5]); // mov r13, rsp
@@ -24132,7 +24135,6 @@ fn emit_x86_64_scalar_control_flow(
             }
         }
 
-        crate::aot_fma::finish(&mut code)?;
         for &(patch_pos, target_id) in &patches.call_patches {
             let target_offset = func_offsets
                 .get(target_id)
@@ -24170,6 +24172,8 @@ fn emit_x86_64_scalar_control_flow(
             cpu_features,
         )?;
     }
+
+    crate::aot_fma::finish(&mut code)?;
 
     // 7. Emit shared out-of-line runtime helper stubs (only those actually referenced) and patch calls.
     if !patches.stub_patches.is_empty() || (flags.has_epoll_create && !is_windows) {
@@ -24437,6 +24441,7 @@ fn emit_x86_64_scalar_control_flow(
             win_data_patches: &win_data,
             exports: exports_ref,
         })?;
+        crate::aot_fma::ensure_linked()?;
         return Ok(ScalarElfLayout {
             elf: pe,
             code_offset: 0,
@@ -24490,6 +24495,7 @@ fn emit_x86_64_scalar_control_flow(
         false
     };
 
+    crate::aot_fma::ensure_linked()?;
     Ok(ScalarElfLayout {
         elf: code,
         code_offset,
@@ -28082,6 +28088,7 @@ fn emit_x86_64_machine_code(
         emit_sys_exit(&mut code, 0);
     }
     crate::aot_fma::finish(&mut code)?;
+    crate::aot_fma::ensure_linked()?;
     Ok(code)
 }
 

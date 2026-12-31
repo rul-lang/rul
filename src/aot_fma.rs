@@ -133,6 +133,11 @@ pub(crate) fn force_software() -> bool {
     FORCE_SOFTWARE.with(Cell::get)
 }
 
+/// Whether the current pass guards its FMA sites with a CPU check.
+pub(crate) fn checks_cpu() -> bool {
+    GATE.with(Cell::get) != FmaGate::Native
+}
+
 /// Flat columnar prologue: zeroes the frame gate so the first site probes the
 /// CPU. Profiles that guarantee FMA3 emit nothing.
 pub(crate) fn emit_frame_gate_init(code: &mut Vec<u8>) {
@@ -221,6 +226,16 @@ pub(crate) fn finish(code: &mut Vec<u8>) -> Result<(), AotError> {
         patch_rel32(code, field, kernel)?;
     }
     Ok(())
+}
+
+/// Fails if the current pass is about to return code with sites that [`finish`]
+/// has not linked: their `jz` would fall through into `vfmadd*`.
+pub(crate) fn ensure_linked() -> Result<(), AotError> {
+    if mark() == 0 {
+        Ok(())
+    } else {
+        Err(AotError::UnsupportedGraph("unlinked FMA check site"))
+    }
 }
 
 /// Appends an empty rel32 field and returns its offset.

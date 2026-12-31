@@ -142,6 +142,19 @@ node $f1_end = End f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
 output $f1
 ";
 
+/// Structured program without any `Func`: its code is emitted by a separate branch.
+const STRUCTURED_TOP_LEVEL: &str = "\
+cap 0x0
+$a = ConstF64 2.0
+$b = ConstF64 3.0
+$c = ConstF64 4.0
+$n = ConstI64 1
+$f = Cast f64x1 $n
+$r = Fma f64x1 $a $b $c
+$t = Add $r $f
+output $t
+";
+
 const LANES: usize = 8192;
 
 fn arena_header(count: usize) -> String {
@@ -303,6 +316,11 @@ fn programs() -> Result<Vec<Case>, String> {
         (
             "structured_scalar",
             assemble("structured_scalar", STRUCTURED_SCALAR)?,
+            None,
+        ),
+        (
+            "structured_top_level",
+            assemble("structured_top_level", STRUCTURED_TOP_LEVEL)?,
             None,
         ),
         (
