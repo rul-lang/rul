@@ -1,6 +1,6 @@
 [package]
 name = "rul"
-version = "1.3.3"
+version = "1.3.4"
 edition = "2021"
 authors = ["Tran Trong Tri (Tymon Tran) <tymon3568@gmail.com>"]
 description = "The Rul Programming Language For AI/SI Agents."
@@ -8,6 +8,17 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/rul-lang/rul"
 homepage = "https://rul-lang.org"
 readme = "README.md"
+exclude = [
+    "/.agents/",
+    "/.github/",
+    "/assets/",
+    "/bench/",
+    "/perf/",
+    "/scripts/",
+    "/.gitattributes",
+    "/.gitignore",
+    "/.zenodo.json",
+]
 keywords = ["ai-agents", "compiler", "binary-ir", "simd", "columnar"]
 categories = ["compilers", "science", "concurrency"]
 default-run = "rul"

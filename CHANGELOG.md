@@ -2,6 +2,37 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and cross-OS native AOT compilers (`ELF64`, `Mach-O 64`, `PE32+`) are documented in this file.
 
+## [1.3.4] — 2027-01-01
+
+Patch release on top of `v1.3.3`: faster native AOT output on `x86_64` and `AArch64` (hardware lowering, register caching, inlining, a Linux `io_uring` backend), `>=`/`<=` fusion in the Tier 2 engine, a faster `stdlib/json_tape.rul`, two correctness fixes (`#150`, `#134`), and a smaller published crate. No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
+
+**Upgrade notes**:
+- Linux programs that use epoll now run on an `io_uring` backend by default, with automatic fallback to `epoll`. Set `RUL_IO_URING=0` to force `epoll`.
+- Anonymous mappings of `2 MiB` and more are now advised `MADV_NOHUGEPAGE` on Linux. This lowers resident memory when the host has THP set to `always`, but page-strided access over large `f64` arrays can be slower (`#131`).
+
+### Added
+- **Deploy-time CPU specialization ([`src/aot_cpu.rs`](src/aot_cpu.rs), [`src/aot.rs`](src/aot.rs), [`src/aot_aarch64.rs`](src/aot_aarch64.rs); `#141`, `#143`)**:
+  - `rul build` and `rul run` accept `--target-cpu=<profile>` (`baseline` by default, `native`, `x86-64-v3`, `x86-64-v4`, their `+sha` variants, `armv8.2-a+crypto`), with matching library APIs (`AotCompileOptions`, `AotCpuFeatures`, `TargetCpu`). Invalid or mismatched profiles fail with `AotError::InvalidTargetCpu`. Default output is unchanged by this option.
+- **Linux `io_uring` backend ([`src/aot_io_uring.rs`](src/aot_io_uring.rs); `#142`, `#144`, `#148`, `#149`)**:
+  - Batched, fixed-buffer socket I/O behind the existing epoll, read, write, and close opcodes on `x86_64` and `AArch64`, with multishot receive and a provided buffer ring where the kernel supports them, and automatic fallback when it does not.
+
+### Changed
+- **Tier 2 `>=`, `<=`, and `<` predicates use the fused kernel ([`src/engine.rs`](src/engine.rs); `#132`, contributed by `@tuannx`)**: the canonical `CmpGt`/`CmpLt` + `CmpEq` + `MaskOr` shapes and `CmpLt` now fuse like `CmpGt`, with consistent zone-map pruning for `NaN` and signed zero.
+- **32-bit rotate lowering and huge-page advice (`#129`, `#131`)**: proven `(x >> k) | (x << (32 - k))` idioms become one rotate instruction, and large anonymous mappings on Linux are advised `MADV_NOHUGEPAGE`.
+- **SIMD byte scan and copy (`#129`, `#130`)**: canonical `u8` scan loops and copy loops with a redundant cast pair lower to SSE2 and NEON.
+- **Inlining and local forwarding ([`src/optimizer.rs`](src/optimizer.rs); `#129`, `#135`)**: `--optimize` inlines small leaf and wrapper functions within fixed growth caps and removes redundant `LocalSet`/`LocalGet` pairs.
+- **Linux vDSO `SysClockGettime` (`#136`, `#137`)**: standalone Linux executables read the clock through the vDSO, with a syscall fallback. The pull request measured `101.98` ns per call before and `12.21` ns after on `x86_64`.
+- **Hot-loop local register caching (`#136`, `#138`)**: `O(N)` caching of loop locals in free registers on `x86_64` and `AArch64`.
+- **SHA-256 hardware lowering (`#139`, `#140`)**: canonical block compression functions use `SHA-NI` or ARMv8 Crypto, with a scalar fallback. The pull request measured `618.23` ns per call before and `91.30` ns after on an i7-1195G7.
+- **Faster `stdlib/json_tape.rul` hot paths (`#145`, `#146`)**, in pure Rul.
+- **Word peephole and dead-function elimination (`#148`, `#149`)**: x86_64 fuses contiguous byte sequences into 4 and 8 byte accesses, and `rul link --optimize` removes unreferenced functions from executables that have no named or exported functions.
+- **Smaller published crate (`#133`)**: benchmarks, performance data, assets, CI files, and scripts are no longer packaged.
+
+### Fixed
+- **`io_uring` no longer drops acknowledged bytes on close ([`src/aot_io_uring.rs`](src/aot_io_uring.rs); `#150`, `#152`)**:
+  - `SysWrite` could acknowledge a small staged write before its send had completed, and `SysClose`, closing the epoll instance, or exiting then discarded up to `4096` unsent bytes. A write is now acknowledged early only while the socket send buffer can take all of it, the close and exit paths hand any remainder to the kernel without blocking, and `SysClose` returns `-EIO` when it cannot.
+- **Conditional sums are bit-identical with and without a zone map ([`src/engine.rs`](src/engine.rs); `#134`, reported by `@tuannx`)**.
+
 ## [1.3.3] — 2026-12-24
 
 Patch release on top of `v1.3.2` with two correctness fixes: the verifier now rejects writes to a region slot inherited as `pre=leased, post=leased` (`#124`), and the x86_64 bulk `u8` copy writes the same prefix as Tier 0 before it traps (`#125`). No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
