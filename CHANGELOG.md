@@ -32,12 +32,13 @@ Patch release on top of `v1.3.3`: faster native AOT output on `x86_64` and `AArc
 ### Fixed
 - **`io_uring` no longer drops acknowledged bytes on close ([`src/aot_io_uring.rs`](src/aot_io_uring.rs); `#150`, `#152`)**:
   - `SysWrite` could acknowledge a small staged write before its send had completed, and `SysClose`, closing the epoll instance, or exiting then discarded up to `4096` unsent bytes. A write is now acknowledged early only while the socket send buffer can take all of it, the close and exit paths hand any remainder to the kernel without blocking, and `SysClose` returns `-EIO` when it cannot. A program that exits without closing its sockets gets no such error.
-- **Conditional sums are bit-identical with and without a zone map ([`src/engine.rs`](src/engine.rs); `#134`, `#154`, reported by `@tuannx`)**:
+- **Conditional sums are bit-identical with and without a zone map ([`src/engine.rs`](src/engine.rs), [`src/bin/rul.rs`](src/bin/rul.rs); `#134`, `#154`, reported by `@tuannx`)**:
   - The Tier 2 fused predicated kernel now folds a sum tile by tile (`1024` elements) without a zone map, as it already did with one. This changes results for more than `1024` elements: an unzoned conditional sum in Tier 2 can differ from `v1.3.3` and from Tier 0 and Tier 1 on data where the summation order matters. Usually only the last bits differ; when the true sum is close to zero, the relative difference can be much larger.
-- **AOT output no longer requires FMA3 below `x86-64-v3` ([`src/aot.rs`](src/aot.rs); `#151`, `#155`)**:
+  - `rul run` and `autotune_schedule` now fall back to comparing Tier 2 against Tier 0 evaluated in Tier 2's tile addition order when whole-column Tier 0 differs on heavy-cancellation inputs, so balanced near-zero sums no longer trigger false differential failures while out-of-tolerance errors still fail.
+- **AOT output no longer requires FMA3 below `x86-64-v3` ([`src/aot.rs`](src/aot.rs), [`src/aot_fma.rs`](src/aot_fma.rs); `#151`, `#155`)**:
   - `rul build` with `--target-cpu` `baseline` (the default) emitted FMA3 instructions unconditionally, so the binary raised `SIGILL` on an `x86_64` CPU without FMA3. It now checks at run time and falls back to a correctly rounded software FMA. `v3`, `v4`, and `native` on an FMA3 host emit the FMA3 instructions directly, without a check.
-  - Baseline binaries that use `Fma`, `Ln`, or `Exp` grow (from `0.6`-`3.8` KB to `1.8`-`11` KB). The run-time cost on FMA3 hosts has not been measured.
-  - Remaining limitation: columnar programs at `baseline` still need AVX, and `Ln`/`Exp` and boolean mask loads there still need AVX2.
+  - Baseline binaries that use `Fma`, `Ln`, or `Exp` grow by roughly `950`–`1,250` B fixed plus `220`–`245` B per FMA site. On an FMA3 host (`i7-1195G7`), `v3`/`v4`/`native` and non-FMA `baseline` binaries are byte-identical (`+0%`), scalar `baseline` FMA loops add `0.05%`–`4.6%`, and dense columnar `baseline` FMA loops add roughly `0.26` ns per vector FMA.
+  - Remaining limitation: columnar programs at `baseline` still need AVX, and `Ln`/`Exp` and boolean mask loads there still need AVX2 (`#156`).
 
 ## [1.3.3] — 2026-12-24
 
