@@ -28603,7 +28603,37 @@ fn emit_x87_ln_slot(code: &mut Vec<u8>, src_disp: i32, dst_disp: i32) {
     code.extend_from_slice(&dst_disp.to_le_bytes());
 }
 
+/// `exp(x)` through x87 for one `f64` slot, used wherever the AVX2 kernel does not apply.
+///
+/// `±inf` is handled before the x87 sequence, whose range reduction `y - rint(y)` would
+/// compute `inf - inf` and yield NaN. Clobbers EFLAGS only: no GPR, XMM or stack use.
 fn emit_x87_exp_slot(code: &mut Vec<u8>, src_disp: i32, dst_disp: i32) {
+    let src_hi = src_disp.wrapping_add(4);
+    let dst_hi = dst_disp.wrapping_add(4);
+    let cmp_dword = |code: &mut Vec<u8>, disp: i32, imm: u32| {
+        code.extend_from_slice(&[0x81, 0xBD]); // cmp dword [rbp + disp32], imm32
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&imm.to_le_bytes());
+    };
+    let mov_dword = |code: &mut Vec<u8>, disp: i32, imm: u32| {
+        code.extend_from_slice(&[0xC7, 0x85]); // mov dword [rbp + disp32], imm32
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&imm.to_le_bytes());
+    };
+    let short_jump = |code: &mut Vec<u8>, opcode: u8| {
+        code.extend_from_slice(&[opcode, 0]);
+        code.len()
+    };
+
+    // An infinity has a zero low dword and a high dword of 0x7FF00000 or 0xFFF00000.
+    cmp_dword(code, src_disp, 0);
+    let low_not_zero = short_jump(code, 0x75); // jne finite
+    cmp_dword(code, src_hi, 0x7FF0_0000);
+    let is_pos_inf = short_jump(code, 0x74); // je pos_inf
+    cmp_dword(code, src_hi, 0xFFF0_0000);
+    let is_neg_inf = short_jump(code, 0x74); // je neg_inf
+
+    patch_short_jump(code, low_not_zero);
     // fld qword ptr [rbp + src_disp]
     code.extend_from_slice(&[0xDD, 0x85]);
     code.extend_from_slice(&src_disp.to_le_bytes());
@@ -28616,6 +28646,21 @@ fn emit_x87_exp_slot(code: &mut Vec<u8>, src_disp: i32, dst_disp: i32) {
     // fstp qword ptr [rbp + dst_disp]
     code.extend_from_slice(&[0xDD, 0x9D]);
     code.extend_from_slice(&dst_disp.to_le_bytes());
+    let finite_done = short_jump(code, 0xEB); // jmp done
+
+    // pos_inf: exp(+inf) = +inf
+    patch_short_jump(code, is_pos_inf);
+    mov_dword(code, dst_disp, 0);
+    mov_dword(code, dst_hi, 0x7FF0_0000);
+    let pos_done = short_jump(code, 0xEB); // jmp done
+
+    // neg_inf: exp(-inf) = +0.0
+    patch_short_jump(code, is_neg_inf);
+    mov_dword(code, dst_disp, 0);
+    mov_dword(code, dst_hi, 0);
+
+    patch_short_jump(code, finite_done);
+    patch_short_jump(code, pos_done);
 }
 
 thread_local! {
