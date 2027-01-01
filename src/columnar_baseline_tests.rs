@@ -12,6 +12,7 @@
 //!   alphabetical `canonical_summary()`.
 //! - Shared library (`.so`) exports with columnar kernels safely execute across repeated calls
 //!   and multiple concurrent host threads when AVX/AVX2 are hidden.
+//! - A reused shared-library context keeps the cached CPU feature word.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::aot::{
     compile_shared_lib_elf64_bytes_with_options, compile_to_elf64_bytes_with_options,
     generate_c_header, AotCompileOptions, AotCpuFeatures, TargetCpu, TestForceNoAvx2Guard,
-    TestForceNoAvxGuard,
+    TestForceNoAvxGuard, SC_CPU_FEATURES_OFF,
 };
 use crate::aot_fma::test_force_software_fma;
 use crate::bytecode::{NodeFrame, Opcode, RulProgram};
@@ -492,48 +493,54 @@ fn baseline_gates_all_vex_and_vzeroupper_and_v3_has_zero_cpuid() -> Result<(), S
     Ok(())
 }
 
-#[test]
-fn shared_library_columnar_fallback_repeated_and_multithreaded() -> Result<(), String> {
-    let src = "\
-cap NONE
-c_export 0 func=0 sym=\"rul_col_sum\" params=buf_ro(0),i64 ret=f64
-proof 1 rule=region_decl target=0 lo=0 hi=64 witness=f64:plain
-proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=f64
-proof 3 rule=func_region_effect func=0 slot=0 pre=leased post=leased
-node $f0 = Func f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
-node $n = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
-node $x = RegionColumn f64x4 fg=1 pol=simd proof=0 tok=pure a=0 b=$n
-node $ex = Exp f64x4 fg=1 pol=simd proof=0 tok=pure a=$x b=0
-node $red = ReduceSum f64x1 fg=1 pol=simd proof=0 tok=pure a=$ex b=0
-node $ret = Return f64x1 fg=0 pol=l1 proof=0 tok=pure a=$red b=0
-node $f0_end = End f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
-output $f0
-";
-    let prog = assemble_rul(src).map_err(|e| format!("assemble so: {e}"))?;
-    verify_shared_library(&prog).map_err(|e| format!("verify_shared_library: {e}"))?;
-    let hdr = generate_c_header(&prog).map_err(|e| format!("generate_c_header: {e}"))?;
-
-    let options = AotCompileOptions {
-        target_cpu: TargetCpu::Baseline,
-        ..AotCompileOptions::default()
-    };
-    let (so_bytes, _rep) = {
-        let _g = TestForceNoAvxGuard::enter(true);
-        compile_shared_lib_elf64_bytes_with_options(&prog, options)
-            .map_err(|e| format!("compile .so: {e}"))?
-    };
-
-    let dir = tmp_path("col_so_dir", "");
+/// Builds `host_c` against the header, then runs it with the `.so` path as `argv[1]`.
+/// Returns `Ok(())` without running when no C compiler is installed.
+fn run_c_host(tag: &str, so_bytes: &[u8], hdr: &str, host_c: &str) -> Result<(), String> {
+    let dir = tmp_path(tag, "");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let so_path = dir.join("libcol_sum.so");
     let h_path = dir.join("col_lib.h");
     let c_path = dir.join("col_host.c");
     let bin_path = dir.join("col_host");
-    fs::write(&so_path, &so_bytes).map_err(|e| e.to_string())?;
-    fs::write(&h_path, &hdr).map_err(|e| e.to_string())?;
-    fs::write(
-        &c_path,
-        r#"
+    fs::write(&so_path, so_bytes).map_err(|e| e.to_string())?;
+    fs::write(&h_path, hdr).map_err(|e| e.to_string())?;
+    fs::write(&c_path, host_c).map_err(|e| e.to_string())?;
+
+    let cc_out = Command::new("cc")
+        .args(["-O2", "-pthread", "-I"])
+        .arg(&dir)
+        .arg(&c_path)
+        .args(["-o"])
+        .arg(&bin_path)
+        .args(["-ldl", "-lm"])
+        .output();
+    let Ok(cc_out) = cc_out else {
+        let _ = fs::remove_dir_all(&dir);
+        return Ok(());
+    };
+    if !cc_out.status.success() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(format!(
+            "cc failed: {}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        ));
+    }
+    let run_out = Command::new(&bin_path)
+        .arg(&so_path)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&dir);
+    if !run_out.status.success() {
+        return Err(format!(
+            "{tag}: .so host failed (code {:?}): {}",
+            run_out.status.code(),
+            String::from_utf8_lossy(&run_out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+const HOST_THREADS_C: &str = r#"
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
@@ -581,40 +588,168 @@ int main(int argc, char **argv) {
     dlclose(h);
     return 0;
 }
-"#,
-    )
-    .map_err(|e| e.to_string())?;
+"#;
 
-    let cc_out = Command::new("cc")
-        .args(["-O2", "-pthread", "-I"])
-        .arg(&dir)
-        .arg(&c_path)
-        .args(["-o"])
-        .arg(&bin_path)
-        .args(["-ldl", "-lm"])
-        .output();
-    let Ok(cc_out) = cc_out else {
-        let _ = fs::remove_dir_all(&dir);
-        return Ok(());
+#[test]
+fn shared_library_columnar_fallback_repeated_and_multithreaded() -> Result<(), String> {
+    let src = "\
+cap NONE
+c_export 0 func=0 sym=\"rul_col_sum\" params=buf_ro(0),i64 ret=f64
+proof 1 rule=region_decl target=0 lo=0 hi=64 witness=f64:plain
+proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=f64
+proof 3 rule=func_region_effect func=0 slot=0 pre=leased post=leased
+node $f0 = Func f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $n = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $x = RegionColumn f64x4 fg=1 pol=simd proof=0 tok=pure a=0 b=$n
+node $ex = Exp f64x4 fg=1 pol=simd proof=0 tok=pure a=$x b=0
+node $red = ReduceSum f64x1 fg=1 pol=simd proof=0 tok=pure a=$ex b=0
+node $ret = Return f64x1 fg=0 pol=l1 proof=0 tok=pure a=$red b=0
+node $f0_end = End f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+output $f0
+";
+    let prog = assemble_rul(src).map_err(|e| format!("assemble so: {e}"))?;
+    verify_shared_library(&prog).map_err(|e| format!("verify_shared_library: {e}"))?;
+    let hdr = generate_c_header(&prog).map_err(|e| format!("generate_c_header: {e}"))?;
+
+    let options = AotCompileOptions {
+        target_cpu: TargetCpu::Baseline,
+        ..AotCompileOptions::default()
     };
-    if !cc_out.status.success() {
-        let _ = fs::remove_dir_all(&dir);
-        return Err(format!(
-            "cc failed: {}",
-            String::from_utf8_lossy(&cc_out.stderr)
-        ));
+    let (so_bytes, _rep) = {
+        let _g = TestForceNoAvxGuard::enter(true);
+        compile_shared_lib_elf64_bytes_with_options(&prog, options)
+            .map_err(|e| format!("compile .so: {e}"))?
+    };
+
+    run_c_host("col_so_dir", &so_bytes, &hdr, HOST_THREADS_C)
+}
+
+/// Finds the one pooled context through the library's writable `PT_LOAD` segment and
+/// returns its cached CPU feature word (`OFFSET` is `SC_CPU_FEATURES_OFF`).
+const HOST_POOLED_CTX_C: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <link.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "col_lib.h"
+
+static const char *g_lib;
+static size_t g_off;
+
+/* The word at `g_off` inside `p`, if `p` starts inside an anonymous read-write mapping. */
+static int ctx_word(uintptr_t p, uint64_t *word) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    int found = 0;
+    if (!f) return 0;
+    while (!found && fgets(line, sizeof line, f)) {
+        unsigned long lo, hi, inode;
+        char perms[5];
+        if (sscanf(line, "%lx-%lx %4s %*s %*s %lu", &lo, &hi, perms, &inode) != 4) continue;
+        if (inode != 0 || strncmp(perms, "rw", 2) != 0) continue;
+        if (p < lo || p >= hi || hi - p < g_off + sizeof *word) continue;
+        memcpy(word, (const void *)(p + g_off), sizeof *word);
+        found = 1;
     }
-    let run_out = Command::new(&bin_path)
-        .arg(&so_path)
-        .output()
-        .map_err(|e| e.to_string())?;
-    let _ = fs::remove_dir_all(&dir);
-    if !run_out.status.success() {
-        return Err(format!(
-            "multithreaded .so host failed (code {:?}): {}",
-            run_out.status.code(),
-            String::from_utf8_lossy(&run_out.stderr)
-        ));
+    fclose(f);
+    return found;
+}
+
+struct scan { int count; uint64_t word; };
+
+static int visit(struct dl_phdr_info *info, size_t size, void *arg) {
+    struct scan *s = arg;
+    (void)size;
+    if (!strstr(info->dlpi_name, g_lib)) return 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_W)) continue;
+        uintptr_t at = (info->dlpi_addr + ph->p_vaddr + 7u) & ~(uintptr_t)7u;
+        uintptr_t end = info->dlpi_addr + ph->p_vaddr + ph->p_memsz;
+        for (; at + sizeof(uintptr_t) <= end; at += sizeof(uintptr_t)) {
+            uintptr_t p;
+            memcpy(&p, (const void *)at, sizeof p);
+            if (p != 0 && (p & 4095u) == 0 && ctx_word(p, &s->word)) s->count++;
+        }
     }
-    Ok(())
+    return 1;
+}
+
+static int pooled_word(uint64_t *word) {
+    struct scan s = {0, 0};
+    dl_iterate_phdr(visit, &s);
+    *word = s.word;
+    return s.count;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 10;
+    g_lib = argv[1];
+    g_off = OFFSET;
+    void *h = dlopen(g_lib, RTLD_NOW | RTLD_LOCAL);
+    if (!h) return 11;
+    rul_abi_result_t (*col)(const rul_slice_t *, int64_t);
+    rul_abi_result_t (*add)(int64_t, int64_t);
+    *(void **)&col = dlsym(h, "rul_col_sum");
+    *(void **)&add = dlsym(h, "rul_add");
+    if (!col || !add) return 12;
+
+    double buf[3] = {1.0, 2.0, 3.0};
+    rul_slice_t slice = { buf, sizeof(buf) };
+    uint64_t probed = 0, reused = 0;
+    if (col(&slice, 3).status != RUL_ABI_OK) return 13;
+    if (pooled_word(&probed) != 1) return 14;
+    if (!(probed & 1u)) return 15;
+    /* `rul_add` never probes: whatever it leaves behind survived the context reuse. */
+    if (add(2, 3).status != RUL_ABI_OK) return 16;
+    if (pooled_word(&reused) != 1) return 17;
+    if (reused != probed) {
+        fprintf(stderr, "CPU feature word lost on reuse: %llu -> %llu\\n",
+                (unsigned long long)probed, (unsigned long long)reused);
+        return 18;
+    }
+    return 0;
+}
+"#;
+
+/// A reused shared-library context keeps the cached CPU feature word, so later calls
+/// do not run `cpuid` again.
+#[test]
+fn shared_library_context_reuse_keeps_cached_cpu_features() -> Result<(), String> {
+    let src = "\
+cap NONE
+c_export 0 func=0 sym=\"rul_col_sum\" params=buf_ro(0),i64 ret=f64
+c_export 1 func=1 sym=\"rul_add\" params=i64,i64 ret=i64
+proof 1 rule=region_decl target=0 lo=0 hi=64 witness=f64:plain
+proof 2 rule=func_sig target=0 lo=1 hi=i64 witness=f64
+proof 3 rule=func_region_effect func=0 slot=0 pre=leased post=leased
+proof 4 rule=func_sig target=1 lo=2 hi=i64,i64 witness=i64
+node $f0 = Func f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $n = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $x = RegionColumn f64x4 fg=1 pol=simd proof=0 tok=pure a=0 b=$n
+node $red = ReduceSum f64x1 fg=1 pol=simd proof=0 tok=pure a=$x b=0
+node $ret = Return f64x1 fg=0 pol=l1 proof=0 tok=pure a=$red b=0
+node $f0_end = End f64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $f1 = Func i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $a = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+node $b = LocalGet i64x1 fg=0 pol=l1 proof=0 tok=pure a=1 b=0
+node $s = Add i64x1 fg=0 pol=l1 proof=0 tok=pure a=$a b=$b
+node $r1 = Return i64x1 fg=0 pol=l1 proof=0 tok=pure a=$s b=0
+node $f1_end = End i64x1 fg=0 pol=l1 proof=0 tok=pure a=0 b=0
+output $f0
+";
+    let prog = assemble_rul(src).map_err(|e| format!("assemble so: {e}"))?;
+    verify_shared_library(&prog).map_err(|e| format!("verify_shared_library: {e}"))?;
+    let hdr = generate_c_header(&prog).map_err(|e| format!("generate_c_header: {e}"))?;
+    let options = AotCompileOptions {
+        target_cpu: TargetCpu::Baseline,
+        ..AotCompileOptions::default()
+    };
+    let (so_bytes, _rep) = compile_shared_lib_elf64_bytes_with_options(&prog, options)
+        .map_err(|e| format!("compile .so: {e}"))?;
+    let host = HOST_POOLED_CTX_C.replace("OFFSET", &SC_CPU_FEATURES_OFF.to_string());
+    run_c_host("col_ctx_dir", &so_bytes, &hdr, &host)
 }

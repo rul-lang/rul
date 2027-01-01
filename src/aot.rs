@@ -30079,8 +30079,9 @@ fn emit_win64_shared_dll_main(code: &mut Vec<u8>) -> Result<(), AotError> {
 ///
 /// Probes up to 64 cache-line-padded slots starting at `((rsp >> 12) ^ (rsp >> 21)) & 63` using
 /// load-before-`xchg`. On hit, zeroes `[meta .. meta + meta_bytes)` in user space while preserving
-/// `[meta + SC_STACK_BASE_OFF]` and `[meta + SC_META_BYTES_OFF]` and returns `rax = meta`. On miss,
-/// returns `rax = 0`.
+/// `[meta + SC_STACK_BASE_OFF]`, `[meta + SC_META_BYTES_OFF]`, and the cached CPU feature word
+/// `[meta + SC_CPU_FEATURES_OFF]` (so a reused context never repeats the `cpuid` probe), and returns
+/// `rax = meta`. On miss, returns `rax = 0`.
 fn emit_sc_shared_ctx_pool_acquire(
     code: &mut Vec<u8>,
     patches: &mut AotPatchLists,
@@ -30138,6 +30139,8 @@ fn emit_sc_shared_ctx_pool_acquire(
     code.extend_from_slice(&SC_META_BYTES_OFF.to_le_bytes());
     // Zero `[r10 .. r10 + r9)` in user space via `rep stosq`.
     code.extend_from_slice(&[0x4C, 0x89, 0xD7]); // mov rdi, r10
+    code.extend_from_slice(&[0x8B, 0x97]); // mov edx, [rdi + SC_CPU_FEATURES_OFF]
+    code.extend_from_slice(&SC_CPU_FEATURES_OFF.to_le_bytes());
     code.extend_from_slice(&[0x4C, 0x89, 0xC9]); // mov rcx, r9
     code.extend_from_slice(&[0x48, 0xC1, 0xE9, 3]); // shr rcx, 3
     code.extend_from_slice(&[0x31, 0xC0, 0xFC, 0xF3, 0x48, 0xAB]); // xor eax, eax; cld; rep stosq
@@ -30146,7 +30149,10 @@ fn emit_sc_shared_ctx_pool_acquire(
     code.extend_from_slice(&SC_STACK_BASE_OFF.to_le_bytes());
     code.extend_from_slice(&[0x4D, 0x89, 0x8A]); // mov [r10 + SC_META_BYTES_OFF], r9
     code.extend_from_slice(&SC_META_BYTES_OFF.to_le_bytes());
-    code.extend_from_slice(&[0x4C, 0x89, 0xD0, 0xC3]); // mov rax, r10; ret
+    code.extend_from_slice(&[0x4C, 0x89, 0xD0]); // mov rax, r10
+    code.extend_from_slice(&[0x89, 0x90]); // mov [rax + SC_CPU_FEATURES_OFF], edx
+    code.extend_from_slice(&SC_CPU_FEATURES_OFF.to_le_bytes());
+    code.push(0xC3); // ret
     Ok(())
 }
 
