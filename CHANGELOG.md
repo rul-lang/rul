@@ -24,6 +24,7 @@ Patch release on top of `v1.3.4` completing portable `--target-cpu baseline` `x8
 - **Portable `--target-cpu baseline` gates AVX/AVX2 in columnar pipelines at run time ([`src/aot.rs`](src/aot.rs), [`src/aot_cpu.rs`](src/aot_cpu.rs), [`src/aot_fma.rs`](src/aot_fma.rs), [`src/columnar_baseline_tests.rs`](src/columnar_baseline_tests.rs); `#156`, `#163`)**:
   - Split `SC_CPU_FEAT_AVX` and `SC_CPU_FEAT_AVX2` from `SC_CPU_FEAT_FMA` and `SC_CPU_FEAT_SHA256` with `OSXSAVE` + `XGETBV(0)` YMM checks, gating `RegionColumn` and flat columnar vector loops before any `YMM` load or `vzeroupper` and branching to the existing scalar loop when the host CPU lacks `AVX` (or `AVX2` for `Ln`, `Exp`, and `BoolMask` column loads).
   - Removed the unconditional `vzeroupper` from the `RegionColumn` epilogue so non-AVX CPUs execute cleanly even for empty (`n == 0`) inputs and across repeated multi-threaded `.so`/`.dll` invocations.
+  - Reused `.so`/`.dll` call contexts keep the cached CPU feature word, so each context runs `cpuid` once instead of once per exported call (exported `Exp` and `Ln` kernels over small arrays are also faster than in `v1.3.4`).
   - `x86-64-v3`, `x86-64-v4`, and `native` on an AVX2 host emit no runtime AVX/AVX2 checks.
 
 ## [1.3.4] — 2027-01-01
