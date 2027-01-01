@@ -32,11 +32,11 @@ Languages like C, Go, and Rust were designed for humans typing text files at a k
 
 ---
 
-## Current Status (`v1.3.4` — Production Ready)
+## Current Status (`v1.3.5` — Production Ready)
 
 All **9 core roadmap milestones** are shipped on top of the frozen **105-opcode** `.rl` `v1.0` binary format ([`docs/rul_spec_v1.md`](./docs/rul_spec_v1.md)) and its opt-in `v1.1` (`minor = 1`) C-ABI shared library extension (zero `.rl` format changes in `v1.2` or `v1.3`):
 
-| Capability | Current `v1.3.4` State |
+| Capability | Current `v1.3.5` State |
 | :--- | :--- |
 | **Instruction Set** | **105 frozen `v1.0` opcodes** (16-byte `NodeFrame`, 64-byte `RulHeader`, 14 `ProofRuleKind`s) |
 | **4 Native AOT Targets (Zero LLVM)** | **Linux `x86_64`** (`ELF64`, `--target-cpu=native`, `io_uring` + `epoll` fallback, vDSO clock), **Linux `AArch64`** (`ELF64` NEON + `io_uring`), **macOS Apple Silicon** (`Mach-O 64` + `kqueue` + ad-hoc SHA-256 signing), **Windows `x64`** (`PE32+` + `WSAPoll` + `WaitOnAddress`) |
@@ -226,7 +226,6 @@ All nine milestones in [`ROADMAP.md`](./ROADMAP.md) are shipped and tested in CI
 
 - **No package manager yet** ([#103](https://github.com/rul-lang/rul/discussions/103), planned for `v1.4`: `rul add` and SHA-256 `rul.lock`).
 - **Popcount is not lowered to hardware instructions yet** ([#147](https://github.com/rul-lang/rul/issues/147), planned for `v1.5`).
-- **In releases up to `v1.3.4`, column pipelines in `x86_64` baseline builds need AVX or AVX2** ([#156](https://github.com/rul-lang/rul/issues/156)).
 - **Above 1,024 elements, Tier 2 `ReduceSum` folds per 1,024-element tile**, so it can differ from Tier 0, Tier 1, and AOT in the low bits (Spec 4.1).
 - **Self-hosting is a proposal under discussion** ([#102](https://github.com/rul-lang/rul/discussions/102)); there is no code for it yet.
 

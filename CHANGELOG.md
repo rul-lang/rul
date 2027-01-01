@@ -2,6 +2,29 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and cross-OS native AOT compilers (`ELF64`, `Mach-O 64`, `PE32+`) are documented in this file.
 
+## [1.3.5] — 2027-01-02
+
+Patch release on top of `v1.3.4` completing portable `--target-cpu baseline` `x86_64` compatibility down to SSE2-only CPUs (including `qemu64`, `kvm64`, Core 2 Conroe, Nehalem, and AVX-only Sandy Bridge / Ivy Bridge) and fixing `Exp(±inf)` in the x87 scalar/tail path (`#158`, `#159`, `#156`). No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
+
+**Numerical & portability notes**:
+- On `x86_64` CPUs without AVX2, columnar `Ln` and `Exp` take the x87 scalar fallback, which can differ from the 256-bit AVX2 path in the last bits (up to `1` ULP for `Ln` and up to `2` ULP for `Exp`).
+- In `ReduceMin` and `ReduceMax` over mixed signed zeros (`+0.0` / `-0.0`), the sign of zero can differ between the vector and scalar fallback paths; Rul comparisons treat `+0.0` and `-0.0` as equal.
+
+### Added
+- **`AotCpuFeatures::avx` flag ([`src/aot_cpu.rs`](src/aot_cpu.rs); `#156`, `#163`)**:
+  - Track `x86_64` `AVX` separately from `AVX2` across `baseline`, `x86-64-v3`/`v4`, `detect_host()` (`--target-cpu=native`), `has_any_x86_64()`, and alphabetical `canonical_summary()`.
+
+### Fixed
+- **Scalar and tail `Exp(+inf)` / `Exp(-inf)` no longer return `NaN` on `x86_64` ([`src/aot.rs`](src/aot.rs), [`tests/x87_exp_inf.rs`](tests/x87_exp_inf.rs); `#158`, `#160`)**:
+  - `emit_x87_exp_slot` now handles `+inf -> +inf` and `-inf -> +0.0` before the x87 `frndint`/`fsub` range-reduction step, matching Tier 0 and `AArch64` across scalar code, `RegionColumn` kernels, and flat columnar pipelines on both `baseline` and `x86-64-v3`.
+- **Portable `--target-cpu baseline` no longer emits unguarded SSE4.1 `roundsd` ([`src/aot.rs`](src/aot.rs), [`tests/baseline_sse41_roundsd.rs`](tests/baseline_sse41_roundsd.rs); `#159`, `#162`)**:
+  - Under `baseline` (and any `x86_64` profile with `sse4_1 == false`), scalar, columnar pre/post-reduce, `RegionColumn` tail, and flat pipeline `Floor` and `Ceil` lower via x87 `fnstcw`/`fldcw`/`frndint` (preserving all GPRs, XMM registers, caller FCW, and 16-byte stack alignment with no red-zone writes), and `Cast (F64 -> U8)` lowers via pure SSE2 range checks plus `cvttsd2si`.
+  - Profiles with `sse4_1 == true` (`x86-64-v3`, `x86-64-v4`, and `native` on SSE4.1 hosts) continue emitting `roundsd` directly.
+- **Portable `--target-cpu baseline` gates AVX/AVX2 in columnar pipelines at run time ([`src/aot.rs`](src/aot.rs), [`src/aot_cpu.rs`](src/aot_cpu.rs), [`src/aot_fma.rs`](src/aot_fma.rs), [`src/columnar_baseline_tests.rs`](src/columnar_baseline_tests.rs); `#156`, `#163`)**:
+  - Split `SC_CPU_FEAT_AVX` and `SC_CPU_FEAT_AVX2` from `SC_CPU_FEAT_FMA` and `SC_CPU_FEAT_SHA256` with `OSXSAVE` + `XGETBV(0)` YMM checks, gating `RegionColumn` and flat columnar vector loops before any `YMM` load or `vzeroupper` and branching to the existing scalar loop when the host CPU lacks `AVX` (or `AVX2` for `Ln`, `Exp`, and `BoolMask` column loads).
+  - Removed the unconditional `vzeroupper` from the `RegionColumn` epilogue so non-AVX CPUs execute cleanly even for empty (`n == 0`) inputs and across repeated multi-threaded `.so`/`.dll` invocations.
+  - Profiles statically guaranteeing `AVX`/`AVX2` (`x86-64-v3`, `x86-64-v4`, `native`) emit zero runtime CPU checks.
+
 ## [1.3.4] — 2027-01-01
 
 Patch release on top of `v1.3.3`: faster native AOT output on `x86_64` and `AArch64` (hardware lowering, register caching, inlining, a Linux `io_uring` backend), `>=`/`<=` fusion in the Tier 2 engine, a faster `stdlib/json_tape.rul`, three correctness fixes (`#150`, `#134`, `#151`), and a smaller published crate. No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
