@@ -35,7 +35,7 @@ pub(crate) const PROBED: u8 = 0x1;
 pub(crate) const USABLE: u8 = 0x4;
 /// `rbp`-relative gate slot of the flat columnar frame (between the `Abs` mask
 /// and the first node slot).
-const FRAME_GATE_DISP: i32 = -80;
+pub(crate) const FRAME_GATE_DISP: i32 = -80;
 
 /// Where the running program finds out whether it may execute `vfmadd*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,10 +138,11 @@ pub(crate) fn checks_cpu() -> bool {
     GATE.with(Cell::get) != FmaGate::Native
 }
 
-/// Flat columnar prologue: zeroes the frame gate so the first site probes the
-/// CPU. Profiles that guarantee FMA3 emit nothing.
-pub(crate) fn emit_frame_gate_init(code: &mut Vec<u8>) {
-    if GATE.with(Cell::get) == FmaGate::Frame {
+/// Flat columnar prologue: zeroes the frame gate so the first runtime check
+/// probes the CPU. Emits nothing when neither the FMA gate nor the columnar
+/// AVX/AVX2 gate requires a runtime check.
+pub(crate) fn emit_frame_gate_init(code: &mut Vec<u8>, force_init: bool) {
+    if force_init || GATE.with(Cell::get) == FmaGate::Frame {
         code.extend_from_slice(&[0x48, 0xC7, 0x85]); // mov qword [rbp + disp32], 0
         code.extend_from_slice(&FRAME_GATE_DISP.to_le_bytes());
         code.extend_from_slice(&[0; 4]);

@@ -173,6 +173,8 @@ impl fmt::Display for TargetCpu {
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AotCpuFeatures {
+    /// `x86_64` AVX (256-bit floating-point SIMD).
+    pub avx: bool,
     /// `x86_64` AVX2 (256-bit integer SIMD).
     pub avx2: bool,
     /// `x86_64` BMI1 (`tzcnt`, `andn`, `blsi`, `blsr`).
@@ -212,6 +214,7 @@ impl AotCpuFeatures {
     #[must_use]
     pub const fn baseline() -> Self {
         Self {
+            avx: false,
             avx2: false,
             bmi1: false,
             bmi2: false,
@@ -235,6 +238,7 @@ impl AotCpuFeatures {
     #[must_use]
     pub const fn x86_64_v3() -> Self {
         Self {
+            avx: true,
             avx2: true,
             bmi1: true,
             bmi2: true,
@@ -279,6 +283,7 @@ impl AotCpuFeatures {
         #[cfg(target_arch = "x86_64")]
         {
             Self {
+                avx: std::arch::is_x86_feature_detected!("avx"),
                 avx2: std::arch::is_x86_feature_detected!("avx2"),
                 bmi1: std::arch::is_x86_feature_detected!("bmi1"),
                 bmi2: std::arch::is_x86_feature_detected!("bmi2"),
@@ -329,7 +334,8 @@ impl AotCpuFeatures {
     /// Returns `true` when any `x86_64` feature flag is set.
     #[must_use]
     pub const fn has_any_x86_64(self) -> bool {
-        self.avx2
+        self.avx
+            || self.avx2
             || self.bmi1
             || self.bmi2
             || self.fma
@@ -389,7 +395,7 @@ impl AotCpuFeatures {
     /// or `"baseline"` when all flags are false.
     #[must_use]
     pub fn canonical_summary(self) -> String {
-        let mut names: Vec<&'static str> = Vec::with_capacity(16);
+        let mut names: Vec<&'static str> = Vec::with_capacity(17);
         if self.arm_crc {
             names.push("arm_crc");
         }
@@ -401,6 +407,9 @@ impl AotCpuFeatures {
         }
         if self.arm_sha2 {
             names.push("arm_sha2");
+        }
+        if self.avx {
+            names.push("avx");
         }
         if self.avx2 {
             names.push("avx2");

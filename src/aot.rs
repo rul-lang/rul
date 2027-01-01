@@ -2091,13 +2091,20 @@ const SC_WIN_TEB_STACK_BASE_OFF: i32 = 3640;
 const SC_WIN_TEB_STACK_LIMIT_OFF: i32 = 3648;
 /// Cached Linux `vDSO` `clock_gettime` function pointer (`0` when unavailable -> syscall fallback).
 pub(crate) const SC_VDSO_CLOCK_GETTIME_OFF: i32 = 3656;
-/// Cached runtime CPU feature bitmask (`bit 0 = probed`, `bit 1 = SHA-256 hardware acceleration`).
+/// Cached runtime CPU feature bitmask (`bit 0 = probed`, `bit 1 = SHA-256`, `bit 2 = FMA3`,
+/// `bit 3 = AVX`, `bit 4 = AVX2`).
 pub(crate) const SC_CPU_FEATURES_OFF: i32 = 3664;
 /// `SC_CPU_FEATURES_OFF` bit 0: host CPU features have been probed.
 pub(crate) const SC_CPU_FEAT_PROBED: u64 = 1 << 0;
 /// `SC_CPU_FEATURES_OFF` bit 1: hardware SHA-256 acceleration available
 /// (`x86_64` `SSSE3 + SSE4.1 + SHA-NI`, or `AArch64` `ARMv8 Crypto SHA2`).
 pub(crate) const SC_CPU_FEAT_SHA256: u64 = 1 << 1;
+/// `SC_CPU_FEATURES_OFF` bit 2: `x86_64` `FMA3` + `AVX` with OS-enabled `YMM` state.
+pub(crate) const SC_CPU_FEAT_FMA: u64 = 1 << 2;
+/// `SC_CPU_FEATURES_OFF` bit 3: `x86_64` `AVX` with `OSXSAVE` and OS-enabled `YMM` state.
+pub(crate) const SC_CPU_FEAT_AVX: u64 = 1 << 3;
+/// `SC_CPU_FEATURES_OFF` bit 4: `x86_64` `AVX2` with `AVX` and OS-enabled `YMM` state.
+pub(crate) const SC_CPU_FEAT_AVX2: u64 = 1 << 4;
 pub(crate) const SC_PATH_SCRATCH_OFF: i32 = 4096;
 const SC_VFD_TABLE_OFF: i32 = 8192;
 const SC_VFD_MAX_FDS: i32 = 1024;
@@ -8159,6 +8166,70 @@ pub(crate) const SHA256_K: [u32; 64] = [
 #[cfg(test)]
 thread_local! {
     static TEST_FORCE_SHA256_SCALAR_FALLBACK: Cell<bool> = const { Cell::new(false) };
+    static TEST_FORCE_NO_AVX: Cell<bool> = const { Cell::new(false) };
+    static TEST_FORCE_NO_AVX2: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Test-only RAII guard hiding `AVX` (and `AVX2`/`FMA3`) from runtime CPU probes on `x86_64`.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct TestForceNoAvxGuard(bool);
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl TestForceNoAvxGuard {
+    pub(crate) fn enter(force: bool) -> Self {
+        let prev = TEST_FORCE_NO_AVX.with(|c| c.replace(force));
+        Self(prev)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl Drop for TestForceNoAvxGuard {
+    fn drop(&mut self) {
+        TEST_FORCE_NO_AVX.with(|c| c.set(self.0));
+    }
+}
+
+/// Test-only RAII guard hiding `AVX2` (while leaving `AVX` visible) from runtime CPU probes.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) struct TestForceNoAvx2Guard(bool);
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl TestForceNoAvx2Guard {
+    pub(crate) fn enter(force: bool) -> Self {
+        let prev = TEST_FORCE_NO_AVX2.with(|c| c.replace(force));
+        Self(prev)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl Drop for TestForceNoAvx2Guard {
+    fn drop(&mut self) {
+        TEST_FORCE_NO_AVX2.with(|c| c.set(self.0));
+    }
+}
+
+#[inline]
+pub(crate) fn test_force_no_avx() -> bool {
+    #[cfg(test)]
+    {
+        TEST_FORCE_NO_AVX.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub(crate) fn test_force_no_avx2() -> bool {
+    #[cfg(test)]
+    {
+        TEST_FORCE_NO_AVX2.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Test-only RAII guard forcing lowered SHA-256 functions to take the compact scalar loop fallback
@@ -9173,9 +9244,11 @@ pub(crate) fn detect_sha256_compress_func(
 }
 
 /// Emits `CPUID` / `XGETBV` feature detection that leaves in `r11d`:
-/// `SC_CPU_FEAT_PROBED` (`0x1`), `SC_CPU_FEAT_SHA256` (`0x2`, max leaf `>= 7` with
-/// `SSSE3` + `SSE4.1` + `SHA-NI`) and `SC_CPU_FEAT_FMA` (`0x4`, `FMA3` + `AVX` with
-/// YMM state enabled by the OS).
+/// - `SC_CPU_FEAT_PROBED` (`0x01`)
+/// - `SC_CPU_FEAT_SHA256` (`0x02`, max leaf `>= 7` with `SSSE3` + `SSE4.1` + `SHA-NI`)
+/// - `SC_CPU_FEAT_FMA` (`0x04`, `FMA3` + `AVX` with YMM state enabled by the OS)
+/// - `SC_CPU_FEAT_AVX` (`0x08`, `OSXSAVE` + `AVX` with YMM state enabled by the OS)
+/// - `SC_CPU_FEAT_AVX2` (`0x10`, `AVX` + OS YMM + max leaf `>= 7` with `AVX2`)
 ///
 /// Clobbers `rax`, `rbx`, `rcx`, `rdx`, `r11` and RFLAGS.
 pub(crate) fn emit_x86_64_cpu_feature_mask(code: &mut Vec<u8>) {
@@ -9189,42 +9262,80 @@ pub(crate) fn emit_x86_64_cpu_feature_mask(code: &mut Vec<u8>) {
         code.extend_from_slice(&[0x81, 0xE1, 0xFF, 0xEF, 0xFF, 0xFF]); // and ecx, !(1 << 12)
     }
 
-    // FMA (bit 12), OSXSAVE (bit 27), AVX (bit 28), then XCR0 bits 1-2 (XMM, YMM).
+    // AVX requires OSXSAVE (bit 27), AVX (bit 28), and XCR0 bits 1..=2 (XMM + YMM = 0x06).
     code.extend_from_slice(&[0x89, 0xC8]); // mov eax, ecx
-    code.extend_from_slice(&[0x25, 0x00, 0x10, 0x00, 0x18]); // and eax, 0x1800_1000
-    code.extend_from_slice(&[0x3D, 0x00, 0x10, 0x00, 0x18]); // cmp eax, 0x1800_1000
-    code.extend_from_slice(&[0x75, 0x00]); // jne .no_fma
-    let no_leaf1 = code.len();
+    code.extend_from_slice(&[0x25, 0x00, 0x00, 0x00, 0x18]); // and eax, 0x1800_0000
+    code.extend_from_slice(&[0x3D, 0x00, 0x00, 0x00, 0x18]); // cmp eax, 0x1800_0000
+    code.extend_from_slice(&[0x75, 0x00]); // jne .no_avx
+    let no_avx_leaf1 = code.len();
     code.push(0x51); // push rcx
     code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
     code.extend_from_slice(&[0x0F, 0x01, 0xD0]); // xgetbv
     code.push(0x59); // pop rcx
     code.extend_from_slice(&[0x83, 0xE0, 0x06]); // and eax, 6
     code.extend_from_slice(&[0x83, 0xF8, 0x06]); // cmp eax, 6
-    code.extend_from_slice(&[0x75, 0x00]); // jne .no_fma
-    let no_ymm = code.len();
-    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x04]); // or r11d, SC_CPU_FEAT_FMA
-    patch_short_jump(code, no_leaf1);
-    patch_short_jump(code, no_ymm);
+    code.extend_from_slice(&[0x75, 0x00]); // jne .no_avx
+    let no_avx_ymm = code.len();
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, SC_CPU_FEAT_AVX as u8]); // or r11d, SC_CPU_FEAT_AVX
 
-    // .no_fma: SHA-256 needs SSSE3 (bit 9), SSE4.1 (bit 19) and leaf 7 SHA.
-    code.extend_from_slice(&[0x81, 0xE1, 0x00, 0x02, 0x08, 0x00]); // and ecx, 0x0008_0200
-    code.extend_from_slice(&[0x81, 0xF9, 0x00, 0x02, 0x08, 0x00]); // cmp ecx, 0x0008_0200
-    code.extend_from_slice(&[0x75, 0x1E]); // jne .done (+30)
+    // FMA3 (leaf 1 ECX bit 12), only usable when AVX + OS YMM are present.
+    code.extend_from_slice(&[0xF7, 0xC1, 0x00, 0x10, 0x00, 0x00]); // test ecx, (1 << 12)
+    code.extend_from_slice(&[0x74, 0x00]); // jz .no_fma
+    let no_fma = code.len();
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, SC_CPU_FEAT_FMA as u8]); // or r11d, SC_CPU_FEAT_FMA
+    patch_short_jump(code, no_fma);
+    patch_short_jump(code, no_avx_leaf1);
+    patch_short_jump(code, no_avx_ymm);
+
+    // .no_avx: query leaf 0 max basic leaf for leaf 7 (needed by both AVX2 and SHA-NI).
+    // Preserve leaf 1 ECX on the stack so SSSE3/SSE4.1 remain available for the SHA-NI check.
+    code.push(0x51); // push rcx
     code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (leaf 0)
     code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
     code.extend_from_slice(&[0x83, 0xF8, 0x07]); // cmp eax, 7
-    code.extend_from_slice(&[0x72, 0x15]); // jb .done (+21)
+    code.extend_from_slice(&[0x72, 0x00]); // jb .no_leaf7
+    let no_leaf7 = code.len();
     code.extend_from_slice(&[0xB8, 0x07, 0x00, 0x00, 0x00]); // mov eax, 7 (leaf 7)
     code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx (subleaf 0)
     code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
-    code.extend_from_slice(&[0xF7, 0xC3, 0x00, 0x00, 0x00, 0x20]); // test ebx, (1 << 29) (SHA)
-    code.extend_from_slice(&[0x74, 0x04]); // jz .done (+4)
-    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x02]); // or r11d, SC_CPU_FEAT_SHA256
+
+    // AVX2 requires prior AVX + OS YMM plus leaf 7 subleaf 0 EBX bit 5.
+    code.extend_from_slice(&[0x41, 0xF6, 0xC3, SC_CPU_FEAT_AVX as u8]); // test r11b, SC_CPU_FEAT_AVX
+    code.extend_from_slice(&[0x74, 0x00]); // jz .no_avx2
+    let no_avx2_avx = code.len();
+    code.extend_from_slice(&[0xF7, 0xC3, 0x20, 0x00, 0x00, 0x00]); // test ebx, (1 << 5)
+    code.extend_from_slice(&[0x74, 0x00]); // jz .no_avx2
+    let no_avx2_bit = code.len();
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, SC_CPU_FEAT_AVX2 as u8]); // or r11d, SC_CPU_FEAT_AVX2
+    patch_short_jump(code, no_avx2_avx);
+    patch_short_jump(code, no_avx2_bit);
+
+    // SHA-NI requires leaf 7 subleaf 0 EBX bit 29 plus leaf 1 ECX SSSE3 (bit 9) and SSE4.1 (bit 19).
+    code.extend_from_slice(&[0xF7, 0xC3, 0x00, 0x00, 0x00, 0x20]); // test ebx, (1 << 29)
+    code.extend_from_slice(&[0x74, 0x00]); // jz .no_sha
+    let no_sha_bit = code.len();
+    code.extend_from_slice(&[0x8B, 0x04, 0x24]); // mov eax, dword ptr [rsp]
+    code.extend_from_slice(&[0x25, 0x00, 0x02, 0x08, 0x00]); // and eax, 0x0008_0200
+    code.extend_from_slice(&[0x3D, 0x00, 0x02, 0x08, 0x00]); // cmp eax, 0x0008_0200
+    code.extend_from_slice(&[0x75, 0x00]); // jne .no_sha
+    let no_sha_sse = code.len();
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, SC_CPU_FEAT_SHA256 as u8]); // or r11d, SC_CPU_FEAT_SHA256
+    patch_short_jump(code, no_sha_bit);
+    patch_short_jump(code, no_sha_sse);
+
+    patch_short_jump(code, no_leaf7);
+    code.push(0x59); // pop rcx
 
     // .done
     if test_force_sha256_scalar_fallback() {
-        code.extend_from_slice(&[0x41, 0x83, 0xE3, 0xFD]); // and r11d, !SC_CPU_FEAT_SHA256
+        code.extend_from_slice(&[0x41, 0x83, 0xE3, !(SC_CPU_FEAT_SHA256 as u8)]);
+    }
+    if test_force_no_avx() {
+        let mask = !((SC_CPU_FEAT_FMA | SC_CPU_FEAT_AVX | SC_CPU_FEAT_AVX2) as u8);
+        code.extend_from_slice(&[0x41, 0x83, 0xE3, mask]);
+    }
+    if test_force_no_avx2() {
+        code.extend_from_slice(&[0x41, 0x83, 0xE3, !(SC_CPU_FEAT_AVX2 as u8)]);
     }
 }
 
@@ -9250,6 +9361,67 @@ fn emit_sc_probe_cpu_features(code: &mut Vec<u8>) -> Result<(), AotError> {
     code.extend_from_slice(&[0x44, 0x89, 0xD8]); // mov eax, r11d
     code.push(0x5B); // pop rbx
     Ok(())
+}
+
+/// Emits a runtime `AVX` / `AVX2` CPU gate right before a columnar vector loop (and before any
+/// `YMM` load or `vzeroupper`).
+///
+/// Fast path checks `[gate]` (`[r15 + SC_CPU_FEATURES_OFF]` when `use_r15_ctx == true`, or
+/// `[rbp + FRAME_GATE_DISP]` for flat pipelines) with a single `test` + `jnz`. When unprobed,
+/// preserves `rax`, `rbx`, `rcx`, `rdx`, `r11` on the stack (no red zone; SysV and Win64 safe)
+/// and runs [`emit_x86_64_cpu_feature_mask`]. Returns two `rel32` jump-patch positions that must
+/// be patched to the scalar loop entry right after the vector block (skipping vector loads,
+/// accumulator flushes, `vzeroupper`, and `shl r11, 2`).
+fn emit_columnar_vec_gate(
+    code: &mut Vec<u8>,
+    use_r15_ctx: bool,
+    needs_avx2: bool,
+) -> Result<[usize; 2], AotError> {
+    let req_bit = if needs_avx2 {
+        SC_CPU_FEAT_AVX2 as u8
+    } else {
+        SC_CPU_FEAT_AVX as u8
+    };
+    let emit_test = |out: &mut Vec<u8>, mask: u8| {
+        if use_r15_ctx {
+            out.extend_from_slice(&[0x41, 0xF6, 0x87]); // test byte [r15 + disp32], imm8
+            out.extend_from_slice(&SC_CPU_FEATURES_OFF.to_le_bytes());
+        } else {
+            out.extend_from_slice(&[0xF6, 0x85]); // test byte [rbp + disp32], imm8
+            out.extend_from_slice(&crate::aot_fma::FRAME_GATE_DISP.to_le_bytes());
+        }
+        out.push(mask);
+    };
+
+    // Fast path: feature bit already cached -> jump straight into the vector loop.
+    emit_test(code, req_bit);
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz .vec_ok
+    let vec_ok_patch = code.len() - 4;
+
+    // Already probed and feature bit is clear -> skip the entire vector block.
+    emit_test(code, SC_CPU_FEAT_PROBED as u8);
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz .skip_vec
+    let skip_vec_1 = code.len() - 4;
+
+    // First-time probe: preserve all live loop/count/scratch GPRs (Win64 no-red-zone safe).
+    code.extend_from_slice(&[0x50, 0x53, 0x51, 0x52, 0x41, 0x53]); // push rax, rbx, rcx, rdx, r11
+    emit_x86_64_cpu_feature_mask(code);
+    if use_r15_ctx {
+        code.extend_from_slice(&[0x4D, 0x89, 0x9F]); // mov [r15 + disp32], r11
+        code.extend_from_slice(&SC_CPU_FEATURES_OFF.to_le_bytes());
+    } else {
+        code.extend_from_slice(&[0x4C, 0x89, 0x9D]); // mov [rbp + disp32], r11
+        code.extend_from_slice(&crate::aot_fma::FRAME_GATE_DISP.to_le_bytes());
+    }
+    code.extend_from_slice(&[0x41, 0x5B, 0x5A, 0x59, 0x5B, 0x58]); // pop r11, rdx, rcx, rbx, rax
+
+    emit_test(code, req_bit);
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz .skip_vec
+    let skip_vec_2 = code.len() - 4;
+
+    let vec_ok_pos = code.len();
+    patch_rel32(code, vec_ok_patch, vec_ok_pos)?;
+    Ok([skip_vec_1, skip_vec_2])
 }
 
 #[inline]
@@ -24093,6 +24265,7 @@ fn emit_x86_64_scalar_control_flow(
                     &regions,
                     sig,
                     stack_overflow_stub,
+                    cpu_features,
                 )?;
                 if used_avx2 {
                     any_avx2_vectorized = true;
@@ -24991,6 +25164,7 @@ fn emit_sc_columnar_func(
     regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
     sig: FuncSigInfo,
     stack_overflow_stub: usize,
+    cpu_features: AotCpuFeatures,
 ) -> Result<bool, AotError> {
     let node_count = unit_nodes.len();
     if node_count < 2 {
@@ -25806,6 +25980,24 @@ fn emit_sc_columnar_func(
             }
         }
 
+        let needs_avx2 = unit_nodes.iter().enumerate().any(|(idx, frame)| {
+            eval_in_loop.get(idx).copied().unwrap_or(false)
+                && phases.get(idx).copied() == Some(ColFuncPhase::Column)
+                && (matches!(frame.opcode, Opcode::Ln | Opcode::Exp)
+                    || (frame.opcode == Opcode::RegionColumn
+                        && elems.get(idx).copied() == Some(ElemType::BoolMask)))
+        });
+        let static_vec_ok = if needs_avx2 {
+            cpu_features.avx2 && !test_force_no_avx() && !test_force_no_avx2()
+        } else {
+            (cpu_features.avx || cpu_features.avx2) && !test_force_no_avx()
+        };
+        let skip_vec_patches = if static_vec_ok {
+            None
+        } else {
+            Some(emit_columnar_vec_gate(code, true, needs_avx2)?)
+        };
+
         if reductions.len() == 1 {
             emit_load_ymm_rbp(code, 14, red_acc_disp(node_count, 0, 0));
             emit_load_ymm_rbp(code, 15, red_acc_disp(node_count, 0, 4));
@@ -26191,6 +26383,11 @@ fn emit_sc_columnar_func(
             // shl r11, 2
             code.extend_from_slice(&[0x49, 0xC1, 0xE3, 0x02]);
         }
+        if let Some([p1, p2]) = skip_vec_patches {
+            let after_vec_pos = code.len();
+            patch_rel32(code, p1, after_vec_pos)?;
+            patch_rel32(code, p2, after_vec_pos)?;
+        }
     }
 
     // 9b. Scalar Cleanup / `FilterCompact` Loop (`rcx .. rbx`).
@@ -26475,7 +26672,9 @@ fn emit_sc_columnar_func(
         )?;
     }
 
-    // 12. Epilogue: load return value into `rax`, restore `rsp`, callee-saved GPRs, `r14`, `vzeroupper`, `ret`.
+    // 12. Epilogue: load return value into `rax`, restore `rsp`, callee-saved GPRs, `r14`, `ret`.
+    //     `vzeroupper` already ran at the end of the vector block when entered; emitting it
+    //     unconditionally here would SIGILL on non-AVX CPUs even for `n == 0`.
     if sig.ret_elem.is_some() {
         if let Some(ret_idx) = return_node {
             emit_load_gpr_rbp(code, REG_RAX, node_disp(ret_idx));
@@ -26491,9 +26690,6 @@ fn emit_sc_columnar_func(
         emit_pop_gpr(code, reg);
     }
     emit_alu64_ri(code, 0, REG_R14, i64::from(budget_delta_u32));
-    if avx2_vectorized {
-        code.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
-    }
     code.push(0xC3); // ret
 
     Ok(avx2_vectorized)
@@ -26620,7 +26816,13 @@ fn emit_x86_64_machine_code(
             && phases.get(idx).copied() == Some(AotNodePhase::Column)
             && frame.opcode == Opcode::Exp
     });
-    let needs_vec_math = avx2_vectorized && (has_live_ln || has_live_exp);
+    let needs_avx2 = has_live_ln || has_live_exp;
+    let needs_vec_math = avx2_vectorized && needs_avx2;
+    let static_vec_ok = if needs_avx2 {
+        cpu_features.avx2 && !test_force_no_avx() && !test_force_no_avx2()
+    } else {
+        (cpu_features.avx || cpu_features.avx2) && !test_force_no_avx()
+    };
     let math_frame_bytes = if needs_vec_math {
         MATH_TOTAL_SLOTS.saturating_mul(32)
     } else {
@@ -26643,7 +26845,7 @@ fn emit_x86_64_machine_code(
     // sub rsp, frame_bytes
     code.extend_from_slice(&[0x48, 0x81, 0xEC]);
     code.extend_from_slice(&frame_bytes.to_le_bytes());
-    crate::aot_fma::emit_frame_gate_init(&mut code);
+    crate::aot_fma::emit_frame_gate_init(&mut code, avx2_vectorized && !static_vec_ok);
 
     // 2. Zero-copy `mmap` (or Win32 `CreateFileW` + `VirtualAlloc` + `ReadFile`) of the arena data file (`argv[1]`) if `total_arena_bytes > 0`.
     if total_arena_bytes > 0 && is_win64_target() {
@@ -26989,6 +27191,12 @@ fn emit_x86_64_machine_code(
                 *lu = node_count;
             }
         }
+
+        let skip_vec_patches = if static_vec_ok {
+            None
+        } else {
+            Some(emit_columnar_vec_gate(&mut code, false, needs_avx2)?)
+        };
 
         // Pin primary reduction accumulator in `ymm14` (`acc[0..4]`) and `ymm15` (`acc[4..8]`)
         // before entering the AVX2 vector loop when `reductions.len() == 1`.
@@ -27482,6 +27690,12 @@ fn emit_x86_64_machine_code(
         // so any scalar tail elements land in the exact matching `(r11 & 7)` lane.
         // shl r11, 2
         code.extend_from_slice(&[0x49, 0xC1, 0xE3, 0x02]);
+
+        if let Some([p1, p2]) = skip_vec_patches {
+            let after_vec_pos = code.len();
+            patch_rel32(&mut code, p1, after_vec_pos)?;
+            patch_rel32(&mut code, p2, after_vec_pos)?;
+        }
     }
 
     // 5b. Scalar Cleanup / Indirect-Gather / FilterCompact Loop (`rcx` .. `rbx`).
