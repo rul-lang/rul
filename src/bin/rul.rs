@@ -49,7 +49,7 @@ use rul::diagnostics::{
 use rul::engine::{
     autotune_schedule, execute_tier0_interpreter, execute_tier0_interpreter_with_input,
     execute_tier0_with_io, execute_tier2_fused, format_trace_table, scalars_equivalent_f64,
-    trace_program, RuntimeValue, Tier0IoEnv,
+    tier2_scalar_matches_tier0, trace_program, RuntimeValue, Tier0IoEnv,
 };
 use rul::graph::{build_program_graph, GraphFormat, HUMAN_READABLE_NODE_LIMIT};
 use rul::issue_report::{
@@ -1674,7 +1674,7 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
         RuntimeValue::ColumnMask(ref m) => m.iter().filter(|&&b| b).count() as f64,
     };
 
-    if !scalars_equivalent_f64(tier0_scalar, tier2_scalar)
+    if !tier2_scalar_matches_tier0(&prog, &refs, tier0_scalar, tier2_scalar)
         || !scalars_equivalent_f64(tier0_scalar, aot_val)
     {
         return Err(format!(

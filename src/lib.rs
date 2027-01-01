@@ -142,6 +142,8 @@ mod v13_swar_peephole_tests;
 #[cfg(test)]
 mod v13_target_cpu_native_tests;
 #[cfg(test)]
+mod v13_tier2_order_diff_tests;
+#[cfg(test)]
 mod v13_tile_decode_provider_tests;
 #[cfg(test)]
 mod v13_uring_acked_bytes_tests;

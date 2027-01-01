@@ -10696,7 +10696,8 @@ struct L1TilePlan {
     domain_start: usize,
     domain_len: usize,
     multicore: bool,
-    /// Optional exact-edge fast path for single-column `SelectZero(CmpGt(col, thr), expr)`.
+    /// Optional exact-edge fast path for a `ReduceSum` over a single-column
+    /// `SelectZero(col <op> thr, expr)`, where `<op>` is `>`, `>=`, `<`, or `<=`.
     fast_predicated: Option<ExactPredicatedKernel>,
     /// Optional multi-column zone-map tile skip plan proving when every reduction's
     /// `SelectZero` input evaluates identically to `0.0` across an entire tile.
@@ -11510,6 +11511,17 @@ fn trace_exact_predicated_dag(
     })
 }
 
+/// Shortest domain that the `MultiCore` policy actually splits across threads.
+const MULTICORE_MIN_LEN: usize = L1_TILE_LEN * 16;
+
+/// `(threads, tiles_per_thread)` used by every `MultiCore` split of `len` elements.
+fn multicore_partition(len: usize) -> (usize, usize) {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
+    (threads, len.div_ceil(L1_TILE_LEN).div_ceil(threads))
+}
+
 fn execute_l1_tile_plan(
     program: &RulProgram,
     inputs: &[&[f64]],
@@ -11546,13 +11558,13 @@ fn execute_l1_tile_plan(
                 slice.len()
             };
             run_fast_predicated_with_provider(effective_len, fast, zm, provider)?
-        } else if plan.multicore && slice.len() >= L1_TILE_LEN * 16 {
+        } else if plan.multicore && slice.len() >= MULTICORE_MIN_LEN {
             run_fast_predicated_multicore(slice, fast, zm)
         } else {
             run_fast_predicated_range(slice, 0, fast, zm)
         };
         vec![val]
-    } else if plan.multicore && plan.domain_len >= L1_TILE_LEN * 16 {
+    } else if plan.multicore && plan.domain_len >= MULTICORE_MIN_LEN {
         // 2. General L1-Cache Tile Evaluator (`[f64; 1024]` stack/L1 buffers, 0 intermediate column bytes)
         eval_general_tiles_multicore(program, inputs, plan, zonemaps, providers)?
     } else {
@@ -11713,11 +11725,7 @@ fn run_fast_predicated_multicore(
     fast: ExactPredicatedKernel,
     zonemap: Option<&ArenaZoneMap>,
 ) -> f64 {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8))
-        .unwrap_or(4);
-    let total_tiles = slice.len().div_ceil(L1_TILE_LEN);
-    let tiles_per_thread = total_tiles.div_ceil(threads);
+    let (threads, tiles_per_thread) = multicore_partition(slice.len());
     let chunk_elems = tiles_per_thread * L1_TILE_LEN;
 
     std::thread::scope(|s| {
@@ -11738,6 +11746,12 @@ fn run_fast_predicated_multicore(
     })
 }
 
+/// Single-core fast-predicated reduction, folded once per [`L1_TILE_LEN`] tile with
+/// or without a zone map, so attaching one never changes the `f64` result.
+///
+/// On heavy-cancellation inputs this tile-by-tile fold can still differ in the low
+/// bits (by more when the true sum is near zero) from the Tier 0 / Tier 1
+/// whole-column reduction or from another partitioning such as `MultiCore`.
 #[inline(never)]
 fn run_fast_predicated_range(
     slice: &[f64],
@@ -11828,6 +11842,11 @@ fn eval_unconditional_tile_f64x8(tile: &[f64], expr: ExactValueExpr) -> f64 {
     }
 }
 
+/// Evaluates a predicated `ReduceSum` over `slice`, folding the 8 SIMD lanes once
+/// per [`L1_TILE_LEN`] tile into a `+0.0`-initialized accumulator.
+///
+/// Passing an entire unzoned slice matches passing each [`L1_TILE_LEN`] tile
+/// individually (zone-map and [`TileDecodeProvider`] paths) bit for bit.
 #[inline(always)]
 fn eval_predicated_slice_f64x8(
     slice: &[f64],
@@ -11854,110 +11873,151 @@ fn fast_cmp_holds<const OP: u8>(x: f64, threshold: f64) -> bool {
 }
 
 #[inline(always)]
+fn eval_exact_value_expr(x: f64, expr: ExactValueExpr) -> f64 {
+    match expr {
+        ExactValueExpr::Square => x * x,
+        ExactValueExpr::MulConst(k) => x * k,
+        ExactValueExpr::DivConst(k) => x / k,
+        ExactValueExpr::AddConst(k) => x + k,
+        ExactValueExpr::Identity => x,
+    }
+}
+
+/// Folds an 8-lane accumulator in the fixed left-balanced binary-tree order used
+/// across Tier 1 and Tier 2.
+///
+/// Kept out of line so LLVM's SLP vectorizer seeds from the contiguous `[f64; 8]`
+/// accumulator lanes instead of transposing pairs inside the hot tile loop.
+#[inline(never)]
+fn fold_f64x8_tree(acc: &[f64; 8]) -> f64 {
+    (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
+}
+
+/// Evaluates the trailing partial tile (`tail.len() < L1_TILE_LEN`) with the exact
+/// same 8-lane accumulation and fold order as a full [`L1_TILE_LEN`] tile.
+#[inline(never)]
+fn eval_predicated_tail_op<const OP: u8>(
+    tail: &[f64],
+    threshold: f64,
+    expr: ExactValueExpr,
+) -> f64 {
+    let mut acc = [0.0f64; 8];
+    for chunk in tail.chunks(8) {
+        for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
+            *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                eval_exact_value_expr(x, expr)
+            } else {
+                0.0
+            };
+        }
+    }
+    fold_f64x8_tree(&acc)
+}
+
+/// Tile-by-tile predicated `ReduceSum` kernel specialized by comparison operator.
+///
+/// Kept out of line so each call site in the tile loops does not duplicate the SIMD
+/// loops, while the [`L1_TILE_LEN`] tile loop lives inside each `expr` arm so unzoned
+/// slices pay `cmp_op`/call/`expr` dispatch only once. Full tiles use fixed-length
+/// `as_chunks::<L1_TILE_LEN>()` with [`fold_f64x8_tree`] so LLVM vectorizes contiguous
+/// lanes with no per-tile remainder check, and any trailing partial tile is folded once
+/// via [`eval_predicated_tail_op`].
+#[inline(never)]
 fn eval_predicated_slice_op<const OP: u8>(
     slice: &[f64],
     threshold: f64,
     expr: ExactValueExpr,
 ) -> f64 {
-    let mut acc = [0.0f64; 8];
-    let (chunks, remainder) = slice.as_chunks::<8>();
-    match expr {
-        ExactValueExpr::Square => {
-            for chunk in chunks {
-                for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                        x * x
-                    } else {
-                        0.0
-                    };
+    let (full_tiles, tail) = slice.as_chunks::<L1_TILE_LEN>();
+    let mut total = 0.0f64;
+    if !full_tiles.is_empty() {
+        match expr {
+            ExactValueExpr::Square => {
+                for tile in full_tiles {
+                    let mut acc = [0.0f64; 8];
+                    let (chunks, _) = tile.as_chunks::<8>();
+                    for chunk in chunks {
+                        for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
+                            *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                                x * x
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    total += fold_f64x8_tree(&acc);
                 }
             }
-            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                    x * x
-                } else {
-                    0.0
-                };
-            }
-            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
-        }
-        ExactValueExpr::MulConst(k) => {
-            for chunk in chunks {
-                for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                        x * k
-                    } else {
-                        0.0
-                    };
+            ExactValueExpr::MulConst(k) => {
+                for tile in full_tiles {
+                    let mut acc = [0.0f64; 8];
+                    let (chunks, _) = tile.as_chunks::<8>();
+                    for chunk in chunks {
+                        for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
+                            *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                                x * k
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    total += fold_f64x8_tree(&acc);
                 }
             }
-            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                    x * k
-                } else {
-                    0.0
-                };
-            }
-            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
-        }
-        ExactValueExpr::DivConst(k) => {
-            for chunk in chunks {
-                for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                        x / k
-                    } else {
-                        0.0
-                    };
+            ExactValueExpr::DivConst(k) => {
+                for tile in full_tiles {
+                    let mut acc = [0.0f64; 8];
+                    let (chunks, _) = tile.as_chunks::<8>();
+                    for chunk in chunks {
+                        for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
+                            *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                                x / k
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    total += fold_f64x8_tree(&acc);
                 }
             }
-            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                    x / k
-                } else {
-                    0.0
-                };
-            }
-            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
-        }
-        ExactValueExpr::AddConst(k) => {
-            for chunk in chunks {
-                for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                        x + k
-                    } else {
-                        0.0
-                    };
+            ExactValueExpr::AddConst(k) => {
+                for tile in full_tiles {
+                    let mut acc = [0.0f64; 8];
+                    let (chunks, _) = tile.as_chunks::<8>();
+                    for chunk in chunks {
+                        for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
+                            *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                                x + k
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    total += fold_f64x8_tree(&acc);
                 }
             }
-            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                    x + k
-                } else {
-                    0.0
-                };
-            }
-            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
-        }
-        ExactValueExpr::Identity => {
-            for chunk in chunks {
-                for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
-                    *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                        x
-                    } else {
-                        0.0
-                    };
+            ExactValueExpr::Identity => {
+                for tile in full_tiles {
+                    let mut acc = [0.0f64; 8];
+                    let (chunks, _) = tile.as_chunks::<8>();
+                    for chunk in chunks {
+                        for (lane, &x) in acc.iter_mut().zip(chunk.iter()) {
+                            *lane += if fast_cmp_holds::<OP>(x, threshold) {
+                                x
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    total += fold_f64x8_tree(&acc);
                 }
             }
-            for (lane, &x) in acc.iter_mut().zip(remainder.iter()) {
-                *lane += if fast_cmp_holds::<OP>(x, threshold) {
-                    x
-                } else {
-                    0.0
-                };
-            }
-            (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
         }
     }
+    if !tail.is_empty() {
+        total += eval_predicated_tail_op::<OP>(tail, threshold, expr);
+    }
+    total
 }
 
 fn eval_general_tiles_multicore(
@@ -11967,11 +12027,7 @@ fn eval_general_tiles_multicore(
     zonemaps: &[Option<&ArenaZoneMap>],
     providers: &[Option<&dyn TileDecodeProvider>],
 ) -> Result<Vec<f64>, ExecError> {
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8))
-        .unwrap_or(4);
-    let total_tiles = plan.domain_len.div_ceil(L1_TILE_LEN);
-    let tiles_per_thread = total_tiles.div_ceil(threads);
+    let (threads, tiles_per_thread) = multicore_partition(plan.domain_len);
     let chunk_elems = tiles_per_thread * L1_TILE_LEN;
     let domain_end = plan.domain_start + plan.domain_len;
 
@@ -12633,6 +12689,92 @@ pub struct AutotuneCandidate {
     pub telemetry: HardwareTelemetry,
 }
 
+/// `ReduceSum` in the order of the Tier 2 tile plan: one stencil sum per tile, folded from
+/// `+0.0`, and per thread chunk first when the plan splits the column across threads.
+fn sum_in_tile_order(col: &[f64], multicore: bool) -> f64 {
+    let fold = |part: &[f64]| {
+        part.chunks(L1_TILE_LEN)
+            .fold(0.0f64, |total, tile| total + stencil_reduce_sum_f64x8(tile))
+    };
+    if multicore && col.len() >= MULTICORE_MIN_LEN {
+        let (_, tiles_per_thread) = multicore_partition(col.len());
+        col.chunks(tiles_per_thread * L1_TILE_LEN)
+            .fold(0.0f64, |total, part| total + fold(part))
+    } else {
+        fold(col)
+    }
+}
+
+/// Re-runs the whole program as Tier 0 does, except that every `ReduceSum` adds in Tier 2's
+/// order. Returns `None` when Tier 2 has no tile plan (it then adds whole columns, like
+/// Tier 0) or when the evaluation itself fails.
+pub(crate) fn tier0_in_tier2_order(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+) -> Option<RuntimeValue> {
+    verify_program(program).ok()?;
+    if program.uses_structured_control_or_locals() {
+        return None;
+    }
+    let live = compute_live_nodes(program);
+    let plan = build_l1_tile_plan(program, &live)?;
+    validate_inputs(program, inputs).ok()?;
+
+    let mut values: Vec<EvalValue<'_>> = Vec::with_capacity(program.nodes.len());
+    let mut intermediate_bytes = 0usize;
+    let proof_window = default_proof_window(program);
+    for (idx, frame) in program.nodes.iter().enumerate() {
+        if !live.get(idx).copied().unwrap_or(false) {
+            values.push(EvalValue::Unused);
+            continue;
+        }
+        let val = match frame.opcode {
+            Opcode::ReduceSum => match values.get(frame.in_a as usize)? {
+                EvalValue::ColumnF64(col) => {
+                    EvalValue::Scalar(sum_in_tile_order(col, plan.multicore))
+                }
+                _ => return None,
+            },
+            _ => eval_node_tier0(
+                program,
+                frame,
+                u32::try_from(idx).ok()?,
+                inputs,
+                &values,
+                proof_window,
+                &mut intermediate_bytes,
+            )
+            .ok()?,
+        };
+        values.push(val);
+    }
+    values
+        .get(program.output_node as usize)
+        .cloned()?
+        .into_runtime_value(program.output_node)
+        .ok()
+}
+
+/// Differential check of a Tier 2 scalar against Tier 0, shared by `rul run` and
+/// [`autotune_schedule`].
+///
+/// `f64` addition depends on its order, so when the Tier 0 whole-column result disagrees,
+/// Tier 0 is evaluated again in Tier 2's order and compared with the same tolerance.
+#[doc(hidden)]
+#[must_use]
+pub fn tier2_scalar_matches_tier0(
+    program: &RulProgram,
+    inputs: &[&[f64]],
+    tier0: f64,
+    tier2: f64,
+) -> bool {
+    scalars_equivalent_f64(tier0, tier2)
+        || matches!(
+            tier0_in_tier2_order(program, inputs),
+            Some(RuntimeValue::Scalar(reordered)) if scalars_equivalent_f64(reordered, tier2)
+        )
+}
+
 /// Result of running the automatic hardware schedule explorer (`autotune_schedule`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutotuneReport {
@@ -12648,11 +12790,7 @@ pub struct AutotuneReport {
 
 fn values_approx_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
     match (a, b) {
-        (RuntimeValue::Scalar(x), RuntimeValue::Scalar(y)) => {
-            let diff = (x - y).abs();
-            let scale = x.abs().max(y.abs()).max(1.0);
-            diff / scale <= 1e-9
-        }
+        (RuntimeValue::Scalar(x), RuntimeValue::Scalar(y)) => scalars_equivalent_f64(*x, *y),
         (RuntimeValue::TypedScalar(x), RuntimeValue::TypedScalar(y)) => x == y,
         (RuntimeValue::ColumnF64(xs), RuntimeValue::ColumnF64(ys)) => {
             if xs.len() != ys.len() {
@@ -12708,7 +12846,13 @@ pub fn autotune_schedule(
             node.schedule = sched;
         }
         let rep = execute_tier2_with_zonemap(program, inputs, zonemap_a0)?;
-        if !values_approx_equal(&baseline.output, &rep.output) {
+        let equivalent = match (&baseline.output, &rep.output) {
+            (RuntimeValue::Scalar(tier0), RuntimeValue::Scalar(tier2)) => {
+                tier2_scalar_matches_tier0(program, inputs, *tier0, *tier2)
+            }
+            (tier0, tier2) => values_approx_equal(tier0, tier2),
+        };
+        if !equivalent {
             return Err(ExecError::ContractAssertionFailed {
                 node_idx: program.output_node,
                 observed: f64::NAN,
