@@ -31,7 +31,7 @@ Patch release on top of `v1.3.3`: faster native AOT output on `x86_64` and `AArc
 
 ### Fixed
 - **`io_uring` no longer drops acknowledged bytes on close ([`src/aot_io_uring.rs`](src/aot_io_uring.rs); `#150`, `#152`)**:
-  - `SysWrite` could acknowledge a small staged write before its send had completed, and `SysClose`, closing the epoll instance, or exiting then discarded up to `4096` unsent bytes. A write is now acknowledged early only while the socket send buffer can take all of it, the close and exit paths hand any remainder to the kernel without blocking, and `SysClose` returns `-EIO` when it cannot.
+  - `SysWrite` could acknowledge a small staged write before its send had completed, and `SysClose`, closing the epoll instance, or exiting then discarded up to `4096` unsent bytes. A write is now acknowledged early only while the socket send buffer can take all of it, the close and exit paths hand any remainder to the kernel without blocking, and `SysClose` returns `-EIO` when it cannot. A program that exits without closing its sockets gets no such error.
 - **Conditional sums are bit-identical with and without a zone map ([`src/engine.rs`](src/engine.rs); `#134`, `#154`, reported by `@tuannx`)**:
   - The Tier 2 fused predicated kernel now folds a sum tile by tile (`1024` elements) without a zone map, as it already did with one. This changes results for more than `1024` elements: an unzoned conditional sum in Tier 2 can differ from `v1.3.3` and from Tier 0 and Tier 1 on data where the summation order matters. Usually only the last bits differ; when the true sum is close to zero, the relative difference can be much larger.
 - **AOT output no longer requires FMA3 below `x86-64-v3` ([`src/aot.rs`](src/aot.rs); `#151`, `#155`)**:
