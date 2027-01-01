@@ -7,7 +7,8 @@ All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Ti
 Patch release on top of `v1.3.4` completing portable `--target-cpu baseline` `x86_64` compatibility down to SSE2-only CPUs (including `qemu64`, `kvm64`, Core 2 Conroe, Nehalem, and AVX-only Sandy Bridge / Ivy Bridge) and fixing `Exp(±inf)` in the x87 scalar/tail path (`#158`, `#159`, `#156`). No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
 
 **Numerical & portability notes**:
-- On `x86_64` CPUs without AVX2, columnar `Ln` and `Exp` take the x87 scalar fallback, which can differ from the 256-bit AVX2 path in the last bits (up to `1` ULP for `Ln` and up to `2` ULP for `Exp`).
+- On `x86_64` CPUs without AVX2, columnar `Ln` and `Exp` take the x87 scalar fallback, which can differ from the 256-bit AVX2 path in the last bits (measured on Linux: up to `1` ULP for `Ln` and up to `2` ULP for `Exp`).
+- Known limitation, also present in `v1.3.4`: Windows x64 starts processes with the x87 unit at 53-bit precision, where scalar, tail, and fallback `Exp` lose accuracy as `|x|` grows (up to about `350` ULP for `|x| <= 700`). `Ln` and the AVX2 path are not affected (`#165`).
 - In `ReduceMin` and `ReduceMax` over mixed signed zeros (`+0.0` / `-0.0`), the sign of zero can differ between the vector and scalar fallback paths; Rul comparisons treat `+0.0` and `-0.0` as equal.
 
 ### Added
@@ -23,7 +24,7 @@ Patch release on top of `v1.3.4` completing portable `--target-cpu baseline` `x8
 - **Portable `--target-cpu baseline` gates AVX/AVX2 in columnar pipelines at run time ([`src/aot.rs`](src/aot.rs), [`src/aot_cpu.rs`](src/aot_cpu.rs), [`src/aot_fma.rs`](src/aot_fma.rs), [`src/columnar_baseline_tests.rs`](src/columnar_baseline_tests.rs); `#156`, `#163`)**:
   - Split `SC_CPU_FEAT_AVX` and `SC_CPU_FEAT_AVX2` from `SC_CPU_FEAT_FMA` and `SC_CPU_FEAT_SHA256` with `OSXSAVE` + `XGETBV(0)` YMM checks, gating `RegionColumn` and flat columnar vector loops before any `YMM` load or `vzeroupper` and branching to the existing scalar loop when the host CPU lacks `AVX` (or `AVX2` for `Ln`, `Exp`, and `BoolMask` column loads).
   - Removed the unconditional `vzeroupper` from the `RegionColumn` epilogue so non-AVX CPUs execute cleanly even for empty (`n == 0`) inputs and across repeated multi-threaded `.so`/`.dll` invocations.
-  - Profiles statically guaranteeing `AVX`/`AVX2` (`x86-64-v3`, `x86-64-v4`, `native`) emit zero runtime CPU checks.
+  - `x86-64-v3`, `x86-64-v4`, and `native` on an AVX2 host emit no runtime AVX/AVX2 checks.
 
 ## [1.3.4] — 2027-01-01
 
