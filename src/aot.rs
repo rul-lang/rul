@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use crate::aot_cpu::format_sha256_hex;
 pub use crate::aot_cpu::{AotCompileOptions, AotCpuFeatures, TargetCpu};
+use crate::aot_fma::{emit_fma, FmaGate, FmaGateGuard, FmaSrc};
 use crate::bytecode::{
     chan_block_bytes, columnar_func_frame_units, func_frame_units, resolve_func_proof_table_index,
     ChanKind, ElemType, ExportMetadata, ExportParamKind, ExportRetKind, ExportSymbol, FfiBufMode,
@@ -467,6 +468,7 @@ pub fn compile_to_elf64_bytes_with_options(
                 avx2_vectorized,
                 &analysis.arena_byte_offsets,
                 analysis.total_arena_bytes,
+                cpu_features,
             )?;
 
             let machine_code_bytes = code.len();
@@ -527,6 +529,7 @@ pub fn compile_to_elf64_bytes_with_options(
                 avx2_vectorized,
                 &analysis.arena_byte_offsets,
                 analysis.total_arena_bytes,
+                cpu_features,
             )?;
             let (win_iat, win_data) = win64_finalize_helpers(&mut code, false)?;
             let machine_code_bytes = code.len();
@@ -3516,7 +3519,28 @@ fn emit_vex_fma213_xmm_rr(code: &mut Vec<u8>, dst: u8, src1: u8, src2: u8) {
     let vvvv_inv = (!src1) & 0x0F;
     let byte2 = 0x80 | (vvvv_inv << 3) | 0x01;
     let modrm = 0xC0 | ((dst & 7) << 3) | (src2 & 7);
-    code.extend_from_slice(&[0xC4, byte1, byte2, 0xA9, modrm]);
+    let srcs = [FmaSrc::Reg(src1), FmaSrc::Reg(dst), FmaSrc::Reg(src2)];
+    emit_fma(code, dst, srcs, 1, &[0xC4, byte1, byte2, 0xA9, modrm]);
+}
+
+/// `vfmadd213sd dst, src1, [rsp]`.
+fn emit_vex_fma213_xmm_rm_rsp(code: &mut Vec<u8>, dst: u8, src1: u8) {
+    let r_inv = if (dst & 8) == 0 { 0x80 } else { 0x00 };
+    let byte1 = r_inv | 0x62;
+    let byte2 = 0x80 | (((!src1) & 0x0F) << 3) | 0x01;
+    let modrm = 0x04 | ((dst & 7) << 3);
+    let srcs = [FmaSrc::Reg(src1), FmaSrc::Reg(dst), FmaSrc::StackTop];
+    emit_fma(code, dst, srcs, 1, &[0xC4, byte1, byte2, 0xA9, modrm, 0x24]);
+}
+
+/// Operands of a `213` (`dst = src1 * dst + src2`) or `231` (`dst = src1 * src2 + dst`)
+/// form, in `x * y + z` order.
+fn fma_form_srcs(opcode: u8, dst: u8, src1: u8, src2: FmaSrc) -> [FmaSrc; 3] {
+    if opcode == 0xB8 {
+        [FmaSrc::Reg(src1), src2, FmaSrc::Reg(dst)]
+    } else {
+        [FmaSrc::Reg(src1), FmaSrc::Reg(dst), src2]
+    }
 }
 
 fn emit_load_reg_r15(code: &mut Vec<u8>, reg: u8, disp: i32) {
@@ -9148,46 +9172,80 @@ pub(crate) fn detect_sha256_compress_func(
     })
 }
 
-/// Emits a one-time `x86_64` `CPUID` feature probe caching `SC_CPU_FEAT_PROBED` (`0x1`)
-/// and (when max leaf `>= 7`, `SSSE3` + `SSE4.1` + `SHA-NI` are present) `SC_CPU_FEAT_SHA256` (`0x2`)
-/// into `[r15 + SC_CPU_FEATURES_OFF]`.
+/// Emits `CPUID` / `XGETBV` feature detection that leaves in `r11d`:
+/// `SC_CPU_FEAT_PROBED` (`0x1`), `SC_CPU_FEAT_SHA256` (`0x2`, max leaf `>= 7` with
+/// `SSSE3` + `SSE4.1` + `SHA-NI`) and `SC_CPU_FEAT_FMA` (`0x4`, `FMA3` + `AVX` with
+/// YMM state enabled by the OS).
+///
+/// Clobbers `rax`, `rbx`, `rcx`, `rdx`, `r11` and RFLAGS.
+pub(crate) fn emit_x86_64_cpu_feature_mask(code: &mut Vec<u8>) {
+    code.extend_from_slice(&[0x41, 0xBB, 0x01, 0x00, 0x00, 0x00]); // mov r11d, SC_CPU_FEAT_PROBED
+    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (leaf 1)
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+
+    // Test hook: hide the FMA bit so that FMA hosts take the same branches as
+    // CPUs without it.
+    if crate::aot_fma::force_software() {
+        code.extend_from_slice(&[0x81, 0xE1, 0xFF, 0xEF, 0xFF, 0xFF]); // and ecx, !(1 << 12)
+    }
+
+    // FMA (bit 12), OSXSAVE (bit 27), AVX (bit 28), then XCR0 bits 1-2 (XMM, YMM).
+    code.extend_from_slice(&[0x89, 0xC8]); // mov eax, ecx
+    code.extend_from_slice(&[0x25, 0x00, 0x10, 0x00, 0x18]); // and eax, 0x1800_1000
+    code.extend_from_slice(&[0x3D, 0x00, 0x10, 0x00, 0x18]); // cmp eax, 0x1800_1000
+    code.extend_from_slice(&[0x75, 0x00]); // jne .no_fma
+    let no_leaf1 = code.len();
+    code.push(0x51); // push rcx
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    code.extend_from_slice(&[0x0F, 0x01, 0xD0]); // xgetbv
+    code.push(0x59); // pop rcx
+    code.extend_from_slice(&[0x83, 0xE0, 0x06]); // and eax, 6
+    code.extend_from_slice(&[0x83, 0xF8, 0x06]); // cmp eax, 6
+    code.extend_from_slice(&[0x75, 0x00]); // jne .no_fma
+    let no_ymm = code.len();
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x04]); // or r11d, SC_CPU_FEAT_FMA
+    patch_short_jump(code, no_leaf1);
+    patch_short_jump(code, no_ymm);
+
+    // .no_fma: SHA-256 needs SSSE3 (bit 9), SSE4.1 (bit 19) and leaf 7 SHA.
+    code.extend_from_slice(&[0x81, 0xE1, 0x00, 0x02, 0x08, 0x00]); // and ecx, 0x0008_0200
+    code.extend_from_slice(&[0x81, 0xF9, 0x00, 0x02, 0x08, 0x00]); // cmp ecx, 0x0008_0200
+    code.extend_from_slice(&[0x75, 0x1E]); // jne .done (+30)
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (leaf 0)
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.extend_from_slice(&[0x83, 0xF8, 0x07]); // cmp eax, 7
+    code.extend_from_slice(&[0x72, 0x15]); // jb .done (+21)
+    code.extend_from_slice(&[0xB8, 0x07, 0x00, 0x00, 0x00]); // mov eax, 7 (leaf 7)
+    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx (subleaf 0)
+    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
+    code.extend_from_slice(&[0xF7, 0xC3, 0x00, 0x00, 0x00, 0x20]); // test ebx, (1 << 29) (SHA)
+    code.extend_from_slice(&[0x74, 0x04]); // jz .done (+4)
+    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x02]); // or r11d, SC_CPU_FEAT_SHA256
+
+    // .done
+    if test_force_sha256_scalar_fallback() {
+        code.extend_from_slice(&[0x41, 0x83, 0xE3, 0xFD]); // and r11d, !SC_CPU_FEAT_SHA256
+    }
+}
+
+/// Points the short jump whose `rel8` ends at `after` to the end of `code`.
+/// Callers only skip a fixed sequence of a few instructions.
+fn patch_short_jump(code: &mut [u8], after: usize) {
+    let distance = code.len().saturating_sub(after);
+    debug_assert!(distance <= 127);
+    if let Some(rel) = after.checked_sub(1).and_then(|i| code.get_mut(i)) {
+        *rel = distance.to_le_bytes()[0];
+    }
+}
+
+/// Emits a one-time probe caching [`emit_x86_64_cpu_feature_mask`] into
+/// `[r15 + SC_CPU_FEATURES_OFF]`.
 ///
 /// Preserves `rbx`, `rdi`, `rsi`, `rbp`, `r8..r10`, `r12..r15`; clobbers `rax`, `rcx`, `rdx`, `r11`;
 /// returns the stored bitmask in `eax`.
 fn emit_sc_probe_cpu_features(code: &mut Vec<u8>) -> Result<(), AotError> {
     code.push(0x53); // push rbx
-    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (leaf 0)
-    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
-    code.extend_from_slice(&[0x41, 0xBB, 0x01, 0x00, 0x00, 0x00]); // mov r11d, SC_CPU_FEAT_PROBED
-    code.extend_from_slice(&[0x83, 0xF8, 0x07]); // cmp eax, 7
-    code.extend_from_slice(&[0x72, 0x00]); // jb .store
-    let jb_leaf = code.len() - 1;
-
-    code.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (leaf 1)
-    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
-                                           // Check SSSE3 (bit 9 = 0x0200) and SSE4.1 (bit 19 = 0x0008_0000).
-    code.extend_from_slice(&[0x81, 0xE1, 0x00, 0x02, 0x08, 0x00]); // and ecx, 0x0008_0200
-    code.extend_from_slice(&[0x81, 0xF9, 0x00, 0x02, 0x08, 0x00]); // cmp ecx, 0x0008_0200
-    code.extend_from_slice(&[0x75, 0x00]); // jne .store
-    let jne_sse41 = code.len() - 1;
-
-    code.extend_from_slice(&[0xB8, 0x07, 0x00, 0x00, 0x00]); // mov eax, 7 (leaf 7)
-    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx (subleaf 0)
-    code.extend_from_slice(&[0x0F, 0xA2]); // cpuid
-    code.extend_from_slice(&[0xF7, 0xC3, 0x00, 0x00, 0x00, 0x20]); // test ebx, (1 << 29) (SHA)
-    code.extend_from_slice(&[0x74, 0x00]); // jz .store
-    let jz_sha = code.len() - 1;
-
-    code.extend_from_slice(&[0x41, 0x83, 0xCB, 0x02]); // or r11d, SC_CPU_FEAT_SHA256
-
-    let store_pos = code.len();
-    patch_rel8(code, jb_leaf, store_pos)?;
-    patch_rel8(code, jne_sse41, store_pos)?;
-    patch_rel8(code, jz_sha, store_pos)?;
-
-    if test_force_sha256_scalar_fallback() {
-        code.extend_from_slice(&[0x41, 0x83, 0xE3, 0x01]); // and r11d, 1 (force scalar fallback)
-    }
+    emit_x86_64_cpu_feature_mask(code);
     emit_store_r15_reg(code, REG_R11, SC_CPU_FEATURES_OFF);
     code.extend_from_slice(&[0x44, 0x89, 0xD8]); // mov eax, r11d
     code.push(0x5B); // pop rbx
@@ -20359,7 +20417,10 @@ fn sc_emit_unit(
             || scratch.has_any_chan_op
             || scratch.has_any_task_op
             || scratch.has_any_ffi_op
-            || tables.total_chan_bytes > 0;
+            || tables.total_chan_bytes > 0
+            // A checked FMA site caches the CPU features in the context.
+            || (crate::aot_fma::checks_cpu()
+                && unit_nodes.iter().any(|n| n.opcode == Opcode::Fma));
         if map_r15 {
             // Preserve original `_start` rsp before stack alignment for SysArgc/SysArgv.
             code.extend_from_slice(&[0x49, 0x89, 0xE5]); // mov r13, rsp
@@ -20409,6 +20470,7 @@ fn sc_emit_unit(
         fn_body_buf.reserve(len.saturating_mul(8));
     }
     let body_call_patch_start = patches.call_patches.len();
+    let body_fma_mark = crate::aot_fma::mark();
     let body_call_table_patch_start = patches.call_table_patches.len();
     let body_rodata_patch_start = patches.rodata_patches.len();
     let body_worker_trampoline_patch_start = patches.worker_trampoline_patches.len();
@@ -21139,7 +21201,7 @@ fn sc_emit_unit(
                                     }
                                     emit_push_gpr(out, REG_RAX);
                                     // vfmadd213sd xmm0, xmm1, [rsp]
-                                    out.extend_from_slice(&[0xC4, 0xE2, 0xF1, 0xA9, 0x04, 0x24]);
+                                    emit_vex_fma213_xmm_rm_rsp(out, 0, 1);
                                     out.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
                                     work_x = 0;
                                 } else {
@@ -23312,6 +23374,7 @@ fn sc_emit_unit(
 
         let body_base = code.len();
         code.extend_from_slice(&fn_body_buf);
+        crate::aot_fma::relocate(body_fma_mark, body_base);
         if !short_oom_patches.is_empty() {
             let local_oom_pos = code.len();
             for p in short_oom_patches {
@@ -23421,6 +23484,7 @@ fn emit_x86_64_scalar_control_flow(
 ) -> Result<ScalarElfLayout, AotError> {
     let is_windows = is_win64_target();
     let shared_lib = export_meta.is_some();
+    let _fma_gate = FmaGateGuard::enter(cpu_features.fma, FmaGate::Context);
     let _trap_guard = SharedLibTrapGuard::enter(shared_lib);
     let node_count = program.nodes.len();
     let func_mode = flags.func_mode;
@@ -24132,6 +24196,8 @@ fn emit_x86_64_scalar_control_flow(
         )?;
     }
 
+    crate::aot_fma::finish(&mut code)?;
+
     // 7. Emit shared out-of-line runtime helper stubs (only those actually referenced) and patch calls.
     if !patches.stub_patches.is_empty() || (flags.has_epoll_create && !is_windows) {
         let mut used = [false; RUNTIME_STUB_COUNT];
@@ -24398,6 +24464,7 @@ fn emit_x86_64_scalar_control_flow(
             win_data_patches: &win_data,
             exports: exports_ref,
         })?;
+        crate::aot_fma::ensure_linked()?;
         return Ok(ScalarElfLayout {
             elf: pe,
             code_offset: 0,
@@ -24451,6 +24518,7 @@ fn emit_x86_64_scalar_control_flow(
         false
     };
 
+    crate::aot_fma::ensure_linked()?;
     Ok(ScalarElfLayout {
         elf: code,
         code_offset,
@@ -26518,7 +26586,9 @@ fn emit_x86_64_machine_code(
     avx2_vectorized: bool,
     arena_byte_offsets: &[u64],
     total_arena_bytes: u64,
+    cpu_features: AotCpuFeatures,
 ) -> Result<Vec<u8>, AotError> {
+    let _fma_gate = FmaGateGuard::enter(cpu_features.fma, FmaGate::Frame);
     let mut code: Vec<u8> = Vec::with_capacity(1024);
     let node_count = program.nodes.len();
 
@@ -26573,6 +26643,7 @@ fn emit_x86_64_machine_code(
     // sub rsp, frame_bytes
     code.extend_from_slice(&[0x48, 0x81, 0xEC]);
     code.extend_from_slice(&frame_bytes.to_le_bytes());
+    crate::aot_fma::emit_frame_gate_init(&mut code);
 
     // 2. Zero-copy `mmap` (or Win32 `CreateFileW` + `VirtualAlloc` + `ReadFile`) of the arena data file (`argv[1]`) if `total_arena_bytes > 0`.
     if total_arena_bytes > 0 && is_win64_target() {
@@ -28039,6 +28110,8 @@ fn emit_x86_64_machine_code(
 
         emit_sys_exit(&mut code, 0);
     }
+    crate::aot_fma::finish(&mut code)?;
+    crate::aot_fma::ensure_linked()?;
     Ok(code)
 }
 
@@ -28166,7 +28239,8 @@ fn emit_vex_fma_ymm_rr(code: &mut Vec<u8>, opcode: u8, dst: u8, src1: u8, src2: 
     let vvvv_inv = (!src1) & 0x0F;
     let byte2 = 0x80 | (vvvv_inv << 3) | 0x05; // W = 1 (f64), L = 1 (256b), pp = 01 (0x66)
     let modrm = 0xC0 | ((dst & 7) << 3) | (src2 & 7);
-    code.extend_from_slice(&[0xC4, byte1, byte2, opcode, modrm]);
+    let srcs = fma_form_srcs(opcode, dst, src1, FmaSrc::Reg(src2));
+    emit_fma(code, dst, srcs, 4, &[0xC4, byte1, byte2, opcode, modrm]);
 }
 
 fn emit_vex_fma_ymm_rm_rbp(code: &mut Vec<u8>, opcode: u8, dst: u8, src1: u8, disp: i32) {
@@ -28175,8 +28249,10 @@ fn emit_vex_fma_ymm_rm_rbp(code: &mut Vec<u8>, opcode: u8, dst: u8, src1: u8, di
     let vvvv_inv = (!src1) & 0x0F;
     let byte2 = 0x80 | (vvvv_inv << 3) | 0x05; // W = 1 (f64), L = 1 (256b), pp = 01 (0x66)
     let modrm = 0x85 | ((dst & 7) << 3);
-    code.extend_from_slice(&[0xC4, byte1, byte2, opcode, modrm]);
-    code.extend_from_slice(&disp.to_le_bytes());
+    let [d0, d1, d2, d3] = disp.to_le_bytes();
+    let srcs = fma_form_srcs(opcode, dst, src1, FmaSrc::Rbp(disp));
+    let native = [0xC4, byte1, byte2, opcode, modrm, d0, d1, d2, d3];
+    emit_fma(code, dst, srcs, 4, &native);
 }
 
 fn emit_vex_fma213_xmm_rm_rbp(code: &mut Vec<u8>, dst: u8, src1: u8, disp: i32) {
@@ -28185,8 +28261,10 @@ fn emit_vex_fma213_xmm_rm_rbp(code: &mut Vec<u8>, dst: u8, src1: u8, disp: i32) 
     let vvvv_inv = (!src1) & 0x0F;
     let byte2 = 0x80 | (vvvv_inv << 3) | 0x01; // W = 1 (f64), L = 0 (scalar), pp = 01 (0x66)
     let modrm = 0x85 | ((dst & 7) << 3);
-    code.extend_from_slice(&[0xC4, byte1, byte2, 0xA9, modrm]);
-    code.extend_from_slice(&disp.to_le_bytes());
+    let [d0, d1, d2, d3] = disp.to_le_bytes();
+    let srcs = [FmaSrc::Reg(src1), FmaSrc::Reg(dst), FmaSrc::Rbp(disp)];
+    let native = [0xC4, byte1, byte2, 0xA9, modrm, d0, d1, d2, d3];
+    emit_fma(code, dst, srcs, 1, &native);
 }
 
 fn emit_vex_vpsrlq_ymm(code: &mut Vec<u8>, dst: u8, src: u8, imm8: u8) {
@@ -28835,7 +28913,11 @@ fn emit_sys_exit(code: &mut Vec<u8>, status: u32) {
     }
 }
 
-fn patch_rel32(code: &mut [u8], patch_pos: usize, target_pos: usize) -> Result<(), AotError> {
+pub(crate) fn patch_rel32(
+    code: &mut [u8],
+    patch_pos: usize,
+    target_pos: usize,
+) -> Result<(), AotError> {
     let next_ip = i64::try_from(patch_pos + 4).unwrap_or(0);
     let target = i64::try_from(target_pos).unwrap_or(0);
     let rel = i32::try_from(target - next_ip)

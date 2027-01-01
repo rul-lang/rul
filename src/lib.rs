@@ -17,6 +17,7 @@
 pub mod aot;
 mod aot_aarch64;
 pub mod aot_cpu;
+mod aot_fma;
 mod aot_io_uring;
 mod aot_macos;
 mod aot_windows;
@@ -43,6 +44,8 @@ pub use crate::aot::{AotCompileOptions, AotCpuFeatures, AotTarget, TargetCpu};
 
 #[cfg(test)]
 mod compact_rul_tests;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod fma_baseline_tests;
 #[cfg(test)]
 mod tc_core3_tests;
 #[cfg(test)]
@@ -2708,8 +2711,17 @@ mod tests {
         else {
             return Err("Tier 2 did not return Scalar".to_owned());
         };
-        let rep_h50_fma = crate::aot::compile_rl_to_executable(&prog_h50_fma, &exe_path)
-            .map_err(|e| e.to_string())?;
+        // `Native` emits the bare FMA3 instruction on this host; profiles that do
+        // not guarantee FMA3 add a CPU check and a software path to each binary.
+        let rep_h50_fma = crate::aot::compile_rl_to_executable_with_options(
+            &prog_h50_fma,
+            &exe_path,
+            crate::aot::AotCompileOptions {
+                target_cpu: crate::aot::TargetCpu::Native,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
         crate::aot::write_arena_data_file(&data_path, &[&xs]).map_err(|e| e.to_string())?;
         let h_aot = crate::aot::run_compiled_executable(&exe_path, &data_path)
             .map_err(|e| e.to_string())?;

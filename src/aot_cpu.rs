@@ -179,6 +179,8 @@ pub struct AotCpuFeatures {
     pub bmi1: bool,
     /// `x86_64` BMI2 (`rorx`, `shlx`, `shrx`, `sarx`).
     pub bmi2: bool,
+    /// `x86_64` FMA3 (`vfmadd*`). Without it `Opcode::Fma` checks the CPU at run time.
+    pub fma: bool,
     /// `x86_64` SHA-NI (`sha256rnds2`, `sha256msg1`, `sha256msg2`).
     pub sha_ni: bool,
     /// `x86_64` SSSE3 (`palignr`, `pshufb`).
@@ -213,6 +215,7 @@ impl AotCpuFeatures {
             avx2: false,
             bmi1: false,
             bmi2: false,
+            fma: false,
             sha_ni: false,
             ssse3: false,
             sse4_1: false,
@@ -235,6 +238,7 @@ impl AotCpuFeatures {
             avx2: true,
             bmi1: true,
             bmi2: true,
+            fma: true,
             ssse3: true,
             sse4_1: true,
             popcnt: true,
@@ -278,6 +282,7 @@ impl AotCpuFeatures {
                 avx2: std::arch::is_x86_feature_detected!("avx2"),
                 bmi1: std::arch::is_x86_feature_detected!("bmi1"),
                 bmi2: std::arch::is_x86_feature_detected!("bmi2"),
+                fma: std::arch::is_x86_feature_detected!("fma"),
                 sha_ni: std::arch::is_x86_feature_detected!("sha"),
                 ssse3: std::arch::is_x86_feature_detected!("ssse3"),
                 sse4_1: std::arch::is_x86_feature_detected!("sse4.1"),
@@ -327,6 +332,7 @@ impl AotCpuFeatures {
         self.avx2
             || self.bmi1
             || self.bmi2
+            || self.fma
             || self.sha_ni
             || self.ssse3
             || self.sse4_1
@@ -383,7 +389,7 @@ impl AotCpuFeatures {
     /// or `"baseline"` when all flags are false.
     #[must_use]
     pub fn canonical_summary(self) -> String {
-        let mut names: Vec<&'static str> = Vec::with_capacity(15);
+        let mut names: Vec<&'static str> = Vec::with_capacity(16);
         if self.arm_crc {
             names.push("arm_crc");
         }
@@ -413,6 +419,9 @@ impl AotCpuFeatures {
         }
         if self.bmi2 {
             names.push("bmi2");
+        }
+        if self.fma {
+            names.push("fma");
         }
         if self.lzcnt {
             names.push("lzcnt");
