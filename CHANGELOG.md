@@ -4,7 +4,7 @@ All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Ti
 
 ## [1.3.4] — 2027-01-01
 
-Patch release on top of `v1.3.3`: faster native AOT output on `x86_64` and `AArch64` (hardware lowering, register caching, inlining, a Linux `io_uring` backend), `>=`/`<=` fusion in the Tier 2 engine, a faster `stdlib/json_tape.rul`, two correctness fixes (`#150`, `#134`), and a smaller published crate. No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
+Patch release on top of `v1.3.3`: faster native AOT output on `x86_64` and `AArch64` (hardware lowering, register caching, inlining, a Linux `io_uring` backend), `>=`/`<=` fusion in the Tier 2 engine, a faster `stdlib/json_tape.rul`, three correctness fixes (`#150`, `#134`, `#151`), and a smaller published crate. No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
 
 **Upgrade notes**:
 - Linux programs that use epoll now run on an `io_uring` backend by default, with automatic fallback to `epoll`. Set `RUL_IO_URING=0` to force `epoll`.
@@ -34,6 +34,10 @@ Patch release on top of `v1.3.3`: faster native AOT output on `x86_64` and `AArc
   - `SysWrite` could acknowledge a small staged write before its send had completed, and `SysClose`, closing the epoll instance, or exiting then discarded up to `4096` unsent bytes. A write is now acknowledged early only while the socket send buffer can take all of it, the close and exit paths hand any remainder to the kernel without blocking, and `SysClose` returns `-EIO` when it cannot.
 - **Conditional sums are bit-identical with and without a zone map ([`src/engine.rs`](src/engine.rs); `#134`, `#154`, reported by `@tuannx`)**:
   - The Tier 2 fused predicated kernel now folds a sum tile by tile (`1024` elements) without a zone map, as it already did with one. This changes results for more than `1024` elements: an unzoned conditional sum in Tier 2 can differ from `v1.3.3` and from Tier 0 and Tier 1 on data where the summation order matters. Usually only the last bits differ; when the true sum is close to zero, the relative difference can be much larger.
+- **AOT output no longer requires FMA3 below `x86-64-v3` ([`src/aot.rs`](src/aot.rs); `#151`, `#155`)**:
+  - `rul build` with `--target-cpu` `baseline` (the default) emitted FMA3 instructions unconditionally, so the binary raised `SIGILL` on an `x86_64` CPU without FMA3. It now checks at run time and falls back to a correctly rounded software FMA. `v3`, `v4`, and `native` on an FMA3 host emit the FMA3 instructions directly, without a check.
+  - Baseline binaries that use `Fma`, `Ln`, or `Exp` grow (from `0.6`-`3.8` KB to `1.8`-`11` KB). The run-time cost on FMA3 hosts has not been measured.
+  - Remaining limitation: columnar programs at `baseline` still need AVX, and `Ln`/`Exp` and boolean mask loads there still need AVX2.
 
 ## [1.3.3] — 2026-12-24
 
