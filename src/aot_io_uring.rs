@@ -185,6 +185,36 @@ const FDE_WR_LEN_OFF: i32 = 34; // u16
 const FDE_RD_ERR_OFF: i32 = 36; // i32
 const FDE_WR_ERR_OFF: i32 = 40; // i32
 const FDE_RD_TAIL_OFF: i32 = 44; // u16: last buffer id of the multishot chain (valid while rd_len > 0)
+/// u16: send-buffer space, in `1 << SEND_CREDIT_SHIFT` byte units, that the kernel is still
+/// guaranteed to accept for this socket. A write is only acknowledged before its `SEND` completes
+/// after its cost is debited here, so that the bytes cannot be lost by a short or refused send.
+const FDE_CREDIT_OFF: i32 = 46;
+const SEND_CREDIT_SHIFT: u8 = 6;
+/// Send-buffer space charged for one staged write of `len` bytes: `2 * len` plus the kernel's
+/// per-segment overhead.
+const SEND_CREDIT_OVERHEAD: u32 = 2304;
+/// Rounds the cost of a staged write up to whole credit units.
+const SEND_CREDIT_BIAS: u32 = SEND_CREDIT_OVERHEAD + (1 << SEND_CREDIT_SHIFT) - 1;
+const SOL_SOCKET: u32 = 1;
+const SO_SNDBUF: u32 = 7;
+const SO_MEMINFO: u32 = 55;
+/// `SO_MEMINFO` fills nine `u32` counters.
+const SK_MEMINFO_BYTES: u32 = 36;
+const SK_MEMINFO_WMEM_ALLOC: i32 = 2 * 4;
+const SK_MEMINFO_SNDBUF: i32 = 3 * 4;
+const SK_MEMINFO_WMEM_QUEUED: i32 = 5 * 4;
+const IPPROTO_TCP: u32 = 6;
+const TCP_NOTSENT_LOWAT: u32 = 25;
+const SO_BUF_LOCK: u32 = 72;
+/// Ceiling on the send buffer that credit is computed from. Just below twice the kernel's
+/// long-standing default `net.core.wmem_max`, so `send_staged` can always set `SO_SNDBUF`
+/// above the queue of a socket that still has staged bytes.
+const SEND_CREDIT_SNDBUF_CAP: u32 = 409_600;
+/// Consecutive refusals after which `send_staged` gives up and reports the bytes as lost.
+const SEND_REFUSAL_LIMIT: u32 = 16;
+/// `IoUringClose` result bit: the ring descriptor is owned by the instance release, the caller
+/// must not close it.
+pub(crate) const IOURING_CLOSE_SKIP_OS: u8 = 1;
 const FDE_RD_UD_GEN_OFF: i32 = 48; // u32
 const FDE_WR_UD_GEN_OFF: i32 = 52; // u32
 const FDE_PIN_UD_GEN_OFF: i32 = 56; // u32
@@ -274,7 +304,8 @@ const _IO_URING_LAYOUT_PROOF: [(); 1] = [(); (INST_SETUP_FLAGS_OFF + 4 <= INST_I
     && INST_BID_NEXT_OFF + 2 * IORING_PBUF_ENTRIES as i32 <= INST_BID_LEN_OFF
     && INST_BID_LEN_OFF + 2 * IORING_PBUF_ENTRIES as i32 <= INST_READY_Q_OFF
     && FDE_WR_ERR_OFF + 4 <= FDE_RD_TAIL_OFF
-    && FDE_RD_TAIL_OFF + 2 <= FDE_RD_UD_GEN_OFF
+    && FDE_RD_TAIL_OFF + 2 <= FDE_CREDIT_OFF
+    && FDE_CREDIT_OFF + 2 <= FDE_RD_UD_GEN_OFF
     && INST_READY_Q_OFF + 2048 == INST_REARM_Q_OFF
     && INST_REARM_Q_OFF + 2048 <= INST_ENTRIES_OFF
     && INST_ENTRIES_OFF + 1024 * 64 == INST_RD_POOL_OFF
@@ -917,6 +948,7 @@ struct X64Helpers {
     cancel_and_drain: usize,
     probe_env: usize,
     flush_all: usize,
+    send_staged: usize,
 }
 
 /// Emits the complete Linux `x86_64` `io_uring` runtime helper bundle into `code`
@@ -942,6 +974,8 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
     let reap_cqes = emit_x64_reap_cqes(&mut a, &c, &ops)?;
     let (cancel_and_drain, probe_env, flush_all) =
         emit_x64_cancel_env_flush(&mut a, &c, reap_cqes, single_threaded)?;
+    let (send_staged, exit_drain) =
+        emit_x64_staged_drain(&mut a, &c, flush_all, cancel_and_drain, single_threaded)?;
     let h = X64Helpers {
         lock_inst: c.lock_inst,
         unlock_inst: c.unlock_inst,
@@ -970,6 +1004,7 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
         cancel_and_drain,
         probe_env,
         flush_all,
+        send_staged,
     };
     let create = emit_x64_stub_create(&mut a, &h, single_threaded)?;
     let ctl = emit_x64_stub_ctl(&mut a, &h, single_threaded)?;
@@ -984,7 +1019,7 @@ pub(crate) fn emit_x86_64_io_uring_bundle(
         read,
         write,
         close,
-        flush_all,
+        flush_all: exit_drain,
     })
 }
 
@@ -2463,12 +2498,8 @@ fn emit_x64_reap_cqes(
     // Clear FDF_WR_INFLIGHT
     a.alu32_ri(4, RCX, !(FDF_WR_INFLIGHT as i32));
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
-    a.test32_ri(RCX, FDF_CLOSING);
-    let wr_not_closing = a.jcc_fwd(Jcc::Je);
-    a.mov_mi32(RSI, FDE_WR_OFF_OFF, 0);
-    a.jmp_to(reap_lp)?;
-    let wr_not_closing_pos = a.pos();
-    a.patch(wr_not_closing, wr_not_closing_pos)?;
+    // A completion that arrives while closing is handled like any other: the unsent remainder is
+    // kept for the close path to transmit (`queue_poll_out` is a no-op while `FDF_CLOSING`).
     // res > 0?
     a.alu64_rr(0x85, R13, R13);
     let wr_le0 = a.jcc_fwd(Jcc::Jle);
@@ -2502,6 +2533,9 @@ fn emit_x64_reap_cqes(
     a.alu32_rr(0x29, RCX, R13);
     a.mov_mr16(RSI, FDE_WR_LEN_OFF, RCX);
     let wr_wait_pout = a.pos();
+    // The kernel refused part of the send: whatever credit is left cannot be trusted.
+    a.xor_rr32(RCX, RCX);
+    a.mov_mr16(RSI, FDE_CREDIT_OFF, RCX);
     a.mov_rm32(RCX, RSI, FDE_FLAGS_OFF);
     a.alu32_ri(1, RCX, FDF_WR_WAITING_POLLOUT as i32);
     a.mov_mr32(RSI, FDE_FLAGS_OFF, RCX);
@@ -2513,6 +2547,8 @@ fn emit_x64_reap_cqes(
     a.alu64_ri(7, R13, -11); // -EAGAIN
     a.jcc_to(Jcc::Je, wr_wait_pout)?;
     a.alu64_ri(7, R13, -4); // -EINTR
+    a.jcc_to(Jcc::Je, wr_wait_pout)?;
+    a.alu64_ri(7, R13, -125); // -ECANCELED: nothing was sent, keep the staged bytes
     a.jcc_to(Jcc::Je, wr_wait_pout)?;
     // Fatal write error (-EPIPE, -ECONNRESET, etc.)
     a.mov_mi32(RSI, FDE_WR_OFF_OFF, 0);
@@ -3391,6 +3427,245 @@ fn emit_x64_cancel_env_flush(
     Ok((cancel_and_drain, probe_env, flush_all))
 }
 
+/// Emits the two helpers that hand staged bytes to the kernel before a socket goes away.
+///
+/// `send_staged` (`rbx = inst`, `rsi = entry`) returns `eax = 0` once nothing is left to send (or
+/// the peer is gone) and `eax = 1` when the kernel keeps refusing the bytes. It never waits and
+/// preserves rbx, rbp, r12..r15.
+///
+/// `exit_drain` (`r15 = meta`) is the public `IoUringFlushAll` hook: it submits every pending SQE
+/// and then sends the staged bytes of every entry. It preserves all registers except rax and r11.
+fn emit_x64_staged_drain(
+    a: &mut X64Buf<'_>,
+    c: &X64CoreHelpers,
+    flush_all: usize,
+    cancel_and_drain: usize,
+    single_threaded: bool,
+) -> Result<(usize, usize), AotError> {
+    a.align16();
+    let send_staged = a.pos();
+    a.push(R12);
+    a.push(R13);
+    a.push(R14);
+    // [0..36] option value / `SO_MEMINFO`, [40] its length, [44] saved `SO_BUF_LOCK`
+    a.alu64_ri(5, RSP, 64);
+    a.mov_rr(R12, RSI); // entry
+    a.xor_rr32(R13, R13); // consecutive refusals
+    a.xor_rr32(R14, R14); // send buffer size to restore (0 = untouched)
+    let lp = a.pos();
+    a.movzx_rm16(RDX, R12, FDE_WR_LEN_OFF);
+    a.alu32_rr(0x85, RDX, RDX);
+    let empty = a.jcc_fwd(Jcc::Je);
+    a.movsx_rm16(RSI, R12, FDE_WR_SLOT_OFF);
+    a.alu64_rr(0x85, RSI, RSI);
+    let no_slot = a.jcc_fwd(Jcc::Js);
+    // SYS_sendto(os_fd, wr_pool[wr_slot] + wr_off, wr_len, MSG_NOSIGNAL_DONTWAIT, 0, 0)
+    a.shl64_ri(RSI, IORING_SLOT_SHIFT);
+    a.lea_sib(RSI, RBX, RSI, 0, INST_WR_POOL_OFF);
+    a.movzx_rm16(RAX, R12, FDE_WR_OFF_OFF);
+    a.alu64_rr(0x01, RSI, RAX);
+    a.mov_rm32(RDI, R12, FDE_OS_FD_OFF);
+    a.mov_ri32(R10, MSG_NOSIGNAL_DONTWAIT);
+    a.xor_rr32(R8, R8);
+    a.xor_rr32(R9, R9);
+    a.mov_ri32(RAX, 44);
+    a.syscall();
+    a.alu64_rr(0x85, RAX, RAX);
+    let refused = a.jcc_fwd(Jcc::Jle);
+    a.movzx_rm16(RCX, R12, FDE_WR_LEN_OFF);
+    a.alu64_rr(0x39, RAX, RCX);
+    let complete = a.jcc_fwd(Jcc::Jae);
+    a.movzx_rm16(RDX, R12, FDE_WR_OFF_OFF);
+    a.alu32_rr(0x01, RDX, RAX);
+    a.mov_mr16(R12, FDE_WR_OFF_OFF, RDX);
+    a.alu32_rr(0x29, RCX, RAX);
+    a.mov_mr16(R12, FDE_WR_LEN_OFF, RCX);
+    a.xor_rr32(R13, R13);
+    a.jmp_to(lp)?;
+
+    let refused_pos = a.pos();
+    a.patch(refused, refused_pos)?;
+    a.alu64_ri(7, RAX, -4); // -EINTR
+    a.jcc_to(Jcc::Je, lp)?;
+    a.alu64_ri(7, RAX, -32); // -EPIPE: the peer is gone, as for any buffered TCP write
+    let gone1 = a.jcc_fwd(Jcc::Je);
+    a.alu64_ri(7, RAX, -104); // -ECONNRESET
+    let gone2 = a.jcc_fwd(Jcc::Je);
+    a.alu32_rr(0x85, R13, R13);
+    let again = a.jcc_fwd(Jcc::Jne);
+    // First refusal: lift a low TCP_NOTSENT_LOWAT, which caps the unsent queue below SO_SNDBUF.
+    a.mov_ri32(R13, 1);
+    a.mov_mi32(RSP, 0, u32::MAX);
+    emit_x64_entry_sockopt(a, 54, IPPROTO_TCP, TCP_NOTSENT_LOWAT, false);
+    a.jmp_to(lp)?;
+
+    // Further refusals: the send buffer is full, or TCP memory pressure refuses a socket that
+    // still has room. The kernel force-charges an allocation that reaches `sk_sndbuf`, so set
+    // the buffer just above what is queued and send again.
+    let again_pos = a.pos();
+    a.patch(again, again_pos)?;
+    a.alu32_ri(7, R13, SEND_REFUSAL_LIMIT as i32);
+    let give_up = a.jcc_fwd(Jcc::Jae);
+    a.alu32_ri(0, R13, 1);
+    a.alu32_rr(0x85, R14, R14);
+    let saved = a.jcc_fwd(Jcc::Jne);
+    a.mov_mi32(RSP, 0, u32::MAX); // stays -1 where SO_BUF_LOCK is not supported
+    a.mov_mi32(RSP, 8, 4);
+    emit_x64_entry_sockopt(a, 55, SOL_SOCKET, SO_BUF_LOCK, true);
+    a.mov_rm32(RAX, RSP, 0);
+    a.mov_mr32(RSP, 44, RAX);
+    a.mov_mi32(RSP, 0, 0);
+    a.mov_mi32(RSP, 8, 4);
+    emit_x64_entry_sockopt(a, 55, SOL_SOCKET, SO_SNDBUF, true);
+    a.mov_rm32(R14, RSP, 0);
+    let saved_pos = a.pos();
+    a.patch(saved, saved_pos)?;
+    a.mov_mi32(RSP, 40, SK_MEMINFO_BYTES);
+    a.mov_rm32(RDI, R12, FDE_OS_FD_OFF);
+    a.mov_ri32(RSI, SOL_SOCKET);
+    a.mov_ri32(RDX, SO_MEMINFO);
+    a.mov_rr(R10, RSP);
+    a.lea_disp(R8, RSP, 40);
+    a.mov_ri32(RAX, 55); // SYS_getsockopt
+    a.syscall();
+    a.alu64_rr(0x85, RAX, RAX);
+    a.jcc_to(Jcc::Jne, lp)?;
+    // SO_SNDBUF doubles its argument: wmem_queued / 2 + 1 gives wmem_queued + 1 or + 2.
+    a.mov_rm32(RAX, RSP, SK_MEMINFO_WMEM_QUEUED);
+    a.shr64_ri(RAX, 1);
+    a.alu32_ri(0, RAX, 1);
+    a.mov_mr32(RSP, 0, RAX);
+    emit_x64_entry_sockopt(a, 54, SOL_SOCKET, SO_SNDBUF, false);
+    a.jmp_to(lp)?;
+
+    let give_up_pos = a.pos();
+    a.patch(give_up, give_up_pos)?;
+    a.mov_ri32(RAX, 1);
+    let out1 = a.jmp_fwd();
+
+    let done_pos = a.pos();
+    a.patch_all(&[complete, gone1, gone2], done_pos)?;
+    a.mov_mi32(R12, FDE_WR_OFF_OFF, 0); // wr_off = wr_len = 0
+    a.mov_rm32(RCX, R12, FDE_FLAGS_OFF);
+    a.alu32_ri(4, RCX, !(FDF_WR_WAITING_POLLOUT as i32));
+    a.mov_mr32(R12, FDE_FLAGS_OFF, RCX);
+    let empty_pos = a.pos();
+    a.patch(empty, empty_pos)?;
+    a.patch(no_slot, empty_pos)?;
+    a.xor_rr32(RAX, RAX);
+    let out_pos = a.pos();
+    a.patch(out1, out_pos)?;
+    // Put back the send buffer size and its lock: the socket may stay open.
+    a.alu32_rr(0x85, R14, R14);
+    let untouched = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(R13, RAX); // result
+    a.shr64_ri(R14, 1);
+    a.mov_mr32(RSP, 0, R14);
+    emit_x64_entry_sockopt(a, 54, SOL_SOCKET, SO_SNDBUF, false);
+    a.mov_rm32(RAX, RSP, 44);
+    a.alu32_ri(7, RAX, -1);
+    let no_lock = a.jcc_fwd(Jcc::Je);
+    a.mov_mr32(RSP, 0, RAX);
+    emit_x64_entry_sockopt(a, 54, SOL_SOCKET, SO_BUF_LOCK, false);
+    let no_lock_pos = a.pos();
+    a.patch(no_lock, no_lock_pos)?;
+    a.mov_rr(RAX, R13);
+    let untouched_pos = a.pos();
+    a.patch(untouched, untouched_pos)?;
+    a.alu64_ri(0, RSP, 64);
+    a.pop(R14);
+    a.pop(R13);
+    a.pop(R12);
+    a.ret();
+
+    // exit_drain
+    a.align16();
+    let exit_drain = a.pos();
+    a.call_to(flush_all)?;
+    a.mov_rm64(RAX, R15, SC_VFD_BASE_OFF);
+    a.alu64_rr(0x85, RAX, RAX);
+    let ret0 = a.jcc_fwd(Jcc::Je);
+    const SAVED: [u8; 12] = [RBX, RBP, RCX, RDX, RSI, RDI, R8, R9, R10, R12, R13, R14];
+    for &r in &SAVED {
+        a.push(r);
+    }
+    a.mov_rm64(R12, RAX, VFD_HDR_GLOBAL_PTR_OFF);
+    a.alu64_rr(0x85, R12, R12);
+    let done = a.jcc_fwd(Jcc::Je);
+    a.mov_ri32(R13, 3); // epfd
+    let ep_lp = a.pos();
+    if single_threaded {
+        a.mov_rm64_sib(RAX, R12, R13, 3, GLOBAL_EP_INST_OFF);
+    } else {
+        a.mov_rr(RDI, R12);
+        a.mov_rr(RSI, R13);
+        a.call_to(c.acquire_inst_ep)?;
+    }
+    a.alu64_rr(0x85, RAX, RAX);
+    let ep_next = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RBX, RAX);
+    if !single_threaded {
+        a.call_to(c.lock_inst)?;
+    }
+    a.mov_rm32(RAX, RBX, INST_CLOSING_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let closing = a.jcc_fwd(Jcc::Jne);
+    a.mov_ri32(R14, 3); // vfd
+    let vfd_lp = a.pos();
+    a.lea_fde(RBP, RBX, R14, RAX);
+    a.movzx_rm16(RAX, RBP, FDE_WR_LEN_OFF);
+    a.alu32_rr(0x85, RAX, RAX);
+    let vfd_next = a.jcc_fwd(Jcc::Je);
+    a.mov_rr(RDI, R14);
+    a.mov_rr(RSI, RBP);
+    a.mov_ri32(RDX, 1);
+    a.call_to(cancel_and_drain)?;
+    a.mov_rr(RSI, RBP);
+    a.call_to(send_staged)?;
+    let vfd_next_pos = a.pos();
+    a.patch(vfd_next, vfd_next_pos)?;
+    a.alu32_ri(0, R14, 1);
+    a.alu32_ri(7, R14, 1024);
+    a.jcc_to(Jcc::Jb, vfd_lp)?;
+    let closing_pos = a.pos();
+    a.patch(closing, closing_pos)?;
+    if !single_threaded {
+        a.call_to(c.unlock_inst)?;
+        a.call_to(c.release_inst)?;
+    }
+    let ep_next_pos = a.pos();
+    a.patch(ep_next, ep_next_pos)?;
+    a.alu32_ri(0, R13, 1);
+    a.alu32_ri(7, R13, 1024);
+    a.jcc_to(Jcc::Jb, ep_lp)?;
+    let done_pos = a.pos();
+    a.patch(done, done_pos)?;
+    for &r in SAVED.iter().rev() {
+        a.pop(r);
+    }
+    let ret0_pos = a.pos();
+    a.patch(ret0, ret0_pos)?;
+    a.ret();
+
+    Ok((send_staged, exit_drain))
+}
+
+/// `setsockopt` (54) / `getsockopt` (55) on the socket of the entry in `r12`, with the 4-byte
+/// value at `[rsp]` and, for `getsockopt`, the value length at `[rsp + 8]`.
+fn emit_x64_entry_sockopt(a: &mut X64Buf<'_>, nr: u32, level: u32, name: u32, get: bool) {
+    a.mov_rm32(RDI, R12, FDE_OS_FD_OFF);
+    a.mov_ri32(RSI, level);
+    a.mov_ri32(RDX, name);
+    a.mov_rr(R10, RSP);
+    if get {
+        a.lea_disp(R8, RSP, 8);
+    } else {
+        a.mov_ri32(R8, 4);
+    }
+    a.mov_ri32(RAX, nr);
+    a.syscall();
+}
+
 /// Step 9 of `IoUringCreate` (`rbx = inst`, `r13 = ring_fd`, `r15 = meta`): selects the best receive
 /// tier that `RUL_IO_URING` and the kernel allow and records it at `INST_RD_MODE_OFF`.
 ///
@@ -4129,6 +4404,9 @@ fn emit_x64_stub_ctl(
     a.mov_rm32(RAX, R13, FDE_REG_EVENTS_OFF);
     a.test32_ri(RAX, FDE_REG_REGISTERED);
     let ctl_eexist = a.jcc_fwd(Jcc::Jne);
+    // Registration changes may follow unbuffered direct writes: drop any stale send credit.
+    a.xor_rr32(RAX, RAX);
+    a.mov_mr16(R13, FDE_CREDIT_OFF, RAX);
     // B3: Reset stale FdEntry fields unconditionally unless this exact (inst, os_fd) kept buffered data across DEL!
     a.mov_rm64(R8, RSP, 0); // global
     if !single_threaded {
@@ -4237,6 +4515,9 @@ fn emit_x64_stub_ctl(
     a.mov_rm32(RAX, R13, FDE_REG_EVENTS_OFF);
     a.test32_ri(RAX, FDE_REG_REGISTERED);
     let ctl_enoent2 = a.jcc_fwd(Jcc::Je);
+    // Leaving epoll moves subsequent writes onto the direct path: drop send credit.
+    a.xor_rr32(RAX, RAX);
+    a.mov_mr16(R13, FDE_CREDIT_OFF, RAX);
     a.mov_rm32(RAX, R13, FDE_FLAGS_OFF);
     a.test32_ri(RAX, FDF_CAN_BUF_IO);
     let del_not_buf_cnt = a.jcc_fwd(Jcc::Je);
@@ -5489,6 +5770,8 @@ fn emit_x64_stub_write(
     h: &X64Helpers,
     single_threaded: bool,
 ) -> Result<usize, AotError> {
+    let refresh_credit = emit_x64_refresh_send_credit(a)?;
+
     // =====================================================================
     // Public Stub 5: IoUringWrite
     // In: rdi=vfd, rsi=src_ptr, rdx=len, rcx=vfd_tag_flags, r15=meta.
@@ -5524,6 +5807,8 @@ fn emit_x64_stub_write(
         a.movzx_rm16(R11, RCX, FDE_WR_LEN_OFF);
         a.alu32_rr(0x85, R11, R11);
         let wr_low_c_slow3 = a.jcc_fwd(Jcc::Jne);
+        a.xor_rr32(R11, R11);
+        a.mov_mr16(RCX, FDE_CREDIT_OFF, R11); // the direct send does not debit the credit
         wr_fast_ft3 = Some(a.jmp_fwd());
         let wr_low_c_slow_pos = a.pos();
         a.patch(wr_not_low_c, wr_low_c_slow_pos)?;
@@ -5617,6 +5902,8 @@ fn emit_x64_stub_write(
     let wr_no_staged = a.jcc_fwd(Jcc::Je);
     a.test32_ri(RCX, FDF_POLL_OUT_INFLIGHT | FDF_AUX_POLL_OUT);
     let wr_eagain2 = a.jcc_fwd(Jcc::Jne);
+    a.xor_rr32(RAX, RAX);
+    a.mov_mr16(RBP, FDE_CREDIT_OFF, RAX);
     // SYS_sendto(os_fd, wr_pool[wr_slot] + wr_off, wr_len, MSG_NOSIGNAL_DONTWAIT, 0, 0)
     a.movsx_rm16(RSI, RBP, FDE_WR_SLOT_OFF);
     a.shl64_ri(RSI, IORING_SLOT_SHIFT);
@@ -5736,6 +6023,20 @@ fn emit_x64_stub_write(
     // 6. If len > 4096 (e.g., 1 MB Gate 3 response) or no free wr_slot -> fall through to direct SYS_sendto!
     a.alu64_ri(7, R14, IORING_SLOT_BYTES as i32);
     let wr_ft_unlock4 = a.jcc_fwd(Jcc::Ja);
+    // 7. Acknowledge before the SEND completes only if the kernel is certain to take every byte:
+    // debit the cost from the send credit, refreshing it from `SO_MEMINFO` when it runs low.
+    a.lea_sib(R9, R14, R14, 0, SEND_CREDIT_BIAS as i32);
+    a.shr64_ri(R9, SEND_CREDIT_SHIFT);
+    a.movzx_rm16(RCX, RBP, FDE_CREDIT_OFF);
+    a.alu64_rr(0x39, RCX, R9);
+    let wr_has_credit = a.jcc_fwd(Jcc::Jae);
+    a.call_to(refresh_credit)?;
+    a.alu64_rr(0x39, RCX, R9);
+    let wr_ft_no_credit = a.jcc_fwd(Jcc::Jb);
+    let wr_has_credit_pos = a.pos();
+    a.patch(wr_has_credit, wr_has_credit_pos)?;
+    a.alu64_rr(0x29, RCX, R9);
+    a.mov_mr16(RBP, FDE_CREDIT_OFF, RCX);
     a.call_to(h.alloc_wr_slot)?;
     a.alu64_rr(0x85, RAX, RAX);
     let wr_ft_unlock5 = a.jcc_fwd(Jcc::Js);
@@ -5776,9 +6077,13 @@ fn emit_x64_stub_write(
             wr_ft_low_c,
             wr_ft_unlock4,
             wr_ft_unlock5,
+            wr_ft_no_credit,
         ],
         wr_ft_unlock_pos,
     )?;
+    // Every fall-through sends bytes the credit does not account for.
+    a.xor_rr32(RAX, RAX);
+    a.mov_mr16(RBP, FDE_CREDIT_OFF, RAX);
     a.mov_ri64(RAX, IOURING_FALLTHROUGH);
 
     let wr_unlock_pos = a.pos();
@@ -5819,6 +6124,53 @@ fn emit_x64_stub_write(
     a.mov_ri64(RAX, IOURING_FALLTHROUGH);
     a.ret();
     Ok(write)
+}
+
+/// `rbp = entry` -> `rcx` = send credit of its socket, computed from `SO_MEMINFO` as
+/// `sndbuf - max(wmem_queued, wmem_alloc)` (0 on error). Clobbers rax, rdx, rsi, rdi, r8, r10, r11.
+fn emit_x64_refresh_send_credit(a: &mut X64Buf<'_>) -> Result<usize, AotError> {
+    a.align16();
+    let start = a.pos();
+    a.alu64_ri(5, RSP, 48);
+    a.mov_mi32(RSP, 40, SK_MEMINFO_BYTES);
+    a.mov_rm32(RDI, RBP, FDE_OS_FD_OFF);
+    a.mov_ri32(RSI, SOL_SOCKET);
+    a.mov_ri32(RDX, SO_MEMINFO);
+    a.mov_rr(R10, RSP);
+    a.lea_disp(R8, RSP, 40);
+    a.mov_ri32(RAX, 55); // SYS_getsockopt
+    a.syscall();
+    a.xor_rr32(RCX, RCX);
+    a.alu64_rr(0x85, RAX, RAX);
+    let failed = a.jcc_fwd(Jcc::Jne);
+    a.mov_rm32(RAX, RSP, SK_MEMINFO_WMEM_QUEUED);
+    a.mov_rm32(RDX, RSP, SK_MEMINFO_WMEM_ALLOC);
+    a.alu64_rr(0x39, RAX, RDX);
+    let queued_is_max = a.jcc_fwd(Jcc::Jae);
+    a.mov_rr32(RAX, RDX);
+    let queued_is_max_pos = a.pos();
+    a.patch(queued_is_max, queued_is_max_pos)?;
+    a.mov_rm32(RCX, RSP, SK_MEMINFO_SNDBUF);
+    a.alu32_ri(7, RCX, SEND_CREDIT_SNDBUF_CAP as i32);
+    let capped = a.jcc_fwd(Jcc::Jbe);
+    a.mov_ri32(RCX, SEND_CREDIT_SNDBUF_CAP);
+    let capped_pos = a.pos();
+    a.patch(capped, capped_pos)?;
+    a.alu64_rr(0x29, RCX, RAX);
+    let not_negative = a.jcc_fwd(Jcc::Jns);
+    a.xor_rr32(RCX, RCX);
+    let not_negative_pos = a.pos();
+    a.patch(not_negative, not_negative_pos)?;
+    a.shr64_ri(RCX, SEND_CREDIT_SHIFT);
+    a.alu64_ri(7, RCX, 0xFFFF);
+    let fits = a.jcc_fwd(Jcc::Jbe);
+    a.mov_ri32(RCX, 0xFFFF);
+    let done_pos = a.pos();
+    a.patch(fits, done_pos)?;
+    a.patch(failed, done_pos)?;
+    a.alu64_ri(0, RSP, 48);
+    a.ret();
+    Ok(start)
 }
 
 fn emit_x64_stub_close(
@@ -5880,6 +6232,16 @@ fn emit_x64_stub_close(
     a.mov_rr(RSI, R14);
     a.mov_ri32(RDX, 1); // flush pending writes BEFORE cancelling read/poll!
     a.call_to(h.cancel_and_drain)?;
+    // Hand any staged remainder to the kernel before its slot is released.
+    a.mov_rr(RSI, R14);
+    a.call_to(h.send_staged)?;
+    a.alu32_rr(0x85, RAX, RAX);
+    let cvi_sent = a.jcc_fwd(Jcc::Je);
+    a.mov_mr64(RSP, 16, RAX); // caller's "bytes lost" flag, above r14 and the return address
+    let cvi_sent_pos = a.pos();
+    a.patch(cvi_sent, cvi_sent_pos)?;
+    a.xor_rr32(RAX, RAX);
+    a.mov_mr16(R14, FDE_CREDIT_OFF, RAX);
     a.movsx_rm16(RDI, R14, FDE_RD_SLOT_OFF);
     a.call_to(h.free_rd_slot)?;
     a.movsx_rm16(RDI, R14, FDE_WR_SLOT_OFF);
@@ -5922,7 +6284,8 @@ fn emit_x64_stub_close(
     // =====================================================================
     // Public Stub 6: IoUringClose
     // In: rdi = guest vfd (already claimed with VFD_TAG_CLAIMING), rsi = old tag_flags, r15 = meta.
-    // Out: rax = 1 if ring_fd ownership transferred to release_inst (skip SYS_close), 0 otherwise.
+    // Out: rax bit 0 = ring_fd ownership transferred to release_inst (skip SYS_close),
+    //      rax bit 1 = bytes already acknowledged to the guest could not be sent.
     // Preserves: rbx, rbp, r8, r9, r10, r12, r13, r14, r15.
     // =====================================================================
     a.align16();
@@ -5937,6 +6300,8 @@ fn emit_x64_stub_close(
     }
     a.mov_rr(R12, RDI); // vfd
     a.mov_rr(R13, R11); // global
+    a.xor_rr32(RAX, RAX);
+    a.push(RAX); // [rsp]: "bytes lost" flag
     a.mov_rr32(RAX, RSI);
     a.alu32_ri(4, RAX, VFD_KIND_MASK as i32);
     a.alu32_ri(7, RAX, VFD_KIND_EPOLL as i32);
@@ -6083,6 +6448,14 @@ fn emit_x64_stub_close(
     a.call_to(h.cancel_and_drain)?;
     let ep_cl_skip_pos = a.pos();
     a.patch(ep_cl_skip, ep_cl_skip_pos)?;
+    // The sockets stay open, but the instance that owns their staged bytes is going away.
+    a.mov_rr(RSI, RBP);
+    a.call_to(h.send_staged)?;
+    a.alu32_rr(0x85, RAX, RAX);
+    let ep_cl_sent = a.jcc_fwd(Jcc::Je);
+    a.mov_mr64(RSP, 0, RAX);
+    let ep_cl_sent_pos = a.pos();
+    a.patch(ep_cl_sent, ep_cl_sent_pos)?;
     a.alu32_ri(0, R14, 1);
     a.alu32_ri(7, R14, 1024);
     a.jcc_to(Jcc::Jb, ep_cl_lp)?;
@@ -6153,6 +6526,9 @@ fn emit_x64_stub_close(
     let cl_ret_pos = a.pos();
     a.patch(cl_ret_jmp1, cl_ret_pos)?;
     a.patch(cl_ret_jmp2, cl_ret_pos)?;
+    a.pop(R11);
+    a.shl64_ri(R11, 1);
+    a.alu64_rr(0x09, RAX, R11);
     for &r in [RBX, RBP, R8, R9, R10, R12, R13, R14].iter().rev() {
         a.pop(r);
     }
@@ -6177,6 +6553,7 @@ const X3: u8 = 3;
 const X4: u8 = 4;
 const X5: u8 = 5;
 const X6: u8 = 6;
+const X7: u8 = 7;
 const X8: u8 = 8;
 const X9: u8 = 9;
 const X10: u8 = 10;
@@ -6219,6 +6596,8 @@ const A64_SYS_FCNTL: u16 = 25;
 const A64_SYS_CLOSE: u16 = 57;
 const A64_SYS_CLOCK_GETTIME: u16 = 113;
 const A64_SYS_SENDTO: u16 = 206;
+const A64_SYS_SETSOCKOPT: u16 = 208;
+const A64_SYS_GETSOCKOPT: u16 = 209;
 const A64_SYS_MUNMAP: u16 = 215;
 const A64_SYS_MMAP: u16 = 222;
 const A64_SYS_MADVISE: u16 = 233;
@@ -6915,6 +7294,7 @@ struct A64Helpers {
     cancel_and_drain: usize,
     probe_env: usize,
     flush_all: usize,
+    send_staged: usize,
 }
 
 /// Emits the complete Linux `AArch64` `io_uring` runtime helper bundle into `code`
@@ -6932,6 +7312,7 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
     let reap_cqes = emit_a64_reap_cqes(&mut a, &c, queue_poll_in, queue_poll_out, queue_send)?;
     let (cancel_and_drain, probe_env, flush_all) =
         emit_a64_cancel_env_flush(&mut a, &c, reap_cqes)?;
+    let (send_staged, exit_drain) = emit_a64_staged_drain(&mut a, &c, flush_all, cancel_and_drain)?;
     let h = A64Helpers {
         lock_inst: c.lock_inst,
         unlock_inst: c.unlock_inst,
@@ -6957,6 +7338,7 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
         cancel_and_drain,
         probe_env,
         flush_all,
+        send_staged,
     };
     let create = emit_a64_stub_create(&mut a, &h)?;
     let ctl = emit_a64_stub_ctl(&mut a, &h)?;
@@ -6971,7 +7353,7 @@ pub(crate) fn emit_aarch64_io_uring_bundle(
         read,
         write,
         close,
-        flush_all,
+        flush_all: exit_drain,
     })
 }
 
@@ -8024,13 +8406,8 @@ fn emit_a64_reap_cqes(
     a.b_cond_to(CC_NE, reap_lp)?;
     a.bic_x(X9, X9, X10);
     a.str_w(X9, X23, FDE_FLAGS_OFF as u32);
-    a.movz(X10, FDF_CLOSING as u16, 0);
-    a.tst_x(X9, X10);
-    let wr_not_cl = a.b_cond_fwd(CC_EQ);
-    a.str_w(XZR, X23, FDE_WR_OFF_OFF as u32);
-    a.b_to(reap_lp)?;
-    let wr_not_cl_pos = a.pos();
-    a.patch_cond(wr_not_cl, wr_not_cl_pos)?;
+    // A completion that arrives while closing is handled like any other: the unsent remainder is
+    // kept for the close path to transmit (`queue_poll_out` is a no-op while `FDF_CLOSING`).
     a.cmp_imm(X21, 0);
     let wr_le0 = a.b_cond_fwd(CC_LE);
     a.ldrh(X10, X23, FDE_WR_LEN_OFF as u32);
@@ -8061,6 +8438,8 @@ fn emit_a64_reap_cqes(
     a.sub_x(X10, X10, X21);
     a.strh(X10, X23, FDE_WR_LEN_OFF as u32);
     let wr_wait_po = a.pos();
+    // The kernel refused part of the send: whatever credit is left cannot be trusted.
+    a.strh(XZR, X23, FDE_CREDIT_OFF as u32);
     a.ldr_w(X9, X23, FDE_FLAGS_OFF as u32);
     a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
     a.orr_x(X9, X9, X10);
@@ -8074,6 +8453,8 @@ fn emit_a64_reap_cqes(
     a.cmn_imm(X21, 11);
     a.b_cond_to(CC_EQ, wr_wait_po)?;
     a.cmn_imm(X21, 4);
+    a.b_cond_to(CC_EQ, wr_wait_po)?;
+    a.cmn_imm(X21, 125); // -ECANCELED: nothing was sent, keep the staged bytes
     a.b_cond_to(CC_EQ, wr_wait_po)?;
     a.str_w(XZR, X23, FDE_WR_OFF_OFF as u32);
     a.ldrsh_x(X0, X23, FDE_WR_SLOT_OFF as u32);
@@ -8887,6 +9268,285 @@ fn emit_a64_cancel_env_flush(
     Ok((cancel_and_drain, probe_env, flush_all))
 }
 
+/// `AArch64` mirror of the `x86_64` `send_staged` / `exit_drain` helpers.
+///
+/// `send_staged` (`X19 = inst`, `X1 = entry`) returns `X0 = 0` once nothing is left to send (or
+/// the peer is gone) and `X0 = 1` when the kernel keeps refusing the bytes. It never waits and
+/// preserves X19..X28.
+///
+/// `exit_drain` (`X28 = meta`) is the public `IoUringFlushAll` hook: it submits every pending SQE
+/// and then sends the staged bytes of every entry. It preserves X0..X8, X19..X26, X28 and X29.
+fn emit_a64_staged_drain(
+    a: &mut A64Buf<'_>,
+    c: &A64CoreHelpers,
+    flush_all: usize,
+    cancel_and_drain: usize,
+) -> Result<(usize, usize), AotError> {
+    a.align16();
+    let send_staged = a.pos();
+    // [0..36] option value / `SO_MEMINFO`, [40] its length, [44] saved `SO_BUF_LOCK`
+    a.sub_imm(SP, SP, 80);
+    a.stp_x(X20, X21, SP, 48);
+    a.stp_x(X22, X23, SP, 64);
+    a.mov_x(X20, X1); // entry
+    a.movz(X21, 0, 0); // consecutive refusals
+    a.movz(X22, 0, 0); // send buffer size to restore (0 = untouched)
+    let lp = a.pos();
+    a.ldrh(X9, X20, FDE_WR_LEN_OFF as u32);
+    let empty = a.cbz_fwd(X9);
+    a.ldrsh_x(X9, X20, FDE_WR_SLOT_OFF as u32);
+    a.cmp_imm(X9, 0);
+    let no_slot = a.b_cond_fwd(CC_LT);
+    // SYS_sendto(os_fd, wr_pool[wr_slot] + wr_off, wr_len, MSG_NOSIGNAL_DONTWAIT, 0, 0)
+    a.ldrsw(X0, X20, FDE_OS_FD_OFF as u32);
+    a.add_u32_off(X1, X19, INST_WR_POOL_OFF as u32);
+    a.add_x_lsl(X1, X1, X9, IORING_SLOT_SHIFT);
+    a.ldrh(X10, X20, FDE_WR_OFF_OFF as u32);
+    a.add_x(X1, X1, X10);
+    a.ldrh(X2, X20, FDE_WR_LEN_OFF as u32);
+    a.movz(X3, MSG_NOSIGNAL_DONTWAIT as u16, 0);
+    a.movz(X4, 0, 0);
+    a.movz(X5, 0, 0);
+    a.movz(X8, A64_SYS_SENDTO, 0);
+    a.svc0();
+    a.cmp_imm(X0, 0);
+    let refused = a.b_cond_fwd(CC_LE);
+    a.ldrh(X10, X20, FDE_WR_LEN_OFF as u32);
+    a.cmp_x(X0, X10);
+    let complete = a.b_cond_fwd(CC_HS);
+    a.ldrh(X9, X20, FDE_WR_OFF_OFF as u32);
+    a.add_x(X9, X9, X0);
+    a.strh(X9, X20, FDE_WR_OFF_OFF as u32);
+    a.sub_x(X10, X10, X0);
+    a.strh(X10, X20, FDE_WR_LEN_OFF as u32);
+    a.movz(X21, 0, 0);
+    a.b_to(lp)?;
+
+    let refused_pos = a.pos();
+    a.patch_cond(refused, refused_pos)?;
+    a.cmn_imm(X0, 4); // -EINTR
+    a.b_cond_to(CC_EQ, lp)?;
+    a.cmn_imm(X0, 32); // -EPIPE: the peer is gone, as for any buffered TCP write
+    let gone1 = a.b_cond_fwd(CC_EQ);
+    a.cmn_imm(X0, 104); // -ECONNRESET
+    let gone2 = a.b_cond_fwd(CC_EQ);
+    let again = a.cbnz_fwd(X21);
+    // First refusal: lift a low TCP_NOTSENT_LOWAT, which caps the unsent queue below SO_SNDBUF.
+    a.movz(X21, 1, 0);
+    a.movn(X9, 0, 0);
+    a.str_w(X9, SP, 0);
+    emit_a64_entry_sockopt(a, A64_SYS_SETSOCKOPT, IPPROTO_TCP, TCP_NOTSENT_LOWAT);
+    a.b_to(lp)?;
+
+    // Further refusals: set the send buffer just above what is queued (see the x86_64 helper).
+    let again_pos = a.pos();
+    a.patch_cond(again, again_pos)?;
+    a.cmp_imm(X21, SEND_REFUSAL_LIMIT as u16);
+    let give_up = a.b_cond_fwd(CC_HS);
+    a.add_imm(X21, X21, 1);
+    let saved = a.cbnz_fwd(X22);
+    a.movn(X9, 0, 0); // stays -1 where SO_BUF_LOCK is not supported
+    a.str_w(X9, SP, 0);
+    a.movz(X9, 4, 0);
+    a.str_w(X9, SP, 8);
+    emit_a64_entry_sockopt(a, A64_SYS_GETSOCKOPT, SOL_SOCKET, SO_BUF_LOCK);
+    a.ldr_w(X9, SP, 0);
+    a.str_w(X9, SP, 44);
+    a.str_w(XZR, SP, 0);
+    a.movz(X9, 4, 0);
+    a.str_w(X9, SP, 8);
+    emit_a64_entry_sockopt(a, A64_SYS_GETSOCKOPT, SOL_SOCKET, SO_SNDBUF);
+    a.ldr_w(X22, SP, 0);
+    let saved_pos = a.pos();
+    a.patch_cond(saved, saved_pos)?;
+    a.movz(X9, SK_MEMINFO_BYTES as u16, 0);
+    a.str_w(X9, SP, 40);
+    a.ldrsw(X0, X20, FDE_OS_FD_OFF as u32);
+    a.movz(X1, SOL_SOCKET as u16, 0);
+    a.movz(X2, SO_MEMINFO as u16, 0);
+    a.add_imm(X3, SP, 0);
+    a.add_imm(X4, SP, 40);
+    a.movz(X8, A64_SYS_GETSOCKOPT, 0);
+    a.svc0();
+    let unreadable = a.cbnz_fwd(X0);
+    // SO_SNDBUF doubles its argument: wmem_queued / 2 + 1 gives wmem_queued + 1 or + 2.
+    a.ldr_w(X9, SP, SK_MEMINFO_WMEM_QUEUED as u32);
+    a.lsr_imm(X9, X9, 1);
+    a.add_imm(X9, X9, 1);
+    a.str_w(X9, SP, 0);
+    emit_a64_entry_sockopt(a, A64_SYS_SETSOCKOPT, SOL_SOCKET, SO_SNDBUF);
+    let unreadable_pos = a.pos();
+    a.patch_cond(unreadable, unreadable_pos)?;
+    a.b_to(lp)?;
+
+    let give_up_pos = a.pos();
+    a.patch_cond(give_up, give_up_pos)?;
+    a.movz(X0, 1, 0);
+    let out1 = a.b_fwd();
+
+    let done_pos = a.pos();
+    a.patch_all_cond(&[complete, gone1, gone2], done_pos)?;
+    a.str_w(XZR, X20, FDE_WR_OFF_OFF as u32); // wr_off = wr_len = 0
+    a.ldr_w(X9, X20, FDE_FLAGS_OFF as u32);
+    a.movz(X10, FDF_WR_WAITING_POLLOUT as u16, 0);
+    a.bic_x(X9, X9, X10);
+    a.str_w(X9, X20, FDE_FLAGS_OFF as u32);
+    let empty_pos = a.pos();
+    a.patch_cond(empty, empty_pos)?;
+    a.patch_cond(no_slot, empty_pos)?;
+    a.movz(X0, 0, 0);
+    let out_pos = a.pos();
+    a.patch_b(out1, out_pos)?;
+    // Put back the send buffer size and its lock: the socket may stay open.
+    let untouched = a.cbz_fwd(X22);
+    a.mov_x(X23, X0); // result
+    a.lsr_imm(X22, X22, 1);
+    a.str_w(X22, SP, 0);
+    emit_a64_entry_sockopt(a, A64_SYS_SETSOCKOPT, SOL_SOCKET, SO_SNDBUF);
+    a.ldr_w(X9, SP, 44);
+    a.str_w(X9, SP, 0);
+    a.add_imm(X9, X9, 1); // the saved value is at most 3, or u32::MAX for "not supported"
+    a.lsr_imm(X9, X9, 32);
+    let no_lock = a.cbnz_fwd(X9);
+    emit_a64_entry_sockopt(a, A64_SYS_SETSOCKOPT, SOL_SOCKET, SO_BUF_LOCK);
+    let no_lock_pos = a.pos();
+    a.patch_cond(no_lock, no_lock_pos)?;
+    a.mov_x(X0, X23);
+    let untouched_pos = a.pos();
+    a.patch_cond(untouched, untouched_pos)?;
+    a.ldp_x(X20, X21, SP, 48);
+    a.ldp_x(X22, X23, SP, 64);
+    a.add_imm(SP, SP, 80);
+    a.ret();
+
+    // exit_drain
+    a.align16();
+    let exit_drain = a.pos();
+    a.sub_imm(SP, SP, 96);
+    a.stp_x(X0, X1, SP, 0);
+    a.stp_x(X2, X3, SP, 16);
+    a.stp_x(X4, X5, SP, 32);
+    a.stp_x(X6, X7, SP, 48);
+    a.stp_x(X8, X30, SP, 64);
+    a.bl_to(flush_all)?;
+    a.ldr_x(X9, X28, SC_VFD_BASE_OFF as u32);
+    let ret0 = a.cbz_fwd(X9);
+    a.save_callee();
+    a.ldr_x(X20, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
+    let done = a.cbz_fwd(X20);
+    a.movz(X21, 3, 0); // epfd
+    let ep_lp = a.pos();
+    a.mov_x(X0, X21);
+    a.bl_to(c.acquire_inst_ep)?; // X19 = inst
+    let ep_next = a.cbz_fwd(X19);
+    a.bl_to(c.lock_inst)?;
+    a.ldr_w(X9, X19, INST_CLOSING_OFF as u32);
+    let closing = a.cbnz_fwd(X9);
+    a.movz(X22, 3, 0); // vfd
+    let vfd_lp = a.pos();
+    a.addr_fde(X23, X19, X22);
+    a.ldrh(X9, X23, FDE_WR_LEN_OFF as u32);
+    let vfd_next = a.cbz_fwd(X9);
+    a.mov_x(X0, X22);
+    a.mov_x(X1, X23);
+    a.movz(X2, 1, 0);
+    a.bl_to(cancel_and_drain)?;
+    a.mov_x(X1, X23);
+    a.bl_to(send_staged)?;
+    let vfd_next_pos = a.pos();
+    a.patch_cond(vfd_next, vfd_next_pos)?;
+    a.add_imm(X22, X22, 1);
+    a.cmp_imm(X22, 1024);
+    a.b_cond_to(CC_LO, vfd_lp)?;
+    let closing_pos = a.pos();
+    a.patch_cond(closing, closing_pos)?;
+    a.bl_to(c.unlock_inst)?;
+    a.bl_to(c.release_inst)?;
+    let ep_next_pos = a.pos();
+    a.patch_cond(ep_next, ep_next_pos)?;
+    a.add_imm(X21, X21, 1);
+    a.cmp_imm(X21, 1024);
+    a.b_cond_to(CC_LO, ep_lp)?;
+    let done_pos = a.pos();
+    a.patch_cond(done, done_pos)?;
+    a.restore_callee();
+    let ret0_pos = a.pos();
+    a.patch_cond(ret0, ret0_pos)?;
+    a.ldp_x(X0, X1, SP, 0);
+    a.ldp_x(X2, X3, SP, 16);
+    a.ldp_x(X4, X5, SP, 32);
+    a.ldp_x(X6, X7, SP, 48);
+    a.ldp_x(X8, X30, SP, 64);
+    a.add_imm(SP, SP, 96);
+    a.ret();
+
+    Ok((send_staged, exit_drain))
+}
+
+/// `setsockopt` / `getsockopt` on the socket of the entry in `X20`, with the 4-byte value at
+/// `[sp]` and, for `getsockopt`, the value length at `[sp + 8]`.
+fn emit_a64_entry_sockopt(a: &mut A64Buf<'_>, nr: u16, level: u32, name: u32) {
+    a.ldrsw(X0, X20, FDE_OS_FD_OFF as u32);
+    a.movz(X1, level as u16, 0);
+    a.movz(X2, name as u16, 0);
+    a.add_imm(X3, SP, 0);
+    if nr == A64_SYS_GETSOCKOPT {
+        a.add_imm(X4, SP, 8);
+    } else {
+        a.movz(X4, 4, 0);
+    }
+    a.movz(X8, nr, 0);
+    a.svc0();
+}
+
+/// `X25 = entry` -> `X9` = send credit of its socket (see `emit_x64_refresh_send_credit`).
+/// Clobbers X0..X4, X8, X10, X11.
+fn emit_a64_refresh_send_credit(a: &mut A64Buf<'_>) -> Result<usize, AotError> {
+    a.align16();
+    let start = a.pos();
+    a.sub_imm(SP, SP, 48);
+    a.movz(X9, SK_MEMINFO_BYTES as u16, 0);
+    a.str_w(X9, SP, 40);
+    a.ldrsw(X0, X25, FDE_OS_FD_OFF as u32);
+    a.movz(X1, SOL_SOCKET as u16, 0);
+    a.movz(X2, SO_MEMINFO as u16, 0);
+    a.add_imm(X3, SP, 0);
+    a.add_imm(X4, SP, 40);
+    a.movz(X8, A64_SYS_GETSOCKOPT, 0);
+    a.svc0();
+    a.movz(X9, 0, 0);
+    let failed = a.cbnz_fwd(X0);
+    a.ldr_w(X10, SP, SK_MEMINFO_WMEM_QUEUED as u32);
+    a.ldr_w(X11, SP, SK_MEMINFO_WMEM_ALLOC as u32);
+    a.cmp_x(X10, X11);
+    let queued_is_max = a.b_cond_fwd(CC_HS);
+    a.mov_x(X10, X11);
+    let queued_is_max_pos = a.pos();
+    a.patch_cond(queued_is_max, queued_is_max_pos)?;
+    a.ldr_w(X11, SP, SK_MEMINFO_SNDBUF as u32);
+    a.mov_imm64(X8, u64::from(SEND_CREDIT_SNDBUF_CAP));
+    a.cmp_x(X11, X8);
+    let capped = a.b_cond_fwd(CC_LS);
+    a.mov_x(X11, X8);
+    let capped_pos = a.pos();
+    a.patch_cond(capped, capped_pos)?;
+    a.cmp_x(X11, X10);
+    let exhausted = a.b_cond_fwd(CC_LS);
+    a.sub_x(X9, X11, X10);
+    a.lsr_imm(X9, X9, SEND_CREDIT_SHIFT);
+    a.movz(X10, 0xFFFF, 0);
+    a.cmp_x(X9, X10);
+    let fits = a.b_cond_fwd(CC_LS);
+    a.mov_x(X9, X10);
+    let done_pos = a.pos();
+    a.patch_cond(fits, done_pos)?;
+    a.patch_cond(exhausted, done_pos)?;
+    a.patch_cond(failed, done_pos)?;
+    a.add_imm(SP, SP, 48);
+    a.ret();
+    Ok(start)
+}
+
 fn emit_a64_stub_create(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotError> {
     let probe_env = h.probe_env;
     let lock_global_tbl = h.lock_global_tbl;
@@ -9438,6 +10098,8 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X9, X10);
     let ctl_eexist = a.b_cond_fwd(CC_NE);
+    // Registration changes may follow unbuffered direct writes: drop any stale send credit.
+    a.strh(XZR, X23, FDE_CREDIT_OFF as u32);
     // B3/S1: Reset stale FdEntry state whenever fd_owner[vfd] != inst OR os_fd changed
     a.mov_x(X14, X20);
     a.bl_to(lock_global_tbl)?;
@@ -9527,6 +10189,8 @@ fn emit_a64_stub_ctl(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotErr
     a.mov_imm64(X10, u64::from(FDE_REG_REGISTERED));
     a.tst_x(X9, X10);
     let ctl_enoent2 = a.b_cond_fwd(CC_EQ);
+    // Leaving epoll moves subsequent writes onto the direct path: drop send credit.
+    a.strh(XZR, X23, FDE_CREDIT_OFF as u32);
     a.str_w(XZR, X23, FDE_REG_EVENTS_OFF as u32);
     a.str_w(XZR, X23, FDE_READY_EVENTS_OFF as u32);
     a.mov_x(X0, X22);
@@ -10311,6 +10975,8 @@ fn emit_a64_stub_write(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     let queue_send = h.queue_send;
     let reap_cqes = h.reap_cqes;
 
+    let refresh_credit = emit_a64_refresh_send_credit(a)?;
+
     // =====================================================================
     // Public Stub 5: IoUringWrite (X0=vfd, X1=src, X2=len, X3=tag_flags, X28=meta)
     // =====================================================================
@@ -10373,6 +11039,7 @@ fn emit_a64_stub_write(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.movz(X11, (FDF_POLL_OUT_INFLIGHT | FDF_AUX_POLL_OUT) as u16, 0);
     a.tst_x(X9, X11);
     let weag2 = a.b_cond_fwd(CC_NE);
+    a.strh(XZR, X25, FDE_CREDIT_OFF as u32);
     let w_drain_lp = a.pos();
     a.ldrsw(X0, X25, FDE_OS_FD_OFF as u32);
     a.ldrsh_x(X11, X25, FDE_WR_SLOT_OFF as u32);
@@ -10490,6 +11157,22 @@ fn emit_a64_stub_write(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.mov_imm64(X10, u64::from(IORING_SLOT_BYTES));
     a.cmp_x(X23, X10);
     let wft4 = a.b_cond_fwd(CC_HI);
+    // Acknowledge before the SEND completes only if the kernel is certain to take every byte:
+    // debit the cost from the send credit, refreshing it from `SO_MEMINFO` when it runs low.
+    a.add_x(X24, X23, X23);
+    a.mov_imm64(X10, u64::from(SEND_CREDIT_BIAS));
+    a.add_x(X24, X24, X10);
+    a.lsr_imm(X24, X24, SEND_CREDIT_SHIFT);
+    a.ldrh(X9, X25, FDE_CREDIT_OFF as u32);
+    a.cmp_x(X9, X24);
+    let w_has_credit = a.b_cond_fwd(CC_HS);
+    a.bl_to(refresh_credit)?;
+    a.cmp_x(X9, X24);
+    let wft_no_credit = a.b_cond_fwd(CC_LO);
+    let w_has_credit_pos = a.pos();
+    a.patch_cond(w_has_credit, w_has_credit_pos)?;
+    a.sub_x(X9, X9, X24);
+    a.strh(X9, X25, FDE_CREDIT_OFF as u32);
     a.bl_to(alloc_wr_slot)?;
     a.cmp_imm(X0, 0);
     let wft5 = a.b_cond_fwd(CC_LT);
@@ -10514,8 +11197,22 @@ fn emit_a64_stub_write(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     let wu5 = a.b_fwd();
 
     let wft_pos = a.pos();
-    a.patch_all_cond(&[wft_cl, wft1, wft_unreg, wft2, wft3, wft4, wft5], wft_pos)?;
+    a.patch_all_cond(
+        &[
+            wft_cl,
+            wft1,
+            wft_unreg,
+            wft2,
+            wft3,
+            wft4,
+            wft5,
+            wft_no_credit,
+        ],
+        wft_pos,
+    )?;
     a.patch_b(wft_after_del, wft_pos)?;
+    // Every fall-through sends bytes the credit does not account for.
+    a.strh(XZR, X25, FDE_CREDIT_OFF as u32);
     a.mov_imm64(X24, IOURING_FALLTHROUGH);
 
     let wu_pos = a.pos();
@@ -10554,6 +11251,7 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     let release_inst = h.release_inst;
     let reap_cqes = h.reap_cqes;
     let cancel_and_drain = h.cancel_and_drain;
+    let send_staged = h.send_staged;
 
     // Helper: clean_vfd_in_inst (X19 = inst with refcnt>=1, X20 = global, X21 = vfd, X28 = meta).
     // Acquires inst.lock, checks if entry is registered/inflight/owned, cancels & resets, unlocks,
@@ -10595,6 +11293,14 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.mov_x(X1, X22);
     a.movz(X2, 1, 0);
     a.bl_to(cancel_and_drain)?;
+    // Hand any staged remainder to the kernel before its slot is released.
+    a.mov_x(X1, X22);
+    a.bl_to(send_staged)?;
+    let cv_sent = a.cbz_fwd(X0);
+    a.str_x(X0, SP, 32); // caller's "bytes lost" flag, above this helper's frame
+    let cv_sent_pos = a.pos();
+    a.patch_cond(cv_sent, cv_sent_pos)?;
+    a.strh(XZR, X22, FDE_CREDIT_OFF as u32);
     a.ldrsh_x(X0, X22, FDE_RD_SLOT_OFF as u32);
     a.bl_to(free_rd_slot)?;
     a.ldrsh_x(X0, X22, FDE_WR_SLOT_OFF as u32);
@@ -10630,7 +11336,9 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.ret();
 
     // =====================================================================
-    // Public Stub 6: IoUringClose (X0=vfd, X1=old_tag_flags, X28=meta) -> X0=1 if already closed, 0 else
+    // Public Stub 6: IoUringClose (X0=vfd, X1=old_tag_flags, X28=meta).
+    // Out: X0 bit 0 = ring_fd ownership transferred to release_inst (skip SYS_close),
+    //      X0 bit 1 = bytes already acknowledged to the guest could not be sent.
     // =====================================================================
     a.align16();
     let close = a.pos();
@@ -10638,6 +11346,8 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.ldr_x(X10, X9, VFD_HDR_GLOBAL_PTR_OFF as u32);
     let cl_f0 = a.cbz_fwd(X10);
     a.save_callee();
+    a.sub_imm(SP, SP, 16);
+    a.str_x(XZR, SP, 0); // "bytes lost" flag
     a.mov_x(X21, X0); // vfd (preserved across acquire_inst_ep which writes X20 = global!)
     a.mov_x(X20, X10); // global
     a.movz(X9, VFD_KIND_MASK as u16, 0);
@@ -10774,6 +11484,13 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     a.bl_to(cancel_and_drain)?;
     let ep_skip_pos = a.pos();
     a.patch_cond(ep_skip, ep_skip_pos)?;
+    // The sockets stay open, but the instance that owns their staged bytes is going away.
+    a.mov_x(X1, X23);
+    a.bl_to(send_staged)?;
+    let ep_sent = a.cbz_fwd(X0);
+    a.str_x(X0, SP, 0);
+    let ep_sent_pos = a.pos();
+    a.patch_cond(ep_sent, ep_sent_pos)?;
     a.add_imm(X22, X22, 1);
     a.cmp_imm(X22, 1024);
     a.b_cond_to(CC_LO, ep_lp)?;
@@ -10832,6 +11549,10 @@ fn emit_a64_stub_close(a: &mut A64Buf<'_>, h: &A64Helpers) -> Result<usize, AotE
     let cl_ret = a.pos();
     a.patch_b(cl_r1, cl_ret)?;
     a.patch_b(cl_r2, cl_ret)?;
+    a.ldr_x(X9, SP, 0);
+    a.add_x(X9, X9, X9);
+    a.orr_x(X0, X0, X9);
+    a.add_imm(SP, SP, 16);
     a.restore_callee();
     a.ret();
 

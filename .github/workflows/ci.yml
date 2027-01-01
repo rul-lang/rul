@@ -44,6 +44,9 @@ jobs:
       - name: Run unit, verifier, differential, and AOT tests
         run: cargo test --all-targets
 
+      - name: Run the io_uring TCP memory pressure regression (alone, ignored by default)
+        run: cargo test --lib v13_uring_tcp_memory_pressure -- --ignored --test-threads=1
+
       - name: Check, lint, and test reference Rust desktop host workspace
         run: |
           cargo fmt --manifest-path examples/desktop_host/Cargo.toml --all -- --check
@@ -98,6 +101,9 @@ jobs:
 
       - name: Run full native AArch64 test suite (all 105 opcodes, exit programs & FFI)
         run: cargo test --all-targets -- --test-threads=2
+
+      - name: Run the io_uring TCP memory pressure regression (alone, ignored by default)
+        run: cargo test --lib v13_uring_tcp_memory_pressure -- --ignored --test-threads=1
 
       - name: Check, lint, and test reference Rust desktop host workspace on AArch64
         run: |

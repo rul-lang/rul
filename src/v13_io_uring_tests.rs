@@ -61,7 +61,7 @@ fn test_v13_io_uring_bundle_codegen_and_disasm() -> Result<(), String> {
     let x64_offs =
         emit_x86_64_io_uring_bundle(&mut x64_code, true).map_err(|e| format!("x64 bundle: {e}"))?;
     assert!(
-        x64_code.len() < 14 * 1024,
+        x64_code.len() < 16 * 1024,
         "x64 bundle too large: {}B",
         x64_code.len()
     );
@@ -2852,12 +2852,12 @@ fn test_v13_io_uring_st_lock_elision_and_gpr_memcpy() -> Result<(), String> {
         .map_err(|e| format!("x64 mt bundle: {e}"))?;
 
     assert!(
-        st_code.len() < 14 * 1024,
+        st_code.len() < 16 * 1024,
         "x64 ST bundle too large: {}B",
         st_code.len()
     );
     assert!(
-        mt_code.len() < 14 * 1024,
+        mt_code.len() < 16 * 1024,
         "x64 MT bundle too large: {}B",
         mt_code.len()
     );
