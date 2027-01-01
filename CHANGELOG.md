@@ -2,6 +2,44 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and cross-OS native AOT compilers (`ELF64`, `Mach-O 64`, `PE32+`) are documented in this file.
 
+## [1.3.4] — 2027-01-01
+
+Patch release on top of `v1.3.3`: faster native AOT output on `x86_64` and `AArch64` (hardware lowering, register caching, inlining, a Linux `io_uring` backend), `>=`/`<=` fusion in the Tier 2 engine, a faster `stdlib/json_tape.rul`, three correctness fixes (`#150`, `#134`, `#151`), and a smaller published crate. No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
+
+**Upgrade notes**:
+- Linux programs that use epoll now run on an `io_uring` backend by default, with automatic fallback to `epoll`. Set `RUL_IO_URING=0` to force `epoll`.
+- A conditional sum over more than `1024` elements in the Tier 2 engine without a zone map can differ from `v1.3.3`, and from Tier 0 and Tier 1, on data where the summation order matters. Usually only the last bits differ; when the true sum is close to zero, the relative difference can be much larger (`#134`).
+- Anonymous mappings of `2 MiB` and more are now advised `MADV_NOHUGEPAGE` on Linux. This lowers resident memory when the host has THP set to `always`, but page-strided access over large `f64` arrays can be slower (`#131`).
+
+### Added
+- **Deploy-time CPU specialization ([`src/aot_cpu.rs`](src/aot_cpu.rs), [`src/aot.rs`](src/aot.rs), [`src/aot_aarch64.rs`](src/aot_aarch64.rs); `#141`, `#143`)**:
+  - `rul build` and `rul run` accept `--target-cpu=<profile>` (`baseline` by default, `native`, `x86-64-v3`, `x86-64-v4`, their `+sha` variants, `armv8.2-a+crypto`), with matching library APIs (`AotCompileOptions`, `AotCpuFeatures`, `TargetCpu`). Invalid or mismatched profiles fail with `AotError::InvalidTargetCpu`. Default output is unchanged by this option.
+- **Linux `io_uring` backend ([`src/aot_io_uring.rs`](src/aot_io_uring.rs); `#142`, `#144`, `#148`, `#149`)**:
+  - Batched, fixed-buffer socket I/O behind the existing epoll, read, write, and close opcodes on `x86_64` and `AArch64`, with multishot receive and a provided buffer ring where the kernel supports them, and automatic fallback when it does not.
+
+### Changed
+- **Tier 2 `>=`, `<=`, and `<` predicates use the fused kernel ([`src/engine.rs`](src/engine.rs); `#132`, contributed by `@tuannx`)**: the canonical `CmpGt`/`CmpLt` + `CmpEq` + `MaskOr` shapes and `CmpLt` now fuse like `CmpGt`, with consistent zone-map pruning for `NaN` and signed zero.
+- **32-bit rotate lowering and huge-page advice (`#129`, `#131`)**: proven `(x >> k) | (x << (32 - k))` idioms become one rotate instruction, and large anonymous mappings on Linux are advised `MADV_NOHUGEPAGE`.
+- **SIMD byte scan and copy (`#129`, `#130`)**: canonical `u8` scan loops and copy loops with a redundant cast pair lower to SSE2 and NEON.
+- **Inlining and local forwarding ([`src/optimizer.rs`](src/optimizer.rs); `#129`, `#135`)**: `--optimize` inlines small leaf and wrapper functions within fixed growth caps and removes redundant `LocalSet`/`LocalGet` pairs.
+- **Linux vDSO `SysClockGettime` (`#136`, `#137`)**: standalone Linux executables read the clock through the vDSO, with a syscall fallback. The pull request measured `101.98` ns per call before and `12.21` ns after on `x86_64`.
+- **Hot-loop local register caching (`#136`, `#138`)**: `O(N)` caching of loop locals in free registers on `x86_64` and `AArch64`.
+- **SHA-256 hardware lowering (`#139`, `#140`)**: canonical block compression functions use `SHA-NI` or ARMv8 Crypto, with a scalar fallback. The pull request measured `618.23` ns per call before and `91.30` ns after on an i7-1195G7.
+- **Faster `stdlib/json_tape.rul` hot paths (`#145`, `#146`)**, in pure Rul.
+- **Word peephole and dead-function elimination (`#148`, `#149`)**: x86_64 fuses contiguous byte sequences into 4 and 8 byte accesses, and `rul link --optimize` removes unreferenced functions from executables that have no named or exported functions.
+- **Smaller published crate (`#133`)**: benchmarks, performance data, assets, CI files, and scripts are no longer packaged.
+
+### Fixed
+- **`io_uring` no longer drops acknowledged bytes on close ([`src/aot_io_uring.rs`](src/aot_io_uring.rs); `#150`, `#152`)**:
+  - `SysWrite` could acknowledge a small staged write before its send had completed, and `SysClose`, closing the epoll instance, or exiting then discarded up to `4096` unsent bytes. A write is now acknowledged early only while the socket send buffer can take all of it, the close and exit paths hand any remainder to the kernel without blocking, and `SysClose` returns `-EIO` when it cannot. A program that exits without closing its sockets gets no such error.
+- **Conditional sums are bit-identical with and without a zone map ([`src/engine.rs`](src/engine.rs), [`src/bin/rul.rs`](src/bin/rul.rs); `#134`, `#154`, reported by `@tuannx`)**:
+  - The Tier 2 fused predicated kernel now folds a sum tile by tile (`1024` elements) without a zone map, as it already did with one. This changes results for more than `1024` elements: an unzoned conditional sum in Tier 2 can differ from `v1.3.3` and from Tier 0 and Tier 1 on data where the summation order matters. Usually only the last bits differ; when the true sum is close to zero, the relative difference can be much larger.
+  - `rul run` and `autotune_schedule` now fall back to comparing Tier 2 against Tier 0 evaluated in Tier 2's tile addition order when whole-column Tier 0 differs on heavy-cancellation inputs, so balanced near-zero sums no longer trigger false differential failures while out-of-tolerance errors still fail.
+- **AOT output no longer requires FMA3 below `x86-64-v3` ([`src/aot.rs`](src/aot.rs), [`src/aot_fma.rs`](src/aot_fma.rs); `#151`, `#155`)**:
+  - `rul build` with `--target-cpu` `baseline` (the default) emitted FMA3 instructions unconditionally, so the binary raised `SIGILL` on an `x86_64` CPU without FMA3. It now checks at run time and falls back to a correctly rounded software FMA. `v3`, `v4`, and `native` on an FMA3 host emit the FMA3 instructions directly, without a check.
+  - Baseline binaries that use `Fma`, `Ln`, or `Exp` grow by roughly `950`–`1,250` B fixed plus `220`–`245` B per FMA site. On an FMA3 host (`i7-1195G7`), `v3`/`v4`/`native` and non-FMA `baseline` binaries are byte-identical (`+0%`), scalar `baseline` FMA loops add `0.05%`–`4.6%`, and dense columnar `baseline` FMA loops add roughly `0.26` ns per vector FMA.
+  - Remaining limitation: columnar programs at `baseline` still need AVX, and `Ln`/`Exp` and boolean mask loads there still need AVX2 (`#156`).
+
 ## [1.3.3] — 2026-12-24
 
 Patch release on top of `v1.3.2` with two correctness fixes: the verifier now rejects writes to a region slot inherited as `pre=leased, post=leased` (`#124`), and the x86_64 bulk `u8` copy writes the same prefix as Tier 0 before it traps (`#125`). No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
