@@ -274,16 +274,18 @@ All OS flag constants embedded in `.rl` binaries are canonical ISA values indepe
 
 ### 4.1. Canonical Deterministic `ReduceSum` Tree (Cross-Tier & Cross-Arch Bit-Exact Parity)
 
-To guarantee bit-for-bit identical IEEE-754 `f64` `ReduceSum` outputs across **`Tier 0 == Tier 1 == Tier 2 == x86_64 AVX2 == AArch64 NEON`** for every element count $N \ge 0$ (including arbitrary non-multiples of 8):
+To guarantee bit-for-bit identical IEEE-754 `f64` `ReduceSum` outputs across **`Tier 0 == Tier 1 == x86_64 AVX2 == AArch64 NEON`** for every element count $N \ge 0$ (including arbitrary non-multiples of 8), and across those and single-core `Tier 2` for $N \le 1024$ (see the `Tier 2` tile folding rule below):
 1. Initialize 8 `f64` lane accumulators `acc[0..8] = [0.0; 8]`.
 2. Accumulate each active element at logical index $k$ (`0 <= k < N`) into `acc[k & 7] += val[k]` in ascending order of $k$.
 3. Reduce the 8 lane accumulators using the canonical left-paired horizontal fold:
    ```text
    (((acc[0] + acc[1]) + (acc[2] + acc[3])) + (acc[4] + acc[5])) + (acc[6] + acc[7])
    ```
-   - `Tier 0`/`Tier 1`/`Tier 2` implement this directly in `stencil_reduce_sum_f64x8` (`src/engine.rs`).
+   - `Tier 0`/`Tier 1` implement this directly in `stencil_reduce_sum_f64x8` (`src/engine.rs`).
    - `x86_64` AVX2 (`src/aot.rs`) accumulates into `ymm14` (`lanes 0..4`) and `ymm15` (`lanes 4..8`) + scalar tail into `acc[k & 7]`, then folds with `addsd` in the exact order above.
    - `AArch64` NEON (`src/aot_aarch64.rs`) accumulates into `v28..v31` (`v*.2d` pairs `0..2`, `2..4`, `4..6`, `6..8`) + scalar tail into `acc[k & 7]`, then folds with `faddp d0, v0.2d` / `faddp d1, v1.2d` / `fadd d0, d0, d1` / `faddp d1, v2.2d` / `fadd d0, d0, d1` / `faddp d1, v3.2d` / `fadd d0, d0, d1`, producing bit-identical `f64` bits to `x86_64` and `Tier 0`.
+
+**`Tier 2` tile folding**: `Tier 2` applies steps 1–3 to each `1024`-element tile and adds the tile results in ascending tile order. Only for $N > 1024$ can its result therefore differ from `Tier 0`, `Tier 1`, and `AOT`, on data where the summation order matters. Usually only the low bits differ; when the true sum is close to zero, the relative difference can be much larger. With multicore execution, partial sums are also merged per thread, so the result can also depend on the number of threads.
 
 ### 4.2. Linux `x86_64` (`EM_X86_64 = 62`) Native `ELF64` ABI (`src/aot.rs`)
 
@@ -321,7 +323,7 @@ Five symbolic `#[kani::proof]` harnesses (`#[kani::solver(cadical)]`) verify the
 ### 5.2. Deterministic Adversarial & Differential Fuzzing (`src/fuzz_harness.rs`, `rul-bench --fuzz`)
 
 - **Adversarial Byte/Text/Metadata Fuzzer**: Mutates `.rl`, `.rul`, `RLMK` v1, and `RLFF` v1 inputs (`25,000` iterations in `cargo test`, `250,000` iterations in CI `rul-bench --fuzz`), asserting zero panics, structured `RUL-E*` JSON diagnostics on all rejected inputs, and deterministic seed reproducibility.
-- **Multi-Tier Differential Fuzzer**: Generates random valid columnar and structured `.rl` graphs, asserting exact `Tier 0 == Tier 1 == Tier 2 == host ELF64 AOT` equivalence plus valid `AArch64` `ELF64` structural/disassembly output.
+- **Multi-Tier Differential Fuzzer**: Generates random valid columnar and structured `.rl` graphs, asserting exact `Tier 0 == Tier 1 == Tier 2 == host ELF64 AOT` equivalence on the generated graphs, whose arrays fit in one `1024`-element tile (see §4.1 for `Tier 2` `ReduceSum` over longer arrays), plus valid `AArch64` `ELF64` structural/disassembly output.
 
 ### 5.3. 64-Program Cross-Architecture Conformance & $O(N)$ Scaling Gate (`src/v10_conformance_tests.rs`)
 
