@@ -42,6 +42,8 @@ pub mod verifier;
 
 pub use crate::aot::{AotCompileOptions, AotCpuFeatures, AotTarget, TargetCpu};
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod columnar_baseline_tests;
 #[cfg(test)]
 mod compact_rul_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
