@@ -1332,7 +1332,8 @@ output $entry_fn
                 AotCompileOptions::with_target_cpu(host, tcpu),
             )
             .map_err(|e| format!("{name}/{label}: compile: {e}"))?;
-            let status = Command::new(&exe).status();
+            let mut cmd = Command::new(&exe);
+            let status = crate::test_exec_retry::status_retry_etxtbsy(&mut cmd);
             let _ = fs::remove_file(&exe);
             let status = status.map_err(|e| format!("{name}/{label}: run: {e}"))?;
             assert_eq!(

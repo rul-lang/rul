@@ -198,8 +198,8 @@ fn compile_and_run_rlfx_host(
             String::from_utf8_lossy(&cc_out.stderr)
         ));
     }
-    let run = Command::new(&bin_path)
-        .output()
+    let mut run_cmd = Command::new(&bin_path);
+    let run = crate::test_exec_retry::output_retry_etxtbsy(&mut run_cmd)
         .map_err(|e| format!("{tag}: run host: {e}"))?;
     let _ = fs::remove_dir_all(&dir);
     if !run.status.success() {
@@ -246,7 +246,8 @@ fn run_host_exit_code(prog: &RulProgram, tag: &str) -> Result<Option<i32>, Strin
         AotCompileOptions::with_target_cpu(AotTarget::X86_64Linux, TargetCpu::Baseline),
     )
     .map_err(|e| format!("{tag}: compile: {e}"))?;
-    let out = Command::new(&exe).output();
+    let mut run_cmd = Command::new(&exe);
+    let out = crate::test_exec_retry::output_retry_etxtbsy(&mut run_cmd);
     let _ = fs::remove_file(&exe);
     Ok(out.map_err(|e| format!("{tag}: run: {e}"))?.status.code())
 }

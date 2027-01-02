@@ -1621,9 +1621,12 @@ fn run_bounded_command(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn '{}': {e}", resolved_program.display()))?;
+    #[cfg(test)]
+    let spawn_res = crate::test_exec_retry::spawn_retry_etxtbsy(&mut cmd);
+    #[cfg(not(test))]
+    let spawn_res = cmd.spawn();
+    let mut child =
+        spawn_res.map_err(|e| format!("failed to spawn '{}': {e}", resolved_program.display()))?;
 
     let child_stdin = if stdin_payload.is_some() {
         child.stdin.take()
@@ -3179,7 +3182,10 @@ mod tests {
         let err = execute_issue_report(&conflicting_upstream, &env)
             .err()
             .ok_or_else(|| "expected error for conflicting upstream repo".to_owned())?;
-        assert_eq!(err.status, "REPO_RESOLUTION_FAILED");
+        assert_eq!(
+            err.status, "REPO_RESOLUTION_FAILED",
+            "unexpected error: {err:?}"
+        );
 
         // 3b. Mixed-case upstream repository slugs must match `rul-lang/rul` case-insensitively
         //     (no conflict under `rul_upstream`, canonicalized to `rul-lang/rul`, and cannot bypass
@@ -3205,7 +3211,10 @@ mod tests {
                 .ok_or_else(|| {
                     format!("expected REJECTED_UNVERIFIED_PROGRAM for mixed-case {mixed_slug}")
                 })?;
-            assert_eq!(err.status, "REJECTED_UNVERIFIED_PROGRAM");
+            assert_eq!(
+                err.status, "REJECTED_UNVERIFIED_PROGRAM",
+                "unexpected error: {err:?}"
+            );
             assert_eq!(err.recommended_tool, Some("rul_diagnose_and_repair_hint"));
 
             let mut bypass_log = base_request(IssueCategory::DifferentialMismatch);
@@ -3219,7 +3228,10 @@ mod tests {
                         "expected REJECTED_UNVERIFIED_PROGRAM for mixed-case log on {mixed_slug}"
                     )
                 })?;
-            assert_eq!(err.status, "REJECTED_UNVERIFIED_PROGRAM");
+            assert_eq!(
+                err.status, "REJECTED_UNVERIFIED_PROGRAM",
+                "unexpected error: {err:?}"
+            );
             assert_eq!(err.recommended_tool, Some("rul_diagnose_and_repair_hint"));
         }
 
@@ -3243,7 +3255,10 @@ mod tests {
             .ok_or_else(|| {
                 "expected REJECTED_UNVERIFIED_PROGRAM for mixed-case git origin".to_owned()
             })?;
-        assert_eq!(err.status, "REJECTED_UNVERIFIED_PROGRAM");
+        assert_eq!(
+            err.status, "REJECTED_UNVERIFIED_PROGRAM",
+            "unexpected error: {err:?}"
+        );
         assert_eq!(err.target_repo.as_deref(), Some(RUL_UPSTREAM_REPO));
 
         // 4. Remote URL parsing across HTTPS, SCP-style SSH, and ssh:// with optional port/.git.
@@ -3331,7 +3346,10 @@ mod tests {
             let err = execute_issue_report(&req_syntax, &env)
                 .err()
                 .ok_or_else(|| "expected REJECTED_UNVERIFIED_PROGRAM on syntax error".to_owned())?;
-            assert_eq!(err.status, "REJECTED_UNVERIFIED_PROGRAM");
+            assert_eq!(
+                err.status, "REJECTED_UNVERIFIED_PROGRAM",
+                "unexpected error: {err:?}"
+            );
             assert_eq!(err.recommended_tool, Some("rul_diagnose_and_repair_hint"));
             assert!(err.message.contains("rul_diagnose_and_repair_hint"));
             assert!(err.diagnostic.is_some());
@@ -3343,7 +3361,10 @@ mod tests {
             let err = execute_issue_report(&req_cap, &env)
                 .err()
                 .ok_or_else(|| "expected REJECTED_UNVERIFIED_PROGRAM on RUL-E033".to_owned())?;
-            assert_eq!(err.status, "REJECTED_UNVERIFIED_PROGRAM");
+            assert_eq!(
+                err.status, "REJECTED_UNVERIFIED_PROGRAM",
+                "unexpected error: {err:?}"
+            );
             assert_eq!(err.diagnostic.as_ref().map(|d| d.code), Some("RUL-E033"));
 
             // 6c. Corrupted `.rl` bytes via `rl_hex` (`RUL-E001` BadMagic)
@@ -3352,7 +3373,10 @@ mod tests {
             let err = execute_issue_report(&req_bad_rl, &env)
                 .err()
                 .ok_or_else(|| "expected REJECTED_UNVERIFIED_PROGRAM on bad rl_hex".to_owned())?;
-            assert_eq!(err.status, "REJECTED_UNVERIFIED_PROGRAM");
+            assert_eq!(
+                err.status, "REJECTED_UNVERIFIED_PROGRAM",
+                "unexpected error: {err:?}"
+            );
             assert_eq!(err.diagnostic.as_ref().map(|d| d.code), Some("RUL-E001"));
 
             // 6d. Diagnostic log containing `RUL-E087` or `RUL-E089` or `RUL-E093`
@@ -3362,7 +3386,10 @@ mod tests {
                 let err = execute_issue_report(&req_log, &env).err().ok_or_else(|| {
                     format!("expected REJECTED_UNVERIFIED_PROGRAM for {blocked_code}")
                 })?;
-                assert_eq!(err.status, "REJECTED_UNVERIFIED_PROGRAM");
+                assert_eq!(
+                    err.status, "REJECTED_UNVERIFIED_PROGRAM",
+                    "unexpected error: {err:?}"
+                );
                 assert!(err.message.contains("rul_diagnose_and_repair_hint"));
             }
         }
@@ -4025,7 +4052,7 @@ mod tests {
                 let err = execute_issue_report(&req, &env)
                     .err()
                     .ok_or_else(|| format!("expected BODY_TOO_LARGE for {mode} ({action:?})"))?;
-                assert_eq!(err.status, "BODY_TOO_LARGE");
+                assert_eq!(err.status, "BODY_TOO_LARGE", "unexpected error: {err:?}");
                 assert!(
                     err.message.contains(&decompiled_len.to_string()),
                     "error should report actual decompiled size: {}",
@@ -4069,7 +4096,7 @@ mod tests {
             let err = execute_issue_report(&req, &env)
                 .err()
                 .ok_or_else(|| format!("expected BODY_TOO_LARGE for max fields ({action:?})"))?;
-            assert_eq!(err.status, "BODY_TOO_LARGE");
+            assert_eq!(err.status, "BODY_TOO_LARGE", "unexpected error: {err:?}");
             assert!(
                 err.message
                     .contains(&MAX_GITHUB_ISSUE_BODY_CHARS.to_string()),
@@ -4149,7 +4176,10 @@ mod tests {
         let err = execute_issue_report(&unconfirmed, &env)
             .err()
             .ok_or_else(|| "expected CONFIRMATION_REQUIRED".to_owned())?;
-        assert_eq!(err.status, "CONFIRMATION_REQUIRED");
+        assert_eq!(
+            err.status, "CONFIRMATION_REQUIRED",
+            "unexpected error: {err:?}"
+        );
         assert!(!create_args_file.exists());
 
         // Step 2b: Submit with missing confirm_token -> CONFIRM_TOKEN_MISMATCH (no gh create).
@@ -4160,7 +4190,10 @@ mod tests {
         let err = execute_issue_report(&missing_tok, &env)
             .err()
             .ok_or_else(|| "expected CONFIRM_TOKEN_MISMATCH on missing token".to_owned())?;
-        assert_eq!(err.status, "CONFIRM_TOKEN_MISMATCH");
+        assert_eq!(
+            err.status, "CONFIRM_TOKEN_MISMATCH",
+            "unexpected error: {err:?}"
+        );
         assert!(!create_args_file.exists());
 
         // Step 2c: Mutate any field after preview while reusing old token -> CONFIRM_TOKEN_MISMATCH.
@@ -4172,7 +4205,10 @@ mod tests {
         let err = execute_issue_report(&tampered, &env)
             .err()
             .ok_or_else(|| "expected CONFIRM_TOKEN_MISMATCH after field mutation".to_owned())?;
-        assert_eq!(err.status, "CONFIRM_TOKEN_MISMATCH");
+        assert_eq!(
+            err.status, "CONFIRM_TOKEN_MISMATCH",
+            "unexpected error: {err:?}"
+        );
         assert!(!create_args_file.exists());
 
         // Step 2d: Duplicate exists and allow_duplicate=false -> DUPLICATE_ISSUE_EXISTS (no gh create).
@@ -4185,7 +4221,10 @@ mod tests {
         let err = execute_issue_report(&dup_submit, &env)
             .err()
             .ok_or_else(|| "expected DUPLICATE_ISSUE_EXISTS".to_owned())?;
-        assert_eq!(err.status, "DUPLICATE_ISSUE_EXISTS");
+        assert_eq!(
+            err.status, "DUPLICATE_ISSUE_EXISTS",
+            "unexpected error: {err:?}"
+        );
         assert!(err
             .message
             .contains("https://github.com/acme/shop/issues/99"));

@@ -53,6 +53,8 @@ mod tc_core3_tests;
 #[cfg(test)]
 mod tc_core4_tests;
 #[cfg(test)]
+pub(crate) mod test_exec_retry;
+#[cfg(test)]
 mod v06_data_dispatch_tests;
 #[cfg(test)]
 mod v06_linker_tests;

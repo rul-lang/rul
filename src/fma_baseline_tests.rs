@@ -50,21 +50,11 @@ fn run(elf: &[u8], data: Option<&[u8]>) -> Result<Vec<u8>, String> {
     if let Some(bytes) = data {
         fs::write(&data_path, bytes).map_err(|e| e.to_string())?;
     }
-    let mut attempt = 0u32;
-    let output = loop {
-        let mut cmd = Command::new(&exe);
-        if data.is_some() {
-            cmd.arg(&data_path);
-        }
-        match cmd.output() {
-            // ETXTBSY: another test thread forked while this file was still open.
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 8 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            other => break other,
-        }
-    };
+    let mut cmd = Command::new(&exe);
+    if data.is_some() {
+        cmd.arg(&data_path);
+    }
+    let output = crate::test_exec_retry::output_retry_etxtbsy(&mut cmd);
     let _ = fs::remove_file(&exe);
     let _ = fs::remove_file(&data_path);
     let output = output.map_err(|e| e.to_string())?;

@@ -166,12 +166,12 @@ fn linux_proc_smaps_marks_stack_and_large_regions_nohugepage() -> Result<(), Str
     compile_rl_to_executable_for_target(&prog, &exe, target)
         .map_err(|e| format!("compile: {e}"))?;
 
-    let mut child = Command::new(&exe)
-        .stdin(Stdio::piped())
+    let mut cmd = Command::new(&exe);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn: {e}"))?;
+        .stderr(Stdio::piped());
+    let mut child =
+        crate::test_exec_retry::spawn_retry_etxtbsy(&mut cmd).map_err(|e| format!("spawn: {e}"))?;
 
     let pid = child.id();
     let mut ready = [0u8; 1];

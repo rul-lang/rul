@@ -1172,9 +1172,9 @@ int main(int argc, char **argv) {
             let _rep = compile_shared_lib_elf64_for_target(&prog, &so_path, host_target)
                 .map_err(|e| format!("compile_shared_lib: {e}"))?;
         }
-        let run = Command::new(&bin_path)
-            .arg(&so_path)
-            .output()
+        let mut run_cmd = Command::new(&bin_path);
+        run_cmd.arg(&so_path);
+        let run = crate::test_exec_retry::output_retry_etxtbsy(&mut run_cmd)
             .map_err(|e| format!("run rlfx harness: {e}"))?;
         let _ = fs::remove_file(&so_path);
         assert!(
@@ -1255,8 +1255,8 @@ int main(void) {{
         "cc failed: {}",
         String::from_utf8_lossy(&cc.stderr)
     );
-    let run = Command::new(&bin_path)
-        .output()
+    let mut run_cmd = Command::new(&bin_path);
+    let run = crate::test_exec_retry::output_retry_etxtbsy(&mut run_cmd)
         .map_err(|e| format!("run probe: {e}"))?;
     let _ = fs::remove_file(&bin_path);
     assert!(

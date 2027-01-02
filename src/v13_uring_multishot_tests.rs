@@ -462,18 +462,8 @@ impl Server {
 
     fn start(mut cmd: Command) -> Result<Self, String> {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-        // ETXTBSY: another test thread forked while the executable was still open for writing
-        let mut attempt = 0;
-        let child = loop {
-            match cmd.spawn() {
-                Ok(child) => break child,
-                Err(e) if e.raw_os_error() == Some(26) && attempt < 200 => {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => return Err(format!("spawn: {e}")),
-            }
-        };
+        let child = crate::test_exec_retry::spawn_retry_etxtbsy(&mut cmd)
+            .map_err(|e| format!("spawn: {e}"))?;
         let mut srv = Self { child, port: 0 };
         let mut port = [0u8; 2];
         srv.child

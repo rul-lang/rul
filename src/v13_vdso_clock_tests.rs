@@ -280,7 +280,8 @@ int main(int argc, char **argv) {
     for a in args {
         cmd.arg(a);
     }
-    let out = cmd.output().map_err(|e| format!("run ptrace_clk: {e}"))?;
+    let out = crate::test_exec_retry::output_retry_etxtbsy(&mut cmd)
+        .map_err(|e| format!("run ptrace_clk: {e}"))?;
     let _ = fs::remove_file(&bin_path);
     if !out.status.success() {
         return Err(format!(
@@ -1166,9 +1167,9 @@ int main(int argc, char **argv) {{
             String::from_utf8_lossy(&cc_out.stderr)
         ));
     }
-    let run_out = Command::new(&bin_path)
-        .arg(&code_path)
-        .output()
+    let mut run_cmd = Command::new(&bin_path);
+    run_cmd.arg(&code_path);
+    let run_out = crate::test_exec_retry::output_retry_etxtbsy(&mut run_cmd)
         .map_err(|e| format!("run probe: {e}"))?;
     let _ = fs::remove_file(&bin_path);
     let _ = fs::remove_file(&code_path);
