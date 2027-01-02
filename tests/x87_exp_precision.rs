@@ -59,20 +59,34 @@ fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn require_llvm_objdump(context: &str) -> Result<bool, String> {
-    let ok = Command::new("llvm-objdump")
+/// Exact x86-64 machine-code prologue emitted by `emit_x87_exp_slot` on Win64 / shared libs:
+/// `sub rsp, 16; fnstcw [rsp]; mov word [rsp+2], 0x037F; fldcw [rsp+2]`.
+const X87_CW_PROLOGUE: &[u8] = &[
+    0x48, 0x83, 0xEC, 0x10, // sub rsp, 16
+    0xD9, 0x3C, 0x24, // fnstcw word ptr [rsp]
+    0x66, 0xC7, 0x44, 0x24, 0x02, 0x7F, 0x03, // mov word ptr [rsp + 2], 0x037F
+    0xD9, 0x6C, 0x24, 0x02, // fldcw word ptr [rsp + 2]
+];
+
+/// Exact x86-64 machine-code epilogue emitted by `emit_x87_exp_slot` on Win64 / shared libs:
+/// `fldcw [rsp]; add rsp, 16`.
+const X87_CW_EPILOGUE: &[u8] = &[
+    0xD9, 0x2C, 0x24, // fldcw word ptr [rsp]
+    0x48, 0x83, 0xC4, 0x10, // add rsp, 16
+];
+
+fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
+    haystack
+        .windows(needle.len())
+        .filter(|w| *w == needle)
+        .count()
+}
+
+fn has_llvm_objdump() -> bool {
+    Command::new("llvm-objdump")
         .arg("--version")
         .output()
-        .is_ok_and(|o| o.status.success());
-    if ok {
-        return Ok(true);
-    }
-    if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
-        return Err(format!(
-            "{context}: llvm-objdump is required on Linux CI but was not found on PATH"
-        ));
-    }
-    Ok(false)
+        .is_ok_and(|o| o.status.success())
 }
 
 fn disassemble_bytes(bytes: &[u8], start_vaddr: Option<u64>, tag: &str) -> Result<String, String> {
@@ -223,16 +237,14 @@ fn set_constants(program: &mut RulProgram, values: &[f64]) {
 
 #[test]
 fn x87_exp_cw_emitted_only_for_win64_and_shared_libs() -> Result<(), String> {
-    if !require_llvm_objdump("x87_exp_cw_emitted_only_for_win64_and_shared_libs")? {
-        return Ok(());
-    }
+    let run_objdump = has_llvm_objdump();
 
     let scalar = scalar_exp_program()?;
     let rc_col = region_column_exp_program(5)?;
     let flat_col = flat_columnar_exp_program(5)?;
     let shared = shared_lib_exp_program()?;
 
-    // 1. Linux x64 executables must emit ZERO fnstcw / fldcw in Exp sequences.
+    // 1. Linux x64 executables must emit ZERO x87 CW save/restore sequences in Exp.
     for (tag, prog) in [
         ("linux_exe_scalar", &scalar),
         ("linux_exe_rc_col", &rc_col),
@@ -243,12 +255,24 @@ fn x87_exp_cw_emitted_only_for_win64_and_shared_libs() -> Result<(), String> {
             AotCompileOptions::with_target_cpu(AotTarget::X86_64Linux, TargetCpu::Baseline),
         )
         .map_err(|e| format!("{tag}: compile: {e}"))?;
-        let entry = elf_entry_addr(&elf, tag)?;
-        let asm = disassemble_bytes(&elf, Some(entry), tag)?;
-        assert!(
-            !asm.contains("fnstcw") && !asm.contains("fldcw"),
-            "{tag}: Linux executable must not emit x87 CW save/restore in emit_x87_exp_slot"
+        assert_eq!(
+            count_subslice(&elf, X87_CW_PROLOGUE),
+            0,
+            "{tag}: Linux executable must not emit x87 CW prologue in emit_x87_exp_slot"
         );
+        assert_eq!(
+            count_subslice(&elf, X87_CW_EPILOGUE),
+            0,
+            "{tag}: Linux executable must not emit x87 CW epilogue in emit_x87_exp_slot"
+        );
+        if run_objdump {
+            let entry = elf_entry_addr(&elf, tag)?;
+            let asm = disassemble_bytes(&elf, Some(entry), tag)?;
+            assert!(
+                !asm.contains("fnstcw") && !asm.contains("fldcw"),
+                "{tag}: Linux executable must not emit x87 CW save/restore in emit_x87_exp_slot"
+            );
+        }
     }
 
     // 2. Windows x64 PE32+ executables MUST emit fnstcw, 0x37f, and fldcw around x87 Exp.
@@ -262,22 +286,34 @@ fn x87_exp_cw_emitted_only_for_win64_and_shared_libs() -> Result<(), String> {
             AotCompileOptions::with_target_cpu(AotTarget::X86_64Windows, TargetCpu::Baseline),
         )
         .map_err(|e| format!("{tag}: compile: {e}"))?;
-        let asm = disassemble_bytes(&pe, None, tag)?;
-        let fnstcw_cnt = asm.lines().filter(|l| l.contains("fnstcw")).count();
-        let fldcw_cnt = asm.lines().filter(|l| l.contains("fldcw")).count();
+        let pro_cnt = count_subslice(&pe, X87_CW_PROLOGUE);
+        let epi_cnt = count_subslice(&pe, X87_CW_EPILOGUE);
         assert!(
-            fnstcw_cnt >= 1,
-            "{tag}: expected fnstcw in Win64 PE32+ Exp sequence"
+            pro_cnt >= 1,
+            "{tag}: expected >= 1 x87 CW prologue in Win64 PE32+ Exp sequence, got {pro_cnt}"
         );
         assert_eq!(
-            fldcw_cnt,
-            fnstcw_cnt * 2,
-            "{tag}: expected 2 fldcw (load 0x037F + restore) per fnstcw, got {fldcw_cnt} vs {fnstcw_cnt}"
+            epi_cnt, pro_cnt,
+            "{tag}: mismatched x87 CW prologue ({pro_cnt}) vs epilogue ({epi_cnt}) in Win64 PE32+"
         );
-        assert!(
-            asm.contains("0x37f") || asm.contains("$895"),
-            "{tag}: expected 0x037F x87 control word immediate in Win64 PE32+ disassembly"
-        );
+        if run_objdump {
+            let asm = disassemble_bytes(&pe, None, tag)?;
+            let fnstcw_cnt = asm.lines().filter(|l| l.contains("fnstcw")).count();
+            let fldcw_cnt = asm.lines().filter(|l| l.contains("fldcw")).count();
+            assert!(
+                fnstcw_cnt >= 1,
+                "{tag}: expected fnstcw in Win64 PE32+ Exp sequence"
+            );
+            assert_eq!(
+                fldcw_cnt,
+                fnstcw_cnt * 2,
+                "{tag}: expected 2 fldcw (load 0x037F + restore) per fnstcw, got {fldcw_cnt} vs {fnstcw_cnt}"
+            );
+            assert!(
+                asm.contains("0x37f") || asm.contains("$895"),
+                "{tag}: expected 0x037F x87 control word immediate in Win64 PE32+ disassembly"
+            );
+        }
     }
 
     // 3. Shared libraries on both Linux (.so) and Windows (.dll) MUST emit fnstcw, 0x37f, and fldcw.
@@ -290,22 +326,34 @@ fn x87_exp_cw_emitted_only_for_win64_and_shared_libs() -> Result<(), String> {
             AotCompileOptions::with_target_cpu(target, TargetCpu::Baseline),
         )
         .map_err(|e| format!("{tag}: compile: {e}"))?;
-        let asm = disassemble_bytes(&bytes, None, tag)?;
-        let fnstcw_cnt = asm.lines().filter(|l| l.contains("fnstcw")).count();
-        let fldcw_cnt = asm.lines().filter(|l| l.contains("fldcw")).count();
+        let pro_cnt = count_subslice(&bytes, X87_CW_PROLOGUE);
+        let epi_cnt = count_subslice(&bytes, X87_CW_EPILOGUE);
         assert!(
-            fnstcw_cnt >= 2,
-            "{tag}: expected fnstcw in both scalar and columnar shared-lib exports, got {fnstcw_cnt}"
+            pro_cnt >= 2,
+            "{tag}: expected >= 2 x87 CW prologues in scalar + columnar shared-lib exports, got {pro_cnt}"
         );
         assert_eq!(
-            fldcw_cnt,
-            fnstcw_cnt * 2,
-            "{tag}: expected 2 fldcw per fnstcw, got {fldcw_cnt} vs {fnstcw_cnt}"
+            epi_cnt, pro_cnt,
+            "{tag}: mismatched x87 CW prologue ({pro_cnt}) vs epilogue ({epi_cnt}) in shared lib"
         );
-        assert!(
-            asm.contains("0x37f") || asm.contains("$895"),
-            "{tag}: expected 0x037F x87 control word immediate in shared-lib disassembly"
-        );
+        if run_objdump {
+            let asm = disassemble_bytes(&bytes, None, tag)?;
+            let fnstcw_cnt = asm.lines().filter(|l| l.contains("fnstcw")).count();
+            let fldcw_cnt = asm.lines().filter(|l| l.contains("fldcw")).count();
+            assert!(
+                fnstcw_cnt >= 2,
+                "{tag}: expected fnstcw in both scalar and columnar shared-lib exports, got {fnstcw_cnt}"
+            );
+            assert_eq!(
+                fldcw_cnt,
+                fnstcw_cnt * 2,
+                "{tag}: expected 2 fldcw per fnstcw, got {fldcw_cnt} vs {fnstcw_cnt}"
+            );
+            assert!(
+                asm.contains("0x37f") || asm.contains("$895"),
+                "{tag}: expected 0x037F x87 control word immediate in shared-lib disassembly"
+            );
+        }
     }
 
     Ok(())
