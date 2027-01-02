@@ -5,14 +5,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 
 use crate::aot::{compile_to_elf64_bytes_for_target, AotTarget};
 use crate::transpiler::assemble_rul;
 use crate::verifier::verify_program;
 
 static NHP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
 
 fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     let seq = NHP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -22,14 +20,8 @@ fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn has_llvm_objdump() -> bool {
-    *HAS_LLVM_OBJDUMP.get_or_init(|| {
-        Command::new("llvm-objdump")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+fn has_llvm_objdump() -> Result<bool, String> {
+    crate::fuzz_harness::require_llvm_objdump("v13_nohugepage_tests")
 }
 
 fn build_probe_program() -> &'static str {
@@ -81,7 +73,7 @@ fn madvise_nohugepage_emitted_in_x86_64_and_aarch64_machine_code() -> Result<(),
     let (a64_elf, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
         .map_err(|e| format!("aarch64 compile: {e}"))?;
 
-    if !has_llvm_objdump() {
+    if !has_llvm_objdump()? {
         return Ok(());
     }
 

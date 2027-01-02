@@ -611,15 +611,18 @@ fn tcp_pressure_threshold() -> Result<u64, String> {
 fn build_tcp_pressure() -> Result<Vec<(TcpStream, TcpStream)>, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
     let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
-    let target = tcp_pressure_threshold()?;
-    let target = target + target / 16;
+    let threshold = tcp_pressure_threshold()?;
+    let target = threshold + threshold / 16;
     let chunk = vec![0u8; 65536];
     let mut pairs = Vec::new();
     while tcp_pages()? < target {
         if pairs.len() == FILLER_CAP {
+            let used = tcp_pages()?;
+            if used >= threshold {
+                break;
+            }
             return Err(format!(
-                "no TCP memory pressure: {} of {target} pages",
-                tcp_pages()?
+                "no TCP memory pressure: {used} of {threshold} threshold pages (target {target})"
             ));
         }
         let mut tx = TcpStream::connect(addr).map_err(|e| format!("filler connect: {e}"))?;

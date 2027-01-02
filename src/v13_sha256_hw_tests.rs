@@ -6,6 +6,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 use std::sync::OnceLock;
 
 #[cfg(all(
@@ -32,7 +36,6 @@ use crate::verifier::verify_program;
 use crate::verifier::verify_shared_library;
 
 static SHA256_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -47,14 +50,8 @@ fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn has_llvm_objdump() -> bool {
-    *HAS_LLVM_OBJDUMP.get_or_init(|| {
-        Command::new("llvm-objdump")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+fn has_llvm_objdump() -> Result<bool, String> {
+    crate::fuzz_harness::require_llvm_objdump("v13_sha256_hw_tests")
 }
 
 #[cfg(all(
@@ -1333,7 +1330,7 @@ fn test_sha256_disassembly_and_cross_compile_all_targets() -> Result<(), String>
     assert!(mac_rep.machine_code_bytes > 512);
 
     // 5. Verify exact machine instructions via llvm-objdump when available.
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         // 5a. x86_64 Linux ELF64 disassembly
         let x86_path = tmp_path("objdump_x86", ".elf");
         fs::write(&x86_path, &x86_elf).map_err(|e| format!("write x86 elf: {e}"))?;

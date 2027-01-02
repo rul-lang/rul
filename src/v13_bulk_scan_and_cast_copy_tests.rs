@@ -1496,10 +1496,8 @@ fn test_bulk_scan_cross_arch_codegen_and_disassembly() -> Result<(), String> {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all: {e}"))?;
 
-    let has_objdump = Command::new("llvm-objdump")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let has_objdump =
+        crate::fuzz_harness::require_llvm_objdump("v13_bulk_scan_and_cast_copy_tests")?;
 
     for (label, prog) in [("plain", &plain), ("opt", &opt)] {
         let a64_lib = dir.join(format!("libscan_{label}_a64.so"));

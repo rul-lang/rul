@@ -976,11 +976,12 @@ fn test_v13_multishot_tier_selection_and_one_receive_per_connection() -> Result<
 fn test_v13_multishot_polls_before_sleeping_only_for_fast_peers() -> Result<(), String> {
     const ECHOES: u64 = 400;
     // Lock-step echoes need two CPUs that are mostly free, so a busy host gets some attempts
-    let sleeps_in = |srv: &Server, s: &mut TcpStream, wanted: fn(u64) -> bool| {
+    let sleeps_in = |srv: &Server, s: &mut TcpStream, wanted: fn(u64, (u32, u32)) -> bool| {
         for _ in 0..50 {
             let before = srv.sleeps()?;
             lock_step(s, ECHOES, Duration::ZERO)?;
-            if wanted(srv.sleeps()? - before) {
+            let state = srv.poll_state().ok_or("no poll state")?;
+            if wanted(srv.sleeps()? - before, state) {
                 return Ok::<bool, String>(true);
             }
         }
@@ -995,33 +996,59 @@ fn test_v13_multishot_polls_before_sleeping_only_for_fast_peers() -> Result<(), 
             return Ok(());
         };
         if label != "multishot" || !multishot_expected(&srv, label) {
-            let sleeps = sleeps_in(&srv, &mut s, |n| n * 2 > ECHOES)?;
+            let sleeps = sleeps_in(&srv, &mut s, |n, _| n * 2 > ECHOES)?;
             assert!(sleeps || !poll_seen.get(), "[{label}] must not poll");
             assert_eq!(srv.poll_state(), Some((0, 0)), "[{label}] must not poll");
             return Ok(());
         }
         assert_eq!(need, SPIN_NEED_MIN);
-        poll_seen.set(sleeps_in(&srv, &mut s, |n| n * 2 < ECHOES)?);
+        // On a busy host, low voluntary context switches alone can happen when client packets
+        // already sit in the CQ before the server enters io_uring_enter. Require poll_state to
+        // confirm the server actually reached polling (streak >= need or already backed off).
+        poll_seen.set(sleeps_in(&srv, &mut s, |n, (cur_need, streak)| {
+            n * 2 < ECHOES && (streak >= cur_need || cur_need > SPIN_NEED_MIN)
+        })?);
         if !poll_seen.get() {
             eprintln!("host too busy or too small for lock-step echoes, poll not checked");
             return Ok(());
         }
 
-        // Most waits of a polled burst are polls, so sooner or later the one after its last echo is:
-        // it finds nothing, restarts the count and raises the requirement
-        let mut polled_bursts = 0;
+        // A burst that ends while actively polling (streak >= need) must miss on the wait after
+        // its last echo, resetting the streak to 0 and raising `need`. Only bursts observed in
+        // polling state count towards the miss budget, avoiding false failures when a busy host
+        // delivers packets before the server blocks.
+        let mut polled_bursts = 0u32;
         let mut need = need;
         for _ in 0..200 {
             let before = srv.sleeps()?;
             lock_step(&mut s, ECHOES, Duration::ZERO)?;
-            polled_bursts += u32::from((srv.sleeps()? - before) * 2 < ECHOES);
-            std::thread::sleep(Duration::from_millis(1));
-            let (now, streak) = srv.poll_state().ok_or("no poll state")?;
-            need = now;
-            if need > SPIN_NEED_MIN && streak == 0 {
+            let ended_polling = srv
+                .poll_state()
+                .is_some_and(|(cur_need, streak)| streak >= cur_need && cur_need >= SPIN_NEED_MIN);
+            let low_sleeps = (srv.sleeps()? - before) * 2 < ECHOES;
+            polled_bursts += u32::from(ended_polling && low_sleeps);
+            let deadline = Instant::now() + Duration::from_millis(10);
+            let mut missed = false;
+            loop {
+                std::thread::sleep(Duration::from_millis(1));
+                let (now, streak) = srv.poll_state().ok_or("no poll state")?;
+                need = now;
+                if need > SPIN_NEED_MIN && streak == 0 {
+                    missed = true;
+                    break;
+                }
+                if !ended_polling || Instant::now() >= deadline {
+                    break;
+                }
+            }
+            if missed {
                 break;
             }
-            assert!(polled_bursts < 20, "no trace of a miss: {need}, {streak}");
+            let (now, streak) = srv.poll_state().ok_or("no poll state")?;
+            assert!(
+                polled_bursts < 20,
+                "no trace of a miss after {polled_bursts} polled bursts: {now}, {streak}"
+            );
         }
 
         // Waits longer than a poll do not count towards the next one

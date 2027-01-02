@@ -41,7 +41,6 @@ use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_program, verify_shared_library};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
 static HAS_CC: OnceLock<bool> = OnceLock::new();
 
 fn tmp_path(tag: &str, ext: &str) -> PathBuf {
@@ -57,14 +56,8 @@ fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn has_llvm_objdump() -> bool {
-    *HAS_LLVM_OBJDUMP.get_or_init(|| {
-        Command::new("llvm-objdump")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+fn has_llvm_objdump() -> Result<bool, String> {
+    crate::fuzz_harness::require_llvm_objdump("v13_swar_peephole_tests")
 }
 
 fn has_cc() -> bool {
@@ -162,7 +155,7 @@ fn compile_and_run_rlfx_host(
 ) -> Result<String, String> {
     let (so_bytes, _) = compile_shared_lib_elf64_bytes_with_options(program, opts)
         .map_err(|e| format!("{tag}: compile shared lib: {e}"))?;
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let _ = disassemble_shared_so(&so_bytes, tag)?;
     }
     let dir = tmp_path(tag, "");
@@ -462,7 +455,7 @@ fn test_swar_const_store_4b_8b_and_trap71_parity() -> Result<(), String> {
         "expected 2 8B SWAR const-store sites, got {stats:?}"
     );
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let (so, _) = compile_shared_lib_elf64_bytes_with_options(
             &prog,
             AotCompileOptions::with_target_cpu(AotTarget::X86_64Linux, TargetCpu::Baseline),
@@ -810,7 +803,7 @@ fn test_swar_literal_match_and_le_load_4b_8b_parity() -> Result<(), String> {
     assert_eq!(stats.le_load_4, 1, "stats={stats:?}");
     assert_eq!(stats.le_load_8, 1, "stats={stats:?}");
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let (so, _) = compile_shared_lib_elf64_bytes_with_options(
             &prog,
             AotCompileOptions::with_target_cpu(AotTarget::X86_64Linux, TargetCpu::Baseline),
@@ -1297,7 +1290,7 @@ output $entry
 
     let (elf, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Linux)
         .map_err(|e| e.to_string())?;
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let dis = disassemble_elf(&elf, "swar_base_pin_dis")?;
         // Count `movq (%r15), %r11` loads: without pinning, 6 accesses in func 0 + 4 in main = 10+.
         // With block pinning (and If fallthrough), func 0 needs only 2 (entry + after RegionGrow),
@@ -1516,7 +1509,7 @@ End 0
 
     // Check disassembly on Linux x86_64: zero XMM stack spills in the BulkScan stub itself when
     // compiled for a function with no live f64s, and AVX2 stub has both SSE2 <32B & AVX2 >=32B paths.
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let scan_only_rul = r#"
 cap DIVERGE
 proof auto rule=region_decl target=0 lo=0 hi=4096 witness=u8:plain
@@ -2234,7 +2227,7 @@ output $entry
 
     let (elf, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Linux)
         .map_err(|e| e.to_string())?;
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let dis = disassemble_elf(&elf, "swar_proven_dis")?;
         // Zero `cmpq 0x8(%r15)` bounds checks on proven SWAR 8B store + 8B load!
         let bounds_cmps = dis
@@ -2347,7 +2340,7 @@ output $entry
 
     let (elf, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Linux)
         .map_err(|e| e.to_string())?;
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let dis = disassemble_elf(&elf, "cast_u8_elision_dis")?;
         // Count `movzbl %reg, %reg` where source and destination are the same register.
         let mut same_reg_movzbl = Vec::new();
@@ -2556,7 +2549,7 @@ End 0
     let prog = assemble_rul(rul).map_err(|e| format!("assemble short bulk scan: {e}"))?;
     verify_shared_library(&prog).map_err(|e| format!("verify short bulk scan: {e}"))?;
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let (so_base, _) = compile_shared_lib_elf64_bytes_with_options(
             &prog,
             AotCompileOptions::with_target_cpu(AotTarget::X86_64Linux, TargetCpu::Baseline),
@@ -2937,7 +2930,7 @@ End 0
     let prog = assemble_rul(rul).map_err(|e| format!("assemble r2 probe: {e}"))?;
     verify_shared_library(&prog).map_err(|e| format!("verify r2 probe: {e}"))?;
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let (so_avx2, _) = compile_shared_lib_elf64_bytes_with_options(
             &prog,
             AotCompileOptions::with_target_cpu(AotTarget::X86_64Linux, TargetCpu::X86_64V3),

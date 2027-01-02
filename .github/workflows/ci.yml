@@ -26,6 +26,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      - name: Install llvm-objdump for machine-code disassembly verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm
+          llvm-objdump --version
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:

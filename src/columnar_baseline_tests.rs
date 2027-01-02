@@ -394,8 +394,13 @@ fn flat_pipeline_fallback_matches_tier0_across_lengths_and_cpu_modes() -> Result
     Ok(())
 }
 
-/// Disassembles an ELF64 with `llvm-objdump` starting at `e_entry` (returns `Ok(None)` if unavailable).
+/// Disassembles an ELF64 with `llvm-objdump` starting at `e_entry`.
+/// Returns `Ok(None)` only outside Linux CI when `llvm-objdump` is not installed;
+/// always fails on non-zero exit status or when missing on Linux CI.
 fn objdump_elf(elf: &[u8], tag: &str) -> Result<Option<String>, String> {
+    if !crate::fuzz_harness::require_llvm_objdump(tag)? {
+        return Ok(None);
+    }
     let entry = elf
         .get(24..32)
         .and_then(|b| <[u8; 8]>::try_from(b).ok())
@@ -409,10 +414,15 @@ fn objdump_elf(elf: &[u8], tag: &str) -> Result<Option<String>, String> {
         .arg(&path)
         .output();
     let _ = fs::remove_file(&path);
-    match output {
-        Ok(o) if o.status.success() => Ok(Some(String::from_utf8_lossy(&o.stdout).into_owned())),
-        Ok(_) | Err(_) => Ok(None),
+    let output = output.map_err(|e| format!("{tag}: invoke llvm-objdump: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{tag}: llvm-objdump failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
+    Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
 #[test]
