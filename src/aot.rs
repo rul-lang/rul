@@ -3512,6 +3512,99 @@ fn emit_roundsd_rr(code: &mut Vec<u8>, dst: u8, src: u8, mode: u8) {
     code.extend_from_slice(&[0x0F, 0x3A, 0x0B, 0xC0 | ((dst & 7) << 3) | (src & 7), mode]);
 }
 
+/// Emits baseline-safe `floor` (`is_ceil == false`) or `ceil` (`is_ceil == true`) from `src`
+/// into `dst` (`xmm0..=xmm15`) using x87 `fnstcw`/`fldcw`/`frndint`.
+///
+/// Preserves all GPRs, all XMM registers other than `dst`, and the caller's x87 control word.
+/// Allocates 16 bytes on the stack (`sub rsp, 16` / `add rsp, 16`) with zero writes below `rsp`,
+/// keeping 16-byte stack alignment on both SysV and Win64 ABIs.
+fn emit_x87_round_rr(code: &mut Vec<u8>, dst: u8, src: u8, is_ceil: bool) {
+    let rc_hi = if is_ceil { 0x08 } else { 0x04 };
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x10]); // sub rsp, 16
+                                                       // movsd qword ptr [rsp + 8], xmm(src)
+    code.push(0xF2);
+    if src >= 8 {
+        code.push(sc_rex(false, src, 0, REG_RSP));
+    }
+    code.extend_from_slice(&[0x0F, 0x11, 0x44 | ((src & 7) << 3), 0x24, 0x08]);
+    // Save FCW to [rsp], make a modified copy at [rsp + 2] with RC = floor (01) or ceil (10).
+    code.extend_from_slice(&[
+        0xD9, 0x3C, 0x24, // fnstcw word ptr [rsp]
+        0xD9, 0x7C, 0x24, 0x02, // fnstcw word ptr [rsp + 2]
+        0x66, 0x81, 0x64, 0x24, 0x02, 0xFF, 0xF3, // and word ptr [rsp + 2], 0xF3FF
+        0x66, 0x81, 0x4C, 0x24, 0x02, 0x00, rc_hi, // or word ptr [rsp + 2], 0x0400/0x0800
+        0xD9, 0x6C, 0x24, 0x02, // fldcw word ptr [rsp + 2]
+        0xDD, 0x44, 0x24, 0x08, // fld qword ptr [rsp + 8]
+        0xD9, 0xFC, // frndint
+        0xDD, 0x5C, 0x24, 0x08, // fstp qword ptr [rsp + 8]
+        0xD9, 0x2C, 0x24, // fldcw word ptr [rsp]
+    ]);
+    // movsd xmm(dst), qword ptr [rsp + 8]
+    code.push(0xF2);
+    if dst >= 8 {
+        code.push(sc_rex(false, dst, 0, REG_RSP));
+    }
+    code.extend_from_slice(&[0x0F, 0x10, 0x44 | ((dst & 7) << 3), 0x24, 0x08]);
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x10]); // add rsp, 16
+}
+
+/// Emits baseline-safe `floor` / `ceil` from `[rbp + src_disp]` to `[rbp + dst_disp]` using x87.
+///
+/// Preserves all GPRs, all XMM registers, and the caller's x87 control word, with zero writes
+/// below `rsp` (SysV and Win64 safe).
+fn emit_x87_round_slot(code: &mut Vec<u8>, src_disp: i32, dst_disp: i32, is_ceil: bool) {
+    let rc_hi = if is_ceil { 0x08 } else { 0x04 };
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xEC, 0x10, // sub rsp, 16
+        0xD9, 0x3C, 0x24, // fnstcw word ptr [rsp]
+        0xD9, 0x7C, 0x24, 0x02, // fnstcw word ptr [rsp + 2]
+        0x66, 0x81, 0x64, 0x24, 0x02, 0xFF, 0xF3, // and word ptr [rsp + 2], 0xF3FF
+        0x66, 0x81, 0x4C, 0x24, 0x02, 0x00, rc_hi, // or word ptr [rsp + 2], 0x0400/0x0800
+        0xD9, 0x6C, 0x24, 0x02, // fldcw word ptr [rsp + 2]
+        0xDD, 0x85, // fld qword ptr [rbp + src_disp]
+    ]);
+    code.extend_from_slice(&src_disp.to_le_bytes());
+    code.extend_from_slice(&[
+        0xD9, 0xFC, // frndint
+        0xDD, 0x9D, // fstp qword ptr [rbp + dst_disp]
+    ]);
+    code.extend_from_slice(&dst_disp.to_le_bytes());
+    code.extend_from_slice(&[
+        0xD9, 0x2C, 0x24, // fldcw word ptr [rsp]
+        0x48, 0x83, 0xC4, 0x10, // add rsp, 16
+    ]);
+}
+
+/// Emits scalar `floor`/`ceil` (`xmm -> xmm`), using SSE4.1 `roundsd` when statically enabled
+/// and x87 `frndint` under portable baseline profiles.
+fn emit_floor_ceil_rr(code: &mut Vec<u8>, dst: u8, src: u8, is_ceil: bool, use_sse4_1: bool) {
+    if use_sse4_1 {
+        let mode = if is_ceil { 0x0A } else { 0x09 };
+        emit_roundsd_rr(code, dst, src, mode);
+    } else {
+        emit_x87_round_rr(code, dst, src, is_ceil);
+    }
+}
+
+/// Emits scalar `floor`/`ceil` (`[rbp + src_disp] -> [rbp + dst_disp]`), using SSE4.1 `roundsd`
+/// when statically enabled and x87 `frndint` under portable baseline profiles.
+fn emit_floor_ceil_slot(
+    code: &mut Vec<u8>,
+    src_disp: i32,
+    dst_disp: i32,
+    is_ceil: bool,
+    use_sse4_1: bool,
+) {
+    if use_sse4_1 {
+        let mode = if is_ceil { 0x0A } else { 0x09 };
+        emit_load_xmm0_rbp(code, src_disp);
+        emit_roundsd_rr(code, 0, 0, mode);
+        emit_store_xmm0_rbp(code, dst_disp);
+    } else {
+        emit_x87_round_slot(code, src_disp, dst_disp, is_ceil);
+    }
+}
+
 fn emit_vex_fma213_xmm_rr(code: &mut Vec<u8>, dst: u8, src1: u8, src2: u8) {
     let r_inv = if (dst & 8) == 0 { 0x80 } else { 0x00 };
     let b_inv = if (src2 & 8) == 0 { 0x20 } else { 0x00 };
@@ -14391,12 +14484,15 @@ fn emit_sc_cast(
         }
         (ElemType::F64, ElemType::U8) => {
             emit_load_home_into_xmm(code, 0, home_a, spill_base_slot);
-            code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x0B]);
-            code.extend_from_slice(&[0x66, 0x0F, 0x57, 0xC9, 0x66, 0x0F, 0x2E, 0xC1, 0x73, 0x0C]);
-            emit_sys_exit(code, AOT_EXIT_CAST_ERR as u32);
-            emit_movabs_reg(code, 0, 255.0_f64.to_bits());
+            // `x.trunc()` is finite and in `[0.0, 255.0]` iff `-1.0 < x < 256.0` (ordered).
+            // Using `ucomisd` + `ja` rejects NaN, infinities, `<= -1.0`, and `>= 256.0` with SSE2 only.
+            emit_movabs_reg(code, 0, (-1.0_f64).to_bits());
             code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]);
-            code.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC8, 0x73, 0x0C]);
+            code.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC1, 0x77, 0x0C]);
+            emit_sys_exit(code, AOT_EXIT_CAST_ERR as u32);
+            emit_movabs_reg(code, 0, 256.0_f64.to_bits());
+            code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]);
+            code.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC8, 0x77, 0x0C]);
             emit_sys_exit(code, AOT_EXIT_CAST_ERR as u32);
             let dst_r = dst_home.gpr_reg().unwrap_or(REG_RAX);
             code.push(0xF2);
@@ -21263,17 +21359,13 @@ fn sc_emit_unit(
                             .unwrap_or_else(|| {
                                 alloc.alloc_home(idx, ElemType::F64, eff_lu, spans_bar, scratch)
                             });
-                        let mode = if frame.opcode == Opcode::Floor {
-                            0x09
-                        } else {
-                            0x0A
-                        };
+                        let is_ceil = frame.opcode == Opcode::Ceil;
                         let dst_x = dst.xmm_reg().unwrap_or(0);
                         if let Some(xa) = home_a.xmm_reg() {
-                            emit_roundsd_rr(out, dst_x, xa, mode);
+                            emit_floor_ceil_rr(out, dst_x, xa, is_ceil, cpu_features.sse4_1);
                         } else {
                             emit_load_home_into_xmm(out, dst_x, home_a, spill_base_slot);
-                            emit_roundsd_rr(out, dst_x, dst_x, mode);
+                            emit_floor_ceil_rr(out, dst_x, dst_x, is_ceil, cpu_features.sse4_1);
                         }
                         emit_store_xmm_into_home(out, dst, dst_x, spill_base_slot);
                         scratch.set_home(idx, dst)?;
@@ -24093,6 +24185,7 @@ fn emit_x86_64_scalar_control_flow(
                     &regions,
                     sig,
                     stack_overflow_stub,
+                    cpu_features,
                 )?;
                 if used_avx2 {
                     any_avx2_vectorized = true;
@@ -24684,6 +24777,7 @@ fn emit_store_boolmask1_mem(code: &mut Vec<u8>, base_gpr: u8, src_disp: i32) {
 }
 
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "emits all scalar pre-loop and post-reduction opcodes inside a Columnar Kernel Func"
 )]
@@ -24695,6 +24789,7 @@ fn emit_col_scalar_node(
     used_as_col_scalar: &[bool],
     local_node_disp: &mut [Option<(i32, bool)>; 64],
     is_post_reduce: bool,
+    use_sse4_1: bool,
 ) -> Result<(), AotError> {
     let disp = node_disp(idx);
     let a = frame.in_a as usize;
@@ -24865,14 +24960,7 @@ fn emit_col_scalar_node(
             emit_store_xmm0_rbp(code, disp);
         }
         Opcode::Floor | Opcode::Ceil => {
-            let imm8 = if frame.opcode == Opcode::Floor {
-                0x09
-            } else {
-                0x0A
-            };
-            emit_load_xmm0_rbp(code, disp_a);
-            code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, imm8]);
-            emit_store_xmm0_rbp(code, disp);
+            emit_floor_ceil_slot(code, disp_a, disp, frame.opcode == Opcode::Ceil, use_sse4_1);
         }
         Opcode::Ln => emit_x87_ln_slot(code, disp_a, disp),
         Opcode::Exp => emit_x87_exp_slot(code, disp_a, disp),
@@ -24991,6 +25079,7 @@ fn emit_sc_columnar_func(
     regions: &[Option<AotRegionDecl>; MAX_REGION_SLOTS],
     sig: FuncSigInfo,
     stack_overflow_stub: usize,
+    cpu_features: AotCpuFeatures,
 ) -> Result<bool, AotError> {
     let node_count = unit_nodes.len();
     if node_count < 2 {
@@ -25642,6 +25731,7 @@ fn emit_sc_columnar_func(
             &used_as_col_scalar,
             &mut local_node_disp,
             false,
+            cpu_features.sse4_1,
         )?;
     }
 
@@ -26317,14 +26407,10 @@ fn emit_sc_columnar_func(
                 emit_store_xmm0_rbp(code, disp);
             }
             Opcode::Floor => {
-                emit_load_xmm0_rbp(code, disp_a);
-                code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x09]);
-                emit_store_xmm0_rbp(code, disp);
+                emit_floor_ceil_slot(code, disp_a, disp, false, cpu_features.sse4_1);
             }
             Opcode::Ceil => {
-                emit_load_xmm0_rbp(code, disp_a);
-                code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x0A]);
-                emit_store_xmm0_rbp(code, disp);
+                emit_floor_ceil_slot(code, disp_a, disp, true, cpu_features.sse4_1);
             }
             Opcode::Ln => emit_x87_ln_slot(code, disp_a, disp),
             Opcode::Exp => emit_x87_exp_slot(code, disp_a, disp),
@@ -26472,6 +26558,7 @@ fn emit_sc_columnar_func(
             &used_as_col_scalar,
             &mut local_node_disp,
             true,
+            cpu_features.sse4_1,
         )?;
     }
 
@@ -27647,16 +27734,10 @@ fn emit_x86_64_machine_code(
                 emit_store_xmm0_rbp(&mut code, disp);
             }
             Opcode::Floor => {
-                emit_load_xmm0_rbp(&mut code, disp_a);
-                // roundsd xmm0, xmm0, 0x09
-                code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x09]);
-                emit_store_xmm0_rbp(&mut code, disp);
+                emit_floor_ceil_slot(&mut code, disp_a, disp, false, cpu_features.sse4_1);
             }
             Opcode::Ceil => {
-                emit_load_xmm0_rbp(&mut code, disp_a);
-                // roundsd xmm0, xmm0, 0x0A
-                code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x0A]);
-                emit_store_xmm0_rbp(&mut code, disp);
+                emit_floor_ceil_slot(&mut code, disp_a, disp, true, cpu_features.sse4_1);
             }
             Opcode::Ln => {
                 emit_x87_ln_slot(&mut code, disp_a, disp);
@@ -28028,16 +28109,10 @@ fn emit_x86_64_machine_code(
                 emit_store_xmm0_rbp(&mut code, disp);
             }
             Opcode::Floor => {
-                emit_load_xmm0_rbp(&mut code, disp_a);
-                // roundsd xmm0, xmm0, 0x09
-                code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x09]);
-                emit_store_xmm0_rbp(&mut code, disp);
+                emit_floor_ceil_slot(&mut code, disp_a, disp, false, cpu_features.sse4_1);
             }
             Opcode::Ceil => {
-                emit_load_xmm0_rbp(&mut code, disp_a);
-                // roundsd xmm0, xmm0, 0x0A
-                code.extend_from_slice(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, 0x0A]);
-                emit_store_xmm0_rbp(&mut code, disp);
+                emit_floor_ceil_slot(&mut code, disp_a, disp, true, cpu_features.sse4_1);
             }
             Opcode::Ln => {
                 emit_x87_ln_slot(&mut code, disp_a, disp);
