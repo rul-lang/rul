@@ -28893,7 +28893,13 @@ fn emit_x87_ln_slot(code: &mut Vec<u8>, src_disp: i32, dst_disp: i32) {
 /// `exp(x)` through x87 for one `f64` slot, used wherever the AVX2 kernel does not apply.
 ///
 /// `±inf` is handled before the x87 sequence, whose range reduction `y - rint(y)` would
-/// compute `inf - inf` and yield NaN. Clobbers EFLAGS only: no GPR, XMM or stack use.
+/// compute `inf - inf` and yield NaN. On Windows x64 (where processes start with 53-bit
+/// x87 precision) and in shared libraries (whose host may run x87 at 53-bit precision or
+/// a non-default rounding mode), the finite path saves the caller's x87 control word,
+/// loads `0x037F` (64-bit precision, round-to-nearest-even, exceptions masked) and
+/// restores the original control word before returning. Linux executables start at 64-bit
+/// precision and keep identical zero-overhead codegen. Clobbers EFLAGS only: preserves
+/// all GPRs, XMM registers, stack alignment, and writes nothing below `rsp`.
 fn emit_x87_exp_slot(code: &mut Vec<u8>, src_disp: i32, dst_disp: i32) {
     let src_hi = src_disp.wrapping_add(4);
     let dst_hi = dst_disp.wrapping_add(4);
@@ -28921,6 +28927,15 @@ fn emit_x87_exp_slot(code: &mut Vec<u8>, src_disp: i32, dst_disp: i32) {
     let is_neg_inf = short_jump(code, 0x74); // je neg_inf
 
     patch_short_jump(code, low_not_zero);
+    let enforce_64bit_cw = is_win64_target() || EMIT_SHARED_LIB_TRAP.with(Cell::get);
+    if enforce_64bit_cw {
+        code.extend_from_slice(&[
+            0x48, 0x83, 0xEC, 0x10, // sub rsp, 16
+            0xD9, 0x3C, 0x24, // fnstcw word ptr [rsp]
+            0x66, 0xC7, 0x44, 0x24, 0x02, 0x7F, 0x03, // mov word ptr [rsp + 2], 0x037F
+            0xD9, 0x6C, 0x24, 0x02, // fldcw word ptr [rsp + 2]
+        ]);
+    }
     // fld qword ptr [rbp + src_disp]
     code.extend_from_slice(&[0xDD, 0x85]);
     code.extend_from_slice(&src_disp.to_le_bytes());
@@ -28933,6 +28948,12 @@ fn emit_x87_exp_slot(code: &mut Vec<u8>, src_disp: i32, dst_disp: i32) {
     // fstp qword ptr [rbp + dst_disp]
     code.extend_from_slice(&[0xDD, 0x9D]);
     code.extend_from_slice(&dst_disp.to_le_bytes());
+    if enforce_64bit_cw {
+        code.extend_from_slice(&[
+            0xD9, 0x2C, 0x24, // fldcw word ptr [rsp]
+            0x48, 0x83, 0xC4, 0x10, // add rsp, 16
+        ]);
+    }
     let finite_done = short_jump(code, 0xEB); // jmp done
 
     // pos_inf: exp(+inf) = +inf
