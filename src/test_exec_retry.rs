@@ -20,16 +20,14 @@ const MAX_ETXTBSY_RETRIES: usize = 20;
 const MAX_BACKOFF_MS: u64 = 10;
 
 pub(crate) fn is_etxtbsy(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::ExecutableFileBusy {
-        return true;
-    }
     #[cfg(unix)]
     {
-        if err.raw_os_error() == Some(26) {
-            return true;
-        }
+        err.kind() == io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        err.kind() == io::ErrorKind::ExecutableFileBusy
+    }
 }
 
 fn retry_on_etxtbsy_with_delay<T>(
