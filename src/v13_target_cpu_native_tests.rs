@@ -21,7 +21,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 
 use crate::aot::{
     compile_rl_to_executable_with_options, compile_shared_lib_elf64_bytes_for_target,
@@ -39,7 +38,6 @@ use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_program, verify_shared_library};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
 
 fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -54,14 +52,8 @@ fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn has_llvm_objdump() -> bool {
-    *HAS_LLVM_OBJDUMP.get_or_init(|| {
-        Command::new("llvm-objdump")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+fn has_llvm_objdump() -> Result<bool, String> {
+    crate::fuzz_harness::require_llvm_objdump("v13_target_cpu_native_tests")
 }
 
 fn elf64_entry_vaddr(elf: &[u8], tag: &str) -> Result<u64, String> {
@@ -979,7 +971,7 @@ fn test_static_sha_ni_and_arm_sha2_eliminate_dispatch_and_fallback() -> Result<(
         mac_base_rep.machine_code_bytes
     );
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let base_dis = disassemble_elf(&x64_base, "x86-64", "sha_x64_base")?;
         let sha_dis = disassemble_elf(&x64_sha, "x86-64", "sha_x64_static")?;
         assert!(
@@ -1057,7 +1049,7 @@ fn test_avx2_bulk_copy_eq_scan_parity_and_vzeroupper() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     assert!(!win_avx2.is_empty());
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let base_dis = disassemble_elf(&x64_base, "x86-64", "bulk_x64_base")?;
         let avx_dis = disassemble_elf(&x64_avx2, "x86-64", "bulk_x64_avx2")?;
         assert!(
@@ -1182,7 +1174,7 @@ fn test_bmi2_rorx_and_variable_shifts_parity() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let base_dis = disassemble_elf(&x64_base, "x86-64", "bmi2_x64_base")?;
         let bmi2_dis = disassemble_elf(&x64_bmi2, "x86-64", "bmi2_x64_v3")?;
         assert!(
@@ -1393,7 +1385,7 @@ fn test_shared_lib_static_cpu_specialization() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     assert!(mac_sha_rep.machine_code_bytes < mac_base_rep.machine_code_bytes);
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let base_dis = disassemble_shared_elf(&so_base, "x86-64", "so_x64_base")?;
         let sha_dis = disassemble_shared_elf(&so_sha, "x86-64", "so_x64_sha")?;
         assert!(base_dis.contains("\tcpuid"));

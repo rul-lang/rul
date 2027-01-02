@@ -20,7 +20,6 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::aot::{
@@ -42,7 +41,6 @@ use crate::transpiler::{assemble_rul, SymbolicGraphBuilder};
 use crate::verifier::{verify_module, verify_program};
 
 static V10_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
 
 fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     let seq = V10_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -52,14 +50,8 @@ fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn has_llvm_objdump() -> bool {
-    *HAS_LLVM_OBJDUMP.get_or_init(|| {
-        Command::new("llvm-objdump")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+fn has_llvm_objdump() -> Result<bool, String> {
+    crate::fuzz_harness::require_llvm_objdump("v10_aarch64_tests")
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
@@ -180,7 +172,7 @@ fn verify_aarch64_elf_and_objdump(
         }
     }
 
-    if !has_llvm_objdump() {
+    if !has_llvm_objdump()? {
         return Ok(String::new());
     }
 
@@ -436,7 +428,7 @@ fn verify_aarch64_dynamic_elf_and_objdump(
         }
     }
 
-    if !has_llvm_objdump() {
+    if !has_llvm_objdump()? {
         return Ok(String::new());
     }
 
@@ -1785,7 +1777,7 @@ output $t
                 .map_err(|e| format!("sys compile aarch64: {e}"))?;
         assert_eq!(sys_rep.target, AotTarget::AArch64Linux);
         let sys_disasm = verify_aarch64_elf_and_objdump(&sys_elf, false, "slice2_sys_clock")?;
-        if has_llvm_objdump() {
+        if has_llvm_objdump()? {
             assert!(
                 sys_disasm.contains("svc\t#0") || sys_disasm.contains("svc #0"),
                 "SysClockGettime AArch64 disassembly must contain svc #0"
@@ -1806,7 +1798,7 @@ output $r
                 .map_err(|e| format!("chan compile aarch64: {e}"))?;
         assert_eq!(chan_rep.target, AotTarget::AArch64Linux);
         let chan_disasm = verify_aarch64_elf_and_objdump(&chan_elf, false, "slice2_chan_send")?;
-        if has_llvm_objdump() {
+        if has_llvm_objdump()? {
             assert!(
                 chan_disasm.contains("ldar")
                     && chan_disasm.contains("stlr")
@@ -2181,7 +2173,7 @@ output $f0
             .map_err(|e| format!("sys_all aarch64 compile: {e}"))?;
         assert_eq!(report.target, AotTarget::AArch64Linux);
         let disasm = verify_aarch64_elf_and_objdump(&elf, false, "v07_all_21_syscalls")?;
-        if has_llvm_objdump() {
+        if has_llvm_objdump()? {
             assert!(
                 disasm.contains("svc\t#0") || disasm.contains("svc #0"),
                 "v0.7 syscall disassembly must contain svc #0"
@@ -2271,7 +2263,7 @@ output $m_fn
             .map_err(|e| format!("conc_all aarch64 compile: {e}"))?;
         assert_eq!(report.target, AotTarget::AArch64Linux);
         let disasm = verify_aarch64_elf_and_objdump(&elf, false, "v08_all_12_concurrency")?;
-        if has_llvm_objdump() {
+        if has_llvm_objdump()? {
             for mnemonic in ["svc", "ldar", "stlr", "ldaxr", "stlxr", "dmb"] {
                 assert!(
                     disasm.contains(mnemonic),
@@ -2382,7 +2374,7 @@ output $f0
             6,
             "v09_ffi_bridge_worker_a64",
         )?;
-        if has_llvm_objdump() {
+        if has_llvm_objdump()? {
             assert!(
                 worker_disasm.contains("svc\t#0") || worker_disasm.contains("svc #0"),
                 "AArch64 FFI bridge worker must invoke Linux syscalls via svc #0"
@@ -2449,7 +2441,7 @@ output $f0
             !linked.program.const_data.is_empty(),
             &format!("v07_exit_{name}"),
         )?;
-        if has_llvm_objdump() {
+        if has_llvm_objdump()? {
             assert!(
                 disasm.contains("svc\t#0") || disasm.contains("svc #0"),
                 "v0.7 {name} AArch64 binary must contain svc #0"
@@ -2484,7 +2476,7 @@ output $f0
             !linked.program.const_data.is_empty(),
             "v08_exit_http_kv_server",
         )?;
-        if has_llvm_objdump() {
+        if has_llvm_objdump()? {
             for mnemonic in ["svc", "ldar", "stlr", "ldaxr", "stlxr"] {
                 assert!(
                     disasm.contains(mnemonic),
@@ -2527,7 +2519,7 @@ output $f0
             svc_ffi.imports.len(),
             "v09_exit_sqlite_service",
         )?;
-        if has_llvm_objdump() {
+        if has_llvm_objdump()? {
             assert!(
                 disasm.contains("svc\t#0") || disasm.contains("svc #0"),
                 "sqlite_service AArch64 disassembly must contain svc #0"
@@ -2573,7 +2565,7 @@ output $f1
                 .map_err(|e| format!("compile live_x0_rul aarch64: {e}"))?;
         let disasm_x0 =
             verify_aarch64_elf_and_objdump(&elf_x0, false, "v10_live_x0_chan_taskself")?;
-        if has_llvm_objdump() {
+        if has_llvm_objdump()? {
             // Neither `A64_LAST_CHAN_VAL_OFF (0x8a0)` nor `A64_TASK_SELF_OFF (0x8a8)` may load into `x0`
             // when `x0` already holds live `$ok` / `$arg0`.
             assert!(

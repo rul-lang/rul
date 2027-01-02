@@ -287,11 +287,7 @@ output $out
 }
 
 fn disassemble_pe64_with_llvm_objdump(pe: &[u8], tag: &str) -> Result<Option<String>, String> {
-    let has_objdump = Command::new("llvm-objdump")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !has_objdump {
+    if !crate::fuzz_harness::require_llvm_objdump(tag)? {
         return Ok(None);
     }
     let dir = TempDirGuard::new("objdump")?;

@@ -140,12 +140,8 @@ output $w
         plain_x64.len()
     );
 
-    // If `llvm-objdump` is installed, verify zero decoding errors on both ELF images.
-    let has_objdump = Command::new("llvm-objdump")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    // Require `llvm-objdump` on Linux CI so machine-code decoding checks never skip silently.
+    let has_objdump = crate::fuzz_harness::require_llvm_objdump("v13_io_uring_tests")?;
     if has_objdump {
         for (tag, bytes, arch) in [
             ("x64_elf", &x64_elf, "x86_64"),

@@ -626,10 +626,7 @@ fn scan_arm64_text_no_svc_no_x18(
 }
 
 fn check_llvm_objdump_macho_if_available(macho: &[u8], tag: &str) -> Result<(), String> {
-    let Ok(ver) = Command::new("llvm-objdump").arg("--version").output() else {
-        return Ok(());
-    };
-    if !ver.status.success() {
+    if !crate::fuzz_harness::require_llvm_objdump(tag)? {
         return Ok(());
     }
     let dir = TempDirGuard::new("objdump")?;
@@ -1852,10 +1849,7 @@ fn v12_macos_ffi6_chan_sync_no_alias_and_edge_guards() -> Result<(), String> {
     let bad_str_x20_arg5: u32 = 0xF900_0000 | ((A64_SYS_ARG5_OFF / 8) << 10) | (28 << 5) | 20;
     let bad_ldr_x22_arg5: u32 = 0xF940_0000 | ((A64_SYS_ARG5_OFF / 8) << 10) | (28 << 5) | 22;
 
-    let has_objdump = Command::new("llvm-objdump")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let has_objdump = crate::fuzz_harness::require_llvm_objdump("v12_macos_ffi6_chan_sync")?;
 
     for (tag, bytes, is_dylib) in [
         ("ffi6_chan_exe", &exe_macho, false),

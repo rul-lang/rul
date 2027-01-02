@@ -247,6 +247,37 @@ fn has_llvm_objdump() -> bool {
     })
 }
 
+fn llvm_objdump_policy(
+    available: bool,
+    is_linux: bool,
+    is_ci: bool,
+    context: &str,
+) -> Result<bool, String> {
+    if available {
+        return Ok(true);
+    }
+    if is_linux && is_ci {
+        return Err(format!(
+            "{context}: llvm-objdump is required on Linux CI (CI env var is set) but was not found on PATH"
+        ));
+    }
+    Ok(false)
+}
+
+/// Checks whether `llvm-objdump` is available on `PATH`.
+///
+/// Returns `Ok(true)` when available, `Ok(false)` when absent outside Linux CI,
+/// and `Err(...)` on Linux CI (`cfg!(target_os = "linux") && std::env::var_os("CI").is_some()`)
+/// so machine-code disassembly scans never skip silently in Linux CI.
+pub(crate) fn require_llvm_objdump(context: &str) -> Result<bool, String> {
+    llvm_objdump_policy(
+        has_llvm_objdump(),
+        cfg!(target_os = "linux"),
+        std::env::var_os("CI").is_some(),
+        context,
+    )
+}
+
 fn next_tmp_path(tag: &str, ext: &str) -> PathBuf {
     let seq = FUZZ_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!(
@@ -314,7 +345,7 @@ fn validate_elf64_image(elf: &[u8], target: AotTarget, tag: &str) -> Result<(), 
 }
 
 fn disassemble_aarch64_elf(elf: &[u8], tag: &str) -> Result<(), String> {
-    if !has_llvm_objdump() {
+    if !require_llvm_objdump(tag)? {
         return Ok(());
     }
     // Check first PT_LOAD code segment size and verify zero <unknown>/udf decodings.
@@ -2155,7 +2186,10 @@ pub fn run_differential_fuzz(
             })?;
         crate::aot_windows::validate_pe64_image(&pe_x64, false, &format!("col_{case_idx}_win64"))?;
 
-        if config.check_aarch64_objdump && (case_idx % 25 == 0) && has_llvm_objdump() {
+        if config.check_aarch64_objdump
+            && (case_idx % 25 == 0)
+            && require_llvm_objdump("differential_fuzz_columnar")?
+        {
             disassemble_aarch64_elf(&elf_a64, &format!("col_{case_idx}_a64"))?;
             report.aarch64_disassembled += 1;
         }
@@ -2257,7 +2291,10 @@ pub fn run_differential_fuzz(
             &format!("struct_{case_idx}_win64"),
         )?;
 
-        if config.check_aarch64_objdump && (case_idx % 25 == 0) && has_llvm_objdump() {
+        if config.check_aarch64_objdump
+            && (case_idx % 25 == 0)
+            && require_llvm_objdump("differential_fuzz_structured")?
+        {
             disassemble_aarch64_elf(&elf_a64, &format!("struct_{case_idx}_a64"))?;
             report.aarch64_disassembled += 1;
         }
@@ -2329,4 +2366,25 @@ pub fn run_fuzz_campaign(config: FuzzCampaignConfig) -> Result<FuzzCampaignRepor
         adversarial,
         differential,
     })
+}
+
+#[cfg(test)]
+mod objdump_policy_tests {
+    use super::llvm_objdump_policy;
+
+    #[test]
+    fn missing_llvm_objdump_fails_on_linux_ci_and_skips_elsewhere() {
+        assert_eq!(llvm_objdump_policy(true, true, true, "ctx"), Ok(true));
+        assert_eq!(llvm_objdump_policy(true, false, true, "ctx"), Ok(true));
+        assert_eq!(llvm_objdump_policy(true, true, false, "ctx"), Ok(true));
+        assert_eq!(llvm_objdump_policy(true, false, false, "ctx"), Ok(true));
+        assert_eq!(llvm_objdump_policy(false, true, false, "ctx"), Ok(false));
+        assert_eq!(llvm_objdump_policy(false, false, true, "ctx"), Ok(false));
+        assert_eq!(llvm_objdump_policy(false, false, false, "ctx"), Ok(false));
+        let err = llvm_objdump_policy(false, true, true, "ctx");
+        assert!(
+            err.is_err(),
+            "missing llvm-objdump on Linux CI must fail loudly"
+        );
+    }
 }

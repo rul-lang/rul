@@ -2000,11 +2000,15 @@ fn test_v11_rlfx_aarch64_et_dyn() -> Result<(), String> {
         assert!(stdout.contains("rul_add_i64"));
         assert!(stdout.contains("rul_simd_scale_f64"));
     }
-    if let Ok(out) = Command::new("llvm-objdump")
-        .args(["-d", "--triple=aarch64-unknown-linux-gnu"])
-        .arg(&a64_so)
-        .output()
-    {
+    if crate::fuzz_harness::require_llvm_objdump("v11_rlfx_aarch64_et_dyn")? {
+        let out = Command::new("llvm-objdump")
+            .args(["-d", "--triple=aarch64-unknown-linux-gnu"])
+            .arg(&a64_so)
+            .output()
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                format!("invoke llvm-objdump on AArch64 ET_DYN: {e}")
+            })?;
         if !out.status.success() {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Err(format!(
@@ -2035,11 +2039,15 @@ fn test_v11_rlfx_aarch64_et_dyn() -> Result<(), String> {
             .map_err(|e| format!("compile AArch64 safety ET_DYN: {e}"))?;
     let a64_safety_so = tmp_dir.join("librul_a64_safety.so");
     fs::write(&a64_safety_so, &a64_safety_elf).map_err(|e| format!("write a64 safety so: {e}"))?;
-    if let Ok(out) = Command::new("llvm-objdump")
-        .args(["-d", "--triple=aarch64-unknown-linux-gnu"])
-        .arg(&a64_safety_so)
-        .output()
-    {
+    if crate::fuzz_harness::require_llvm_objdump("v11_rlfx_aarch64_safety_et_dyn")? {
+        let out = Command::new("llvm-objdump")
+            .args(["-d", "--triple=aarch64-unknown-linux-gnu"])
+            .arg(&a64_safety_so)
+            .output()
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                format!("invoke llvm-objdump on AArch64 safety ET_DYN: {e}")
+            })?;
         if !out.status.success() {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Err(format!(
@@ -3138,11 +3146,15 @@ fn test_rlfx_shared_lib_context_pool_cross_target_headers() -> Result<(), String
                     let tmp_dir = unique_tmp_dir("a64_pool_disasm")?;
                     let so_file = tmp_dir.join("libcap_none_a64.so");
                     fs::write(&so_file, &elf).map_err(|e| format!("write a64 so: {e}"))?;
-                    if let Ok(out) = Command::new("llvm-objdump")
-                        .args(["-d", "--triple=aarch64-unknown-linux-gnu"])
-                        .arg(&so_file)
-                        .output()
-                    {
+                    if crate::fuzz_harness::require_llvm_objdump("v11_rlfx_aarch64_cap_none_so")? {
+                        let out = Command::new("llvm-objdump")
+                            .args(["-d", "--triple=aarch64-unknown-linux-gnu"])
+                            .arg(&so_file)
+                            .output()
+                            .map_err(|e| {
+                                let _ = fs::remove_dir_all(&tmp_dir);
+                                format!("invoke llvm-objdump on AArch64 CAP_NONE .so: {e}")
+                            })?;
                         let _ = fs::remove_dir_all(&tmp_dir);
                         if !out.status.success() {
                             return Err(format!(

@@ -345,6 +345,9 @@ fn programs() -> Result<Vec<Case>, String> {
 /// `testb $0x4` gate check: `testb; je <stub>; vfmadd` inline, and every branch
 /// back to it is a `testb; jne <vfmadd>`.
 fn fma_sites(elf: &[u8]) -> Result<Option<Vec<(u64, bool)>>, String> {
+    if !crate::fuzz_harness::require_llvm_objdump("fma_sites")? {
+        return Ok(None);
+    }
     let entry = elf
         .get(24..32)
         .and_then(|b| <[u8; 8]>::try_from(b).ok())
@@ -358,9 +361,7 @@ fn fma_sites(elf: &[u8]) -> Result<Option<Vec<(u64, bool)>>, String> {
         .arg(&path)
         .output();
     let _ = fs::remove_file(&path);
-    let Ok(output) = output else {
-        return Ok(None); // llvm-objdump is not installed
-    };
+    let output = output.map_err(|e| format!("invoke llvm-objdump: {e}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }

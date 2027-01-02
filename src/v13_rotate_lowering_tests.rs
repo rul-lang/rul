@@ -20,7 +20,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 
 #[cfg(all(
     target_os = "linux",
@@ -34,7 +33,6 @@ use crate::transpiler::assemble_rul;
 use crate::verifier::verify_program;
 
 static ROT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
 
 fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     let seq = ROT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -44,14 +42,8 @@ fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn has_llvm_objdump() -> bool {
-    *HAS_LLVM_OBJDUMP.get_or_init(|| {
-        Command::new("llvm-objdump")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+fn has_llvm_objdump() -> Result<bool, String> {
+    crate::fuzz_harness::require_llvm_objdump("v13_rotate_lowering_tests")
 }
 
 fn elf64_entry_vaddr(elf: &[u8], tag: &str) -> Result<u64, String> {
@@ -162,7 +154,7 @@ fn verify_case(spec: &CheckSpec<'_>) -> Result<(), String> {
     // x86_64 codegen + machine-code inspection + native execution on x86_64 Linux.
     let (x86_elf, _x86_rep) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Linux)
         .map_err(|e| format!("{}: x86_64 compile failed: {e}", spec.tag))?;
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let dis = disassemble_elf(&x86_elf, "x86_64", &format!("{}_x86", spec.tag))?;
         let got = count_x86_ror32(&dis);
         if got != spec.expected_ror_count {
@@ -186,7 +178,7 @@ fn verify_case(spec: &CheckSpec<'_>) -> Result<(), String> {
     // AArch64 codegen + machine-code inspection + native execution on AArch64 Linux.
     let (a64_elf, _a64_rep) = compile_to_elf64_bytes_for_target(&prog, AotTarget::AArch64Linux)
         .map_err(|e| format!("{}: aarch64 compile failed: {e}", spec.tag))?;
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let dis = disassemble_elf(&a64_elf, "aarch64", &format!("{}_a64", spec.tag))?;
         let got = count_a64_ror32(&dis);
         if got != spec.expected_ror_count {

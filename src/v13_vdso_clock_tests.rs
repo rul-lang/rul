@@ -28,7 +28,6 @@ use crate::transpiler::assemble_rul;
 use crate::verifier::{verify_program, verify_shared_library};
 
 static VDSO_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
 static HAS_CC: OnceLock<bool> = OnceLock::new();
 static HAS_STRACE: OnceLock<bool> = OnceLock::new();
 
@@ -40,14 +39,8 @@ fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn has_llvm_objdump() -> bool {
-    *HAS_LLVM_OBJDUMP.get_or_init(|| {
-        Command::new("llvm-objdump")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+fn has_llvm_objdump() -> Result<bool, String> {
+    crate::fuzz_harness::require_llvm_objdump("v13_vdso_clock_tests")
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -804,7 +797,7 @@ output $fn
     let _ = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Windows)
         .map_err(|e| format!("windows compile: {e}"))?;
 
-    if !has_llvm_objdump() {
+    if !has_llvm_objdump()? {
         return Ok(());
     }
 

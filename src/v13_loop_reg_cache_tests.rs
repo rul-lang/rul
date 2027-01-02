@@ -22,7 +22,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 
 use crate::aot::{
     compile_rl_to_executable_for_target, compile_to_elf64_bytes_for_target,
@@ -34,7 +33,6 @@ use crate::transpiler::assemble_rul;
 use crate::verifier::verify_program;
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static HAS_LLVM_OBJDUMP: OnceLock<bool> = OnceLock::new();
 
 fn tmp_path(tag: &str, ext: &str) -> PathBuf {
     let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -52,14 +50,8 @@ fn exe_ext() -> &'static str {
     }
 }
 
-fn has_llvm_objdump() -> bool {
-    *HAS_LLVM_OBJDUMP.get_or_init(|| {
-        Command::new("llvm-objdump")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
+fn has_llvm_objdump() -> Result<bool, String> {
+    crate::fuzz_harness::require_llvm_objdump("v13_loop_reg_cache_tests")
 }
 
 fn elf64_entry_vaddr(elf: &[u8], tag: &str) -> Result<u64, String> {
@@ -176,7 +168,7 @@ fn assert_tier0_eq_aot_opts(
         return Err(format!("{tag}: AArch64 ELF too short ({})", a64_elf.len()));
     }
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         if check_x64_disasm {
             let _ = disassemble_elf(&x64_elf, "x86-64", &format!("{tag}_x64"))?;
         }
@@ -306,7 +298,7 @@ output $entry
     // total = 14850 + 100 + 3 + 100 + 16 = 15069
     assert_tier0_eq_aot(src, 15_069, "cold_barrier_hot_nobarrier_loop")?;
 
-    if has_llvm_objdump() {
+    if has_llvm_objdump()? {
         let prog = build_verified(src, "disasm_check")?;
         let (x64_elf, _) = compile_to_elf64_bytes_for_target(&prog, AotTarget::X86_64Linux)
             .map_err(|e| format!("x64 compile: {e}"))?;
