@@ -2,6 +2,28 @@
 
 All notable changes to the **Rul** (`.rl`) binary representation, verifier, 3-Tier execution engine, and cross-OS native AOT compilers (`ELF64`, `Mach-O 64`, `PE32+`) are documented in this file.
 
+## [1.3.6] — 2027-01-02
+
+Maintenance release on top of `v1.3.5` fixing `x86_64` x87 `Exp` accuracy under 53-bit precision on Windows x64 and shared-library hosts (`#165`), hardening Linux CI disassembly and `io_uring` / subprocess test reliability (`#166`, `#167`), and updating `SECURITY.md` for `v1.3.x` (`#168`). No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
+
+**Numerical & portability notes**:
+- Closes the `v1.3.5` known limitation (`#165`): scalar `Exp`, columnar `Exp` scalar tails, and `--target-cpu baseline` columnar `Exp` fallback now stay within `<= 2` ULP across `[-700, 700]` on Windows x64 (where processes start at 53-bit x87 precision) and in C-ABI shared libraries (`.so`/`.dll`) regardless of the host's x87 control word, while restoring the caller's x87 control word before return.
+- Linux `x86_64` standalone executables keep byte-identical machine code (`0` byte delta vs `v1.3.5`).
+
+### Fixed
+- **`x86_64` x87 `Exp` precision on Windows x64 and shared libraries ([`src/aot.rs`](src/aot.rs), [`tests/x87_exp_precision.rs`](tests/x87_exp_precision.rs); `#165`, `#171`)**:
+  - In `emit_x87_exp_slot` (covering scalar `Exp`, columnar `Exp` tails, and baseline columnar `Exp` fallback), Windows x64 PE32+ targets and x86_64 shared libraries now save the caller's x87 control word (`fnstcw`), load `0x037F` (64-bit precision, round-to-nearest-even, exceptions masked) around the finite x87 sequence, and restore the original control word (`fldcw`) before returning, keeping 16-byte stack alignment with zero red-zone writes.
+  - Added native Windows/Linux executable ULP tests (`<= 2` ULP across `[-1, 1]`, `[-20, 20]`, `[-700, 700]`, and special values), shared-library C host tests verifying 53-bit (`0x027F`) and non-default rounding (`0x067F`) caller CW preservation, and `llvm-objdump` disassembly checks.
+- **Linux CI machine-code disassembly coverage and intermittent `io_uring` tests ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), [`src/fuzz_harness.rs`](src/fuzz_harness.rs), [`src/v13_uring_acked_bytes_tests.rs`](src/v13_uring_acked_bytes_tests.rs), [`src/v13_uring_multishot_tests.rs`](src/v13_uring_multishot_tests.rs); `#166`, `#169`)**:
+  - Installed `llvm` in the Linux `x86_64` `verify` job and removed silent `llvm-objdump` skips across all 16 disassembly test modules on Linux CI (always failing on non-zero `llvm-objdump` exit status on every OS).
+  - Updated `build_tcp_pressure` to proceed when `FILLER_CAP` is reached above the kernel's `tcp_mem[1]` pressure threshold, and updated `test_v13_multishot_polls_before_sleeping_only_for_fast_peers` to check `poll_state` so busy-host packet pre-delivery is not miscounted as an active poll burst.
+- **Linux `ETXTBSY` subprocess retry helper in test suite ([`src/test_exec_retry.rs`](src/test_exec_retry.rs), [`src/issue_report.rs`](src/issue_report.rs); `#167`, `#170`)**:
+  - Consolidated transient `ETXTBSY` (`os error 26` / `ExecutableFileBusy`) retries into a bounded `#[cfg(test)]` helper used by `issue_report` and freshly compiled test binary runners across the test suite, keeping production `run_bounded_command` unchanged and printing full error details in `issue_report` test assertions.
+
+### Documentation
+- **Updated security policy for `v1.3.x` ([`SECURITY.md`](SECURITY.md); `#168`)**:
+  - Updated supported versions, all four native AOT targets, shared-library/linker/optimizer scope, and `RulProgram::from_rl_bytes` API references.
+
 ## [1.3.5] — 2027-01-02
 
 Patch release on top of `v1.3.4` completing portable `--target-cpu baseline` `x86_64` compatibility down to SSE2-only CPUs (including `qemu64`, `kvm64`, Core 2 Conroe, Nehalem, and AVX-only Sandy Bridge / Ivy Bridge) and fixing `Exp(±inf)` in the x87 scalar/tail path (`#158`, `#159`, `#156`). No `.rl` format change, no new opcode, `#![forbid(unsafe_code)]`, zero external crates.
