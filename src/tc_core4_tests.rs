@@ -1721,14 +1721,9 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
     #[cfg(unix)]
     {
         let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
-        let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
-        let lim_ok = Command::new("bash")
-            .arg("-c")
-            .arg(&ulimit_cmd)
-            .arg("_")
-            .arg(&exe_ok)
-            .output()
-            .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
+        let lim_ok =
+            crate::test_exec_retry::output_ulimit_stack_retry_etxtbsy(ulimit_s_kb, &exe_ok)
+                .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
         assert!(
             lim_ok.status.success(),
             "expected success under ulimit -s {ulimit_s_kb}, got status={:?}",
@@ -1766,14 +1761,9 @@ fn test_tc_core4_spilled_frames_stay_within_stack_budget() -> Result<(), String>
     #[cfg(unix)]
     {
         let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
-        let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
-        let lim_over = Command::new("bash")
-            .arg("-c")
-            .arg(&ulimit_cmd)
-            .arg("_")
-            .arg(&exe_over)
-            .output()
-            .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
+        let lim_over =
+            crate::test_exec_retry::output_ulimit_stack_retry_etxtbsy(ulimit_s_kb, &exe_over)
+                .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
         assert_eq!(
             lim_over.status.code(),
             Some(AOT_EXIT_STACK_OVERFLOW),
@@ -1914,11 +1904,11 @@ fn run_binary_timed(exe: &Path, input_file: &Path) -> Result<(Duration, Vec<u8>)
     let stdin_file =
         File::open(input_file).map_err(|e| format!("open input {}: {e}", input_file.display()))?;
     let t0 = Instant::now();
-    let output = Command::new(exe)
-        .stdin(Stdio::from(stdin_file))
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::from(stdin_file))
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+    let output = crate::test_exec_retry::output_retry_etxtbsy(&mut cmd)
         .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
     let elapsed = t0.elapsed();
     if !output.status.success() {

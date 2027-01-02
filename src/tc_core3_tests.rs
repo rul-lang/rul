@@ -6,8 +6,6 @@
 //! - AC-6: Host-independent stack budget (`MAX_STACK_UNITS = 1 << 20`) verified under `ulimit -s 64`.
 
 use std::fmt::Write as _;
-#[cfg(unix)]
-use std::process::Command;
 
 #[cfg(unix)]
 use crate::aot::AOT_EXIT_STACK_OVERFLOW;
@@ -2820,14 +2818,9 @@ fn test_tc_core3_stack_budget_is_host_independent() -> Result<(), String> {
     #[cfg(unix)]
     {
         let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
-        let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
-        let limited_ok = Command::new("bash")
-            .arg("-c")
-            .arg(&ulimit_cmd)
-            .arg("_")
-            .arg(&exe_ok)
-            .output()
-            .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
+        let limited_ok =
+            crate::test_exec_retry::output_ulimit_stack_retry_etxtbsy(ulimit_s_kb, &exe_ok)
+                .map_err(|e| format!("ulimit -s {ulimit_s_kb} ok exec: {e}"))?;
         assert!(
             limited_ok.status.success(),
             "under ulimit -s {ulimit_s_kb}, within-budget binary must exit 0, got {:?}",
@@ -2862,14 +2855,9 @@ fn test_tc_core3_stack_budget_is_host_independent() -> Result<(), String> {
     #[cfg(unix)]
     {
         let ulimit_s_kb: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
-        let ulimit_cmd = format!("ulimit -s {ulimit_s_kb} && exec \"$1\"");
-        let limited_over = Command::new("bash")
-            .arg("-c")
-            .arg(&ulimit_cmd)
-            .arg("_")
-            .arg(&exe_over)
-            .output()
-            .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
+        let limited_over =
+            crate::test_exec_retry::output_ulimit_stack_retry_etxtbsy(ulimit_s_kb, &exe_over)
+                .map_err(|e| format!("ulimit -s {ulimit_s_kb} over exec: {e}"))?;
         assert_eq!(
             limited_over.status.code(),
             Some(AOT_EXIT_STACK_OVERFLOW),

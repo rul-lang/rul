@@ -929,9 +929,9 @@ int main(int argc, char **argv) {
                 String::from_utf8_lossy(&build.stderr)
             ));
         }
-        let run = Command::new(&host_bin)
-            .arg(&so_path)
-            .output()
+        let mut run_cmd = Command::new(&host_bin);
+        run_cmd.arg(&so_path);
+        let run = crate::test_exec_retry::output_retry_etxtbsy(&mut run_cmd)
             .map_err(|e| format!("run host: {e}"))?;
         let stdout = String::from_utf8_lossy(&run.stdout).to_string();
         if !run.status.success() || !stdout.contains("HOST_OK") {

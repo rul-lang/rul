@@ -98,20 +98,11 @@ fn run_f64(elf: &[u8], data: Option<&[f64]>) -> Result<f64, String> {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         fs::write(&data_path, bytes).map_err(|e| e.to_string())?;
     }
-    let mut attempt = 0u32;
-    let output = loop {
-        let mut cmd = Command::new(&exe);
-        if data.is_some() {
-            cmd.arg(&data_path);
-        }
-        match cmd.output() {
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 8 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            other => break other,
-        }
-    };
+    let mut cmd = Command::new(&exe);
+    if data.is_some() {
+        cmd.arg(&data_path);
+    }
+    let output = crate::test_exec_retry::output_retry_etxtbsy(&mut cmd);
     let _ = fs::remove_file(&exe);
     let _ = fs::remove_file(&data_path);
     let output = output.map_err(|e| e.to_string())?;
@@ -535,10 +526,10 @@ fn run_c_host(tag: &str, so_bytes: &[u8], hdr: &str, host_c: &str) -> Result<(),
             String::from_utf8_lossy(&cc_out.stderr)
         ));
     }
-    let run_out = Command::new(&bin_path)
-        .arg(&so_path)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut run_cmd = Command::new(&bin_path);
+    run_cmd.arg(&so_path);
+    let run_out =
+        crate::test_exec_retry::output_retry_etxtbsy(&mut run_cmd).map_err(|e| e.to_string())?;
     let _ = fs::remove_dir_all(&dir);
     if !run_out.status.success() {
         return Err(format!(

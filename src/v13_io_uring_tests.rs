@@ -879,9 +879,9 @@ output $entry
     compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
 
     for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
-        let out = Command::new(&exe)
-            .env("RUL_IO_URING", env_val)
-            .output()
+        let mut cmd = Command::new(&exe);
+        cmd.env("RUL_IO_URING", env_val);
+        let out = crate::test_exec_retry::output_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("{label}: {e}"))?;
         assert!(
             out.status.success(),
@@ -1073,11 +1073,11 @@ output $entry
             .port();
         drop(listener);
 
-        let mut child = Command::new(&exe)
-            .arg(port.to_string())
+        let mut cmd = Command::new(&exe);
+        cmd.arg(port.to_string())
             .env("RUL_IO_URING", env_val)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
+            .stdout(std::process::Stdio::piped());
+        let mut child = crate::test_exec_retry::spawn_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("{label} spawn: {e}"))?;
 
         let mut stream = None;
@@ -1496,9 +1496,9 @@ output $entry
     compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
 
     for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
-        let out = Command::new(&exe)
-            .env("RUL_IO_URING", env_val)
-            .output()
+        let mut cmd = Command::new(&exe);
+        cmd.env("RUL_IO_URING", env_val);
+        let out = crate::test_exec_retry::output_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("{label}: exec: {e}"))?;
         assert!(
             out.status.success(),
@@ -1731,12 +1731,12 @@ output $entry
                 .port();
             drop(listener);
 
-            let mut child = Command::new(&exe)
-                .arg(port.to_string())
+            let mut cmd = Command::new(&exe);
+            cmd.arg(port.to_string())
                 .arg(mode)
                 .env("RUL_IO_URING", env_val)
-                .stdout(std::process::Stdio::piped())
-                .spawn()
+                .stdout(std::process::Stdio::piped());
+            let mut child = crate::test_exec_retry::spawn_retry_etxtbsy(&mut cmd)
                 .map_err(|e| format!("{label} m={mode} spawn: {e}"))?;
 
             let mut stream = None;
@@ -2188,9 +2188,9 @@ output $entry
     let exe = tmp_path("b4_multi_epfd");
     compile_rl_to_executable(&prog, &exe).map_err(|e| format!("compile: {e}"))?;
     for (label, env_val) in [("io_uring_active", "1"), ("epoll_fallback", "0")] {
-        let out = Command::new(&exe)
-            .env("RUL_IO_URING", env_val)
-            .output()
+        let mut cmd = Command::new(&exe);
+        cmd.env("RUL_IO_URING", env_val);
+        let out = crate::test_exec_retry::output_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("{label}: {e}"))?;
         assert!(out.status.success(), "{label}: status={:?}", out.status);
         assert_eq!(out.stdout.len(), 8);
@@ -2763,12 +2763,12 @@ output $entry
                 .port();
             drop(listener);
 
-            let mut child = Command::new(&exe)
-                .arg(port.to_string())
+            let mut cmd = Command::new(&exe);
+            cmd.arg(port.to_string())
                 .env("RUL_IO_URING", env_val)
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
+                .stderr(std::process::Stdio::piped());
+            let mut child = crate::test_exec_retry::spawn_retry_etxtbsy(&mut cmd)
                 .map_err(|e| format!("{label} r={round} spawn: {e}"))?;
 
             let mut stream = None;
@@ -3386,11 +3386,11 @@ output $entry
             .port();
         drop(listener);
 
-        let child = Command::new(&exe)
-            .arg(port.to_string())
+        let mut cmd = Command::new(&exe);
+        cmd.arg(port.to_string())
             .env("RUL_IO_URING", env_val)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
+            .stdout(std::process::Stdio::piped());
+        let child = crate::test_exec_retry::spawn_retry_etxtbsy(&mut cmd)
             .map_err(|e| format!("{label} spawn: {e}"))?;
 
         let mut stream = None;

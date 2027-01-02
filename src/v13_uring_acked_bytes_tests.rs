@@ -368,7 +368,8 @@ fn start(exe: &Path, mode: Option<&str>, conns: usize) -> Result<Server, String>
     if let Some(value) = mode {
         cmd.env("RUL_IO_URING", value);
     }
-    let child = cmd.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let child =
+        crate::test_exec_retry::spawn_retry_etxtbsy(&mut cmd).map_err(|e| format!("spawn: {e}"))?;
 
     let connect = || -> Result<TcpStream, String> {
         let started = Instant::now();

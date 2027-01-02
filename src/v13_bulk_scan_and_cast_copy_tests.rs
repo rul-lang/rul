@@ -1203,9 +1203,9 @@ fn run_parity_suite(program: &RulProgram, tag: &str) -> Result<(), String> {
             String::from_utf8_lossy(&compiled.stderr)
         ));
     }
-    let run = Command::new(&host_bin)
-        .arg(&lib)
-        .output()
+    let mut run_cmd = Command::new(&host_bin);
+    run_cmd.arg(&lib);
+    let run = crate::test_exec_retry::output_retry_etxtbsy(&mut run_cmd)
         .map_err(|e| format!("run host: {e}"))?;
     let _ = fs::remove_dir_all(&dir);
     if !run.status.success() {
